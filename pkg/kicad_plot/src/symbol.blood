@@ -15,13 +15,18 @@ struct Look {
     mono: bool = false
     /// Circles have no fill of another colour than their line, as in a DXF file.
     plain_circles: bool = false
+    /// For a PDF, whose round corners are cut finer.
+    pdf: bool = false
+    /// The width of lines without one of their own, whatever the pen.
+    own_line: i64 = 1524
 }
 
 /// A drawn shape of a symbol body or of a sheet.
 struct Figure {
-    /// 'l' polyline, 'r' rectangle, 'c' circle, 'a' arc
+    /// 'l' polyline, 'r' rectangle, 'c' circle, 'a' arc, 'z' curve, 'e' ellipse, 'v' part of one
     kind: u8
     pts: Vec<P>
+    /// Of a circle, or of the corners of a rectangle.
     radius: i64 = 0
     stroke: Stroke
     /// 'n' none, 'o' outline colour, 'b' body background, 'c' own colour
@@ -31,6 +36,11 @@ struct Figure {
     style: u64 = 0
     /// The centre of an arc where the file or its reader sets one.
     center: Option<P> = .None
+    oval: Option<Oval> = .None
+    hatch: Option<Hatch> = .None
+    first: Ending = Ending {}
+    last: Ending = Ending {}
+    in_symbol: bool = false
 }
 
 struct BodyText {
@@ -93,7 +103,8 @@ fn fill_of(t: kicad_sexpr.Tree, mut f: Figure) fails { Unsupported } {
     let v = k.value("type", 0)
     f.fill_color = color_of(k)
     if v == "outline" { f.fill = 'o' } else if v == "background" { f.fill = 'b' } else if v == "color" { f.fill = 'c' } else if v != "none" && !v.is_empty() {
-        fail Unsupported { what: "hatched fill" }
+        f.hatch = hatch_of(v)
+        if f.hatch.is_none() { fail Unsupported { what: "fill $v" } }
     }
 }
 
@@ -104,20 +115,17 @@ fn solid_fill(mut f: Figure) {
     f.fill_color = f.stroke.color
 }
 
-/// Reads a polyline, rectangle, circle or arc; `up` for library coordinates.
+/// Reads a drawn shape; `up` for library coordinates.
 fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fails { Unsupported } {
     let kind = t.head()
-    if t.find("start_ending").is_some() || t.find("end_ending").is_some() || t.find("ending").is_some() {
-        fail Unsupported { what: "line ending" }
-    }
-    let f = Figure { kind: 'l', pts: [], stroke: stroke_of(t), fill: 'n' }
+    let f = Figure { kind: 'l', pts: [], stroke: stroke_of(t), fill: 'n', first: read_ending(t, "start_shape")?, last: read_ending(t, "end_shape")?, in_symbol: up }
     let ends = (P { x: 0, y: 0 }, P { x: 0, y: 0 })
     fill_of(t, mut f)?
     if !up { solid_fill(mut f) }
     if kind == "bezier" {
         f.kind = 'z'
         f.pts = read_points(t, up)?
-        if f.pts.len() != 4 || f.fill != 'n' { fail Unsupported { what: "filled curve" } }
+        if f.pts.len() != 4 { fail Unsupported { what: "curve" } }
     } else if kind == "polyline" {
         f.pts = read_points(t, up)?
         let n = f.pts.len()
@@ -125,12 +133,20 @@ fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fa
         if up && f.fill != 'n' && n >= 3 && is_at(f.pts[n - 1], f.pts[n - 2]) { f.pts[n - 1] = f.pts[0] }
     } else if kind == "rectangle" {
         f.kind = 'r'
-        if iu(t.value("radius", 0)) != 0 { fail Unsupported { what: "rounded rectangle" } }
         f.pts = [point(t, "start"), point(t, "end")]
+        let most = low(size_of(f.pts[1].x - f.pts[0].x), size_of(f.pts[1].y - f.pts[0].y)) / 2
+        f.radius = low(high(0, (number(t.value("radius", 0)) * 10000.0).to_i64()), most)
     } else if kind == "circle" {
         f.kind = 'c'
         f.pts = [point(t, "center")]
         f.radius = iu(t.value("radius", 0))
+    } else if kind == "ellipse" || kind == "ellipse_arc" {
+        let o = read_oval(t, kind == "ellipse_arc", up)
+        f.kind = if o.open { 'v' } else { 'e' }
+        f.oval = .Some(o)
+        let (a, b) = o.ends()
+        f.pts = [a, b]
+        return .Some(f)
     } else if kind == "arc" {
         f.kind = 'a'
         f.pts = [point(t, "start"), point(t, "mid"), point(t, "end")]
@@ -145,6 +161,7 @@ fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fa
     } else { return .None }
     if up && kind != "polyline" && kind != "bezier" { for i in 0..f.pts.len() { f.pts[i] = flip(f.pts[i]) } }
     if f.kind == 'a' && is_straight(f.pts[0], f.pts[1], f.pts[2], arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))) {
+        if f.first.kind != 'n' || f.last.kind != 'n' || f.hatch.is_some() { fail Unsupported { what: "straight arc" } }
         f.kind = 'l'
         f.pts = [f.pts[0], f.pts[2]]
     }
@@ -285,6 +302,7 @@ fn Body.settle(mut b: Body) {
 // EDA_SHAPE::getPosition: the centre of an arc, and the first point of anything else.
 fn figure_spot(f: Figure) -> P {
     if f.pts.is_empty() { return P { x: 0, y: 0 } }
+    if f.oval is .Some(o) { return o.center }
     if f.kind != 'a' { return f.pts[0] }
     if f.center is .Some(c) { return c }
     let c = arc_center(real(f.pts[0]), real(f.pts[1]), real(f.pts[2]))
@@ -293,7 +311,7 @@ fn figure_spot(f: Figure) -> P {
 
 // EDA_SHAPE::Compare of two shapes at one place. Points closer than two units count as one.
 fn figure_order(p: Figure, q: Figure) -> Ordering {
-    let kinds: [u8; 5] = ['r', 'a', 'c', 'l', 'z']
+    let kinds: [u8; 7] = ['r', 'a', 'c', 'l', 'z', 'e', 'v']
     let ends: Vec<(i64, i64)> = []
     if p.kind != 'l' && q.kind != 'l' {
         let (a, b) = (p.pts[0], q.pts[0])
@@ -312,6 +330,11 @@ fn figure_order(p: Figure, q: Figure) -> Ordering {
     if p.kind != q.kind {
         for k in kinds { if p.kind == k { return .Less } else if q.kind == k { return .Greater } }
     }
+    if p.kind == 'r' && p.radius != q.radius { return p.radius.cmp(q.radius) }
+    if p.oval is .Some(o) { if q.oval is .Some(u) {
+        for e in [(o.center.x, u.center.x), (o.center.y, u.center.y), (o.major, u.major), (o.minor, u.minor)] { if size_of(e.0 - e.1) > 2 { return e.0.cmp(e.1) } }
+        for e in [(o.turn, u.turn), (o.from, u.from), (o.to, u.to)] { if near(std.f64.abs(e.0 - e.1) * 10.0) > 2 { return if e.0 < e.1 { .Less } else { .Greater } } }
+    } }
     if p.pts.len() != q.pts.len() { return p.pts.len().cmp(q.pts.len()) }
     for i in 0..p.pts.len() {
         if size_of(p.pts[i].x - q.pts[i].x) > 2 { return p.pts[i].x.cmp(q.pts[i].x) }
@@ -326,8 +349,8 @@ fn figure_far(f: Figure) -> P { if f.kind == 'c' { P { x: f.pts[0].x + f.radius,
 fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) fails { Unsupported } {
     if x is .Atom(_) { return }
     let kind = x.head()
-    if kind == "text_box" || kind == "ellipse" || kind == "ellipse_arc" { fail Unsupported { what: kind } }
-    if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "bezier" && kind != "text" && kind != "pin" { return }
+    if kind == "text_box" { fail Unsupported { what: kind } }
+    if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "bezier" && kind != "ellipse" && kind != "ellipse_arc" && kind != "text" && kind != "pin" { return }
     if has_word(x, "private") { return }
     if kind == "pin" {
         b.pins.push(read_pin(x, unit, style, version, font)?)
@@ -355,9 +378,22 @@ priv const FINE: i64 = 200
 /// SCH_SHAPE::Plot.
 fn draw_figure(mut c: Canvas, f: Figure, back: bool, t: Turn, at: P, layer: Color, look: Look, dim: bool, default_line: i64) {
     let color = layer
-    let width = if f.stroke.width < 0 { 0 } else if f.stroke.width == 0 { default_line } else { high(f.stroke.width, THIN) }
+    let width = if f.stroke.width < 0 { 0 } else if f.stroke.width == 0 { high(default_line, THIN) } else { high(f.stroke.width, THIN) }
     let fill = false
     let dash = SOLID
+    if back && f.hatch is .Some(kind) {
+        color = if look.mono { layer } else { f.fill_color ?? layer }
+        if dim { color = faded(color, look.page) }
+        c.pen.color = color
+        // The lines of a hatch come from the shape's own width, also where the pen has none.
+        let own = if f.stroke.width < 0 { 0 } else if f.stroke.width == 0 { if f.in_symbol { SYMBOL_LINE } else { look.own_line } } else { f.stroke.width }
+        for poly in hatch_of_figure(f, kind, own).polys {
+            let ring: Vec<P> = []
+            for p in poly[0] { ring.push(plus(t.at(p), at)) }
+            c.chain(ring, true, 0)
+        }
+        return
+    }
     if back {
         if look.plain_circles && f.kind == 'c' { return }
         // Without colours a body has no fill, and nothing with an outline has one of its own.
@@ -375,24 +411,48 @@ fn draw_figure(mut c: Canvas, f: Figure, back: bool, t: Turn, at: P, layer: Colo
     c.pen.dash = dash
     let pts: Vec<P> = []
     for p in f.pts { pts.push(plus(t.at(p), at)) }
+    let (first, last) = (f.first.depth(width), f.last.depth(width))
+    let drawn: Vec<P> = []
     if f.kind == 'l' {
-        c.poly(pts, fill, width)
+        drawn = shorter_line(pts, first, last)
+        c.poly(drawn.clone(), fill, width)
+    } else if f.oval is .Some(o) {
+        for p in o.points(FINE) { drawn.push(plus(t.at(p), at)) }
+        if o.open { drawn = shorter_line(drawn, first, last) } else if drawn.len() > 1 { drawn.push(drawn[0]) }
+        c.poly(drawn.clone(), fill, width)
+    } else if f.kind == 'r' && f.radius > 0 {
+        let (l, r) = (low(pts[0].x, pts[1].x), high(pts[0].x, pts[1].x))
+        let (u, b) = (low(pts[0].y, pts[1].y), high(pts[0].y, pts[1].y))
+        let ring = soft_corners(l, u, r, b, f.radius, look.pdf, 1000)
+        if look.pdf { c.trace(ring, fill, width) } else { c.chain(ring, fill, width) }
     } else if f.kind == 'r' {
         c.rect(pts[0], pts[1], fill, width)
     } else if f.kind == 'c' {
         c.circle(pts[0], f.radius * 2, fill, width)
     } else if f.kind == 'z' {
-        let corners: Vec<P> = []
-        for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { corners.push(plus(t.at(P { x: q.x.to_i64(), y: q.y.to_i64() }), at)) }
-        c.pen.width = width
-        c.bends.push((c.ops.len(), corners))
-        c.push(false, .Bezier(pts[0], pts[1], pts[2], pts[3]))
+        if cubic_of(f.pts).shorter(first, last) is .Some(q) {
+            let corners: Vec<P> = []
+            for v in cut_curve(q, FINE.to_f64()) { corners.push(plus(t.at(cut_short(v)), at)) }
+            c.pen.width = width
+            c.bends.push((c.ops.len(), corners))
+            c.push(fill, .Bezier(plus(t.at(cut_short(q.a)), at), plus(t.at(cut_short(q.b)), at), plus(t.at(cut_short(q.c)), at), plus(t.at(cut_short(q.d)), at)))
+        }
+    } else if first + last > 0 {
+        if shorter_arc(pts[0], pts[1], pts[2], first, last) is .Some(s) {
+            let (o, r, from, sweep) = arc_through(real(s.0), real(s.1), real(s.2))
+            c.arc(o, r, from, sweep, fill, width)
+        }
     } else {
         let (a, m, b) = plotted_arc(pts[0], pts[1], pts[2])
         let (o, r, from, sweep) = arc_through(real(a), real(m), real(b))
         c.arc(o, r, from, sweep, fill, width)
     }
     c.solid()
+    let ends = f.kind == 'l' || f.kind == 'a' || f.kind == 'z' || f.kind == 'v'
+    if !ends || pts.len() < 2 || f.first.kind == 'n' && f.last.kind == 'n' { return }
+    let (one, two) = ending_ways(f, pts, drawn, width)
+    f.first.draw(mut c, pts[0], one, width)
+    f.last.draw(mut c, pts[pts.len() - 1], two, width)
 }
 
 /// SCH_TEXT::Plot for a text of a symbol body.
@@ -593,6 +653,7 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
 /// EDA_SHAPE::getBoundingBox.
 fn figure_box(f: Figure) -> Option<Box> {
     if f.pts.is_empty() { return .None }
+    if f.oval is .Some(o) { return .Some(o.box().grown(high(f.stroke.width, 0) / 2)) }
     let pts: Vec<P> = []
     for p in f.pts { pts.push(p) }
     if f.kind == 'z' {
@@ -612,7 +673,7 @@ fn figure_box(f: Figure) -> Option<Box> {
     }
     let box = box_of(pts[0], pts[0])
     for p in pts { box = box.join(box_of(p, p)) }
-    .Some(box.grown(high(f.stroke.width, 0) / 2 + f.radius))
+    .Some(box.grown(high(f.stroke.width, 0) / 2 + (if f.kind == 'c' { f.radius } else { 0 })))
 }
 
 /// The box of a body in library coordinates. With `pins`, pins count whole; else only their roots.

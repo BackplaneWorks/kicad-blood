@@ -1,0 +1,426 @@
+/// Ellipses, hatches and line endings of a schematic, as EDA_SHAPE, SHAPE_ELLIPSE and LINE_ENDING make them.
+namespace kicad_plot
+
+/// An ellipse, or the part of one between two angles when `open`.
+@derive(Copy)
+struct Oval {
+    center: P
+    major: i64
+    minor: i64
+    turn: f64
+    from: f64 = 0.0
+    to: f64 = 0.0
+    open: bool = false
+}
+
+fn value_of(t: kicad_sexpr.Tree, name: str, usual: f64) -> f64 { if t.find(name).is_some() { number(t.value(name, 0)) } else { usual } }
+
+fn read_oval(t: kicad_sexpr.Tree, open: bool, up: bool) -> Oval {
+    let at = point(t, "center")
+    Oval {
+        center: if up { flip(at) } else { at }, major: if t.find("major_radius").is_some() { iu(t.value("major_radius", 0)) } else { 1 }
+        minor: if t.find("minor_radius").is_some() { iu(t.value("minor_radius", 0)) } else { 1 }
+        turn: value_of(t, "rotation_angle", 0.0), from: value_of(t, "start_angle", 0.0), to: value_of(t, "end_angle", if open { 90.0 } else { 0.0 }), open
+    }
+}
+
+/// The point at an angle in radians, from the centre.
+fn Oval.spot(o: Oval, angle: f64) -> PF {
+    let (s, c) = std.f64.sin_cos(angle)
+    let (ts, tc) = std.f64.sin_cos(o.turn * RADIANS)
+    let x = o.major.to_f64() * c
+    let y = o.minor.to_f64() * s
+    PF { x: x * tc - y * ts, y: x * ts + y * tc }
+}
+
+/// Where the shape starts and ends for EDA_SHAPE: a whole ellipse has its centre and the end of its major axis.
+fn Oval.ends(o: Oval) -> (P, P) {
+    let c = o.center
+    if !o.open {
+        let (s, k) = std.f64.sin_cos(o.turn * RADIANS)
+        return (c, P { x: c.x + near(o.major.to_f64() * k), y: c.y + near(o.major.to_f64() * s) })
+    }
+    let a = o.spot(o.from * RADIANS)
+    let b = o.spot(o.to * RADIANS)
+    (P { x: c.x + near(a.x), y: c.y + near(a.y) }, P { x: c.x + near(b.x), y: c.y + near(b.y) })
+}
+
+// With the longer axis first.
+fn Oval.straight(o: Oval) -> Oval {
+    let out = o
+    out.major = high(1, o.major)
+    out.minor = high(1, o.minor)
+    if out.major < out.minor {
+        let wide = out.minor
+        out.minor = out.major
+        out.major = wide
+        out.turn += 90.0
+        if out.open {
+            out.from -= 90.0
+            out.to -= 90.0
+        }
+    }
+    out
+}
+
+fn Oval.span(o: Oval) -> (f64, f64) {
+    if !o.open { return (0.0, TURN) }
+    let a = o.from * RADIANS
+    let b = o.to * RADIANS
+    if b - a >= TURN || b - a <= -TURN { (a, a + TURN) } else if b < a { (a, b + TURN) } else { (a, b) }
+}
+
+fn Oval.corner(o: Oval, angle: f64) -> P {
+    let q = o.spot(angle)
+    P { x: near(o.center.x.to_f64() + q.x), y: near(o.center.y.to_f64() + q.y) }
+}
+
+/// Its corners; a whole one does not come back to its first.
+fn Oval.points(o: Oval, error: i64) -> Vec<P> {
+    let e = o.straight()
+    let (a, b) = e.span()
+    let (p, q) = (e.corner(a), e.corner(b))
+    let out: Vec<P> = [p]
+    let far = high(1, error).to_f64()
+    e.halve(a, p, b, q, far * far, 20, mut out)
+    if !e.open && out.len() > 1 && is_at(out[0], out[out.len() - 1]) { out.truncate(out.len() - 1) }
+    out
+}
+
+fn Oval.halve(o: Oval, a: f64, p: P, b: f64, q: P, far: f64, depth: u64, mut out: Vec<P>) {
+    let t = 0.5 * (a + b)
+    let m = o.corner(t)
+    let x = m.x.to_f64() - 0.5 * (p.x.to_f64() + q.x.to_f64())
+    let y = m.y.to_f64() - 0.5 * (p.y.to_f64() + q.y.to_f64())
+    if depth == 0 || x * x + y * y <= far {
+        if !is_at(out[out.len() - 1], q) { out.push(q) }
+        return
+    }
+    o.halve(a, p, t, m, far, depth - 1, mut out)
+    o.halve(t, m, b, q, far, depth - 1, mut out)
+}
+
+fn Oval.box(o: Oval) -> Box {
+    let e = o.straight()
+    let (ts, tc) = std.f64.sin_cos(e.turn * RADIANS)
+    let (a, b) = (e.major.to_f64(), e.minor.to_f64())
+    if !e.open {
+        let x = std.f64.ceil(std.f64.sqrt(a * a * (tc * tc) + b * b * (ts * ts))).to_i64()
+        let y = std.f64.ceil(std.f64.sqrt(a * a * (ts * ts) + b * b * (tc * tc))).to_i64()
+        return Box { x: e.center.x - x, y: e.center.y - y, w: 2 * x, h: 2 * y }
+    }
+    let (from, to) = e.span()
+    let p = e.spot(e.from * RADIANS)
+    let q = e.spot(e.to * RADIANS)
+    let (l, r) = (std.f64.min(p.x, q.x), std.f64.max(p.x, q.x))
+    let (t, u) = (std.f64.min(p.y, q.y), std.f64.max(p.y, q.y))
+    let across = atan2(-b * ts, a * tc)
+    let along = atan2(b * tc, a * ts)
+    for v in [across, across + TURN / 2.0, along, along + TURN / 2.0] {
+        let k = v
+        while k < from { k += TURN }
+        while k >= from + TURN { k -= TURN }
+        if k > to { continue }
+        let s = e.spot(v)
+        l = std.f64.min(l, s.x)
+        r = std.f64.max(r, s.x)
+        t = std.f64.min(t, s.y)
+        u = std.f64.max(u, s.y)
+    }
+    let x = std.f64.floor(l).to_i64()
+    let y = std.f64.floor(t).to_i64()
+    Box { x: e.center.x + x, y: e.center.y + y, w: std.f64.ceil(r).to_i64() - x, h: std.f64.ceil(u).to_i64() - y }
+}
+
+/// What stands at an end of a line.
+@derive(Copy)
+struct Ending {
+    /// 'n' none, 'a' arrow, 'o' open arrow, 'c' circle, 's' square
+    kind: u8 = 'n'
+    length: i64 = 0
+    width: i64 = 0
+    pen: i64 = 0
+}
+
+fn read_ending(t: kicad_sexpr.Tree, name: str) -> Ending fails { Unsupported } {
+    let .Some(e) = t.find(name) else { return Ending {} }
+    let word = e.arg(0)
+    let kind: u8 = if word == "arrow" { 'a' } else if word == "arrow_open" { 'o' } else if word == "circle" { 'c' } else if word == "square" { 's' } else { 'n' }
+    if kind == 'n' && word != "none" { fail Unsupported { what: "line ending $word" } }
+    Ending { kind, length: iu(e.value("length", 0)), width: iu(e.value("width", 0)), pen: stroke_of(e).width }
+}
+
+fn Ending.size(e: Ending, line: i64) -> (i64, i64) {
+    let length = if e.length > 0 { e.length } else if e.width > 0 { e.width } else { line * 5 }
+    let width = if e.width > 0 { e.width } else if e.length > 0 { e.length } else { line * 5 }
+    (length, width)
+}
+
+/// How much shorter the line is for it.
+fn Ending.depth(e: Ending, line: i64) -> i64 {
+    if e.kind == 'n' { return 0 }
+    let (length, _) = e.size(line)
+    let raw = if e.kind == 'a' { length } else if e.kind == 'o' { 0 } else { length / 2 }
+    if e.pen > 0 { high(0, raw - e.pen / 2) } else { raw }
+}
+
+fn Ending.outline(e: Ending, at: P, angle: f64, line: i64) -> Vec<P> {
+    let (long, wide) = e.size(line)
+    let (x, y) = (long / 2, wide / 2)
+    let out: Vec<P> = []
+    if e.kind == 'a' { out = [P { x: 0, y: 0 }, P { x: -long, y }, P { x: -long, y: -y }, P { x: 0, y: 0 }] } else if e.kind == 'o' {
+        out = [P { x: -long, y: -y }, P { x: 0, y: 0 }, P { x: -long, y }]
+    } else if e.kind == 's' { out = [P { x, y }, P { x, y: -y }, P { x: -x, y: -y }, P { x: -x, y }, P { x, y }] } else {
+        for i in 0..33 {
+            let (s, c) = std.f64.sin_cos(TURN * i.to_f64() / 32.0)
+            out.push(P { x: near(x.to_f64() * c), y: near(y.to_f64() * s) })
+        }
+    }
+    for i in 0..out.len() { out[i] = plus(at, spin_about(out[i], P { x: 0, y: 0 }, -angle)) }
+    out
+}
+
+fn Ending.draw(e: Ending, mut c: Canvas, at: P, angle: f64, line: i64) {
+    if e.kind == 'n' { return }
+    let pts = e.outline(at, angle, line)
+    if e.kind == 'o' { c.poly(pts, false, if e.pen > 0 { e.pen } else { line }) } else { c.poly(pts, true, high(0, e.pen)) }
+}
+
+fn bearing_of(from: P, to: P) -> f64 { bearing((to.x - from.x).to_f64(), (to.y - from.y).to_f64()) }
+
+fn cut_short(p: PF) -> P { P { x: p.x.to_i64(), y: p.y.to_i64() } }
+
+/// EDA_SHAPE::ShortenBodyPolyPoints: nothing is left of a single line shorter than its endings.
+fn shorter_line(pts: [P], first: i64, last: i64) -> Vec<P> {
+    let out: Vec<P> = []
+    let n = pts.len()
+    if n < 2 { return out }
+    for p in pts { out.push(p) }
+    if first + last <= 0 { return out }
+    let (a, b, y, z) = (real(pts[0]), real(pts[1]), real(pts[n - 2]), real(pts[n - 1]))
+    let head = apart(b, a)
+    let tail = apart(z, y)
+    if is_at(pts[1], pts[n - 1]) && is_at(pts[n - 2], pts[0]) && head <= (first + last).to_f64() { return [] }
+    if first > 0 {
+        let k = first.to_f64() / head
+        out[0] = if head > first.to_f64() { cut_short(PF { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k }) } else { pts[1] }
+    }
+    if last > 0 {
+        let k = last.to_f64() / tail
+        out[n - 1] = if tail > last.to_f64() { cut_short(PF { x: z.x - (z.x - y.x) * k, y: z.y - (z.y - y.y) * k }) } else { pts[n - 2] }
+    }
+    out
+}
+
+/// EDA_SHAPE::ShortenSegmentForEndings.
+fn shorter_segment(a: P, b: P, first: i64, last: i64) -> Option<(P, P)> {
+    let long = apart(real(a), real(b))
+    if long == 0.0 || first + last <= 0 { return .Some((a, b)) }
+    if (first + last).to_f64() >= long { return .None }
+    let x = (b.x - a.x).to_f64() / long
+    let y = (b.y - a.y).to_f64() / long
+    let (i, j) = (first.to_f64(), last.to_f64())
+    .Some((P { x: a.x + near(x * i), y: a.y + near(y * i) }, P { x: b.x - near(x * j), y: b.y - near(y * j) }))
+}
+
+/// EDA_SHAPE::ShortenArcForEndings.
+fn shorter_arc(a: P, m: P, b: P, first: i64, last: i64) -> Option<(P, P, P)> {
+    if first + last <= 0 { return .Some((a, m, b)) }
+    let (o, radius, from, sweep) = shape_arc(a, m, b)
+    if radius <= 0.0 { return .Some((a, m, b)) }
+    if (first + last).to_f64() >= std.f64.abs(radius * (sweep * RADIANS)) { return .None }
+    let one = first.to_f64() / radius / RADIANS
+    let both = (first + last).to_f64() / radius / RADIANS
+    let start = if sweep > 0.0 { from + one } else { from - one }
+    let rest = if sweep > 0.0 { sweep - both } else { sweep + both }
+    let p = spin_about(a, o, from - start)
+    .Some((p, spin_about(p, o, -rest / 2.0), spin_about(p, o, -rest)))
+}
+
+fn Cubic.speed(q: Cubic, t: f64) -> f64 {
+    let u = 1.0 - t
+    let (a, b, c) = (less(q.b, q.a), less(q.c, q.b), less(q.d, q.c))
+    let (i, j, k) = (3.0 * u * u, 6.0 * u * t, 3.0 * t * t)
+    let x = i * a.x + j * b.x + k * c.x
+    let y = i * a.y + j * b.y + k * c.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+priv const NODES: [f64; 8] = [
+    0.0950125098376374, 0.2816035507792590, 0.4580167776572274, 0.6178762444026438, 0.7554044083550030, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499
+]
+priv const WEIGHTS: [f64; 8] = [
+    0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767, 0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541
+]
+
+/// How long the curve is up to `t`.
+fn Cubic.length(q: Cubic, t: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    let half = t / 2.0
+    let sum = 0.0
+    for i in 0..8 {
+        let off = half * NODES[i]
+        sum += WEIGHTS[i] * (q.speed(half - off) + q.speed(half + off))
+    }
+    half * sum
+}
+
+fn Cubic.at_length(q: Cubic, goal: f64, whole: f64) -> f64 {
+    if goal <= 0.0 { return 0.0 }
+    if goal >= whole { return 1.0 }
+    let l: f64 = 0.0
+    let r: f64 = 1.0
+    for _ in 0..24 {
+        let mid = (l + r) / 2.0
+        if q.length(mid) < goal { l = mid } else { r = mid }
+    }
+    (l + r) / 2.0
+}
+
+fn cubic_of(pts: [P]) -> Cubic { Cubic { a: real(pts[0]), b: real(pts[1]), c: real(pts[2]), d: real(pts[3]) } }
+
+/// EDA_SHAPE::ShortenedBezierCurve.
+fn Cubic.shorter(q: Cubic, first: i64, last: i64) -> Option<Cubic> {
+    if first + last <= 0 || (q.a.x == q.d.x && q.a.y == q.d.y) { return .Some(q.clone()) }
+    let whole = q.length(1.0)
+    if whole <= 0.0 || (first + last).to_f64() >= whole { return .None }
+    let s = q.at_length(first.to_f64(), whole)
+    let t = q.at_length(whole - last.to_f64(), whole)
+    if t <= s { return .None }
+    if s == 0.0 && t == 1.0 { return .Some(q.clone()) }
+    if t == 1.0 {
+        let (_, right) = q.split(s)
+        return .Some(right)
+    }
+    let (left, _) = q.split(t)
+    if s == 0.0 { return .Some(left) }
+    let (_, mid) = left.split(s / t)
+    .Some(mid)
+}
+
+// The way an ending looks at the first or last point of a curve.
+fn curve_way(pts: [P], e: Ending, start: bool, short: Option<Cubic>, line: i64) -> f64 {
+    let q = cubic_of(pts)
+    let end = if start { q.a } else { q.d }
+    if e.kind == 'o' {
+        let (depth, _) = e.size(line)
+        let whole = q.length(1.0)
+        if depth > 0 && whole > 0.0 {
+            let far = std.f64.min(depth.to_f64(), whole)
+            let t = q.at_length(if start { far } else { whole - far }, whole)
+            let u = 1.0 - t
+            let (i, j, k, l) = (u * u * u, 3.0 * t * (u * u), 3.0 * (t * t) * u, t * t * t)
+            let d = PF { x: end.x - (i * q.a.x + j * q.b.x + k * q.c.x + l * q.d.x), y: end.y - (i * q.a.y + j * q.b.y + k * q.c.y + l * q.d.y) }
+            if d.x != 0.0 || d.y != 0.0 { return bearing(d.x, d.y) }
+        }
+    }
+    if short is .Some(s) {
+        let d = less(end, if start { s.a } else { s.d })
+        if d.x != 0.0 || d.y != 0.0 { return bearing(d.x, d.y) }
+    }
+    let (p, by) = if start { (pts[0], pts[1]) } else { (pts[3], pts[2]) }
+    if !is_at(p, by) { return bearing_of(by, p) }
+    let all = curve_points(pts[0], pts[1], pts[2], pts[3], FINE)
+    if all.len() < 2 { return 0.0 }
+    let next = if start { all[1] } else { all[all.len() - 2] }
+    bearing_of(P { x: near(next.x), y: near(next.y) }, p)
+}
+
+/// EDA_SHAPE::GetEndingTangents of a figure on the page. `pts` are its points there, `drawn` what was left of its line.
+fn ending_ways(f: Figure, pts: [P], drawn: [P], line: i64) -> (f64, f64) {
+    if f.kind == 'a' {
+        let g = Figure { kind: 'a', pts: pts.to_vec(), stroke: f.stroke, fill: 'n' }
+        wind(mut g)
+        let (o, _, from, sweep) = shape_arc(g.pts[0], g.pts[1], g.pts[2])
+        let to = turn(bearing((g.pts[2].x - o.x).to_f64(), (g.pts[2].y - o.y).to_f64()))
+        return if sweep < 0.0 { (turn(from) + 90.0, to - 90.0) } else { (turn(from) - 90.0, to + 90.0) }
+    }
+    if f.oval is .Some(o) {
+        // This is worked out from the ellipse in its own coordinates, whichever way the symbol lies.
+        let out: Vec<f64> = []
+        let (ts, tc) = std.f64.sin_cos(o.turn * RADIANS)
+        for (angle, sign) in [(o.from, -1.0f64), (o.to, 1.0f64)] {
+            let (s, c) = std.f64.sin_cos(angle * RADIANS)
+            let x = -o.major.to_f64() * s * sign
+            let y = o.minor.to_f64() * c * sign
+            out.push(bearing(x * tc - y * ts, x * ts + y * tc))
+        }
+        return (out[0], out[1])
+    }
+    if f.kind == 'z' {
+        let short = cubic_of(pts).shorter(f.first.depth(line), f.last.depth(line))
+        return (curve_way(pts, f.first, true, short, line), curve_way(pts, f.last, false, short, line))
+    }
+    let way: Vec<P> = []
+    // Without a line left, KiCad looks at the points as the symbol has them.
+    let whole = drawn.len() >= 2
+    for i in 0..(if whole { drawn.len() } else { f.pts.len() }) {
+        let p = if whole { drawn[i] } else { f.pts[i] }
+        if way.is_empty() || !is_at(way[way.len() - 1], p) { way.push(p) }
+    }
+    let n = way.len()
+    if n < 2 { return (0.0, 0.0) }
+    (bearing_of(way[1], way[0]), bearing_of(way[n - 2], way[n - 1]))
+}
+
+/// EDA_SHAPE::UpdateHatching, in the figure's own coordinates.
+fn hatch_of_figure(f: Figure, kind: Hatch, line: i64) -> PolySet {
+    let area = PolySet.new()
+    let n = f.pts.len()
+    if f.oval is .Some(o) { area.add(o.points(FINE)) } else if f.kind == 'c' { area.circle(f.pts[0], f.radius, FINE, 0) } else if f.kind == 'r' {
+        let (l, r) = (low(f.pts[0].x, f.pts[1].x), high(f.pts[0].x, f.pts[1].x))
+        let (t, b) = (low(f.pts[0].y, f.pts[1].y), high(f.pts[0].y, f.pts[1].y))
+        if f.radius > 0 { area.add(soft_corners(l, t, r, b, f.radius, false, FINE / 5)) } else {
+            area.add([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: b }, P { x: l, y: b }])
+        }
+    } else if f.kind == 'a' {
+        let way: Vec<P> = [f.pts[0]]
+        flat_arc(mut way, f.pts[0], f.pts[1], f.pts[2], FINE.to_f64())
+        way.push(figure_spot(f))
+        area.add(way)
+    } else if f.kind == 'z' {
+        let way: Vec<P> = []
+        for q in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], FINE) { way.push(P { x: near(q.x), y: near(q.y) }) }
+        if way.len() < 3 { return area }
+        area.add(way)
+    } else if n > 2 { area.add(f.pts) }
+    if area.polys.is_empty() { return area }
+    hatched(area, kind, line / 2, PolySet.new(), 40)
+}
+
+fn soft_corners(l: i64, t: i64, r: i64, b: i64, radius: i64, pdf: bool, error: i64) -> Vec<P> {
+    if 2 * radius == r - l || 2 * radius == b - t { oval_box(l, t, r, b, radius, pdf, error.to_f64()) } else { round_box(l, t, r, b, radius, pdf, error.to_f64()) }
+}
+
+test "an ellipse has its longer axis first and is cut by halves" {
+    let o = Oval { center: P { x: 0, y: 0 }, major: 1000, minor: 5000, turn: 0.0 }
+    let e = o.straight()
+    assert e.major == 5000 && e.turn == 90.0
+    let pts = o.points(200)
+    assert pts.len() % 4 == 0 && pts[0].x == 0 && pts[0].y == 5000
+    let b = o.box()
+    assert b.x == -1000 && b.w == 2000 && b.h == 10000
+}
+
+test "a part of an ellipse ends where its angles say, and goes on past a whole turn" {
+    let o = Oval { center: P { x: 100, y: 100 }, major: 5000, minor: 3000, turn: 0.0, from: 270.0, to: 90.0, open: true }
+    let pts = o.points(200)
+    assert pts[0].y == -2900 && pts[pts.len() - 1].y == 3100
+    let b = o.box()
+    assert b.x >= 99 && b.x <= 100 && b.right() == 5100
+}
+
+test "an ending gives one size to the other and is five lines long without either" {
+    assert Ending { kind: 'a' }.size(2540).0 == 12700
+    let e = Ending { kind: 'c', length: 30000 }
+    assert e.size(2540).1 == 30000 && e.depth(2540) == 15000
+    assert Ending { kind: 'o', length: 30000 }.depth(2540) == 0
+    assert Ending { kind: 'a', length: 30000, pen: 1000 }.depth(2540) == 29500
+}
+
+test "a line gives way to its endings, and to nothing when it is shorter" {
+    let pts = [P { x: 0, y: 0 }, P { x: 10000, y: 0 }]
+    let cut = shorter_line(pts, 1000, 2000)
+    assert cut[0].x == 1000 && cut[1].x == 8000
+    assert shorter_line(pts, 5000, 5000).is_empty()
+}
