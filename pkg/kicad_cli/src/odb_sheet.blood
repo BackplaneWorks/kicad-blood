@@ -366,7 +366,8 @@ priv fn via_mark(usage: str, ring: i64) -> Mark { Mark { attrs: [(".pad_usage", 
 priv fn mask_pen(width: i64, margin: i64) -> i64 { std.num.max(0, width + 2 * margin) }
 
 priv fn put_circle(mut s: Sheet, c: kicad_cli.model.GrCircle, lay: str) {
-    let radius = round_i64(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64()))
+    // KiCad has no circle without a radius.
+    let radius = std.num.max(1, round_i64(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64())))
     let pen = c.width_nm
     if canon_layer(c.layer) != lay {
         pen += 2 * c.mask_margin
@@ -408,6 +409,8 @@ priv fn put_poly(mut s: Sheet, given: kicad_cli.model.GrPoly, lay: str, error: i
     if given.pts.len() < 3 { return }
     let p = given.clone()
     let inset: i64 = 0
+    // A barcode's pieces are joined already, with one another.
+    if p.seq >= BARCODES { let m = plain(); put_surface(mut s, p.pts, mut m); return }
     if canon_layer(p.layer) != lay {
         let pen = p.width_nm + 2 * p.mask_margin
         inset = std.num.max(0, -pen)
@@ -472,8 +475,18 @@ priv fn put_bend(mut s: Sheet, arc: kicad_cli.model.TrackArc, width: i64) {
     }
     let cx = track_coordinate(center.x, det)
     let cy = track_coordinate(center.y, det)
-    if (p.x - a.x) * (b.y - a.y) < (p.y - a.y) * (b.x - a.x) { put_turn(mut s, arc.x2, arc.y2, arc.x1, arc.y1, cx, cy, true, width, mut m) }
-    else { put_turn(mut s, arc.x1, arc.y1, arc.x2, arc.y2, cx, cy, true, width, mut m) }
+    // KiCad halves the turn from start to end. Where that is further from the arc's middle point than from its centre,
+    // the ends change places. A middle point beyond an end leaves the arc the other way round.
+    let full = 6.283185307179586
+    let turn = std.f64.atan2(b.y - cy.to_f64(), b.x - cx.to_f64()) - std.f64.atan2(a.y - cy.to_f64(), a.x - cx.to_f64())
+    while turn <= 0.0 { turn += full }
+    let (c, n) = (std.f64.cos(turn / 2.0), std.f64.sin(turn / 2.0))
+    let (rx, ry) = (a.x - cx.to_f64(), a.y - cy.to_f64())
+    let (hx, hy) = (rx * c - ry * n, rx * n + ry * c)
+    let (ox, oy) = (hx + cx.to_f64() - p.x, hy + cy.to_f64() - p.y)
+    let (f, t) = if ox * ox + oy * oy > hx * hx + hy * hy { (b, a) } else { (a, b) }
+    let cw = (p.x - f.x) * (t.y - f.y) >= (p.y - f.y) * (t.x - f.x)
+    put_turn(mut s, round_i64(f.x), round_i64(f.y), round_i64(t.x), round_i64(t.y), cx, cy, cw, width, mut m)
 }
 
 priv fn string_mark(text: str) -> Mark { Mark { attrs: [(".string", sanitize_odb_str(text), true)] } }
@@ -495,7 +508,7 @@ priv fn put_words(mut s: Sheet, refdes: str, value: str, t: kicad_cli.model.GrTe
         return
     }
     // Every line is drawn as a text by itself, blank ones too.
-    let style = kicad_scene.TextStyle { width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm, angle: t.angle_mdeg * 1000 + t.angle_rest, spacing: 1000000, flags: t.flags }
+    let style = kicad_scene.TextStyle { width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm, angle: t.angle_mdeg * 1000 + t.angle_rest, spacing: 1000000, flags: t.flags, rest: t.angle_finer }
     let all: Vec<str> = []
     for r in txt.split("\n") { all.push(r.clone()) }
     let pitch = round_i64(t.size_y_nm.to_f64() * 1.68 * 0.9583)
@@ -541,6 +554,10 @@ priv fn outline_rows(t: kicad_cli.model.GrText, lines: u64) -> Vec<u64> {
 priv fn put_measure(mut s: Sheet, mut font: kicad_plot.Font, dim: (kicad_sexpr.Tree, kicad_cli.model.GrText), lay: str, revision: str, error: i64) {
     let t = dim.1
     t.text = pcbnew.dimension.saying(dim.0, t.text)
+    // KiCad turns the text with its line, closer than the file says.
+    let kept = t.angle_mdeg.to_f64() / 1000.0 + t.angle_rest.to_f64() / 1000000.0
+    let (_, deg) = pcbnew.dimension.settled(dim.0, t.size_y_nm, t.thickness_nm, pcbnew.geom.pt(t.x, t.y), kept)
+    if std.f64.abs(deg - kept) < 0.000002 { t.angle_finer = deg - kept }
     put_words(mut s, "", "", t, revision, error)
     let art = dimension_art(mut font, dim)
     let m = plain()

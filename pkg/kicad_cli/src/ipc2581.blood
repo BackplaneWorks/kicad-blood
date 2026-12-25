@@ -2234,9 +2234,14 @@ pub fn package_text_bounds(initial: kicad_cli.model.BBox, t: kicad_cli.model.GrT
                            lp: kicad_cli.model.Pt, tang: i64) -> kicad_cli.model.BBox {
     let bb = initial
     let margin = ((3*t.thickness_nm + 1)/2)*2
-    let w = kicad_scene.text_line_width(txt, t.size_x_nm) - (t.size_x_nm+2)/5 + margin
+    let rows: i64 = 0
+    let w: i64 = 0
+    for line in txt.split("\n") {
+        w = std.num.max(w, kicad_scene.text_line_width(line, t.size_x_nm) - (t.size_x_nm+2)/5 + margin)
+        rows += 1
+    }
     let extra = ((t.size_y_nm+margin)*17+50)/100
-    let h = t.size_y_nm + margin + extra
+    let h = t.size_y_nm + margin + extra + (rows - 1) * round_i64(t.size_y_nm.to_f64() * 1.68 * 0.9583)
     let left = -w/2
     let top = -h/2
     let mirror = (t.flags & kicad_scene.MIRROR) != 0
@@ -2890,23 +2895,6 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
     out.push_str("          </"); out.push_str(node_name); out.push_str(">\n")
 }
 
-priv fn deflate_courtyard(ring: Vec<kicad_cli.model.Pt>) -> Vec<kicad_cli.model.Pt> {
-    if ring.len() < 3 { return ring.clone() }
-    let pr: Vec<kicad_plot.P> = []
-    for pt in ring { pr.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-    let offset = kicad_plot.Offset.new(.Miter, false, 2.0, kicad_plot.arc_error(5000, 8), true)
-    offset.add([pr])
-    let defl = offset.paths(-5000.0)
-    if defl.is_empty() || defl[0].len() < 3 { return ring.clone() }
-    let rev: Vec<kicad_cli.model.Pt> = []
-    let n = defl[0].len()
-    for i in 0..n {
-        let p = defl[0][n - 1 - i]
-        rev.push(kicad_cli.model.Pt { x: p.x, y: p.y })
-    }
-    simplify_contour(move rev, 2.0)
-}
-
 priv fn simplify_contour(move rev: Vec<kicad_cli.model.Pt>, tolerance: f64) -> Vec<kicad_cli.model.Pt> {
     let out: Vec<kicad_cli.model.Pt> = []
     let m = rev.len()
@@ -2926,21 +2914,70 @@ priv fn simplify_contour(move rev: Vec<kicad_cli.model.Pt>, tolerance: f64) -> V
     if out.len() >= 3 { move out } else { move rev }
 }
 
-/// Local courtyard with KiCad's 5 µm inset. ODB++ prefers the rear
-/// courtyard where both sides have been drawn.
-pub fn package_courtyard(fp: kicad_cli.model.Footprint, extra: Vec<kicad_cli.model.Pt> = []) -> Vec<kicad_cli.model.Pt> {
+/// The courtyard a part's package has, in its own axes: the one on the back where both sides have one.
+pub fn courtyard_area(fp: kicad_cli.model.Footprint) -> kicad_plot.PolySet {
     for layer in ["B.Courtyard", "F.Courtyard"] {
-        let (path, _) = extract_courtyard_loop(fp, layer, false)
-        if path.len() >= 3 {
-            // The IPC polygon builder uses Y-up. Offset in KiCad coordinates
-            // to retain the native contour start for the ODB++ writer.
-            let local: Vec<kicad_cli.model.Pt> = []
-            for v in path {
-                local.push(kicad_cli.model.Pt { x: v.x, y: -v.y })
-            }
-            return deflate_courtyard(local)
+        let rings: Vec<Vec<kicad_plot.P>> = []
+        for loop_ in courtyard_loops(fp, layer, false) {
+            let ring: Vec<kicad_plot.P> = []
+            for p in loop_ { ring.push(kicad_plot.P { x: p.x, y: -p.y }) }
+            if ring.len() >= 3 { rings.push(move ring) }
+        }
+        let area = nested(rings).grown(-5000, .Miter, 5000)
+        if !area.polys.is_empty() { return move area }
+    }
+    kicad_plot.PolySet.new()
+}
+
+priv fn wound(ring: [kicad_plot.P], positive: bool) -> Vec<kicad_plot.P> {
+    let area = 0.0
+    for i in 0..ring.len() { let a = ring[i]; let b = ring[(i + 1) % ring.len()]; area += a.x.to_f64() * b.y.to_f64() - a.y.to_f64() * b.x.to_f64() }
+    let out = ring.to_vec()
+    if (area >= 0.0) != positive { out.reverse() }
+    move out
+}
+
+/// For each ring the ones it starts in.
+priv fn surrounding(rings: [Vec<kicad_plot.P>]) -> Vec<Vec<u64>> {
+    let shapes: Vec<Vec<pcbnew.polygon.Point>> = []
+    for ring in rings {
+        let shape: Vec<pcbnew.polygon.Point> = []
+        for p in ring { shape.push(pcbnew.polygon.point(p.x, p.y)) }
+        shapes.push(move shape)
+    }
+    let around: Vec<Vec<u64>> = []
+    for i in 0..rings.len() {
+        let over: Vec<u64> = []
+        for j in 0..rings.len() { if i != j && pcbnew.polygon.contains([shapes[j].clone()], shapes[i][0]) { over.push(j) } }
+        around.push(move over)
+    }
+    move around
+}
+
+/// Whether two rings or more lie in no other. Cutouts that overlap do not count.
+pub fn apart(rings: [Vec<kicad_plot.P>]) -> bool {
+    let free: u64 = 0
+    for over in surrounding(rings) { if over.is_empty() { free += 1 } }
+    free > 1
+}
+
+/// Closed rings as polygons, outlines wound one way and holes the other: one that lies in another is a hole in it, and one in a hole stands by itself.
+pub fn nested(rings: [Vec<kicad_plot.P>]) -> kicad_plot.PolySet {
+    let around = surrounding(rings)
+    let out = kicad_plot.PolySet.new()
+    for i in 0..rings.len() {
+        if around[i].len() % 2 != 0 { continue }
+        out.add(wound(rings[i], true))
+        let at = out.polys.len() - 1
+        for j in 0..rings.len() {
+            if around[j].len() == around[i].len() + 1 && around[j].contains(i) { out.polys[at].push(wound(rings[j], false)) }
         }
     }
+    move out
+}
+
+/// The outline of a package without a courtyard.
+pub fn package_outline(fp: kicad_cli.model.Footprint, extra: Vec<kicad_cli.model.Pt> = []) -> Vec<kicad_cli.model.Pt> {
     // A package without a courtyard uses the hull of the physical
     // artwork and pads. Reference and value fields do not enlarge it.
     let hull = package_hull(fp, false, true, extra)

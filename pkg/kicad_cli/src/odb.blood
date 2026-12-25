@@ -396,8 +396,8 @@ pub fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_p
         }
     } else {
         let style = kicad_scene.TextStyle {
-            // Bold text stands where its pen would put it before being widened.
-            width:t.size_x_nm, height:t.size_y_nm, thick:if (t.flags & kicad_scene.BOLD) != 0 { kicad_plot.near(t.thickness_nm.to_f64()/1.6) } else { t.thickness_nm },
+            // Text stands where the pen it asks for puts it, before bold widens that.
+            width:t.size_x_nm, height:t.size_y_nm, thick:if t.given_pen_nm < 0 { t.thickness_nm } else { t.given_pen_nm },
             angle:t.angle_mdeg*1000 + t.angle_rest, spacing:1000000, flags:t.flags,
         }
         let strokes = kicad_scene.stroke_text(kicad_cli.model.strokable(txt), kicad_scene.Pt { x:t.x, y:t.y }, style)
@@ -544,23 +544,22 @@ priv fn graphic_shape(p: kicad_cli.model.GrPoly, error: i64) -> kicad_plot.PolyS
 
 // ResolvePadLayer replaces a custom pad's primitives with the offset
 // polygon but keeps its anchor. A negative paste margin shrinks the anchor
-// too. Merging it again preserves the joins along straight contour edges.
+// too. Joining them again decides where the contour starts.
 priv fn surface_paths(pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
     let paths = kicad_cli.ipc2581.custom_pad_paths(pad, extra.x)
-    if extra.x >= 0 { return move paths }
-    let size = kicad_plot.P { x: pad.sx + 2*extra.x, y: pad.sy + 2*extra.y }
-    if size.x <= 0 || size.y <= 0 { return move paths }
+    let less = std.num.min(extra.x, 0)
+    let size = kicad_plot.P { x: std.num.max(0, pad.sx + 2*less), y: std.num.max(0, pad.sy + 2*less) }
     let zero = kicad_plot.P { x: 0, y: 0 }
     let anchor = kicad_plot.PolySet.new()
-    if pad.circle_anchor { anchor.circle(zero, std.num.min(size.x, size.y)/2, error, 0) }
-    else { anchor.slab(zero, size, 0.0, 0, 0, 0, error) }
+    if pad.circle_anchor { if size.x > 1 { anchor.circle(zero, size.x/2, error, 0) } }
+    else if size.x > 0 && size.y > 0 { anchor.slab(zero, size, 0.0, 0, 0, 0, error) }
     let outline = kicad_plot.PolySet.new()
     for path in paths {
         let pts: Vec<kicad_plot.P> = []
         for pt in path { pts.push(kicad_plot.P { x: pt.x, y: pt.y }) }
         outline.add(pts)
     }
-    let merged = anchor.with(.Union, outline).fractured()
+    let merged = anchor.with(.Union, (move outline).simplified()).fractured()
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
     for poly in merged.polys {
         let ring: Vec<pcbnew.polygon.Point> = []
@@ -576,11 +575,17 @@ priv fn put_custom_pad(mut s: Sheet, pad: kicad_cli.model.Pad, extra: kicad_cli.
     if pad.shape == "roundrect" {
         let poly = kicad_plot.PolySet.new()
         let r = kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 })
-        poly.soft(kicad_plot.P { x: center.x, y: center.y }, kicad_plot.P { x: pad.sx, y: pad.sy },
-                  pad.angle_mdeg.to_f64()/1000.0, r, pad.chamfer_ppb.to_f64()/1000000000.0, cut_corners(pad), exp, 5000)
+        // One with a margin is worked out unturned, and drawn as a pad of its own.
+        let turn = if exp > 0 { 0.0 } else { pad.angle_mdeg.to_f64()/1000.0 }
+        poly.soft(if exp > 0 { kicad_plot.P { x: 0, y: 0 } } else { kicad_plot.P { x: center.x, y: center.y } }, kicad_plot.P { x: pad.sx, y: pad.sy },
+                  turn, r, pad.chamfer_ppb.to_f64()/1000000000.0, cut_corners(pad), 0, 5000)
+        if exp > 0 {
+            let grown = poly.simplified().grown(exp, .Round, 5000).fractured()
+            poly = kicad_plot.PolySet.new().with(.Union, (move grown).simplified()).fractured()
+        }
         for island in poly.polys {
             let pts: Vec<kicad_cli.model.Pt> = []
-            for pt in island[0] { pts.push(kicad_cli.model.Pt { x: pt.x, y: pt.y }) }
+            for pt in island[0] { pts.push(if exp > 0 { xform_rot(center.x, center.y, pad.angle_mdeg, pt.x, pt.y) } else { kicad_cli.model.Pt { x: pt.x, y: pt.y } }) }
             put_surface(mut s, pts, mut m)
         }
         return
@@ -604,27 +609,8 @@ priv fn put_custom_pad(mut s: Sheet, pad: kicad_cli.model.Pad, extra: kicad_cli.
     let paths = surface_paths(pad, extra, error)
     for ring in paths {
         if ring.len() < 3 { continue }
-        // Normalize in pad-local KiCad Y-down coords (matching KiCad's pre-rotation Clipper2 union), then rotate to board coords.
-        let lpts: Vec<kicad_cli.model.Pt> = []
-        for p in ring { lpts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
-        let ordered: Vec<kicad_cli.model.Pt> = []
-        if poly_area2(lpts) < 0.0 {
-            let k = lpts.len()
-            while k > 0 { k -= 1; ordered.push(lpts[k]) }
-        } else {
-            for pt in lpts { ordered.push(pt) }
-        }
-        let best: u64 = 0
-        for i in 1..ordered.len() {
-            if ordered[i].y < ordered[best].y || (ordered[i].y == ordered[best].y && ordered[i].x > ordered[best].x) {
-                best = i
-            }
-        }
         let wpts: Vec<kicad_cli.model.Pt> = []
-        for k in 1..=ordered.len() {
-            let lp = ordered[(best + k) % ordered.len()]
-            wpts.push(xform_rot(center.x, center.y, pad.angle_mdeg, lp.x, lp.y))
-        }
+        for p in ring { wpts.push(xform_rot(center.x, center.y, pad.angle_mdeg, p.x, p.y)) }
         put_surface(mut s, wpts, mut m)
     }
 }
@@ -1467,44 +1453,7 @@ priv fn ends_key(fp: kicad_cli.model.Footprint, x1: i64, y1: i64, x2: i64, y2: i
     if a.x > z.x || a.y > z.y { "${z.x} ${z.y} ${a.x} ${a.y}" } else { "${a.x} ${a.y} ${z.x} ${z.y}" }
 }
 
-// A circular cutout in a rectangular courtyard grows as the surrounding
-// material is inset. Use the same half-step chords as BoardPlot.
-priv fn courtyard_holes(fp: kicad_cli.model.Footprint) -> Vec<Vec<kicad_plot.P>> {
-    let holes: Vec<Vec<kicad_plot.P>> = []
-    for c in fp.circles {
-        let layer = canon_layer(c.layer)
-        if layer != "B.Courtyard" && layer != "F.Courtyard" { continue }
-        let center = fp_local_pt(fp,c.cx,c.cy)
-        let dx = (c.ex-c.cx).to_f64()
-        let dy = (c.ey-c.cy).to_f64()
-        let r = std.f64.sqrt(dx*dx+dy*dy)
-        if r < 1.0 { continue }
-        for rect in fp.rects {
-            if canon_layer(rect.layer) != layer || rect.radius_nm > 0 { continue }
-            let a = fp_local_pt(fp,rect.x1,rect.y1)
-            let z = fp_local_pt(fp,rect.x2,rect.y2)
-            let gap = kicad_plot.near(r)+10000
-            if center.x-gap <= std.num.min(a.x,z.x) || center.x+gap >= std.num.max(a.x,z.x)
-                || center.y-gap <= std.num.min(a.y,z.y) || center.y+gap >= std.num.max(a.y,z.y) { continue }
-            let pi = 3.141592653589793
-            let n = std.num.max(8, kicad_plot.near(pi/std.f64.acos(std.f64.max(-1.0,1.0-5000.0/r))))
-            let half = pi/n.to_f64()
-            let radius = r + kicad_plot.near(r*(1.0/std.f64.cos(half)-1.0)).to_f64()/2.0
-            let ring: Vec<kicad_plot.P> = [kicad_plot.P { x:center.x+kicad_plot.near(r), y:center.y }]
-            for j in 0..n {
-                let angle = half * (2*j+1).to_f64()
-                ring.push(kicad_plot.P { x:center.x+kicad_plot.near(radius*std.f64.cos(angle)), y:center.y+kicad_plot.near(radius*std.f64.sin(angle)) })
-            }
-            let poly = kicad_plot.PolySet.new()
-            poly.add(ring)
-            for shape in poly.grown(5000,.Miter,5000).polys { holes.push(shape[0].clone()) }
-            break
-        }
-    }
-    move holes
-}
-
-priv fn contour(mut b: std.bytes.Bytes, f: Form, pts: [kicad_plot.P], holes: Vec<Vec<kicad_plot.P>> = [], full_round: bool = false) {
+priv fn contour(mut b: std.bytes.Bytes, f: Form, pts: [kicad_plot.P], full_round: bool = false) {
     if pts.len() < 3 { return }
     b.push_str("CT\nOB ")
     // ODB++ islands wind clockwise after the Y flip. Preserve the
@@ -1525,25 +1474,18 @@ priv fn contour(mut b: std.bytes.Bytes, f: Form, pts: [kicad_plot.P], holes: Vec
         if i == 0 { b.push_str(" I") }
         b.push_str("\n")
     }
-    for hole in holes {
-        if hole.len() < 3 { continue }
-        let first: u64 = 0
-        for i in 1..hole.len() { if hole[i].y < hole[first].y { first = i } }
-        b.push_str("OE\nOB ")
-        for i in 0..hole.len()+2 {
-            let p = hole[if i == 0 { first } else { (first+hole.len()+1-i)%hole.len() }]
-            if i > 0 { b.push_str("OS ") }
-            b.push_str(fmt_mm_odb(f, p.x)); b.push_str(" "); b.push_str(fmt_mm_odb(f, -p.y))
-            if i == 0 { b.push_str(" H") }
-            b.push_str("\n")
-        }
-    }
     b.push_str("OE\nCE\n")
 }
 
 priv fn cut_corners(pad: kicad_cli.model.Pad) -> [bool; 4] {
     let c = pad.chamfers
     [c.contains("top_left"), c.contains("top_right"), c.contains("bottom_right"), c.contains("bottom_left")]
+}
+
+priv fn points_of(ring: [kicad_plot.P]) -> Vec<kicad_cli.model.Pt> {
+    let out: Vec<kicad_cli.model.Pt> = []
+    for p in ring { out.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    move out
 }
 
 priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64, error: i64) -> Vec<kicad_plot.P> {
@@ -1567,13 +1509,7 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
         let paths = kicad_cli.ipc2581.custom_pad_paths(pad, 0)
         if !paths.is_empty() {
             let out: Vec<kicad_plot.P> = []
-            let best: u64 = 0
-            let ring = paths[0]
-            for i in 1..ring.len() {
-                if ring[i].y < ring[best].y || (ring[i].y == ring[best].y && ring[i].x > ring[best].x) { best = i }
-            }
-            for i in 0..ring.len() {
-                let pt = ring[(best+i)%ring.len()]
+            for pt in paths[0] {
                 let q = xform_rot(lp.x, lp.y, angle, pt.x, pt.y)
                 out.push(kicad_plot.P { x: q.x, y: q.y })
             }
@@ -1616,109 +1552,6 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
         if ((digit >> (bit%4)) & 1) == 0 { hidden.insert(layer.name.clone()) }
     }
     move hidden
-}
-
-/// When a footprint's courtyard consists of >= 2 pairwise-disjoint axis-aligned courtyard
-/// rectangles (either `fp_rect` or closed 4-segment `fp_line` loops, e.g. dual-row headers
-/// or breakout connectors), return them as Y-up `(x0, y0, x1, y1)` inset by KiCad's 5 µm
-/// courtyard tolerance so `emit_eda_packages` emits one CT..CE per island.
-priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i64, i64)> {
-    let want_layer = ""
-    for r in fp.rects {
-        let lay = canon_layer(r.layer)
-        if lay == "B.Courtyard" { want_layer = "B.Courtyard" }
-        else if lay == "F.Courtyard" && want_layer.is_empty() { want_layer = "F.Courtyard" }
-    }
-    for l in fp.lines {
-        let lay = canon_layer(l.layer)
-        if lay == "B.Courtyard" { want_layer = "B.Courtyard" }
-        else if lay == "F.Courtyard" && want_layer.is_empty() { want_layer = "F.Courtyard" }
-    }
-    if want_layer.is_empty() { return [] }
-    for a in fp.arcs { if canon_layer(a.layer) == want_layer { return [] } }
-    for c in fp.circles { if canon_layer(c.layer) == want_layer { return [] } }
-    for p in fp.polys { if canon_layer(p.layer) == want_layer { return [] } }
-
-    let boxes: Vec<(i64, i64, i64, i64)> = []
-    for r in fp.rects {
-        if canon_layer(r.layer) != want_layer { continue }
-        let p1 = fp_local_pt(fp, r.x1, r.y1)
-        let p2 = fp_local_pt(fp, r.x2, r.y2)
-        let x0 = std.num.min(p1.x, p2.x) + 5000
-        let x1 = std.num.max(p1.x, p2.x) - 5000
-        let y0 = std.num.min(p1.y, p2.y) + 5000
-        let y1 = std.num.max(p1.y, p2.y) - 5000
-        if x1 <= x0 || y1 <= y0 { continue }
-        boxes.push((x0, -y1, x1, -y0))
-    }
-
-    // Collect axis-aligned courtyard lines and extract closed 4-segment rectangles.
-    let segs: Vec<(i64, i64, i64, i64)> = []
-    for l in fp.lines {
-        if canon_layer(l.layer) != want_layer { continue }
-        let p1 = fp_local_pt(fp, l.x1, l.y1)
-        let p2 = fp_local_pt(fp, l.x2, l.y2)
-        if p1.x != p2.x && p1.y != p2.y { return [] }
-        if p1.x == p2.x && p1.y == p2.y { continue }
-        segs.push((p1.x, p1.y, p2.x, p2.y))
-    }
-    if !segs.is_empty() {
-        let used: Vec<bool> = []
-        for _ in 0..segs.len() { used.push(false) }
-        for i in 0..segs.len() {
-            if used[i] { continue }
-            // BFS connected component of touching endpoints (tolerance 10 nm).
-            let comp: Vec<u64> = [i]
-            used[i] = true
-            let head: u64 = 0
-            while head < comp.len() {
-                let s = segs[comp[head]]
-                head += 1
-                for j in 0..segs.len() {
-                    if used[j] { continue }
-                    let t = segs[j]
-                    let touch = (abs_i64(s.0 - t.0) <= 10 && abs_i64(s.1 - t.1) <= 10)
-                        || (abs_i64(s.0 - t.2) <= 10 && abs_i64(s.1 - t.3) <= 10)
-                        || (abs_i64(s.2 - t.0) <= 10 && abs_i64(s.3 - t.1) <= 10)
-                        || (abs_i64(s.2 - t.2) <= 10 && abs_i64(s.3 - t.3) <= 10)
-                    if touch {
-                        used[j] = true
-                        comp.push(j)
-                    }
-                }
-            }
-            if comp.len() != 4 { return [] }
-            let x0 = segs[comp[0]].0
-            let x1 = x0
-            let y0 = segs[comp[0]].1
-            let y1 = y0
-            for idx in comp {
-                let s = segs[idx]
-                x0 = std.num.min(x0, std.num.min(s.0, s.2))
-                x1 = std.num.max(x1, std.num.max(s.0, s.2))
-                y0 = std.num.min(y0, std.num.min(s.1, s.3))
-                y1 = std.num.max(y1, std.num.max(s.1, s.3))
-            }
-            let ix0 = x0 + 5000
-            let ix1 = x1 - 5000
-            let iy0 = y0 + 5000
-            let iy1 = y1 - 5000
-            if ix1 <= ix0 || iy1 <= iy0 { return [] }
-            boxes.push((ix0, -iy1, ix1, -iy0))
-        }
-    }
-
-    if boxes.len() < 2 { return [] }
-    for i in 0..boxes.len() {
-        for j in (i + 1)..boxes.len() {
-            let a = boxes[i]
-            let c = boxes[j]
-            if a.0 < c.2 && c.0 < a.2 && a.1 < c.3 && c.1 < a.3 { return [] }
-        }
-    }
-    // Match Clipper2 scanbeam output order: lowest Y-up bottom (largest Y-down y1) first, then largest x1.
-    boxes.sort_by { a, c => if a.1 != c.1 { a.1.cmp(c.1) } else { c.2.cmp(a.2) } }
-    move boxes
 }
 
 priv fn slot_reach(box: kicad_cli.model.BBox, at: kicad_cli.model.Pt, w: i64, h: i64, turn: i64) -> kicad_cli.model.BBox {
@@ -1805,7 +1638,8 @@ priv fn arc_spots(a: kicad_cli.model.Pt, m: kicad_cli.model.Pt, z: kicad_cli.mod
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
     let font = kicad_plot.Font.new()
-    for part in board.footprints {
+    for number in 0..board.footprints.len() {
+        let part = board.footprints[number]
         let pname = fp_lib_item_name(part.lib_id)
         let key = package_key(part, board.copper_layers)
         if seen.lookup(key) is .Some(_) { continue }
@@ -1880,7 +1714,9 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
             min_x = std.num.min(min_x, box.min_x); max_x = std.num.max(max_x, box.max_x)
             min_y = std.num.min(min_y, box.min_y); max_y = std.num.max(max_y, box.max_y)
         }
-        for l in fp.lines {
+        let drawn: Vec<kicad_cli.model.GrLine> = fp.lines.clone()
+        for t in board.tables { if t.part is .Some(k) { if k == number { for l in t.lines { drawn.push(l.clone()) } } } }
+        for l in drawn {
             let p1 = fp_local_pt(fp, l.x1, l.y1)
             let p2 = fp_local_pt(fp, l.x2, l.y2)
             let hw = l.width_nm / 2
@@ -1979,21 +1815,22 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
         b.push_str(" "); b.push_str(fmt_mm_odb(f, max_x))
         b.push_str(" "); b.push_str(fmt_mm_odb(f, ymax_up))
         b.push_str(" ;;\n")
-        let multi_cy = multi_courtyard_rects(fp)
-        if !multi_cy.is_empty() {
-            for r in multi_cy {
-                push_ct_rect(mut b, f, r.0, r.1, r.2, r.3)
-            }
-        } else {
+        let area = kicad_cli.ipc2581.courtyard_area(fp)
+        for poly in area.polys {
+            b.push_str("CT\n")
+            for i in 0..poly.len() { push_contour(mut b, f, points_of(poly[i]), i > 0) }
+            b.push_str("CE\n")
+        }
+        if area.polys.is_empty() {
             let cy = if fp.layer == "B.Cu" && !fp.texts.is_empty() {
                 let turned = fp.clone()
                 for ti in 0..fp.texts.len() { turned.texts[ti].flags = package_flags(fp, fp.texts[ti]) }
-                kicad_cli.ipc2581.package_courtyard(turned, extra)
-            } else { kicad_cli.ipc2581.package_courtyard(fp, extra) }
+                kicad_cli.ipc2581.package_outline(turned, extra)
+            } else { kicad_cli.ipc2581.package_outline(fp, extra) }
             if cy.len() >= 3 {
                 let ring: Vec<kicad_plot.P> = []
                 for pt in cy { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-                contour(mut b, f, ring, courtyard_holes(fp))
+                contour(mut b, f, ring)
             } else if min_x < max_x && min_y < max_y {
                 push_ct_rect(mut b, f, min_x, ymin_up, max_x, ymax_up)
             }
@@ -2024,7 +1861,9 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
             let path = pin_outline(land, center, angle, error)
             // Fully rounded corners coincide on the short axis. Keep both
             // vertices at the contour seam instead of backing up a step.
-            contour(mut b, f, path, [], land.shape == "roundrect" && land.rratio_ppb == 500000000)
+            if land.shape == "custom" {
+                b.push_str("CT\n"); push_contour(mut b, f, points_of(path), false); b.push_str("CE\n")
+            } else { contour(mut b, f, path, land.shape == "roundrect" && land.rratio_ppb == 500000000) }
         }
         b.push_str("#\n")
     }
@@ -2453,8 +2292,7 @@ priv fn odb_inject_extras(mut board: kicad_cli.model.BoardModel, src: str, input
                             }
                             whole.add(pts)
                         }
-                        let frac = (move whole).fractured()
-                        for poly in frac.polys {
+                        for poly in (move whole).fractured().polys {
                             let pts: Vec<kicad_cli.model.Pt> = []
                             for q in poly[0] { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
                             if pts.len() >= 3 {
@@ -2566,8 +2404,9 @@ ${if listed.is_empty() { "" } else { ".variant_list=$listed
         for pt in path { pts.push(kicad_plot.P { x: pt.x, y: -pt.y }) }
         contours.push(move pts)
     }
-    let shape = kicad_plot.PolySet.new()
-    if !contours.is_empty() { shape.polys.push(move contours) }
+    // Boards side by side are outlines of their own, each round the same way.
+    let shape = if kicad_cli.ipc2581.apart(contours) { kicad_cli.ipc2581.nested(contours) } else { kicad_plot.PolySet.new() }
+    if shape.polys.is_empty() && !contours.is_empty() { shape.polys.push(move contours) }
     let profile = (move shape).simplified()
     // Several disjoint circular footprint holes alone give KiCad no board
     // contour to route. Its profile encloses the holes at their stroke bounds.
@@ -3630,4 +3469,43 @@ test "a letter cut out of a plate keeps no point where the bridge to its hole me
     for p in [(0i64, 0i64), (400000, 0), (400000, 400000), (0, 400000), (0, 200000), (100000, 200000), (200000, 300000), (300000, 200000), (200000, 100000), (100000, 200000), (0, 200000)] { ring.push(kicad_cli.model.Pt { x: p.0, y: p.1 }) }
     let t = kicad_cli.model.GrText { text: "O", layer: "F.SilkS", x: 0, y: 0, angle_mdeg: 0, size_x_nm: 400000, size_y_nm: 400000, thickness_nm: 50000, knockout: true, outlines: [move ring] }
     for poly in knockout_text(t, "O", 5000).polys { for path in poly { for p in path { assert !(p.x == 0 && p.y == 200000) } } }
+}
+
+priv fn test_packages(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    emit_eda_packages(mut b, Form {}, kicad_cli.model.parse_board(text, "Packages"), Set.new(), 5000)
+    b.to_str() ?? ""
+}
+
+test "a package has an outline for each courtyard, and a hole where one lies in another" {
+    let apart = test_packages(r#"(kicad_pcb (footprint "Two" (layer "F.Cu") (at 0 0)
+        (fp_circle (center -5 0) (end -4 0) (layer "F.CrtYd") (width 0.05))
+        (fp_circle (center 5 0) (end 6 0) (layer "F.CrtYd") (width 0.05))))"#)
+    assert apart.split("CT\n").len() == 3 && !apart.contains(" H\n")
+    let within = test_packages(r#"(kicad_pcb (footprint "Ring" (layer "F.Cu") (at 0 0)
+        (fp_rect (start -5 -5) (end 5 5) (layer "F.CrtYd") (width 0.05))
+        (fp_circle (center 0 0) (end 1 0) (layer "F.CrtYd") (width 0.05))))"#)
+    assert within.split("CT\n").len() == 2 && within.contains(" H\n")
+}
+
+test "a drawn pad with nothing drawn keeps the first corner of its anchor" {
+    let out = test_packages(r#"(kicad_pcb (footprint "Pad" (layer "F.Cu") (at 0 0)
+        (pad "1" smd custom (at 0 0) (size 4.8 4.8) (layers "F.Cu") (options (clearance outline) (anchor rect))
+            (primitives (gr_bbox (start -1 -1) (end 1 1))))))"#)
+    assert out.contains("OB -2.40 -2.40 I\nOS -2.40 -2.40\nOS -2.40 2.40\n")
+}
+
+test "a routed arc whose middle point lies beyond its end runs the other way round" {
+    let s = sheet_new(Form {})
+    put_bend(mut s, kicad_cli.model.TrackArc { x1: 120303788, y1: 46155611, mx: 118981194, my: 45833682, x2: 119153612, y2: 45872628, width_nm: 450000, layer: "In1.Cu", net: "" }, 450000)
+    assert (s.body.to_str() ?? "").starts_with("A 119.153612 -45.872628 120.303788 -46.155611 ") && (s.body.to_str() ?? "").contains(" P 0 N")
+}
+
+priv fn test_square(x: i64, y: i64, size: i64) -> Vec<kicad_plot.P> {
+    [kicad_plot.P { x, y }, kicad_plot.P { x: x + size, y }, kicad_plot.P { x: x + size, y: y + size }, kicad_plot.P { x, y: y + size }]
+}
+
+test "overlapping cutouts do not make a board of several" {
+    assert !kicad_cli.ipc2581.apart([test_square(0, 0, 100), test_square(10, 10, 20), test_square(20, 20, 20)])
+    assert kicad_cli.ipc2581.apart([test_square(0, 0, 100), test_square(200, 0, 50)])
 }

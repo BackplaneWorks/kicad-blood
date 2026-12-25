@@ -43,6 +43,8 @@ priv fn add_passes(mut passes: Vec<Redrill>, count: i64, spec: [(i64, str, str)]
 /// KiCad's number for a copper layer, where the back comes before the inner ones.
 priv fn copper_number(at: i64, count: i64) -> i64 { if at == 1 { 0 } else if at == count { 2 } else { at * 2 } }
 
+priv const STOP_LAYER: str = ".backdrill_penetrate_stop_layer="
+
 priv fn span_lines(d: DrillLayer) -> str { "    START_NAME=${d.top}\n    END_NAME=${d.bottom}\n" }
 
 /// One number that sorts as these do one after another.
@@ -88,7 +90,7 @@ priv fn drill_rows(board: kicad_cli.model.BoardModel, spans: [DrillLayer]) -> Ve
         let (lo, hi) = (std.num.min(d.entry, d.stop), std.num.max(d.entry, d.stop))
         let attrs = if d.entry > d.stop { ".drill_layer_direction=bottom2top\n" } else { "" }
         let next = if d.entry == count { d.stop - 1 } else { d.stop + 1 }
-        if (d.entry == 1 || d.entry == count) && next >= 1 && next <= count { attrs = "${attrs}.backdrill_penetrate_stop_layer=${drill_layer(board, next, next).top}\n" }
+        if (d.entry == 1 || d.entry == count) && next >= 1 && next <= count { attrs = "${attrs}$STOP_LAYER${drill_layer(board, next, next).top}\n" }
         let layer = drill_layer(board, lo, hi)
         out.push((in_order([copper_number(lo, count), copper_number(hi, count), 0, 0, copper_number(d.entry, count), copper_number(d.stop, count)]), Row {
             kind: "DRILL", name: "", more: span_lines(layer), what: .Again, drill: layer, attrs: move attrs, passes: [d] }))
@@ -148,6 +150,18 @@ priv fn rout_sheet(f: Form, board: kicad_cli.model.BoardModel, profile: kicad_pl
     move s
 }
 
+priv fn turning(ring: [kicad_plot.P]) -> f64 {
+    let sum = 0.0
+    for i in 0..ring.len() { let a = ring[i]; let b = ring[(i + 1) % ring.len()]; sum += a.x.to_f64() * b.y.to_f64() - a.y.to_f64() * b.x.to_f64() }
+    sum
+}
+
+priv fn chain_turning(chain: [RoutElem]) -> f64 {
+    let sum = 0.0
+    for e in chain { sum += e.x1.to_f64() * e.y2.to_f64() - e.y1.to_f64() * e.x2.to_f64() }
+    sum
+}
+
 /// The cuts in the order of the profile's contours, each from where that one begins. An arc is
 /// not split there: its cut begins where the arc does.
 priv fn cut_order(profile: kicad_plot.PolySet, chains: [Vec<RoutElem>]) -> Vec<Vec<RoutElem>> {
@@ -164,8 +178,17 @@ priv fn cut_order(profile: kicad_plot.PolySet, chains: [Vec<RoutElem>]) -> Vec<V
                     if done[at.0] { break }
                     done[at.0] = true
                     let path = chains[at.0].view_of()
+                    let n = path.len()
                     let turned: Vec<RoutElem> = []
-                    for i in 0..path.len() { turned.push(path[(at.1 + i) % path.len()].clone()) }
+                    for i in 0..n { turned.push(path[(at.1 + i) % n].clone()) }
+                    // An island beside the first one was taken for a cutout, and runs the wrong way.
+                    if n > 2 && turning(ring) * chain_turning(path) < 0.0 {
+                        turned.clear()
+                        for i in 0..n {
+                            let e = path[(at.1 + n - 1 - i) % n].clone()
+                            turned.push(RoutElem { is_arc: e.is_arc, has_center: e.has_center, cx: e.cx, cy: e.cy, cw: !e.cw, x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
+                        }
+                    }
                     out.push(move turned)
                     break
                 }
@@ -261,6 +284,10 @@ priv fn unlike_names(mut board: kicad_cli.model.BoardModel, mut rows: Vec<Row>) 
         rows[i].drill.top = d.top.clone()
         rows[i].drill.bottom = d.bottom.clone()
         rows[i].more = span_lines(d)
+        if !rows[i].attrs.contains(STOP_LAYER) { continue }
+        let pass = rows[i].passes[0]
+        let next = if pass.entry == board.copper_layers { pass.stop - 1 } else { pass.stop + 1 }
+        rows[i].attrs = "${rows[i].attrs.split(STOP_LAYER)[0]}$STOP_LAYER${drill_layer(board, next, next).top}\n"
     }
 }
 
@@ -479,17 +506,17 @@ priv fn build_cadnet_netlist(f: Form, board: kicad_cli.model.BoardModel, names: 
     let points: Vec<std.bytes.Bytes> = []
     for i in 0..codes.len() { ids.insert(codes[i].clone(), i); points.push(std.bytes.Bytes.new()) }
     let count = board.copper_layers
-    // How many tracks end at each place.
-    let ends: Map<(i64, i64), Vec<u64>> = Map.new()
-    for x in board.segments { note_end(mut ends, x.x1, x.y1, x.x2, x.y2, ids.lookup(x.net) ?? 0) }
-    for x in board.arcs { note_end(mut ends, x.x1, x.y1, x.x2, x.y2, ids.lookup(x.net) ?? 0) }
+    // The layers of the tracks that end at each place. KiCad joins a via to them whatever their nets.
+    let ends: Map<(i64, i64), Vec<i64>> = Map.new()
+    for x in board.segments { note_end(mut ends, x.x1, x.y1, x.x2, x.y2, copper_place(x.layer, count)) }
+    for x in board.arcs { note_end(mut ends, x.x1, x.y1, x.x2, x.y2, copper_place(x.layer, count)) }
     for i in 0..board.vias.len() {
         let v = board.vias[i]
         let net = ids.lookup(v.net) ?? 0
         let (lo, hi) = kicad_cli.model.via_span(v, count)
         if lo != 1 && hi != count { continue }
         let met: u64 = 0
-        for n in ends.lookup((v.x, v.y)) ?? [] { if n == net { met += 1 } }
+        for n in ends.lookup((v.x, v.y)) ?? [] { if n >= lo && n <= hi { met += 1 } }
         let b = std.bytes.Bytes.new()
         b.push_u64(net); b.push_byte(32); push_num(mut b, f, v.drill_nm / 2); b.push_byte(32); push_at(mut b, f, v.x, v.y)
         b.push_str(if lo != 1 { " D " } else if hi != count { " T " } else { " B " })
@@ -527,12 +554,19 @@ priv fn build_cadnet_netlist(f: Form, board: kicad_cli.model.BoardModel, names: 
     out.to_str() ?? ""
 }
 
-priv fn note_end(mut ends: Map<(i64, i64), Vec<u64>>, x1: i64, y1: i64, x2: i64, y2: i64, net: u64) {
+/// A copper layer's place from the top, from 1.
+priv fn copper_place(name: str, count: i64) -> i64 {
+    if name == "F.Cu" { return 1 }
+    if name == "B.Cu" || !name.starts_with("In") || !name.ends_with(".Cu") { return count }
+    kicad_cli.model.parse_i64_loose(name[2..name.len() - 3]) + 1
+}
+
+priv fn note_end(mut ends: Map<(i64, i64), Vec<i64>>, x1: i64, y1: i64, x2: i64, y2: i64, layer: i64) {
     let a = ends.lookup((x1, y1)) ?? []
-    a.push(net); ends.insert((x1, y1), move a)
+    a.push(layer); ends.insert((x1, y1), move a)
     if x1 == x2 && y1 == y2 { return }
     let b = ends.lookup((x2, y2)) ?? []
-    b.push(net); ends.insert((x2, y2), move b)
+    b.push(layer); ends.insert((x2, y2), move b)
 }
 
 /// The parts of one side with their fields and pins.
