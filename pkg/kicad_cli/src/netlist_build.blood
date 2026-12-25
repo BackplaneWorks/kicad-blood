@@ -25,10 +25,13 @@ priv struct Extras {
     gone: Option<Set<u64>> = .None
     /// The model of that variant: the nets come from it, and all else from the design itself.
     wired: Option<eeschema.erc.Model> = .None
+    /// What texts of variants show, by symbol and text.
+    resolved: Map<str, str> = Map.new()
 }
 
 /// The flags of a sheet symbol and of those above it, for the sheet they show.
-priv struct Above { flags: [bool; 5] = [false; 5], changes: Vec<Change> = [], classes: Vec<str> = [], file: str = "" }
+/// `levels` has each sheet symbol's own flags and what variants change there.
+priv struct Above { flags: [bool; 5] = [false; 5], levels: Vec<([bool; 5], Vec<Change>)> = [], classes: Vec<str> = [], file: str = "" }
 
 priv fn above(model: eeschema.erc.Model, more: Extras, sheet: u64) -> Above {
     let out = Above {}
@@ -40,7 +43,9 @@ priv fn above(model: eeschema.erc.Model, more: Extras, sheet: u64) -> Above {
                 if k == sheet { out.file = s.file.clone() }
                 let on = flags_of(s.flags)
                 for i in 0..5 { if on[i] { out.flags[i] = true } }
-                for c in s.flags.changes { if c.sheet_path == model.sheets[up].uuid_path { out.changes.push(c.clone()) } }
+                let changes: Vec<Change> = []
+                for c in s.flags.changes { if c.sheet_path == model.sheets[up].uuid_path { changes.push(c.clone()) } }
+                out.levels.push((on, changes))
                 for n in area_classes(facts, s.flags.x, s.flags.y) { out.classes.push(n.clone()) }
             }
         }
@@ -234,6 +239,104 @@ priv fn other_fields(copy: LibCopy) -> Vec<(str, str)> {
     full
 }
 
+/// The variants that change the symbol or a sheet above it, by name.
+priv fn variant_names(p: Placed, path: str, up: Above) -> Vec<str> {
+    let all: Vec<str> = []
+    for c in p.changes { if c.sheet_path == path { all.push(c.variant.clone()) } }
+    for l in up.levels { for c in l.1 { all.push(c.variant.clone()) } }
+    all.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = []
+    for n in all { if out.is_empty() || out[out.len() - 1] != n { out.push(n.clone()) } }
+    out
+}
+
+/// The change of a name, for the use at `path` or any when that is empty. The last one counts.
+priv fn last_change(changes: [Change], name: str, path: str) -> Option<Change> {
+    let out: Option<Change> = .None
+    for c in changes { if c.variant == name && (path.is_empty() || c.sheet_path == path) { out = .Some(c.clone()) } }
+    out
+}
+
+/// Flags in the order of `FLAGS` with those a variant sets.
+priv fn with_change(on: [bool; 5], change: Option<Change>) -> [bool; 5] {
+    let out = on
+    let .Some(c) = change else { return out }
+    for f in c.flags { for i in 0..FLAGS.len() { if FLAGS[i] == f.0 { out[i] = f.1 } } }
+    out
+}
+
+/// The fields a variant gives another text than the symbol's own, as they are written, by name; then those that come
+/// with the library symbol it shows instead.
+priv fn said_by(sym: eeschema.erc.SymbolInfo, ch: Change, more: Extras) -> Vec<(str, str)> {
+    let last: Map<str, str> = Map.new()
+    for f in ch.fields { last.insert(f.0.clone(), f.1.clone()) }
+    let out: Vec<(str, str)> = []
+    for name in last.keys() { let t = last.lookup(name) ?? ""; if t != own_text(sym, name) { out.push((name.clone(), t)) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    if more.others.lookup(ch.other) is .Some(o) {
+        for f in other_fields(o) { if !last.contains(f.0) && f.1 != own_text(sym, f.0) { out.push(f.clone()) } }
+    }
+    out
+}
+
+priv fn own_text(sym: eeschema.erc.SymbolInfo, name: str) -> str {
+    if name == "Reference" { return sym.reference.clone() }
+    for g in sym.fields { if g.name == name { return g.text.clone() } }
+    ""
+}
+
+/// What the variants' texts with variables show, by symbol and text. KiCad asks the symbol itself, not one of its
+/// fields, so only the variables of the project and of the sheet count: the same that a free text on the sheet sees.
+/// The model is built once more with these texts on their sheets.
+priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts: Map<str, str>) -> Map<str, str> needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let out: Map<str, str> = Map.new()
+    // by sheet file, then the text as it is written
+    let asked: Map<str, Vec<str>> = Map.new()
+    let whose: Vec<(u64, str)> = []
+    for k in 0..model.symbols.len() {
+        let y = model.symbols[k]
+        let sh = model.sheets[y.sheet]
+        let .Some(facts) = more.facts.lookup(sh.file) else { continue }
+        let .Some(p) = facts.placed.lookup(y.id) else { continue }
+        for c in p.changes {
+            if c.sheet_path != sh.uuid_path { continue }
+            for f in said_by(y, c, more) {
+                if !f.1.contains(r"${") && !f.1.contains("@{") { continue }
+                let have = asked.lookup(sh.file) ?? []
+                if !have.contains(f.1) { have.push(f.1.clone()) }
+                asked.insert(sh.file.clone(), have)
+                whose.push((k, f.1.clone()))
+            }
+        }
+    }
+    if asked.is_empty() { return out }
+    let again = load(path, texts, ("", ""), asked)?.model
+    let shown: Map<str, str> = Map.new()
+    for t in again.sheet_texts { if t.id.starts_with(ASKED) { shown.insert("${t.sheet} ${t.id}", t.shown.clone()) } }
+    for w in whose {
+        if shown.lookup("${model.symbols[w.0].sheet} $ASKED${w.1}") is .Some(t) { out.insert("${w.0} ${w.1}", eeschema.erc.unescape(t.replace("\u{1}", r"${"))) }
+    }
+    out
+}
+
+/// A variant's text as the sheet is asked for it. A variable that a backslash protects gets KiCad's own mark, which its
+/// netlist then has too, and one about a part stays as it is.
+priv fn marked(t: str) -> str {
+    let text = t.replace(r"\${", "<<<ESC_DOLLAR:").replace("\\@{", "<<<ESC_AT:")
+    let parts = text.split(r"${")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = std.text.find(parts[i], "}") ?? parts[i].len()
+        let name = parts[i][0..end].clone()
+        out.push(if name.contains(":") || name.upper() == "DNP" || name.upper().starts_with("EXCLUDE_FROM_") { "\u{1}" } else { r"${" })
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Starts the ids of the texts that are only asked for.
+priv const ASKED: str = "\n?"
+
 priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, project: str, sexpr: bool) -> Doc {
     let sym = model.symbols[part.symbols[0]]
     let sh = model.sheets[sym.sheet]
@@ -291,38 +394,29 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
 
     if sexpr {
         let all = doc("variants", [])
-        for ch in placed.changes {
-            if ch.sheet_path != sh.uuid_path || (ch.flags.is_empty() && ch.fields.is_empty() && ch.other.is_empty()) { continue }
-            let v = doc("variant", [("name", ch.variant.clone())])
-            for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
-            if !ch.other.is_empty() { v.kids.push(property_doc("symbol_override", ch.other)) }
-            // Only what differs from the symbol's own text, by name.
-            let said: Vec<(str, str)> = []
-            for f in ch.fields {
-                let base = ""
-                for g in sym.fields { if g.name == f.0 { base = g.text.clone(); break } }
-                if f.1 != base { said.push(f.clone()) }
-            }
-            said.sort_by { a, b => a.0.cmp(b.0) }
-            if more.others.lookup(ch.other) is .Some(o) {
-                for f in other_fields(o) {
-                    let given = false
-                    for g in ch.fields { if g.0 == f.0 { given = true } }
-                    if !given && f.1 != part_field(model, part, f.0) { said.push(f.clone()) }
+        let base: [bool; 5] = [eff[0] || up.flags[0], eff[1] || up.flags[1], eff[2] || up.flags[2], eff[3], eff[4] || up.flags[4]]
+        for name in variant_names(placed, sh.uuid_path, up) {
+            let v = doc("variant", [("name", name.clone())])
+            let change = last_change(placed.changes, name, sh.uuid_path)
+            let now = with_change(on, change)
+            for k in up.levels { let l = with_change(k.0, last_change(k.1, name, "")); for i in 0..5 { if i != 3 { now[i] = now[i] || l[i] } } }
+            // What neither the symbol nor a sheet says comes from a rule area, which no variant changes.
+            let fixed = area_flags(facts, placed.x, placed.y)
+            for i in 0..5 { if fixed[i] || (base[i] && !on[i] && !up.flags[i]) { now[i] = true } }
+            for i in [4u64, 0, 2, 3] { if now[i] != base[i] { v.kids.push(property_doc(FLAGS[i], if now[i] { "1" } else { "0" })) } }
+            if change is .Some(ch) {
+                if !ch.other.is_empty() { v.kids.push(property_doc("symbol_override", ch.other)) }
+                let said = said_by(sym, ch, more)
+                if !said.is_empty() {
+                    let list = doc("fields", [])
+                    for f in said {
+                        let shown = more.resolved.lookup("${part.symbols[0]} ${f.1}") ?? eeschema.erc.unescape(f.1)
+                        list.kids.push(text_doc("field", [("name", eeschema.erc.unescape(f.0))], shown))
+                    }
+                    v.kids.push(list)
                 }
             }
-            if !said.is_empty() {
-                let list = doc("fields", [])
-                for f in said { list.kids.push(text_doc("field", [("name", f.0.clone())], f.1)) }
-                v.kids.push(list)
-            }
             if !v.kids.is_empty() { all.kids.push(v) }
-        }
-        for ch in up.changes {
-            if ch.flags.is_empty() { continue }
-            let v = doc("variant", [("name", ch.variant.clone())])
-            for f in ch.flags { v.kids.push(property_doc(f.0, if f.1 { "1" } else { "0" })) }
-            all.kids.push(v)
         }
         if !all.kids.is_empty() { c.kids.push(all) }
     }
@@ -702,6 +796,17 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
             }
         }
     } catch { _ => {} }
+    // The sheets may name variants that the project does not.
+    let named: Set<str> = Set.new()
+    for v in more.variants { let _ = named.insert(v.0.clone()) }
+    for file in more.facts.keys() {
+        let .Some(facts) = more.facts.lookup(file) else { continue }
+        let changes: Vec<str> = []
+        for p in facts.placed.values() { for c in p.changes { changes.push(c.variant.clone()) } }
+        for q in facts.sheets.values() { for c in q.flags.changes { changes.push(c.variant.clone()) } }
+        for n in changes { if named.insert(n.clone()) { more.variants.push((n.clone(), "")) } }
+    }
+    more.variants.sort_by { a, b => a.0.cmp(b.0) }
     for file in more.facts.keys() {
         let .Some(facts) = more.facts.lookup(file) else { continue }
         for c in facts.chains {
@@ -866,4 +971,17 @@ test "netlist keeps unmatched pin in partially matched stacked group and omits f
         assert out.contains("(pin \"6\")") && out.contains("(pin \"11\")")
         assert !out.contains("(pin \"M1\")") && !out.contains("(pin \"M2\")")
     }
+}
+
+test "a variant's text keeps the variables that ask about a part" {
+    assert marked(r"${TV} ${R1:VALUE} ${DNP}x") == "${r"${TV} "}\u{1}R1:VALUE} \u{1}DNP}x"
+    assert marked(r"a\${B}") == "a<<<ESC_DOLLAR:B}" && marked("plain") == "plain"
+}
+
+test "the last change of a name counts, and only for its own use" {
+    let all: Vec<Change> = []
+    for w in [("/x", true), ("/x", false), ("/y", true)] { all.push(Change { sheet_path: w.0.clone(), variant: "A", flags: [("dnp", w.1)], fields: [], other: "" }) }
+    let none: [bool; 5] = [false; 5]
+    assert !with_change(none, last_change(all, "A", "/x"))[4] && with_change(none, last_change(all, "A", "/y"))[4]
+    assert last_change(all, "B", "/x").is_none()
 }
