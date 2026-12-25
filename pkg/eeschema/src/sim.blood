@@ -64,9 +64,10 @@ fn Circuit.mend(mut c: Circuit, asked: Vec<BreakAsk>) -> Vec<BrokenPin> {
 fn Request.options_for(q: Request, o: Chosen) -> Options {
     let breaks: Vec<Break> = []
     for b in q.breaks { breaks.push(Break { reference: b.reference.clone(), pin: b.pin.clone(), new_node: "brk_${break_name(b)}" }) }
+    let sheet = if o.current_sheet_as_root { q.current_sheet.trim().clone() } else { "" }
     Options {
         commands: true, save_voltages: o.save_all_voltages, save_currents: o.save_all_currents, save_power: o.save_all_dissipations,
-        extra: q.directives.clone(), overrides: q.overrides.clone(), breaks,
+        sheet, extra: q.directives.clone(), overrides: q.overrides.clone(), breaks,
     }
 }
 
@@ -81,9 +82,17 @@ fn Circuit.set_for(mut c: Circuit, command: str, o: Chosen) needs { std.sys.Fs }
 }
 
 fn opened(q: Request) -> Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
-    let c = q.open(q.options_for(choose(RunOptions {})))?
+    let c = q.open(q.options_for(choose(q.options ?? RunOptions {})))?
     c.read()
     c
+}
+
+fn Request.reopen_for_sheet(q: Request, move c: Circuit, o: Chosen) -> Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let want = if o.current_sheet_as_root { q.current_sheet.trim().clone() } else { "" }
+    if want == c.options.sheet { return c }
+    let fresh = q.open(q.options_for(o))?
+    fresh.read()
+    fresh
 }
 
 @derive(std.Json) pub struct Refused { pub refused: str }
@@ -100,6 +109,7 @@ fn Request.fault(q: Request) -> Option<str> {
 fn Request.deck(q: Request) -> (Circuit, Vec<BrokenPin>) needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
     let c = opened(q)?
     let (command, options) = q.settle(c)
+    c = q.reopen_for_sheet(move c, options)?
     c.set_for(command, options)
     let broken = c.mend(q.breaks)
     (c, broken)
@@ -251,6 +261,9 @@ pub fn Runner.run(mut r: Runner, q: Request) -> RunReply needs { std.sys.Clock, 
         options = s.1.clone()
         if command.is_empty() { return refuse("no command given and the design has no saved analysis (SetSimulationSetup, or an analysis written on a sheet)") }
     }
+    if !raw {
+        c = asked.reopen_for_sheet(move c, options) catch { eeschema.erc.BadSheet { .. } => { return refuse("the schematic '${q.path}' cannot be read") } }
+    }
     // Analysis lines go into the deck, a frequency content analysis runs on the transient's result.
     let lines: Vec<str> = []
     let posts: Vec<str> = []
@@ -395,4 +408,83 @@ test "a host's deck" {
     assert with_analysis(".title x\nR1 a 0 1\n.end\n", ".op") == ".title x\nR1 a 0 1\n.op\n.end\n"
     assert with_analysis("t\nR1 a 0 1", ".op") == "t\nR1 a 0 1\n.op\n.end\n"
     assert with_analysis("t\n.op\n.end", "") == "t\n.op\n.end\n"
+}
+
+test "current_sheet_as_root filters symbols and directives to the chosen sheet" {
+    let r_lib = """
+    (lib_symbols
+      (symbol "Device:R"
+        (property "Reference" "R" (at 0 0 0))
+        (property "Value" "1k" (at 0 0 0))
+        (symbol "R_1_1"
+          (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+          (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))
+        )
+      )
+    )
+    """
+    let root = """
+      (kicad_sch (version 20250114) (uuid "00000000-0000-0000-0000-000000000001")
+      $r_lib
+      (text ".param A=1" (at 0 0 0) (uuid "00000000-0000-0000-0000-000000000011"))
+      (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000021")
+        (property "Reference" "R1" (at 0 0 0)) (property "Value" "1k" (at 0 0 0))
+        (instances (project "p" (path "/00000000-0000-0000-0000-000000000001" (reference "R1") (unit 1))))
+      )
+      (sheet (at 20 20) (size 10 10) (uuid "00000000-0000-0000-0000-000000000002")
+        (property "Sheetname" "sub" (at 20 19 0)) (property "Sheetfile" "sub.kicad_sch" (at 20 31 0))
+      )
+      (sheet (at 40 20) (size 10 10) (uuid "00000000-0000-0000-0000-000000000003")
+        (property "Sheetname" "sub2" (at 40 19 0)) (property "Sheetfile" "sub2.kicad_sch" (at 40 31 0))
+      )
+      )
+    """
+    let sub = """
+      (kicad_sch (version 20250114) (uuid "00000000-0000-0000-0000-000000000002")
+      $r_lib
+      (text ".param B=2" (at 0 0 0) (uuid "00000000-0000-0000-0000-000000000012"))
+      (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000022")
+        (property "Reference" "R2" (at 0 0 0)) (property "Value" "2k" (at 0 0 0))
+        (instances (project "p" (path "/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002" (reference "R2") (unit 1))))
+      )
+      )
+    """
+    let sub2 = """
+      (kicad_sch (version 20250114) (uuid "00000000-0000-0000-0000-000000000003")
+      $r_lib
+      (text ".param C=3" (at 0 0 0) (uuid "00000000-0000-0000-0000-000000000013"))
+      (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000023")
+        (property "Reference" "R3" (at 0 0 0)) (property "Value" "3k" (at 0 0 0))
+        (instances (project "p" (path "/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000003" (reference "R3") (unit 1))))
+      )
+      )
+    """
+    let texts: Vec<SheetText> = [
+        SheetText { path: "/mem/p.kicad_sch", text: root },
+        SheetText { path: "/mem/sub.kicad_sch", text: sub },
+        SheetText { path: "/mem/sub2.kicad_sch", text: sub2 },
+    ]
+    provide { std.sys.Host } {
+        let all_req = Request { path: "/mem/p.kicad_sch", texts: texts.clone(), command: ".op" }
+        let all_out = (dispatch("GetSimulationNetlist", std.json.encode(all_req)) catch { _ => .None }) ?? ""
+        assert all_out.contains("R1 ") && all_out.contains("R2 ") && all_out.contains("R3 ")
+        assert all_out.contains(".param A=1") && all_out.contains(".param B=2") && all_out.contains(".param C=3")
+
+        let sub_req = Request {
+            path: "/mem/p.kicad_sch", texts: texts.clone(), command: ".op",
+            current_sheet: "/sub", options: .Some(RunOptions { current_sheet_as_root: .Some(true) }),
+        }
+        let sub_out = (dispatch("GetSimulationNetlist", std.json.encode(sub_req)) catch { _ => .None }) ?? ""
+        assert !sub_out.contains("R1 ") && sub_out.contains("R2 ") && !sub_out.contains("R3 ")
+        assert !sub_out.contains(".param A=1") && sub_out.contains(".param B=2") && !sub_out.contains(".param C=3")
+
+        let uuid_req = Request {
+            path: "/mem/p.kicad_sch", texts, command: ".op",
+            current_sheet: "/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000003",
+            options: .Some(RunOptions { current_sheet_as_root: .Some(true) }),
+        }
+        let uuid_out = (dispatch("GetSimulationNetlist", std.json.encode(uuid_req)) catch { _ => .None }) ?? ""
+        assert !uuid_out.contains("R1 ") && !uuid_out.contains("R2 ") && uuid_out.contains("R3 ")
+        assert !uuid_out.contains(".param A=1") && !uuid_out.contains(".param B=2") && uuid_out.contains(".param C=3")
+    }
 }
