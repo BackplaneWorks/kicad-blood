@@ -422,6 +422,9 @@ impl Doc {
             .unwrap_or(0.);
         units(angle)?;
         let delta = angle - prev;
+        let was = node.at(&["transform", "translate"]).or_else(|| node.get("at"));
+        let was = was.map_or([0.; 2], |p| [p.num(0).unwrap_or(0.), p.num(1).unwrap_or(0.)]);
+        board_edits::carry(&mut node, was, delta, at)?;
         node.items_mut().retain(|c| {
             !matches!(
                 c.key(),
