@@ -283,11 +283,11 @@ impl AssemblyView {
 
     pub fn detach_selected_instance(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.editor.selected_instance.clone() else { return };
-        let Some(mate_id) = self.editor.driving_mate(&id).map(|m| m.id.clone()) else {
-            return;
-        };
-        if self.editor.remove_mate(&mate_id) {
-            self.message = Some(format!("Detached mate '{mate_id}' for free placement"));
+        let removed = self.editor.detach_instance(&id, None);
+        if removed > 0 {
+            self.message = Some(format!(
+                "Detached {removed} incoming mate(s) from '{id}' for free placement"
+            ));
             self.sync_viewer(cx);
             cx.notify();
         }
@@ -734,7 +734,7 @@ impl Render for AssemblyView {
                                             .text_size(px(10.))
                                             .text_color(t.accent())
                                             .child(SharedString::from(format!(
-                                                "Mated via {}",
+                                                "Mated via {} (mate-local)",
                                                 mate.id
                                             ))),
                                     )
@@ -756,7 +756,7 @@ impl Render for AssemblyView {
                                     ),
                             )
                             .child(axis_row(
-                                "Offset X",
+                                "Mate X",
                                 mate.offset[0],
                                 "mm",
                                 0,
@@ -765,7 +765,7 @@ impl Render for AssemblyView {
                                 inst.fixed,
                             ))
                             .child(axis_row(
-                                "Offset Y",
+                                "Mate Y",
                                 mate.offset[1],
                                 "mm",
                                 1,

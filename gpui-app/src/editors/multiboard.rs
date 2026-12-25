@@ -1499,6 +1499,43 @@ impl MbAssemblyEditor {
         self.assembly.mates.iter().find(|m| m.to_instance == instance_id)
     }
 
+    /// Removes all incoming mates (`mate.to_instance == instance_id`) in a single undo step,
+    /// optionally freezing the solved `(translation, rotation)` pose onto the instance before
+    /// detaching so it does not snap back to a stale stored pose. Returns the number of mates removed.
+    pub fn detach_instance(
+        &mut self,
+        instance_id: &str,
+        solved_pose: Option<([f64; 3], [f64; 3])>,
+    ) -> usize {
+        let removed = self
+            .assembly
+            .mates
+            .iter()
+            .filter(|m| m.to_instance == instance_id)
+            .count();
+        if removed == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        if let Some((at, deg)) = solved_pose {
+            if let Some(idx) = self.assembly.instance_index(instance_id) {
+                self.assembly.instances[idx].at = at;
+                self.assembly.instances[idx].deg = deg;
+            }
+        }
+        let selected_removed = self.selected_mate.as_deref().is_some_and(|sel| {
+            self.assembly
+                .mates
+                .iter()
+                .any(|m| m.id == sel && m.to_instance == instance_id)
+        });
+        self.assembly.mates.retain(|m| m.to_instance != instance_id);
+        if selected_removed {
+            self.selected_mate = None;
+        }
+        removed
+    }
+
     /// Nudges `instance_id` along `axis` (0=X, 1=Y, 2=Z). For mate-driven target boards,
     /// edits the driving mate's `offset` (X/Y) or `standoff` (Z) so `pcbnew.mb.resolve`
     /// reflects the change instead of overwriting `translation`.
@@ -2153,6 +2190,28 @@ mod tests {
         assert!(ed.undo());
         assert!(ed.undo());
         assert_eq!(ed.driving_mate("sensor_1").map(|m| m.id.as_str()), Some("m1"));
+
+        // Multi-mate detach removes all incoming mates and freezes the solved pose in one undo step.
+        ed.add_mate(MbMate {
+            id: "m2".into(),
+            from_instance: "main_1".into(),
+            from_connector: "J2".into(),
+            to_instance: "sensor_1".into(),
+            to_connector: "J2".into(),
+            ..MbMate::default()
+        })
+        .unwrap();
+        let orig_at = ed.assembly.instances[1].at;
+        let orig_deg = ed.assembly.instances[1].deg;
+        let detached = ed.detach_instance("sensor_1", Some(([15.0, -10.0, 13.6], [0.0, 0.0, 45.0])));
+        assert_eq!(detached, 2);
+        assert!(ed.driving_mate("sensor_1").is_none());
+        assert_eq!(ed.assembly.instances[1].at, [15.0, -10.0, 13.6]);
+        assert_eq!(ed.assembly.instances[1].deg, [0.0, 0.0, 45.0]);
+        assert!(ed.undo());
+        assert_eq!(ed.assembly.mates.len(), 2);
+        assert_eq!(ed.assembly.instances[1].at, orig_at);
+        assert_eq!(ed.assembly.instances[1].deg, orig_deg);
 
         // 90 deg around Z maps (1, 0, 0) -> (0, 1, 0) plus translation (10, 20, 12.5).
         let m = world_transform_rows(&ed.assembly.instances[1]);
