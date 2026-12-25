@@ -111,6 +111,31 @@ priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64, include_hidden
     o.into_str_lossy()
 }
 
+// A derived symbol may live in its own file beside the parent. In that
+// case KiCad loads the folder, but an unfiltered export still draws only
+// symbols from the requested file.
+priv fn svg_symbols(input: str, filter: str) -> Option<(Vec<eeschema.symbol_format.Entry>, Vec<u64>)> needs { std.sys.Fs } {
+    let syms = eeschema.library.load_symbols(input) catch { _ => return .None }
+    let selected: Vec<u64> = []
+    let resolved = std.sys.Fs.resolve(input) catch { _ => return .None }
+    let info = std.sys.Fs.stat(resolved) catch { _ => return .None }
+    if info.kind != std.sys.FileKind.Dir && syms.any({ e => !e.parent.is_empty() && eeschema.symbol_format.find(syms, e.parent).is_none() }) {
+        let dir = kicad_cli.paths.parent(input)
+        let folder = eeschema.library.load_symbols(if dir.is_empty() { "." } else { dir }) catch { _ => return .None }
+        for e in syms {
+            let i = eeschema.symbol_format.find(folder, e.name)?
+            let _ = eeschema.symbol_format.chain(folder, i)?
+            if filter.is_empty() { selected.push(i) }
+        }
+        if !filter.is_empty() && eeschema.symbol_format.find(folder, filter) is .Some(i) { selected.push(i) }
+        return .Some((move folder, move selected))
+    }
+    for idx in 0..syms.len() {
+        if filter.is_empty() || syms[idx].name == filter { selected.push(idx) }
+    }
+    .Some((move syms, move selected))
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let out_dir = ""
     let filter_sym = ""
@@ -155,10 +180,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if !bw && !theme_name.is_empty() && kicad_plot.theme_exists(theme_name, config) {
         theme = .Some(kicad_plot.schematic_theme(theme_name, config) catch { _ => return 254 })
     }
-    let syms = eeschema.library.load_symbols(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
-    let selected: Vec<u64> = []
-    for idx in 0..syms.len() {
-        if filter_sym.is_empty() || syms[idx].name == filter_sym { selected.push(idx) }
+    if !(std.sys.Fs.exists(input_path) ?? false) {
+        std.sys.Stdio.eprintln("Symbol file does not exist or is not accessible")
+        return 3
+    }
+    let .Some((syms, selected)) = svg_symbols(input_path, filter_sym) else {
+        std.sys.Stdio.eprintln("Unable to load library")
+        return 2
     }
     if selected.is_empty() {
         std.sys.Stdio.eprintln("There is no symbol selected to save.")
@@ -250,5 +278,13 @@ test "sym export svg inherits drawings and styles across folder library files" {
         let .Some(sym) = symbol_entry(all, i) else { assert false; return }
         assert sym.units == 2 && sym.styles == 2 && sym.name == "A"
         assert sym.raw.contains("(circle") && !sym.raw.contains("(extends")
+        let .Some((siblings, selected)) = svg_symbols("$dir/A.kicad_sym", "") else { assert false; return }
+        assert selected.len() == 1 && siblings[selected[0]].name == "A"
+        let .Some(child) = symbol_entry(siblings, selected[0]) else { assert false; return }
+        assert child.raw.contains("(circle") && child.styles == 2
+        let .Some((others, named)) = svg_symbols("$dir/A.kicad_sym", "Base") else { assert false; return }
+        assert named.len() == 1 && others[named[0]].name == "Base"
+        std.sys.Fs.remove("$dir/Base.kicad_sym")?
+        assert svg_symbols("$dir/A.kicad_sym", "").is_none()
     }
 }
