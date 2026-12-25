@@ -209,6 +209,20 @@ fn move_origin(fp: &mut Sexpr, by: XY) {
     }
 }
 
+/// A part's groups by what is in them, whatever the ids of the groups are.
+fn groupings(fp: &Sexpr) -> Vec<String> {
+    fn told(fp: &Sexpr, g: &Sexpr, deep: usize) -> String {
+        let members = g.get("members").map(|m| (1..m.items().len()).map(|i| m.arg(i - 1)).collect::<Vec<_>>()).unwrap_or_default();
+        let inner = |m: &String| fp.all("group").find(|g| word(g, "uuid") == *m).filter(|_| deep < 32).map(|g| told(fp, g, deep + 1));
+        let mut all: Vec<String> = members.into_iter().map(|m| inner(&m).unwrap_or(m)).collect();
+        all.sort();
+        format!("({:?} {} {})", g.arg(0), g.flag("locked"), all.join(" "))
+    }
+    let mut out: Vec<String> = fp.all("group").map(|g| told(fp, g, 0)).collect();
+    out.sort();
+    out
+}
+
 /// What became of a part's pads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadChanges {
@@ -263,6 +277,8 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
         move_origin(&mut out, by);
     }
     let pad_changes = tie_pads(&old_pads, &mut new_pads, origin);
+    // What each thing of the library's is called on the board, for its groups.
+    let mut names: HashMap<String, String> = new.all("group").map(|g| (word(g, "uuid"), word(g, "uuid"))).collect();
 
     // These are in board coordinates, and `new` stands at the board's origin.
     let on_board = |c: &Sexpr| matches!(c.key(), "barcode" | "image" | "dimension");
@@ -272,7 +288,7 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
     // What is the same stays as the board has it, and where it is in the file.
     let evens: Vec<(usize, Sexpr)> = out.items().iter().enumerate().filter(|(_, c)| is_drawing(c)).map(|(i, c)| (i, even(c, turn))).collect();
     let mut stays = vec![false; out.items().len()];
-    let mut fresh = vec![];
+    let (mut fresh, mut origins) = (vec![], vec![]);
     let mut taken = new_pads.into_iter();
     for c in new.items().iter().filter(|c| is_drawing(c)) {
         let mut tied = if c.key() == "pad" { taken.next().ok_or("Lost a pad")? } else { c.clone() };
@@ -285,8 +301,14 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
         let free = |i: &usize| !stays[*i];
         // Two pads that look alike keep apart by their place, which is part of the look.
         match evens.iter().filter(|(i, _)| free(i)).find(|(_, e)| within(e, &shape, by)) {
-            Some(&(i, _)) => stays[i] = true,
-            None => fresh.push(tied),
+            Some(&(i, _)) => {
+                stays[i] = true;
+                names.insert(word(c, "uuid"), word(&out.items()[i], "uuid"));
+            }
+            None => {
+                origins.push(word(c, "uuid"));
+                fresh.push(tied);
+            }
         }
     }
     let mut changed: BTreeSet<&'static str> = BTreeSet::new();
@@ -321,6 +343,7 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
             pad.set(placement::fresh());
         }
     }
+    names.extend(origins.into_iter().zip(fresh.iter().map(|c| word(c, "uuid"))));
     let mut i = 0;
     out.items_mut().retain(|c| {
         i += 1;
@@ -338,6 +361,36 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
     }
     let at = end(&out);
     out.items_mut().splice(at..at, fresh);
+
+    // Fields go by their name and other texts by their words, the nearest first where several say the same.
+    for t in new.all("property") {
+        if let Some(o) = property(&out, &t.arg(0)) {
+            names.insert(word(t, "uuid"), word(o, "uuid"));
+        }
+    }
+    let mut near = vec![];
+    for t in new.all("fp_text") {
+        for o in out.all("fp_text").filter(|o| o.arg(0) == t.arg(0) && o.arg(1) == t.arg(1)) {
+            let (a, b) = (t.xy("at").unwrap_or_default(), o.xy("at").unwrap_or_default());
+            near.push(((a[0] - b[0]).hypot(a[1] - b[1]), word(t, "uuid"), word(o, "uuid")));
+        }
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used = BTreeSet::new();
+    for (_, t, o) in near {
+        if !names.contains_key(&t) && used.insert(o.clone()) {
+            names.insert(t, o);
+        }
+    }
+    names.retain(|_, v| !v.is_empty());
+    let mut grouped = list("footprint", new.all("group").cloned());
+    placement::name_members(&mut grouped, &|m| names.get(m).cloned());
+    if groupings(&grouped) != groupings(&out) {
+        out.items_mut().retain(|c| c.key() != "group");
+        let at = end(&out);
+        out.items_mut().splice(at..at, grouped.all("group").cloned());
+        changed.insert("groups");
+    }
 
     for key in TAKEN {
         let plain = |fp: &Sexpr| fp.all(key).filter(|c| c.arg(0) != "no" && c.items().len() > 1).cloned().collect::<Vec<_>>();
@@ -534,7 +587,10 @@ impl Doc {
         let old_pads: Vec<Sexpr> = old.all("pad").cloned().collect();
         let mut pads: Vec<Sexpr> = new.all("pad").cloned().collect();
         let origin = origin_moved(&old_pads, &pads);
+        let were: Vec<String> = pads.iter().map(|p| word(p, "uuid")).collect();
         tie_pads(&old_pads, &mut pads, origin);
+        let names: HashMap<String, String> = were.into_iter().zip(pads.iter().map(|p| word(p, "uuid"))).collect();
+        placement::name_members(&mut new, &|m| Some(names.get(m).cloned().unwrap_or(m.to_owned())));
         let mut pads = pads.into_iter();
         for slot in new.items_mut().iter_mut().filter(|c| c.key() == "pad") {
             *slot = pads.next().ok_or("Lost a pad")?;

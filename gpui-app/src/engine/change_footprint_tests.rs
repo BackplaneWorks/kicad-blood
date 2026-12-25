@@ -99,6 +99,63 @@ fn a_turned_rectangle_is_still_one_and_a_model_is_only_changed_when_asked() {
     assert_eq!((chosen.what, word(&chosen.part.unwrap(), "model")), (vec!["3D model"], "a.step".into()));
 }
 
+/// The board's things keep their ids, so the library's groups come to name those.
+#[test]
+fn groups_come_from_the_library() {
+    let pads = r#"(pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "o3"))
+        (pad "2" smd rect (at 0.5 0 90) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#;
+    let lib = |groups: &str| parse(&LIB.replace("(model", &format!("{groups} (model"))).unwrap();
+    let of = |fp: &Sexpr| fp.all("group").map(|g| (g.arg(0), g.get("members").unwrap().items()[1..].iter().map(Sexpr::text).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let new = lib(r#"(group "in" (uuid "g1") (members "n1" "n3")) (group "out" (uuid "g2") (members "g1" "n2" "n4" "nowhere"))"#);
+    // A line that stays, a pad that stays, one that grows on its net, and an outline that is new.
+    let Updated { part: Some(first), what, .. } = updated(&part(pads, SAME), &new, false).unwrap() else { panic!() };
+    assert_eq!(of(&first), [("in".into(), vec!["o1".to_owned(), "o3".into()]), ("out".into(), vec!["g1".into(), "n2".into(), "o4".into()])]);
+    assert!(what.contains(&"groups"));
+    // The same groups under other ids are the same.
+    let again = lib(r#"(group "out" (uuid "h2") (members "h1" "n2" "n4")) (group "in" (uuid "h1") (members "n1" "n3"))"#);
+    assert!(updated(&first, &again, false).unwrap().part.is_none());
+    // A member less, then none at all.
+    let Updated { part: Some(less), what, .. } = updated(&first, &lib(r#"(group "in" (uuid "k1") (members "n1"))"#), false).unwrap() else { panic!() };
+    assert_eq!((of(&less), what), (vec![("in".into(), vec!["o1".to_owned()])], vec!["groups"]));
+    let Updated { part: Some(none), .. } = updated(&less, &lib(""), false).unwrap() else { panic!() };
+    assert!(of(&none).is_empty());
+}
+
+/// KiCad's own Pico has seven groups. KICAD_TEST_OUT gets the board, for KiCad to read.
+#[test]
+#[ignore = "requires KiCad's footprint libraries and the real Blood library"]
+fn a_part_with_groups_is_placed_and_updated() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("pico.kicad_pcb");
+    std::fs::write(&out, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#).unwrap();
+    let mut doc = Document::open(&out).unwrap();
+    let lib = "Module:RaspberryPi_Pico_SMD_HandSolder";
+    let part = |doc: &mut Document| parse(&doc.text().unwrap()).unwrap().get("footprint").unwrap().clone();
+    let check = |fp: &Sexpr, most: Option<Vec<usize>>| {
+        let there: BTreeSet<String> = fp.items().iter().filter(|c| c.key() != "footprint").map(|c| word(c, "uuid")).collect();
+        let mut sizes: Vec<usize> = vec![];
+        for g in fp.all("group") {
+            let m = g.get("members").unwrap();
+            assert!(m.items()[1..].iter().all(|m| there.contains(&m.text())), "{}", g.compact());
+            sizes.push(m.items().len() - 1);
+        }
+        sizes.sort();
+        assert_eq!(sizes.len(), 7);
+        most.inspect(|w| assert_eq!(*w, sizes));
+        sizes
+    };
+    let ids = doc.apply(&Edit::PlaceFootprint { lib_id: lib.into(), at: [100., 100.], angle: 90. }).unwrap();
+    let sizes = check(&part(&mut doc), None);
+    println!("note: members {sizes:?}");
+    let plan = doc.plan_footprints(&ids).unwrap();
+    assert!(plan.lines.is_empty() && plan.skipped.is_empty(), "{:?} {:?}", plan.lines, plan.skipped);
+    // To another and back, with its groups.
+    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: "Resistor_SMD:R_0603_1608Metric".into() }).unwrap();
+    assert!(part(&mut doc).get("group").is_none());
+    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: lib.into() }).unwrap();
+    check(&part(&mut doc), Some(sizes));
+    doc.save().unwrap();
+}
+
 /// `edits:` lines for what KiCad would call out of date. With KICAD_TEST_OUT the updated board is saved.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD beside its libraries, and the real Blood library"]
