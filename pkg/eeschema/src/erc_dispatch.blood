@@ -39,6 +39,7 @@ priv fn load_screens_cached(
 ) -> (Vec<Screen>, str) needs { std.sys.Fs } fails { BadSheet } {
     let out: Vec<Screen> = []
     let norm_root = std.path.normalize(root)
+    let texts = by_file(texts)
     let queue: Vec<str> = [norm_root.clone()]
     for tls in settings.top_level_sheets {
         let f = child_file(norm_root, tls.filename)
@@ -94,7 +95,7 @@ pub fn run_erc_cached(mut cache: ErcCache, path: str, texts: Map<str, str>, home
     needs { std.sys.Fs } fails { BadSheet }
 {
     let project = project_file(path)
-    let found = texts.lookup(project)
+    let found = by_file(texts).lookup(std.path.normalize(project))
     if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
     let has_project = found.is_some()
     let proj_hash = if found is .Some(t) { id_from_name(t) } else { "" }
@@ -115,7 +116,8 @@ pub fn run_erc_cached(mut cache: ErcCache, path: str, texts: Map<str, str>, home
     let screens = loaded.0
     let home_sig = if home is .Some(h) { "${h.config}|${h.stock}" } else { "" }
     let full_sig = "$proj_hash|$home_sig|${loaded.1}"
-    if full_sig == cache.last_sig {
+    // Libraries and drawing sheets on disk can change without any sheet changing, so such a run is made anew.
+    if home.is_none() && full_sig == cache.last_sig {
         if cache.last_run is .Some(prev) {
             cache.run_hits += 1
             return prev.clone()
@@ -150,7 +152,7 @@ pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> Er
 {
     let project = project_file(path)
     let settings = Settings.new()
-    let found = texts.lookup(project)
+    let found = by_file(texts).lookup(std.path.normalize(project))
     if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
     let has_project = found.is_some()
     if found is .Some(text) {
@@ -170,6 +172,57 @@ pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> Er
     }
     let report = report(model, settings, check(model, settings))
     ErcRun { model, settings, report }
+}
+
+/// A finding as KiCad's API tells it. Sheets are a path of ids and one a person can read, both empty where KiCad
+/// says none.
+pub struct Marker {
+    pub rule: u64
+    pub at: Point
+    pub items: Vec<str>
+    /// The raw text of the field in question, for the rules that go by it.
+    pub child: str
+    pub sheet: (str, str)
+    pub main: (str, str)
+    pub aux: (str, str)
+    pub message: str
+    pub severity: Severity
+    pub excluded: bool
+}
+
+priv fn two_paths(m: Model, i: u64) -> (str, str) {
+    if i == NONE { ("", "") } else { (m.sheets[i].uuid_path.clone(), m.sheets[i].human_path.clone()) }
+}
+
+priv fn marker_rank(m: Marker) -> u64 { if m.excluded { 2 } else if m.severity == Severity.Error { 0 } else { 1 } }
+
+/// Every finding as a marker of the editor: errors, then warnings, then what is excluded, each in the order of the
+/// report. Exclusions for sheets that are gone have no marker.
+pub fn ErcRun.markers(r: ErcRun) -> Vec<Marker> {
+    let out: Vec<Marker> = []
+    for w in r.report.rows {
+        if w.lost.is_some() { continue }
+        let v = w.given
+        let told = v.named(r.model)
+        out.push(Marker {
+            rule: v.rule.api_number(), at: v.at, items: told.0, child: told.1,
+            sheet: two_paths(r.model, if v.sheet_specific { v.sheet } else { NONE }), main: two_paths(r.model, v.main_sheet), aux: two_paths(r.model, v.aux_sheet),
+            message: v.message.clone(), severity: w.severity, excluded: w.excluded,
+        })
+    }
+    out.sort_by { a, b => num_cmp(marker_rank(a), marker_rank(b)) }
+    out
+}
+
+/// How many rules the project turns off.
+pub fn Settings.ignored(s: Settings) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    for rule in Rule.all() {
+        if i < SETTABLE_RULES && !s.enabled(rule) { n += 1 }
+        i += 1
+    }
+    n
 }
 
 /// What to do about a finding, or empty when the message says it all.

@@ -38,6 +38,14 @@ priv const JOBS_RPC_COMMANDS: [(str, str, bool); 25] = [
     ("kiapi.schematic.jobs.RunSchematicJobExportBOM", "kiapi.common.types.RunJobResponse", true),
 ]
 
+/// The files on disk, but for sheets whose text is still in the editor.
+pub layer LentSheets(move texts: Map<str, str>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(p: str) -> std.Vec<u8> fails { std.sys.IoError } { if texts.lookup(normalize_path(p)) is .Some(t) { std.bytes.of_str(t) } else { std.sys.Fs.read(p)? } }
+    fn read_into(p: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { if texts.lookup(normalize_path(p)) is .Some(t) { into.push_str(t) } else { std.sys.Fs.read_into(p, mut into)? } }
+    fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } { if texts.lookup(normalize_path(p)) is .Some(t) { t.clone() } else { std.sys.Fs.read_text(p)? } }
+    ..
+}
+
 priv fn encode_job_response(status: u64, paths: [str], msg: str) -> Reply {
     let o = std.bytes.Bytes.new()
     put_uint(mut o, 1, status)
@@ -239,6 +247,16 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let settings = part(body, 1)
         let out_path = text(settings, 2)
         let .Some(sp) = job_doc_path(s, settings, DOC_SCH) else { return .Some(job_err("no open schematic document")) }
+        // KiCad's window exports the design as it is in the editor, on every sheet.
+        if find_doc(s, DOC_SCH, text(part(settings, 1), 4)) is .Some(idx) {
+            let texts: Map<str, str> = Map.new()
+            for d in s.docs {
+                if d.kind != DOC_SCH || !modified(d) { continue }
+                texts.insert(normalize_path(d.path), kicad_doc.render(d.src) catch { _ => return .Some(job_err("${d.path} cannot be written")) })
+            }
+            let root = design_root(s.docs[idx], texts)
+            provide { LentSheets(move texts) } { return .Some(run_sch_job(c.kind, root, out_path, body)) }
+        }
         return .Some(run_sch_job(c.kind, sp, out_path, body))
     }
     .None
@@ -302,110 +320,118 @@ priv fn encode_run_checks_response(progress_id: u64) -> Reply {
     good("kiapi.backplane.embed.RunChecksResponse", move o)
 }
 
-priv fn sev_proto(sev: str) -> u64 {
-    if sev == "error" { 1 }
-    else if sev == "warning" { 2 }
-    else if sev == "ignore" { 3 }
-    else if sev == "exclusion" { 4 }
-    else { 0 }
+/// One finding of a board as KiCad's `DrcMarker` holds it.
+priv struct BoardMarker {
+    kind: str, at: Pos, items: Vec<str>, layer: u64, rule: str, message: str, severity: str, excluded: bool
 }
 
-priv fn encode_drc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+priv fn drc_code(kind: str) -> u64 {
+    match kind {
+        "generic_warning" => 45
+        "generic_error" => 46
+        _ => if CHECKS.find_index({ c => c.0 == kind }) is .Some(k) { CHECKS[k].1 } else { 0 }
+    }
+}
+
+priv fn severity_code(severity: str, excluded: bool) -> u64 {
+    sw_rule_sev_code(if excluded { "RS_EXCLUSION" } else if severity == "error" { "RS_ERROR" } else if severity == "warning" { "RS_WARNING" } else { "RS_IGNORE" })
+}
+
+priv fn drc_marker(m: BoardMarker) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, drc_code(m.kind))
+    put_pos(mut o, 2, m.at)
+    for id in m.items { if !id.is_empty() && id != "00000000-0000-0000-0000-000000000000" { put_id(mut o, 3, id) } }
+    // KiCad says the layer only where it tells findings apart.
+    if m.kind is "copper_sliver" | "generic_warning" | "generic_error" | "unconnected_items" | "starved_thermal" {
+        let on = if m.layer < 64 { board_layer_to_api(m.layer) } else { 0 }
+        put_uint(mut o, 4, if on == 0 { F_CU } else { on })
+    }
+    put_text(mut o, 5, m.rule)
+    put_text(mut o, 6, m.message)
+    put_uint(mut o, 7, severity_code(m.severity, m.excluded))
+    put_bool(mut o, 8, m.excluded)
+    put_uint(mut o, 9, match m.kind {
+        "unconnected_items" => 4
+        "missing_footprint" | "duplicate_footprints" | "extra_footprint" | "net_conflict" | "footprint_symbol_mismatch" | "footprint_symbol_field_mismatch" | "footprint_filters_mismatch" => 5
+        "unresolved_variable" if m.items.is_empty() => 3
+        _ => 2
+    })
+    o
+}
+
+/// `DrcTaskResult`: errors first, then warnings, then what is excluded.
+priv fn drc_result(all: Vec<BoardMarker>, ignored: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    let v = std.json.Value.parse(raw) catch { _ => return out }
-    let excluded_count: i64 = 0
-    let lists: [str; 3] = ["violations", "unconnected_items", "schematic_parity"]
-    for lname in lists {
-        if v.get_view(lname) is .Some(arr) && arr.is_array() {
-            for i in 0..arr.len() {
-                let .Some(item) = arr.at_view(i) else { continue }
-                let m = std.bytes.Bytes.new()
-                let pos_v = item.get_view("pos")
-                if pos_v is .Some(pv) {
-                    let pmsg = std.bytes.Bytes.new()
-                    let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
-                    let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
-                    put_int(mut pmsg, 1, x)
-                    put_int(mut pmsg, 2, y)
-                    put_message(mut m, 2, pmsg)
-                }
-                if item.get_view("items") is .Some(its) && its.is_array() {
-                    for j in 0..its.len() {
-                        let .Some(it) = its.at_view(j) else { continue }
-                        let uid = js(it, "uuid")
-                        if !uid.is_empty() {
-                            let km = std.bytes.Bytes.new()
-                            put_text(mut km, 1, uid)
-                            put_message(mut m, 3, km)
-                        }
-                    }
-                }
-                let rule = js(item, "type")
-                if !rule.is_empty() { put_text(mut m, 5, rule) }
-                let desc = js(item, "description")
-                if !desc.is_empty() { put_text(mut m, 6, desc) }
-                let sev = sev_proto(js(item, "severity"))
-                if sev != 0 { put_uint(mut m, 7, sev) }
-                let is_excl = jb(item, "excluded") || sev == 4
-                if is_excl {
-                    put_bool(mut m, 8, true)
-                    excluded_count += 1
-                }
-                put_message(mut out, 1, m)
-            }
+    let excluded: u64 = 0
+    for turn in 0u64..3 {
+        for m in all {
+            let own: u64 = if m.excluded { 2 } else if m.severity == "error" { 0 } else { 1 }
+            if own != turn { continue }
+            if m.excluded { excluded += 1 }
+            put_message(mut out, 1, drc_marker(m))
         }
     }
-    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    put_uint(mut out, 2, ignored)
+    put_uint(mut out, 3, excluded)
     out
 }
 
-priv fn encode_erc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+priv fn sheet_path_message(p: (str, str)) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for id in p.0.split("/") { if !id.is_empty() { put_id(mut o, 1, id) } }
+    put_text(mut o, 2, p.1)
+    o
+}
+
+/// `ErcTaskResult` of one check of a whole schematic.
+priv fn erc_result(all: Vec<eeschema.erc.Marker>, ignored: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    let v = std.json.Value.parse(raw) catch { _ => return out }
-    let excluded_count: i64 = 0
-    if v.get_view("sheets") is .Some(sheets) && sheets.is_array() {
-        for si in 0..sheets.len() {
-            let .Some(sh) = sheets.at_view(si) else { continue }
-            if sh.get_view("violations") is .Some(arr) && arr.is_array() {
-                for i in 0..arr.len() {
-                    let .Some(item) = arr.at_view(i) else { continue }
-                    let m = std.bytes.Bytes.new()
-                    if item.get_view("pos") is .Some(pv) {
-                        let pmsg = std.bytes.Bytes.new()
-                        let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
-                        let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
-                        put_int(mut pmsg, 1, x)
-                        put_int(mut pmsg, 2, y)
-                        put_message(mut m, 2, pmsg)
-                    }
-                    let desc = js(item, "description")
-                    if !desc.is_empty() { put_text(mut m, 8, desc) }
-                    let sev = sev_proto(js(item, "severity"))
-                    if sev != 0 { put_uint(mut m, 9, sev) }
-                    let is_excl = jb(item, "excluded") || sev == 4
-                    if is_excl {
-                        put_bool(mut m, 10, true)
-                        excluded_count += 1
-                    }
-                    put_message(mut out, 1, m)
-                }
-            }
+    let excluded: u64 = 0
+    for m in all {
+        let o = std.bytes.Bytes.new()
+        put_uint(mut o, 1, m.rule)
+        put_pos(mut o, 2, Pos { x: m.at.x, y: m.at.y })
+        for id in m.items { put_id(mut o, 3, id) }
+        for p in [(4u64, m.sheet.clone()), (5u64, m.main.clone()), (6u64, m.aux.clone())] {
+            if !p.1.0.is_empty() { put_message(mut o, p.0, sheet_path_message(p.1)) }
         }
+        if !m.child.is_empty() {
+            let c = std.bytes.Bytes.new()
+            put_text(mut c, 1, m.child)
+            put_message(mut o, 7, c)
+        }
+        put_text(mut o, 8, m.message)
+        put_uint(mut o, 9, severity_code(m.severity.text(), m.excluded))
+        put_bool(mut o, 10, m.excluded)
+        if m.excluded { excluded += 1 }
+        put_message(mut out, 1, o)
     }
-    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    put_uint(mut out, 2, ignored)
+    put_uint(mut out, 3, excluded)
     out
 }
 
 test "jobs_rpc encodes DrcTaskResult, ErcTaskResult, and TaskStatusResponse" {
-    let drc_json = r#"{"violations":[{"type":"clearance","description":"Clearance violation","severity":"error","pos":{"x":1.5,"y":2.0},"items":[{"uuid":"u-1"}]},{"type":"silk","description":"Ignored","severity":"exclusion","excluded":true}]}"#
-    let dres = encode_drc_task_result_from_json(drc_json)
-    assert every(dres.view_of(), 1).len() == 2
-    assert int(dres.view_of(), 3) == 1
+    let one = BoardMarker { kind: "starved_thermal", at: Pos { x: 1500000, y: -2 }, items: ["u-1", "u-2"], layer: 2, rule: "a rule", message: "Words", severity: "error", excluded: false }
+    let dres = drc_result([
+        BoardMarker { kind: "silk_overlap", severity: "warning", excluded: true, ..one.clone() }
+        BoardMarker { kind: "clearance", severity: "warning", ..one.clone() }
+        one.clone()
+    ], 7)
+    let found = every(dres.view_of(), 1)
+    assert found.len() == 3 && int(dres.view_of(), 2) == 7 && int(dres.view_of(), 3) == 1
+    let first = dres.view_of()[found[0].from..found[0].to]
+    assert uint(first, 1) == 11 && uint(first, 4) == layer_number("B.Cu") && text(first, 5) == "a rule" && text(first, 6) == "Words"
+    assert uint(first, 7) == 2 && uint(first, 8) == 0 && uint(first, 9) == 2 && every(first, 3).len() == 2
+    assert int(part(first, 2), 1) == 1500000 && int(part(first, 2), 2) == -2
+    let last = dres.view_of()[found[2].from..found[2].to]
+    assert uint(last, 1) == 48 && uint(last, 4) == 0 && uint(last, 7) == 3 && uint(last, 8) == 1
 
-    let erc_json = r#"{"sheets":[{"violations":[{"description":"Pin not connected","severity":"error","pos":{"x":10.0,"y":20.0}}]}]}"#
-    let eres = encode_erc_task_result_from_json(erc_json)
-    assert every(eres.view_of(), 1).len() == 1
-    assert int(eres.view_of(), 3) == 0
+    let eres = erc_result([eeschema.erc.Marker { rule: 3, at: eeschema.erc.Point { x: 10, y: 20 }, items: ["p"], child: "", sheet: ("/a/b", "/Power/"), main: ("", ""), aux: ("", ""), message: "Pin not connected", severity: eeschema.erc.Severity.Error, excluded: false }], 2)
+    let said = part(eres.view_of(), 1)
+    assert uint(said, 1) == 3 && text(said, 8) == "Pin not connected" && uint(said, 9) == 2 && every(said, 5).is_empty()
+    assert every(part(said, 4), 1).len() == 2 && text(part(said, 4), 2) == "/Power/" && int(eres.view_of(), 2) == 2
 
     let st = encode_start_task_response("drc-1")
     assert st.code == OK && text(part(st.body.view_of(), 1), 1) == "drc-1"
@@ -415,30 +441,116 @@ test "jobs_rpc encodes DrcTaskResult, ErcTaskResult, and TaskStatusResponse" {
     assert rc.code == OK && uint(rc.body.view_of(), 1) == 7
 }
 
-priv fn run_drc_for_doc(s: Server, idx: u64, all_tracks: bool, parity: bool) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// The board as it is now, checked the way `pcb drc` does it. A parity check takes the open schematics as they are.
+priv fn run_drc_for_doc(s: Server, idx: u64, all_tracks: bool, parity: bool, filled: bool) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let d = s.docs[idx]
-    let now = kicad_doc.render(d.src) catch { _ => return (false, "the board cannot be written", std.bytes.Bytes.new()) }
+    let now = kicad_doc.render(d.src) catch { _ => return .Err("the board cannot be written") }
     if d.version < 20200922 { now = kicad_cli.plot.known_layers(now) }
-    if kicad_cli.plot.lettered(d.path, now, "") is .Some(full) { now = move full }
-    let home = s.libraries ?? kicad_cli.erc.library_home()
-    let req = "{\"path\":${std.json.encode(d.path)},\"text\":${std.json.encode(now)},\"all_track_errors\":$all_tracks,\"schematic_parity\":$parity,\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
-    let out: Option<str> = .None
-    provide { std.tasks.Tasks.Deterministic } {
-        out = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => return (false, "DRC failed", std.bytes.Bytes.new()) }
+    let world = kicad_cli.drc.world_here()
+    if kicad_cli.plot.lettered(d.path, now, "", .Some(world.clone())) is .Some(full) { now = move full }
+    let base = if d.path.ends_with(".kicad_pcb") { d.path[0..d.path.len() - 10].clone() } else { d.path.clone() }
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let rules = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    let b = pcbnew.board.parse(now) catch { pcbnew.board.Bad { why } => return .Err("DRC error: $why") }
+    if filled && b.zones.any(|z| !z.rule_area && !z.teardrop && !z.filled) {
+        return .Err("zone fills are not up to date; refill the zones (StartRefillZonesTask) before running DRC")
     }
-    let raw = out ?? "{}"
-    (true, "", encode_drc_task_result_from_json(raw))
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .Err("DRC error: malformed project") } }
+    else if (try std.sys.Fs.read_text("$base.pro")).ok() is .Some(legacy) { pcbnew.board.read_legacy_variables(mut b, legacy) }
+    let _ = pcbnew.drc.load_drawing_sheet(mut b, now, d.path)
+    kicad_plot.tell_board(mut b, d.path, world)
+    if pcbnew.drc.asks_region(rules) { pcbnew.drc.load_structure(mut b, pcbnew.drc.structure_source(d.path, .None)) }
+    let home = s.libraries ?? kicad_cli.erc.library_home()
+    let state = pcbnew.drc.prepare(mut b, project, rules)
+    if state.rules.fault.is_some() { return .Err("DRC incomplete: could not compile custom design rules") }
+    let netlist = ""
+    if parity {
+        let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(r) => return .Err(r.words.clone()) }
+        let sheet = normalize_path("$base.kicad_sch")
+        if !texts.contains(sheet) && !(std.sys.Fs.exists(sheet) ?? false) { return .Err("schematic file not found for parity tests") }
+        netlist = kicad_cli.netlist.export_netlist(sheet, "kicadsexpr", texts, .Some(home.clone())) catch { _ => return .Err("could not fetch schematic netlist for parity tests") }
+    }
+    kicad_plot.drc_fonts(mut state, b, kicad_cli.plot.places_here())
+    let result = if all_tracks { pcbnew.drc.check(state, b, .None) } else { pcbnew.drc.check_default(state, b) }
+    pcbnew.drc.check_structure(mut result, b, now, d.path, .None)
+    let table = "${home.config}/fp-lib-table"
+    pcbnew.drc.library_check(mut result, b, state, now, d.path, home.stock, if std.sys.Fs.exists(table) ?? false { table } else { "" }, home.vars)
+    let all: Vec<BoardMarker> = []
+    for i in pcbnew.drc.report_order(b, state, result.found) {
+        let v = result.found[i]
+        let ids: Vec<str> = []
+        for k in v.items { if k != pcbnew.board.NONE { ids.push(b.items[k].uuid.clone()) } }
+        let rule = pcbnew.drc.rule_words(b, state, v)
+        all.push(BoardMarker {
+            kind: v.kind.clone(), at: Pos { x: v.at.x, y: v.at.y }, items: ids, layer: pcbnew.drc.marker_layer(b, v),
+            rule: if rule.starts_with("Rule: ") { rule[6..rule.len()].clone() } else { "" },
+            message: pcbnew.drc.words(b, state, v), severity: v.severity.clone(), excluded: v.excluded,
+        })
+    }
+    if parity {
+        for f in pcbnew.drc_parity.check_report(mut b, now, netlist) {
+            all.push(BoardMarker {
+                kind: f.code.clone(), at: Pos { x: pcbnew.geom.round(f.x_mm * 1000000.0), y: pcbnew.geom.round(f.y_mm * 1000000.0) },
+                items: f.items.clone(), layer: 64, rule: "", message: f.message.clone(), severity: f.severity.clone(), excluded: false,
+            })
+        }
+    }
+    .Ok(drc_result(all, pcbnew.drc.ignored_checks(b).len()))
 }
 
-priv fn run_erc_for_doc(s: Server, idx: u64) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env } {
-    let d = s.docs[idx]
-    let now = kicad_doc.render(d.src) catch { _ => return (false, "the schematic cannot be written", std.bytes.Bytes.new()) }
+/// The root sheet of the design an open sheet is part of. One that only lies beside a project is a design of its own.
+priv fn design_root(d: Open, texts: Map<str, str>) -> str needs { std.sys.Fs } {
+    let own = normalize_path(d.path)
+    for root in project_roots(d) { if root == own || under(root, own, texts) { return root.clone() } }
+    own
+}
+
+/// Whether the design under `root` has a sheet of the file `own`.
+priv fn under(root: str, own: str, texts: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let queue: Vec<str> = [root.clone()]
+    if (try std.sys.Fs.read_text("${root[0..root.len() - 10]}.kicad_pro")).ok() is .Some(project) {
+        if (try eeschema.erc.Settings.parse(project)).ok() is .Some(set) {
+            for t in set.top_level_sheets { queue.push(normalize_path(eeschema.erc.child_file(root, t.filename))) }
+        }
+    }
+    while (try queue.pop()).ok() is .Some(file) {
+        if file == own { return true }
+        if !seen.insert(file.clone()) { continue }
+        let text = texts.lookup(file) ?? std.sys.Fs.read_text(file) ?? ""
+        let screen = eeschema.erc.Screen.parse(file, text) catch { _ => continue }
+        for c in screen.sheets { queue.push(normalize_path(eeschema.erc.child_file(file, c.file))) }
+    }
+    false
+}
+
+/// Checks the design an open sheet is part of, from its root sheet down. Every open sheet counts as it is now, saved
+/// or not, whichever of them the caller names.
+priv fn run_erc_for_doc(s: Server, idx: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(r) => return .Err(r.words.clone()) }
     let home = s.libraries ?? kicad_cli.erc.library_home()
-    let path_j = std.json.encode(d.path)
-    let req = "{\"path\":$path_j,\"texts\":{$path_j:${std.json.encode(now)}},\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
-    let out = eeschema.erc.dispatch("SchRunErc", req) catch { _ => return (false, "ERC failed", std.bytes.Bytes.new()) }
-    let raw = out ?? "{}"
-    (true, "", encode_erc_task_result_from_json(raw))
+    let run = erc_from(design_root(s.docs[idx], texts), texts, home)?
+    .Ok(erc_result(run.markers(), run.settings.ignored()))
+}
+
+priv fn erc_from(root: str, texts: Map<str, str>, home: eeschema.erc.LibraryHome) -> Result<eeschema.erc.ErcRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let told: Vec<str> = []
+    let run = kicad_cli.erc.check_design(root, stem(std.path.file_name(root) ?? root), texts, home, [], "mm", mut told) catch {
+        eeschema.erc.BadSheet { file, at } => return .Err("cannot read $file at byte $at")
+    }
+    .Ok(move run)
+}
+
+/// Files a finished check under a new token, or why there is none.
+priv fn checked_task(mut s: Server, kind: str, result_kind: str, done: Result<std.bytes.Bytes, str>) -> Reply {
+    s.jobs += 1
+    let token = "$kind-${s.jobs}"
+    let (state, error, body) = match done {
+        .Ok(b) => (TS_COMPLETED, "", b.clone())
+        .Err(why) => (TS_FAILED, why.clone(), std.bytes.Bytes.new())
+    }
+    s.tasks.push(TaskRecord { token: token.clone(), kind: kind.clone(), state, error, result_kind: result_kind.clone(), result_body: move body })
+    encode_start_task_response(token)
 }
 
 /// Dispatcher for `StartRefillZonesTask`, `StartDrcTask`, `GetDrcTaskResult`,
@@ -491,34 +603,14 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     if c.kind == "kiapi.board.tasks.StartDrcTask" {
         let doc = part(body, 1)
         let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
-        s.jobs += 1
-        let tok = "drc-${s.jobs}"
-        let all_tracks = uint(body, 2) != 0
-        let parity = uint(body, 3) != 0
-        let (ok, err, res_bytes) = run_drc_for_doc(s, idx, all_tracks, parity)
-        s.tasks.push(TaskRecord {
-            token: tok.clone(), kind: "drc",
-            state: if ok { TS_COMPLETED } else { TS_FAILED },
-            error: err,
-            result_kind: "kiapi.board.tasks.DrcTaskResult",
-            result_body: move res_bytes,
-        })
-        return .Some(encode_start_task_response(tok))
+        let done = run_drc_for_doc(s, idx, uint(body, 2) != 0, uint(body, 3) != 0, uint(body, 4) != 0)
+        return .Some(checked_task(mut s, "drc", "kiapi.board.tasks.DrcTaskResult", done))
     }
     if c.kind == "kiapi.schematic.tasks.StartErcTask" {
         let doc = part(body, 1)
         let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
-        s.jobs += 1
-        let tok = "erc-${s.jobs}"
-        let (ok, err, res_bytes) = run_erc_for_doc(s, idx)
-        s.tasks.push(TaskRecord {
-            token: tok.clone(), kind: "erc",
-            state: if ok { TS_COMPLETED } else { TS_FAILED },
-            error: err,
-            result_kind: "kiapi.schematic.tasks.ErcTaskResult",
-            result_body: move res_bytes,
-        })
-        return .Some(encode_start_task_response(tok))
+        let done = run_erc_for_doc(s, idx)
+        return .Some(checked_task(mut s, "erc", "kiapi.schematic.tasks.ErcTaskResult", done))
     }
     if c.kind == "kiapi.backplane.embed.RunChecks" {
         let fkind = uint(body, 1)
@@ -527,7 +619,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
             if uint(body, 2) != 0 {
                 let _ = refill_zones(mut s.docs[idx], c, [])
             }
-            let _ = run_drc_for_doc(s, idx, false, uint(body, 3) != 0)
+            let _ = run_drc_for_doc(s, idx, false, uint(body, 3) != 0, false)
             s.jobs += 1
             return .Some(encode_run_checks_response(s.jobs))
         }

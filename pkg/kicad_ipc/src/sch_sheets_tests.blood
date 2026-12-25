@@ -264,3 +264,51 @@ test "Windows verbatim \\\\?\\C:\\ and \\\\?\\UNC\\ paths work in attach, ListDo
         assert(unc_sub_idx == 1 && su.docs[unc_sub_idx].path == unc_sub)
     }
 }
+
+test "a check started from any open sheet covers the whole design with every sheet's unsaved text" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let dir = "/mem/sch-all-open"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let part_src = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"33333333-3333-3333-3333-333333333333\") (paper \"A4\"))"
+        let root_src = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-1111-1111-1111-111111111111") (paper "A4")
+  (sheet (at 10 10) (size 20 20) (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Sheetname" "A" (at 10 9 0)) (property "Sheetfile" "part.kicad_sch" (at 10 31 0)))
+  (sheet (at 50 10) (size 20 20) (uuid "22222222-2222-2222-2222-222222222223")
+    (property "Sheetname" "B" (at 50 9 0)) (property "Sheetfile" "part.kicad_sch" (at 50 31 0))))"#
+        for f in [("top.kicad_pro", "{}"), ("top.kicad_sch", root_src), ("part.kicad_sch", part_src.clone()), ("aaa.kicad_pro", "{}"), ("aaa.kicad_sch", part_src.clone()), ("lone.kicad_sch", part_src)] {
+            let _ = try { std.sys.write_text("$dir/${f.0}", f.1)? } catch { std.sys.IoError { .. } => assert(false) }
+        }
+        let s = embedded("")
+        for name in ["part", "top", "lone"] { s.docs.push(open_doc(DOC_SCH, "$dir/$name.kicad_sch") catch { _ => { assert(false); return } }) }
+        let none: Map<str, str> = Map.new()
+        // Another project in the folder comes first by name; a sheet of neither is on its own.
+        assert(design_root(s.docs[0], none) == "$dir/top.kicad_sch")
+        assert(design_root(s.docs[1], none) == "$dir/top.kicad_sch")
+        assert(design_root(s.docs[2], none) == "$dir/lone.kicad_sch")
+        let count = 0u64
+        for i in 0u64..2 {
+            let id = "44444444-4444-4444-4444-44444444444$i"
+            let label = "(label \"UNSAVED_$i\" (at 25.4 25.4 0) (effects (font (size 1.27 1.27))) (uuid \"$id\"))"
+            let base = kicad_doc.sequence(s.docs[i].src.doc)
+            let done = commit(mut s.docs[i], "agent-1", "label", [edit(s.docs[i], id, .Some(label))], base, 1)
+            assert(done.status == "OK")
+        }
+        for i in 0u64..2 {
+            let found = match run_erc_for_doc(s, i) { .Ok(b) => move b, .Err(_) => { assert(false); return } }
+            let ids: Vec<str> = []
+            for m in every(found.view_of(), 1) { let one = found.view_of()[m.from..m.to]; if uint(one, 1) == 9 { ids.push("${text(part(one, 3), 1)} ${text(part(one, 4), 2)}") } }
+            assert(ids.any(|x| x.contains("444440 /A/")) && ids.any(|x| x.contains("444441 /")))
+            count += 1
+        }
+        assert(count == 2)
+
+        // The design is modified while any of its sheets is; a sheet named by its path is asked about alone.
+        assert(any_modified(s, 1, false) && any_modified(s, 1, true) && any_modified(s, 0, true))
+        let r = save_document(mut s.docs[1])
+        assert(r.code == OK && !any_modified(s, 1, true) && any_modified(s, 1, false))
+        assert(revert_schematic(mut s, 1).code == OK)
+        assert(!any_modified(s, 1, false) && !any_modified(s, 0, true))
+        let back = kicad_doc.render(s.docs[0].src) catch { _ => "UNSAVED" }
+        assert(!back.contains("UNSAVED") && s.docs.len() == 3)
+    }
+}

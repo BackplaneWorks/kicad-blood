@@ -79,19 +79,31 @@ priv fn check(path: str, name: str, defines: [(str,str)], unit: str = "mm") -> e
     let home = packaged_home()
     let lack = lacks_libraries(home)
     if !lack.is_empty() { std.sys.Stdio.eprintln("warning: $lack") }
+    let told: Vec<str> = []
+    let run = check_design(path, name, Map.new(), home, defines, unit, mut told)?
+    for t in told { std.sys.Stdio.eprintln("warning: $t") }
+    run
+}
+
+/// Checks the design whose root sheet is the file at `path`, as `sch erc` does. `texts` holds sheets and a project
+/// file that are open and not saved, by path. What cannot be read is said in `told`.
+pub fn check_design(
+    path: str, name: str, texts: Map<str, str>, home: eeschema.erc.LibraryHome, defines: [(str, str)], unit: str, mut told: Vec<str>,
+) -> eeschema.erc.ErcRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let project = if path.ends_with(".kicad_sch") { "${path[0..path.len()-10]}.kicad_pro" } else { "$path.kicad_pro" }
-    let file = (try std.sys.Fs.read_text(project)).ok()
+    let file = texts.lookup(project)
+    if file.is_none() { file = (try std.sys.Fs.read_text(project)).ok() }
     let settings = eeschema.erc.Settings.new()
     if file is .Some(src) {
         settings = eeschema.erc.Settings.parse(src) catch { _ => {
             // KiCad goes on with its defaults.
-            std.sys.Stdio.eprintln("warning: cannot read $project")
+            told.push("cannot read $project")
             eeschema.erc.Settings.new()
         } }
     }
     settings.shown_in = unit.clone()
     for pair in defines { settings.text_vars.insert(pair.0.clone(), pair.1.clone()) }
-    let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings)?
+    let screens = eeschema.erc.load_screens_with_settings(path, texts, settings)?
     settings.world = kicad_cli.drc.world_here()
     let here = path.clone()
     if !kicad_cli.paths.absolute(here) { if (try std.sys.Fs.resolve(".")).ok() is .Some(dir) { here = kicad_cli.paths.join(dir, here) } }
@@ -99,10 +111,12 @@ priv fn check(path: str, name: str, defines: [(str,str)], unit: str = "mm") -> e
     let folder = kicad_cli.paths.parent(here)
     settings.environment = kicad_cli.plot.environment(folder)
     let model = eeschema.erc.Model.build(screens.clone(), settings, name)
-    settings.varied = kicad_cli.netlist.asked_variants(model, Map.new(), file ?? "", path, .Some(home.clone()))
+    settings.varied = kicad_cli.netlist.asked_variants(model, texts, file ?? "", path, .Some(home.clone()))
     if !settings.varied.is_empty() { model = eeschema.erc.Model.build(screens.clone(), settings, name) }
     if !model.asks_units.is_empty() {
-        settings.drawn = (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, model.asks_units)).ok() ?? Map.new()
+        // The shorter way reads the files that are saved.
+        settings.drawn = (if texts.is_empty() { try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, model.asks_units) }
+            else { try kicad_plot.symbol_order(path, kicad_plot.SchematicOptions { texts: texts.clone() }) }).ok() ?? Map.new()
         if !settings.drawn.is_empty() { model = eeschema.erc.Model.build(screens.clone(), settings, name) }
     }
     // An answer can lead to another question.
@@ -122,7 +136,7 @@ priv fn check(path: str, name: str, defines: [(str,str)], unit: str = "mm") -> e
     for pair in defines { how.defined.insert(pair.0.clone(), pair.1.clone()) }
     // KiCad's command never loads the project's drawing sheet.
     let notes = kicad_plot.schematic_frame_notes(path, how, model, false) catch { kicad_plot.Unsupported { what } => {
-        std.sys.Stdio.eprintln("warning: the drawing sheet is not checked: $what")
+        told.push("the drawing sheet is not checked: $what")
         []
     } }
     for n in notes {
