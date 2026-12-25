@@ -2296,6 +2296,8 @@ impl Render for GerbView {
                     .child(
                         div()
                             .w(px(260.))
+                            .min_h_0()
+                            .overflow_hidden()
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
@@ -2304,6 +2306,7 @@ impl Render for GerbView {
                             .border_color(t.line())
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_2()
                                     .py(px(5.))
                                     .bg(t.panel())
@@ -2316,10 +2319,22 @@ impl Render for GerbView {
                                         self.layers.len()
                                     ))),
                             )
-                            .child(div().flex_1().min_h_0().flex().flex_col().children(layer_rows))
+                            .child(
+                                div()
+                                    .id("gerb-layers-list")
+                                    .flex_1()
+                                    .min_h(px(140.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .children(layer_rows),
+                            )
                             .when(has_attrs, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink()
+                                        .min_h_0()
+                                        .max_h(px(260.))
                                         .p_2()
                                         .bg(t.panel())
                                         .border_t_1()
@@ -2329,6 +2344,7 @@ impl Render for GerbView {
                                         .gap_1()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -2357,6 +2373,10 @@ impl Render for GerbView {
                                         )
                                         .child(
                                             div()
+                                                .id("gerb-highlight-list")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scroll()
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap_1()
