@@ -25,7 +25,7 @@ from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
 ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
-J = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/i2cjak")
+J = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 BOARDS = {
     "QPP": J / "Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
     "FCC": J / "usb-test-board/usb-test-board",

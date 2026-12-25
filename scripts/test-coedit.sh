@@ -3,15 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
-ORACLE_CLI="${KICAD_ORACLE_CLI:-/home/user/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+ORACLE_CLI="${KICAD_ORACLE_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
 
-if [ -f /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh ]; then
-    # shellcheck disable=SC1091
-    . /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh
-else
-    BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
-    mkdir -p "$BP_TMP"
-fi
+BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
+mkdir -p "$BP_TMP"
 
 DB="$BP_TMP/blood-db-coedit-$$"
 ISO="$BP_TMP/iso-coedit-$$"
@@ -34,9 +29,9 @@ echo "==> Building release kicad_coedit_test..."
 (cd "$ISO" && blood --db "$DB" build kicad_coedit_test.main.main --release -o "$BIN")
 
 BOARDS=(
-    "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
-    "/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_pcb"
-    "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
+    "${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+    "${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}/usb-test-board/usb-test-board.kicad_pcb"
+    "${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
 )
 
 echo "==> Running 1-human + 3-agent simultaneous co-editing + KiCad 10 oracle round-trip checks..."

@@ -171,7 +171,7 @@ Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backp
 | Project | Path | Files Verified |
 | --- | --- | --- |
 | Quad Power Profiler | `$BOARD_ROOT/Quad_Power_Profiler/boards/quad_power_profiler/` | `quad_power_profiler.kicad_pcb`, `quad_power_profiler.kicad_pro`, 7 hierarchical `.kicad_sch` sheets |
-| usb test board | `$BOARD_ROOT/usb-test-board/` | `usb-test-board.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `sch/USB_Output.kicad_sch` |
+| USB test board | `$BOARD_ROOT/usb-test-board/` | `usb-test-board.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `sch/USB_Output.kicad_sch` |
 | MVAVE FM1 | `$BOARD_ROOT/MVAVE_FM1/boards/fm1_main/` | `fm1_main.kicad_pcb`, `.kicad_pro`, 6 hierarchical `.kicad_sch` sheets |
 | KiCad Standard Libraries | `~/Documents/KiCad/kicad-symbols`, `~/Documents/KiCad/kicad-footprints` | `.kicad_sym`, `.kicad_mod` corpus |
 
@@ -188,7 +188,7 @@ From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fi
 | Project | Zones / F.Cu | Reference regions | Board within 1% | Board exact | Worst board error | Board batch (`--opt=3`) | CLI F.Cu export | Refilled `kicad-cli pcb drc` zone clearance errors |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Quad Power Profiler | 33/78 | 33 | 33/33 | 0 | 0.1005% | 231.3 ms | 3151.8 ms | **0** (all 78 F.Cu zones refilled; 0 triangulation warnings) |
-| usb test board | 2/2 | 3 | 2/2 | 1 | 0.0454% | 19.8 ms | 415.0 ms | **0** (all 4 F.Cu zones refilled; 0 triangulation warnings) |
+| USB test board | 2/2 | 3 | 2/2 | 1 | 0.0454% | 19.8 ms | 415.0 ms | **0** (all 4 F.Cu zones refilled; 0 triangulation warnings) |
 | MVAVE FM1 | 1/1 | 59 | 1/1 | 0 | 0.0729% | 486.0 ms (154 ms pre-`preDeflate` in-process fill) | 516.3 ms | **0** (F.Cu GND refilled; 0 triangulation warnings) |
 
 #### Refill against KiCad 17.4 at `e6759f8b`
@@ -197,7 +197,7 @@ From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fi
 
 | Project | KiCad / ours, refill + DRC + save | KiCad / ours, refill alone | KiCad DRC findings after KiCad's / our refill | Fills | Copper mm², KiCad / ours | Worst fill |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| usb test board | 0.54 / 0.14 | 0.10 / 0.04 | 42 / 42, same by type | 13, same pieces | 14322.4765 / 14322.4765 | 0.000001 mm² |
+| USB test board | 0.54 / 0.14 | 0.10 / 0.04 | 42 / 42, same by type | 13, same pieces | 14322.4765 / 14322.4765 | 0.000001 mm² |
 | MVAVE FM1 | 0.73 / 0.20 | 0.18 / 0.13 | 46 / 46, same by type | 5, same pieces | 47147.6448 / 47147.6448 | 0.0000001 mm² |
 | Quad Power Profiler | 5.41 / 1.80 | 2.83 / 1.38 | 199 / 199, same by type | 110, same pieces | 159061.1933 / 159061.1974 | 0.0020 mm² of 6691 |
 
@@ -293,7 +293,7 @@ Blood 0.0.20 passed 13/13 tests (`blood check` OK; `blood test pkg/pcbnew/ratsne
 
 | Project | BOM rows (Blood) | BOM rows (`kicad-cli 10.99.0-bp.17.4`) | PCB stackup copper layers |
 | --- | ---: | ---: | ---: |
-| usb test board | 140 | 140 (exact; 156/156 netlist comps) | 6 (`usb-test-board.kicad_pcb`) |
+| USB test board | 140 | 140 (exact; 156/156 netlist comps) | 6 (`usb-test-board.kicad_pcb`) |
 | MVAVE FM1 | 215 | 215 (exact) | 4 (`fm1_main.kicad_pcb`) |
 | Quad Power Profiler | 1084 | 1084 (exact across 4x `channel.kicad_sch`) | 6 (`quad_power_profiler.kicad_pcb`; `.kicad_pro` netclasses `USB90`/`Rail`/`Default` verified) |
 
@@ -303,7 +303,7 @@ JSON IPC dispatch entrypoints ready for Wing 1 `pkg/kicad_ffi`:
 
 ### Reading stored zone geometry (a98f2ec)
 
-The Blood reader matched 1,941/1,941 cached copper regions across 16 layers against KiCad CLI 10.99.0-bp.17.4 Gerbers exported without refill. Quad Power Profiler matched 1,750/1,750 over six layers, usb test board 74/74 over six, and MVAVE FM1 117/117 over four. The comparison checks the multiset of undirected nonzero edges per region in nm, including repeated hole bridges. It ignores winding, start index, net identity and region order. Regeneration results remain separate in the polygon section above.
+The Blood reader matched 1,941/1,941 cached copper regions across 16 layers against KiCad CLI 10.99.0-bp.17.4 Gerbers exported without refill. Quad Power Profiler matched 1,750/1,750 over six layers, USB test board 74/74 over six, and MVAVE FM1 117/117 over four. The comparison checks the multiset of undirected nonzero edges per region in nm, including repeated hole bridges. It ignores winding, start index, net identity and region order. Regeneration results remain separate in the polygon section above.
 
 From `pkg/pcbnew`, run `blood build zone_probe.cache.main -o PROBE` and `python3 zone_io_oracle.py --cli KICAD_CLI PROBE BOARD...`. The combined polygon and zone suites passed 13/13 on both VM and native. The in-memory `pcbnew.zone_io.dispatch` supports `QueryNetPoursAndIslands` on board text and `zone.patch` on one UUID-checked zone. The host must supply resolved net names, pre-fractured contours and transaction checks. Transport binding, footprint-local zones, thermal spoke classification and reopening changed boards in KiCad remain unverified.
 
@@ -314,7 +314,7 @@ Blood 0.0.20 passed `blood check` (`ok: check`) and **11/11** tests in `pkg/eesc
 | Project | Non-empty nets (Blood) | Non-empty nets (`kicad-cli 10.99.0-bp.17.4`) | Exact pin-partition parity | Exact net-name matches |
 | --- | ---: | ---: | ---: | ---: |
 | MVAVE FM1 | 174 | 174 | **174/174 (100.00%)** | **174/174 (100.00%)** |
-| usb test board | 155 | 155 | **155/155 (100.00%)** | **155/155 (100.00%)** |
+| USB test board | 155 | 155 | **155/155 (100.00%)** | **155/155 (100.00%)** |
 | Quad Power Profiler | 783 | 783 | **783/783 (100.00%)** | **783/783 (100.00%)** |
 | **Total** | **1,112** | **1,112** | **1,112/1,112 (100.00%)** | **1,112/1,112 (100.00%)** |
 
@@ -490,7 +490,7 @@ At `d6892de`, all 8,342 sampled moves matched fresh full Blood checks after merg
 | --- | ---: | ---: |
 | VCU118 | 30 | 10.759 |
 | Quad Power Profiler | 56 | 3.326 |
-| usb test board | 58 | 1.410 |
+| USB test board | 58 | 1.410 |
 | MVAVE FM1 | 63 | 3.805 |
 
 Four other boards exceeded 10 ms in that run. They were `issue14559` (18.49 ms), `ultrasound` (14.17 ms), `fw16_MCIO8i` (13.33 ms) and `issue21482` (12.24 ms). After changing airwire column width and run indexing, the same 30 VCU118 moves at `dbf4343` peaked at 8.830 ms. The last VCU118 move took 348.60 ms to prepare and 780.82 ms for the full reference check.
@@ -523,7 +523,7 @@ At `90226ab`, `PROBE BOARD N route-verify` replays each accepted track, arc or v
 | VCU118 | 6 | 0 | 1.166 |
 | Quad Power Profiler | 32 | 0 | 1.030 |
 | MVAVE FM1 | 32 | 0 | 1.976 |
-| usb test board | 32 | 0 | 0.600 |
+| USB test board | 32 | 0 | 0.600 |
 
 These short samples exclude the merge and reference check. They miss some costly via edits. For example, at `4dfeb55` a longer FCC run of `PROBE BOARD 512 route-refit` peaked at 7.114 ms with one rejection. Only its final report was compared with a full check.
 
@@ -673,4 +673,4 @@ Implemented features (`blood check` OK; 18/18 `erc_tests.blood` native tests pas
 | 3D Component Assembly & Placement | `pkg/pcbnew/src/models3d.blood` | `19e63be`, `ca2e670` | Outer copper Z-datum + `BOARD_OFFSET = 0.05 mm`; confirmed by W2 `f82acac` at 1,432/1,432 exact GLB origins/bounds/tris on FCC/FM1/QPP |
 | Multi-Instance Sheet Hierarchy | `pkg/eeschema/src/hierarchy.blood` | `12ddaea` | Verified on QPP: 12 sheet instances, 1,888 symbol instances, 783 nets, 4× `channel.kicad_sch` path resolution |
 | Undoable Board Header Sections | `pkg/kicad_doc/{definitions,source}.blood` | `ce10ea3` | `kicad_doc.section_id("general"\|"layers"\|"setup")` with byte-identical undo/redo for W3 Board Setup; 17/17 native + 1/1 VM |
-| Hatched Zones, Via Teardrops & Parallel Refill | `pkg/pcbnew/{zones,zone_board}.blood`, `src/via_drops.blood` | `4a15b63`, `87de042`, `8ae9c10`, `7837a86`, `aaf7ce8`, `1cb780a`, `d39e2a1` | 9/9 boards pass W2 `refill_test.py` (`7709f2c`, `KNOWN` empty), `private_flex` `0/0` DRC (`d39e2a1`), 167/167 parallel == serial pours (`1cb780a`) |
+| Hatched Zones, Via Teardrops & Parallel Refill | `pkg/pcbnew/{zones,zone_board}.blood`, `src/via_drops.blood` | `4a15b63`, `87de042`, `8ae9c10`, `7837a86`, `aaf7ce8`, `1cb780a`, `d39e2a1` | 9/9 boards pass W2 `refill_test.py` (`7709f2c`, `KNOWN` empty), a private rigid-flex board `0/0` DRC (`d39e2a1`), 167/167 parallel == serial pours (`1cb780a`) |

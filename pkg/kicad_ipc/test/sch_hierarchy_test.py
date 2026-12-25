@@ -9,7 +9,7 @@ import tempfile
 
 from kipc import Client, ld, one, varint
 
-QPP_DIR = Path.home() / "Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler"
+QPP_DIR = Path.home() / "Documents/kicad-boards/Quad_Power_Profiler/boards/quad_power_profiler"
 
 
 def ufield(key, value):

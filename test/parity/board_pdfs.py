@@ -21,7 +21,7 @@ import svg_bytes
 # A text turned to minus zero degrees and a table in a turned part.
 QA = ('issue12609', 'embedded_table_rotated_legacy_v10')
 # Text in a font of the board's own, where this corpus is on the computer.
-FONTS = '~/Documents/i2cjak/kicad_corpus/kicad_monkey/tests/corpus/.unpacked/kicad/pcb_foundation/case030__text_ttf_arial/input/complex_font.kicad_pcb'
+FONTS = '~/Documents/kicad-boards/kicad_monkey/tests/corpus/.unpacked/kicad/pcb_foundation/case030__text_ttf_arial/input/complex_font.kicad_pcb'
 KICAD = svg_bytes.KICAD
 
 

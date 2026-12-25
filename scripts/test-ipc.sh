@@ -7,13 +7,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 cd "$ROOT"
 
-if [ -f /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh ]; then
-    # shellcheck disable=SC1091
-    . /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh
-else
-    BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
-    mkdir -p "$BP_TMP"
-fi
+BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
+mkdir -p "$BP_TMP"
 WORK="$(mktemp -d "$BP_TMP/ipc-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 # The checks copy boards and start servers; /tmp may be a RAM disk.
@@ -21,14 +16,11 @@ export TMPDIR="$WORK"
 export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
 BIN="$WORK/kicad-blood-ipc"
 
-P=/home/user/Documents/i2cjak
+P="${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}"
 COEDIT="${COEDIT_BOARD:-$P/usb-test-board/usb-test-board.kicad_pcb}"
 if [ $# -gt 0 ]; then BOARDS=("$@"); else
-    BOARDS=("$P/usb-test-board/usb-test-board.kicad_pcb" "$P/private_smu/boards/private_smu/private_smu.kicad_pcb"
-        "$P/private_flex/boards/main/private_flex.kicad_pcb" "$P/private_card/boards/private_card/private_card.kicad_pcb"
-        "$P/private_pod/boards/private_pod/private_pod.kicad_pcb" "$P/private_band/boards/private_band_c_flex/private_band_c_flex.kicad_pcb"
-        "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
-        "$P/private_middle/private_middle.kicad_pcb")
+    BOARDS=("$P/usb-test-board/usb-test-board.kicad_pcb" "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
+        "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb")
 fi
 
 python3 -c "import shapely.geometry, shapely.ops" || { echo "Refill geometry checks require Python Shapely" >&2; exit 1; }

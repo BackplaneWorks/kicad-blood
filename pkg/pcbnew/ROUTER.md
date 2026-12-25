@@ -517,7 +517,7 @@ The [via-kind probe](../router_probe/src/via_kind.blood) uses the first
 through via as an occupied target and loads the sibling project and rules.
 Run `blood build router_probe.via_kind.main --release -o "$OUT"` and
 `"$OUT" "$BASE"` with the board path stripped of its extension.
-The 69 MiB corpus vme-wren board includes a 0.2 mm hole minimum
+The 69 MiB monkey corpus vme-wren board includes a 0.2 mm hole minimum
 under the FPGA and DDR. The probe alternates 0.6/0.3 mm through vias
 and 0.45/0.2 mm F.Cu to In1.Cu microvias (diameter/drill).
 

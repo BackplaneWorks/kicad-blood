@@ -17,7 +17,7 @@ blood --db "$TMPDIR/db" build kicad_cli.main.main --release -o "$TMPDIR/cli"
     test/step/verify.cpp -o "$TMPDIR/verify" -lTKDESTEP -lTKXSBase \
     -lTKTopAlgo -lTKBRep -lTKG3d -lTKMath -lTKernel
 if (($# == 0)); then
-    base="${KICAD_TEST_PROJECTS:-$HOME/Documents/i2cjak}"
+    base="${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}"
     set -- "$base/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb" \
         "$base/usb-test-board/usb-test-board.kicad_pcb" \
         "$base/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"

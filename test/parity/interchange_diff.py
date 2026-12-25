@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
-WORK = Path("/home/user/Documents/i2cjak")
+WORK = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 BOARDS = [WORK / "Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb",
           WORK / "usb-test-board/usb-test-board.kicad_pcb",
           WORK / "MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"]
