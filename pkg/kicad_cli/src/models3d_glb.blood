@@ -500,10 +500,13 @@ pub fn glb_told(
 ) -> (std.bytes.Bytes, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = if drill_origin { aux_x_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let oy_mm = if drill_origin { aux_y_nm.to_f64() / 1_000_000.0 } else { 0.0 }
+    let (env, libraries, outside) = model_places(pcb_text, board_dir)
     let req = pcbnew.models3d.Resolve3DRequest {
         pcb: pcb_text.clone(),
         board_dir: board_dir.clone(),
-        env: default_env(),
+        env,
+        libraries,
+        outside,
         include_dnp: !no_dnp,
         include_hidden: false,
         substitute_step: subst_models,
@@ -702,6 +705,109 @@ pub fn export_assembly_glb(
         std.sys.Stdio.write_out(std.bytes.of_str("Warning: Board outline is malformed. Run DRC for a full analysis.\n")) ?? ()
     }
     export_glb_assembly_inner(bp, pcb_text, board_dir, board.aux_x, board.aux_y, no_dnp, subst_models, drill_origin, selection, "glb", overlays)
+}
+
+/// The names of the models on a board, as they are written.
+priv fn model_names(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while (try src.find_from("(model ", at)).ok() is .Some(k) {
+        let from = k + 7
+        let to = from
+        if to < src.len() && src.byte(to) == '"' {
+            to += 1
+            while to < src.len() && src.byte(to) != '"' { to += if src.byte(to) == '\\' { 2 } else { 1 } }
+            to = std.num.min(to + 1, src.len())
+        } else { while to < src.len() && src.byte(to) != ' ' && src.byte(to) != ')' && src.byte(to) != '\n' { to += 1 } }
+        out.push(kicad_sexpr.unquote(src[from..to].clone()))
+        at = to
+    }
+    out
+}
+
+/// Where a board's models may be: the variables they are named with, from the environment or KiCad's settings, and the
+/// folders of footprint libraries where a model is named from nowhere.
+pub fn model_places(src: str, dir: str) -> (Map<str, str>, Map<str, str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let vars = default_env()
+    let libraries: Map<str, str> = Map.new()
+    let settings = std.sys.Fs.read_text("${kicad_cli.erc.user_library_home().config}/kicad_common.json") ?? ""
+    let own = kicad_plot.own_vars(settings)
+    for k in own.keys() { if std.sys.Env.var(k) is .None { vars.insert(k.clone(), own.lookup(k) ?? "") } }
+    let outside: Vec<str> = []
+    let loose = false
+    let names = model_names(src)
+    // A project's own words go before the environment's.
+    let worded = false
+    for n in names { if n.starts_with("$$") { worded = true } }
+    if worded {
+        let said = project_words(dir)
+        for k in said.keys() {
+            if k == "KIPRJMOD" { continue }
+            vars.insert(k.clone(), said.lookup(k) ?? "")
+            outside.push(k.clone())
+        }
+    }
+    for name in names {
+        if name.is_empty() { continue }
+        let word = ""
+        if name.byte(0) == '$' {
+            let end = name.find("}") ?? (name.find(")") ?? 0)
+            if end > 2 { word = name[2..end].clone() }
+        } else {
+            let from: u64 = if name.byte(0) == ':' { 1 } else { 0 }
+            if (try name.find_from(":", from)).ok() is .Some(k) { word = name[from..k].clone() }
+            if name.byte(0) != '/' && from == 0 && word != "kicad-embed" { loose = true }
+        }
+        if !word.is_empty() && !vars.contains(word) { if std.sys.Env.var(word) is .Some(v) { vars.insert(word.clone(), v); outside.push(word.clone()) } }
+    }
+    if loose {
+        let home = kicad_cli.erc.packaged_home()
+        let all = home.vars.clone()
+        for k in vars.keys() { all.insert(k.clone(), vars.lookup(k) ?? "") }
+        all.insert("KIPRJMOD", dir.clone())
+        library_folders("$dir/fp-lib-table", all, 0, mut libraries)
+        library_folders(kicad_cli.erc.global_table(home, "fp-lib-table"), all, 0, mut libraries)
+    }
+    (vars, libraries, outside)
+}
+
+/// The text variables of the project in a folder; none when it holds several projects that could be meant.
+priv fn project_words(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let files: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.ends_with(".kicad_pro") { files.push(e.name.clone()) } }
+    if files.len() != 1 { return out }
+    let set = std.json.Value.parse(std.sys.Fs.read_text("$dir/${files[0]}") ?? "") catch { _ => std.json.Value.Null }
+    if set.get_view("text_variables") is .Some(v) {
+        if v is .Object { keys, values } { for n in 0..keys.len() { out.insert(keys[n].clone(), values[n].as_str() ?? "") } }
+    }
+    out
+}
+
+priv fn library_folders(table: str, vars: Map<str, str>, depth: u64, mut out: Map<str, str>) needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(table)).ok() else { return }
+    let rows = kicad_sexpr.read_table(text) ?? []
+    for r in rows {
+        let uri = kicad_sexpr.expand(r.uri, vars)
+        if r.kind == "Table" { if depth < 4 { library_folders(uri, vars, depth + 1, mut out) } } else if !out.contains(r.name) { out.insert(r.name.clone(), uri) }
+    }
+}
+
+test "models are found by a person's own variable, an old alias and from their library" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test } {
+        let config = kicad_cli.erc.user_library_home().config
+        for folder in [config.clone(), "/p", "/own", "/lib/L.pretty"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("$config/kicad_common.json", r#"{"environment": {"vars": {"MINE": "/own"}}}"#)?
+        std.sys.write_text("/p/fp-lib-table", r#"(fp_lib_table (lib (name "L")(type "KiCad")(uri "/lib/L.pretty")(options "")(descr "")))"#)?
+        std.sys.write_text("/own/a.step", "x")?
+        std.sys.write_text("/lib/L.pretty/b.step", "x")?
+        let src = r#"(kicad_pcb (footprint "L:x" (layer "F.Cu") (uuid "u") (at 0 0) (model "${MINE}/a.step") (model "MINE:a.step") (model "b.step") (model "c.step")))"#
+        let (env, libraries, outside) = model_places(src, "/p")
+        let all = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest { pcb: src, board_dir: "/p", env, libraries, outside })
+        let there: Vec<str> = []
+        for p in all.placements { if p.file_exists { there.push(p.resolved_path.clone()) } }
+        assert there == ["/own/a.step", "/own/a.step", "/lib/L.pretty/b.step"]
+    }
 }
 
 test "3D model discovery uses the library home selected for DRC and ERC" {
