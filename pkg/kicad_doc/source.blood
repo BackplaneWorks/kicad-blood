@@ -98,6 +98,16 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     let spans: Vec<Span> = []
     let parent: u64 = 0
     let root = if nodes.len() > 1 { text[nodes[1].start..nodes[1].end].clone() } else { "" }
+    // Multi-board records have local names and references across records.
+    // Keep the entire file as one owner, including trivia for exact undo.
+    if root == "kicad_mbsch" || root == "kicad_mbasm" {
+        if !nodes[0].list { fail kicad_sexpr.Bad { at: 0 } }
+        doc.multi_root = root.clone()
+        let fields: Map<str, str> = Map.new()
+        fields.insert("sexpr", text.clone())
+        doc.items.insert(section_id(root), Item { fields: move fields })
+        return Source { doc: move doc, text: move text, spans: [], close: 0 }
+    }
     let board = root == "kicad_pcb"
     let net_end: Option<u64> = .None
     let sheet = root == "kicad_sch"
@@ -172,10 +182,20 @@ priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool, b
     .Some(definition_id(name))
 }
 
-priv fn checked(v: Item, id: str, at: u64, sheet: bool) -> str fails { kicad_sexpr.Bad } {
+priv fn valid_root_edit(doc: Document, e: Edit) -> bool {
+    doc.multi_root.is_empty() || (e.id == section_id(doc.multi_root) && e.value.is_some())
+}
+
+priv fn checked(v: Item, id: str, at: u64, sheet: bool, root: str = "") -> str fails { kicad_sexpr.Bad } {
     let .Some(s) = v.fields.lookup("sexpr") else { fail kicad_sexpr.Bad { at } }
     if v.fields.len() != 1 { fail kicad_sexpr.Bad { at } }
     let nodes = kicad_sexpr.parse(s)?
+    if !root.is_empty() {
+        if nodes.len() < 2 || !nodes[0].list || nodes[0].after != nodes.len() || s[nodes[1].start..nodes[1].end] != root {
+            fail kicad_sexpr.Bad { at }
+        }
+        return s.clone()
+    }
     // Internal undo group. Only validated net declarations are spliced into the board.
     if !sheet && id == section_id("eco_nets") {
         if !s.starts_with("(eco_nets ") || nodes.is_empty() || nodes[0].end != s.len() || nodes[0].after <= 2 {
@@ -210,7 +230,7 @@ pub struct Delta { pub id: str, pub text: Option<str>, pub last: bool }
 /// it. .None when it takes the whole text to tell: symbols, sections of the file, and teardrops
 /// that a deleted track hides.
 pub fn deltas(src: Source, since: u64) -> Option<Vec<Delta>> {
-    if src.doc.sheet || src.doc.definitions || since > src.doc.seq || lost(src.doc, since) { return .None }
+    if !src.doc.multi_root.is_empty() || src.doc.sheet || src.doc.definitions || since > src.doc.seq || lost(src.doc, since) { return .None }
     let old: Map<str, bool> = Map.new()
     let gone: Set<str> = Set.new()
     for k in since..src.doc.seq {
@@ -302,6 +322,10 @@ priv fn append_edit(mut out: str, text: str, crlf: bool) {
 /// were before the edit. Stage edits on a clone of before, without touching
 /// the generated section. Use render() for saving or publishing the result.
 pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_sexpr.Bad } {
+    if !src.doc.multi_root.is_empty() {
+        let .Some(v) = src.doc.items.get_view(section_id(src.doc.multi_root)) else { fail kicad_sexpr.Bad { at: 0 } }
+        return v.fields.lookup("sexpr") ?? fail kicad_sexpr.Bad { at: 0 }
+    }
     let crlf = uses_crlf(src.text)
     let result = ""
     let cursor: u64 = 0
