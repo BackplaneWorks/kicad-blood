@@ -1,0 +1,117 @@
+/// Ellipses, and parts of them, on a board. The shape itself is that of a schematic.
+namespace kicad_plot
+
+fn is_oval_form(form: str) -> bool { form == "ellipse" || form == "ellipse_arc" }
+
+/// The ellipse of a graphic where it lies on the board.
+fn BoardPlot.oval_of(b: BoardPlot, i: u64, part: u64) -> Oval {
+    let open = b.d.name(i).ends_with("_arc")
+    let angle = b.d.real(b.d.kid(i, "rotation_angle"), 0)
+    if part < b.parts.len() { angle -= b.parts[part].angle }
+    Oval {
+        center: b.placed(part, b.d.spot(i, "center")), major: b.d.length(i, "major_radius"), minor: b.d.length(i, "minor_radius"), turn: angle
+        from: b.d.real(b.d.kid(i, "start_angle"), 0), to: b.d.real(b.d.kid(i, "end_angle"), 0), open
+    }
+}
+
+/// The lines around it.
+fn Oval.sides(o: Oval, error: i64) -> Vec<Seg> {
+    let pts = o.points(error)
+    let out: Vec<Seg> = []
+    for k in 1..pts.len() { out.push(Seg { a: pts[k - 1], b: pts[k] }) }
+    if !o.open && pts.len() > 1 { out.push(Seg { a: pts[pts.len() - 1], b: pts[0] }) }
+    out
+}
+
+/// The ways the two ends of a part of an ellipse point, away from it.
+fn Oval.ways(o: Oval) -> (f64, f64) {
+    let (ts, tc) = std.f64.sin_cos(o.turn * RADIANS)
+    let way: Vec<f64> = []
+    let both: [(f64, f64); 2] = [(o.from, -1.0), (o.to, 1.0)]
+    for x in both {
+        let (s, c) = std.f64.sin_cos(x.0 * RADIANS)
+        let dx = -o.major.to_f64() * s * x.1
+        let dy = o.minor.to_f64() * c * x.1
+        way.push(bearing(dx * tc - dy * ts, dx * ts + dy * tc))
+    }
+    (way[0], way[1])
+}
+
+// Where one is after `s` of the line from angle `a` to `e`, whose length at each of 1024 steps is `far`.
+fn angle_along(far: [f64], a: f64, e: f64, s: f64) -> f64 {
+    if s >= far[1024] { return e }
+    if s <= 0.0 { return a }
+    let l: u64 = 0
+    let h: u64 = 1024
+    while h - l > 1 {
+        let m = (l + h) / 2
+        if far[m] <= s { l = m } else { h = m }
+    }
+    let long = far[l + 1] - far[l]
+    let share = if long > 0.0 { (s - far[l]) / long } else { 0.0 }
+    let t = a + (e - a) * l.to_f64() / 1024.0
+    t + share * (a + (e - a) * (l + 1).to_f64() / 1024.0 - t)
+}
+
+/// STROKE_PARAMS::Stroke: the pattern goes by the length of the line, measured in 1024 steps.
+fn dash_oval(steps: [f64], given: Oval, mut out: Vec<Seg>) {
+    let o = given.straight()
+    let (from, to): (f64, f64) = if o.open { (o.from, o.to) } else { (0.0, 360.0) }
+    if to == from { to = from + 360.0 }
+    if from > to { if to < 0.0 { to = turn(to) } else { from = turn(from) - 360.0 } }
+    let a = from * RADIANS
+    let e = to * RADIANS
+    let far: Vec<f64> = [0.0]
+    let before = o.spot(a)
+    for j in 1..1025 {
+        let now = o.spot(a + (e - a) * j.to_f64() / 1024.0)
+        let step = less(now, before)
+        far.push(far[j - 1] + std.f64.sqrt(dotted(step, step)))
+        before = now
+    }
+    let whole = far[1024]
+    let at: f64 = 0.0
+    let i: u64 = 0
+    while i < 10000 && at < whole {
+        let next = std.f64.min(at + steps[i % steps.len()], whole)
+        if i % 2 == 0 {
+            let c = angle_along(far, a, e, at) / RADIANS
+            let last = angle_along(far, a, e, next) / RADIANS
+            while c < last {
+                let n = std.f64.min(c + 0.5, last)
+                out.push(Seg { a: o.rounded(c), b: o.rounded(n) })
+                c += 0.5
+            }
+        }
+        at = next
+        i += 1
+    }
+}
+
+// Rounded away from the centre rather than on the page, unlike the corners of a whole line.
+fn Oval.rounded(o: Oval, degrees: f64) -> P {
+    let (s, c) = sin_cos_deg(degrees)
+    let (ts, tc) = sin_cos_deg(o.turn)
+    let x = o.major.to_f64() * c
+    let y = o.minor.to_f64() * s
+    P { x: o.center.x + near(x * tc - y * ts), y: o.center.y + near(x * ts + y * tc) }
+}
+
+test "the ends of a part of an ellipse point along it" {
+    let o = Oval { center: P { x: 0, y: 0 }, major: 5000, minor: 3000, turn: 0.0, from: 0.0, to: 90.0, open: true }
+    let (a, e) = o.ways()
+    assert std.f64.abs(turn(a) - 270.0) < 0.001 && std.f64.abs(turn(e) - 180.0) < 0.001
+    assert o.sides(5).len() + 1 == o.points(5).len()
+    let whole = Oval { open: false, ..o }
+    assert whole.sides(5).len() == whole.points(5).len()
+}
+
+test "dashes go around an ellipse once" {
+    let out: Vec<Seg> = []
+    dash_oval([1000.0, 500.0], Oval { center: P { x: 0, y: 0 }, major: 5000, minor: 3000, turn: 0.0 }, mut out)
+    assert out[0].a.x == 5000 && out[0].a.y == 0
+    let long: f64 = 0.0
+    for s in out { long += distance(s.a, s.b) }
+    // Two thirds of the 25,527 around it.
+    assert long > 16900.0 && long < 17600.0
+}
