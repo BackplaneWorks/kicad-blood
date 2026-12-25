@@ -39,9 +39,12 @@ impl KicadBloodPane {
         if self.sheet().is_ok_and(|s| s.foreseen.as_ref().is_some_and(|f| f.0 == now)) {
             return;
         }
-        let taken = self.sheets_now().map(|all| all.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect());
         // Without them it says `U?` until it is placed.
-        let numbers = taken.ok().and_then(|taken| self.numbers(taken));
+        let numbers = self.sheets_now().ok().and_then(|all| {
+            let taken = all.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
+            let parts = all.iter().flat_map(|(_, sheet)| crate::engine::part_units(sheet)).collect();
+            self.numbers_with_parts(taken, parts)
+        });
         if let Ok(sheet) = self.sheet() {
             sheet.foreseen = Some((now, numbers));
         }

@@ -485,6 +485,17 @@ fn single_unit_paste_fills_incomplete_multi_unit_part() {
     };
     number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
     assert_eq!(reference_of(&s[0]).as_deref(), Some("R2"));
+
+    // Newly placed U? unit 1 fills an existing incomplete U1 that only has unit 2 placed.
+    let mut s = vec![make("U?", "Amp:LM358", "LM358", 1)];
+    let nums = Numbers {
+        taken: vec!["U1".into()],
+        parts: vec![("U1".into(), "Amp:LM358".into(), "LM358".into(), 2)],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("U1"));
 }
 
 /// Boards of KiCad 7 and older name their items otherwise.
