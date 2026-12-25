@@ -13,10 +13,11 @@ WORK = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boa
 REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
         "usb-test-board/usb-test-board", "MVAVE_FM1/boards/fm1_main/fm1_main"]
 
-# Pins of api_kitchen_sink lose their own properties in KiCad, not here.
-# KiCad writes the texts of the others anew as it upgrades: dimension labels in the running
-# computer's number style, a table of the layer stack, letter outlines.
-KNOWN = {"api_kitchen_sink", "fw16_MCIO8i", "modern_metadata", "issue14549"}
+# Exercise these writers even when the corpus sampling positions change.
+TARGETS = {QA / name for name in ("pcbnew/api_kitchen_sink.kicad_pcb", "pcbnew/issue24772/fw16_MCIO8i.kicad_pcb",
+           "downgrade/golden/current/modern_metadata.kicad_pcb", "pcbnew/issue14549.kicad_pcb")}
+# The native writer keeps two pin properties discarded by KiCad on this sheet.
+PRESERVED = QA / "eeschema/api_kitchen_sink.kicad_sch"
 
 
 def version(path):
@@ -35,10 +36,12 @@ def cases():
     # A spread of the boards KiCad 6 to 10 and the builds between saved, which
     # upgrade without KiCad.
     for first, last in ((20210722, 20211014), (20211015, 20221018), (20221019, 20240108), (20240109, 20241228), (20241229, 20241229), (20241230, 20260205), (20260206, 20260206), (20260207, 99999999)):
-        boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and first <= version(f) <= last and f.stem not in KNOWN)
+        boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and first <= version(f) <= last)
         out += [f for f in boards[::4] if f not in out]
-    sheets = sorted(f for f in QA.rglob("*.kicad_sch") if f.stat().st_size < 1_000_000 and version(f) >= 20200512 and f.stem not in KNOWN)
-    return out + [f for f in sheets[::4] if f not in out]
+    sheets = sorted(f for f in QA.rglob("*.kicad_sch") if f.stat().st_size < 1_000_000 and version(f) >= 20200512)
+    out += sheets[::4]
+    out += sorted(f for f in TARGETS if f.exists())
+    return [f for f in dict.fromkeys(out) if f != PRESERVED]
 
 
 def run(cli, src, folder, env):
@@ -61,12 +64,13 @@ def check(args):
     base = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
     want = run(ORACLE, src, tmp / f"{i}o", base)
     linked = run(BIN, src, tmp / f"{i}b", base | {"BLOOD_KICAD_BRIDGE": ORACLE})
-    alone = run(BIN, src, tmp / f"{i}n", base)
+    alone = run(BIN, src, tmp / f"{i}n", base | {"BLOOD_KICAD_NO_BRIDGE": "1"})
     bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
     native = alone[0] == 0
     if native and want[:3] != alone[:3] or native and want[3] != alone[3]: bad.append("native result differs")
+    if not native and src in TARGETS: bad.append("requires bridge")
     if not native and alone[0] != 2: bad.append(f"status {alone[0]} without KiCad")
     return src, native, bad, native and not untouched
 
@@ -75,6 +79,7 @@ def check_force(args):
     """--force writes a file again that KiCad has just written: both programs from the same bytes."""
     i, src, tmp = args
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
+    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
     kind = src.suffix[-3:]
     out = []
     for side in "ob":
@@ -92,16 +97,37 @@ def check_force(args):
     steady = after[0] == before
     bad = [] if (said[0].returncode, said[0].stdout) == (said[1].returncode, said[1].stdout) else [f"--force: {said[1].stderr.strip()}"]
     if steady and after[0] != after[1]: bad.append("--force writes another file")
+    # Even when other parts of the file change on each save, teardrops
+    # have no random IDs and must follow KiCad's outline order.
+    if not steady and b"(teardrop\n" in before:
+        def drops(data):
+            return [z for z in re.findall(rb"(?ms)^\t\(zone\n.*?^\t\)$", data) if b"(teardrop\n" in z]
+        if drops(after[0]) != drops(after[1]): bad.append("--force teardrops differ")
     return src, True, bad, False
+
+
+def check_preserved(tmp):
+    """Account for every extra line and require both pin properties to survive."""
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+    want = run(ORACLE, PRESERVED, tmp / "0pins-o", env)
+    got = run(BIN, PRESERVED, tmp / "0pins-n", env)
+    pins = [b'\t\t\t(custom_property "AnotherPinProp" "4")',
+            b'\t\t\t(custom_property "MyPinProp" "APinVal")']
+    if got[0] or got[:3] != want[:3] or got[3] != sorted(want[3] + pins):
+        sys.exit("Unexpected schematic pin property difference")
+    print("Schematic preserves two custom pin properties KiCad drops. Other lines match.")
 
 
 def main():
     if not QA.is_dir(): sys.exit(f"missing KiCad test files: {QA}")
     with tempfile.TemporaryDirectory(prefix="upgrade-", dir=os.environ.get("BP_TMP")) as t:
+        if PRESERVED.exists(): check_preserved(Path(t))
         work = [(i, f, Path(t)) for i, f in enumerate(cases())]
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check, work))
-            again = [w for w in work if w[1].stem not in KNOWN][::4]
+            again = work[::4]
+            again += [w for w in work if w not in again and (w[1] in TARGETS
+                      or w[1].suffix == ".kicad_pcb" and b"(teardrop\n" in w[1].read_bytes())]
             forced = list(pool.map(check_force, again))
     for src, _, why, _ in forced:
         if why: print(f"FAIL {src}: {', '.join(why)}")

@@ -1121,6 +1121,47 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+/// File upgrades can also resolve the project's drills and outline fonts.
+pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { NoUpgrade } {
+    if !src.contains("(drill_chart") && !src.contains("(render_cache") { return upgrade_board(src)? }
+    let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
+    let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
+    let charts: Option<str> = if src.contains("(drill_chart") {
+        kicad_plot.refreshed_charts(src, path, pro) catch { kicad_plot.Unsupported { what } => fail NoUpgrade { what } }
+    } else { .None }
+    let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
+    let text = tree.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+    if !src.contains("(render_cache") || is_current(src, true) { return text }
+    // Refresh board text as one batch. Keep the original outlines when a
+    // font cannot be resolved or a string has no replacement polygons.
+    let parts = tree.items()
+    let changed = false
+    for i in 0..parts.len() {
+        if parts[i].is("gr_text") && parts[i].find("render_cache").is_some() {
+            parts[i] = parts[i].without(["render_cache"])
+            changed = true
+        }
+    }
+    if !changed { return text }
+    let bare = kicad_sexpr.Tree.List(move parts).pretty()
+    // Standalone boards can carry project variables in root properties.
+    let vars: Vec<(str, str)> = []
+    if pro.is_empty() {
+        for x in tree.parts() { if x.is("property") { vars.push((x.arg(0), x.arg(1))) } }
+    }
+    let font = kicad_plot.Font.new()
+    let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, kicad_cli.plot.places_here(), path, .None, vars) else { return text }
+    let fresh = kicad_sexpr.tree(now) catch { _ => return text }
+    let out = tree.items()
+    for i in 0..out.len() {
+        if !out[i].is("gr_text") || out[i].find("render_cache").is_none() { continue }
+        if fresh.parts()[i].find("render_cache") is .Some(cache) && cache.find("polygon").is_some() {
+            out[i] = fresh.parts()[i].clone()
+        }
+    }
+    kicad_sexpr.Tree.List(move out).pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+}
+
 /// `src` as KiCad 10.99 would save it, or why this cannot do it.
 pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
     nameless(upgraded_board(src)?.tree).pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
@@ -1146,6 +1187,10 @@ pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
 
 /// With `lower` the pictures have the scale that KiCad 10 and before need.
 pub fn upgraded_board(src: str, lower: bool = false) -> Upgraded fails { NoUpgrade } {
+    read_board(src, lower, false)?
+}
+
+priv fn read_board(src: str, lower: bool, refreshed: bool) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = dated(read.value("version", 0))
@@ -1158,7 +1203,7 @@ pub fn upgraded_board(src: str, lower: bool = false) -> Upgraded fails { NoUpgra
     }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
     if version < KICAD_9 && src.contains("(padstack") { fail NoUpgrade { what: "pads with a shape per layer from before KiCad 9" } }
-    if !lower && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
+    if !lower && !refreshed && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
     let tables: Map<str, bool> = Map.new()
     for x in whole.parts() {
         if !is_list(x, "table") { continue }
