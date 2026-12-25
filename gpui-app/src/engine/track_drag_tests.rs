@@ -399,7 +399,7 @@ fn a_curve_pushes_curves() {
     let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
     assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
-    assert!(lead.clear && !lead.pushed.is_empty(), "{lead:?}");
+    assert!(lead.clear && lead.pushed.iter().filter(|p| p.mid.is_some()).count() == 2, "{lead:?}");
     doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!((tree.all("arc").count(), tree.all("segment").count()), (3, 6), "nothing is cut up");

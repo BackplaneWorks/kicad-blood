@@ -304,11 +304,10 @@ impl Doc {
         for s in found["displaced"].as_array().ok_or("Invalid shove")?.iter().chain(reshaped(found)) {
             let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
             let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
-            let layer = &layer.ok_or("Invalid shove layer")?.name;
+            let layer = layer.ok_or("Invalid shove layer")?;
             let width = mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?);
-            let (a, b) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
-            let line = if s["mid"].is_object() { super::arc_drag::curve([a, point_of(&s["mid"]).ok_or("Invalid shove")?, b]) } else { vec![a, b] };
-            out.extend(line.windows(2).map(|w| Pushed { layer: layer.clone(), from: w[0], to: w[1], width }));
+            let (from, to) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
+            out.push(Pushed { layer: layer.name.clone(), from, mid: point_of(&s["mid"]), to, width });
         }
         Ok(out)
     }
