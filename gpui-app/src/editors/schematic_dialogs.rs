@@ -1244,13 +1244,24 @@ pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
     Err("blood-kicad-cli not found; set KICAD_BLOOD_CLI or place it beside the app.".into())
 }
 
-fn copy_schematic_support_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+fn copy_schematic_support_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    exclude_canon: &Path,
+) -> Result<(), String> {
     std::fs::create_dir_all(dst_dir)
         .map_err(|e| format!("Cannot create staging directory {}: {e}", dst_dir.display()))?;
     let entries = std::fs::read_dir(src_dir)
         .map_err(|e| format!("Cannot read schematic directory {}: {e}", src_dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if path == exclude_canon
+            || std::fs::canonicalize(&path)
+                .ok()
+                .is_some_and(|c| c == exclude_canon || c.starts_with(exclude_canon))
+        {
+            continue;
+        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
@@ -1263,7 +1274,7 @@ fn copy_schematic_support_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), Str
             {
                 continue;
             }
-            copy_schematic_support_tree(&path, &dst_dir.join(&name))?;
+            copy_schematic_support_tree(&path, &dst_dir.join(&name), exclude_canon)?;
             continue;
         }
         if !ft.is_file() {
@@ -1279,7 +1290,13 @@ fn copy_schematic_support_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), Str
             "kicad_sch" | "kicad_pro" | "kicad_sym" | "lib" | "cir" | "sp" | "mod" | "sub" | "txt"
         ) {
             let dst = dst_dir.join(&name);
-            let _ = std::fs::copy(&path, &dst);
+            std::fs::copy(&path, &dst).map_err(|e| {
+                format!(
+                    "Cannot copy schematic support file {} to {}: {e}",
+                    path.display(),
+                    dst.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -1294,11 +1311,22 @@ pub fn export_schematic_spice_deck(
     unsaved_sheets: &[(PathBuf, String)],
     cli_override: Option<&Path>,
 ) -> Result<String, String> {
+    export_schematic_spice_deck_in(root_sch, unsaved_sheets, cli_override, &spice_temp_base())
+}
+
+fn export_schematic_spice_deck_in(
+    root_sch: &Path,
+    unsaved_sheets: &[(PathBuf, String)],
+    cli_override: Option<&Path>,
+    temp_base: &Path,
+) -> Result<String, String> {
     let cli = find_spice_cli(cli_override)?;
     let tmp = tempfile::Builder::new()
         .prefix("kicad-spice-export-")
-        .tempdir_in(spice_temp_base())
+        .tempdir_in(temp_base)
         .map_err(|e| format!("Cannot create SPICE export temp dir: {e}"))?;
+    let exclude_canon =
+        std::fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
 
     let root_dir = root_sch
         .parent()
@@ -1331,8 +1359,10 @@ pub fn export_schematic_spice_deck(
             .ok_or_else(|| format!("Invalid schematic filename: {}", root_sch.display()))?;
         let work_dir = tmp.path().join("work");
         // Pass 1: copy the project schematic tree recursively so saved sub-sheets (e.g.
-        // `sub/filter.kicad_sch`) are preserved even when only the root or a sibling is dirty.
-        copy_schematic_support_tree(root_dir, &work_dir)?;
+        // `sub/filter.kicad_sch`) are preserved even when only the root or a sibling is dirty,
+        // while excluding our own staging tempdir so a schematic inside `temp_base` never
+        // self-copies.
+        copy_schematic_support_tree(root_dir, &work_dir, &exclude_canon)?;
         // Pass 2: overlay all relevant unsaved sheet buffers onto the staged tree.
         for (rel, text) in &relevant {
             let target = work_dir.join(rel);
@@ -2320,5 +2350,47 @@ printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
         let (mode3, deck3) = prepare_schematic_deck(with_print, Some(SpiceAnalysis::DcSweep), SpiceAnalysis::Transient);
         assert_eq!(mode3, SpiceAnalysis::DcSweep);
         assert!(deck3.contains(".dc V1 0 3.3 0.1"), "explicit override must apply:\n{deck3}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_schematic_spice_deck_avoids_self_copy_when_schematic_is_in_temp_base() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared_dir = tempfile::Builder::new()
+            .prefix("kicad-spice-selfcopy-")
+            .tempdir_in(spice_temp_base())
+            .unwrap();
+        let root_sch = shared_dir.path().join("scratch.kicad_sch");
+        std::fs::write(&root_sch, "DISK_SCRATCH\n").unwrap();
+
+        let cli = shared_dir.path().join("fake-cli-selfcopy.sh");
+        let script = r#"#!/bin/sh
+out=""
+in_file=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --format) shift 2 ;;
+    *) in_file="$1"; shift ;;
+  esac
+done
+printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
+"#;
+        std::fs::write(&cli, script).unwrap();
+        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).unwrap();
+
+        // temp_base == root_sch.parent(): without excluding tmp.path(), recursive copy would
+        // recurse into kicad-spice-export-*/work forever.
+        let deck = export_schematic_spice_deck_in(
+            &root_sch,
+            &[(root_sch.clone(), "LIVE_SCRATCH".to_string())],
+            Some(&cli),
+            shared_dir.path(),
+        )
+        .unwrap();
+        assert!(deck.contains("LIVE_SCRATCH"), "expected live scratch marker: {deck}");
     }
 }
