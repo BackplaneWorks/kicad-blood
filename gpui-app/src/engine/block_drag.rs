@@ -95,7 +95,11 @@ struct Rigid {
     moved: Vec<String>,
     going: Vec<String>,
     before: HashSet<(String, String)>,
+    /// The portion that something was in the way of last time, which is asked about first.
+    stuck: std::cell::Cell<usize>,
 }
+/// How many of them are asked about at a time: one that has no room ends the search.
+const PORTION: usize = 128;
 impl Block {
     pub(super) fn lay(&self, k: usize, run: &Run, to: XY, follow: impl Fn(&Run, XY) -> Vec<XY>) -> Vec<XY> {
         let by = [to[0] - self.at[0], to[1] - self.at[1]];
@@ -391,9 +395,10 @@ impl Doc {
         let named = |i: usize| Some(&self.items[i]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|t| uuid_text(t.uuid_hi, t.uuid_lo));
         let rigid: Option<Vec<String>> = (0..self.items.len()).filter(|i| all.contains(&self.ids[*i]) && matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
         let going = runs.iter().flat_map(|r| &r.from).map(|id| self.uuid(*id)).collect::<R<Vec<_>>>()?;
-        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new() });
+        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default() });
         rigid = match rigid {
-            Some(r) => self.rigid_hits(&r, [0.; 2])?.map(|before| Rigid { before, ..r }),
+            // An older engine does not know the question, and one that cannot read the project does not answer it.
+            Some(r) => self.rigid_hits(&r, &r.moved, [0.; 2]).ok().flatten().map(|before| Rigid { before, ..r }),
             None => None,
         };
         let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays, rigid };
@@ -491,33 +496,57 @@ impl Doc {
     }
     /// What comes too close to what when all of it is moved by this much, by their UUIDs. None where
     /// the engine cannot say: an older one, a project that it does not read, or pads without a UUID.
-    fn rigid_hits(&mut self, rigid: &Rigid, by: XY) -> R<Option<HashSet<(String, String)>>> {
+    fn rigid_hits(&mut self, rigid: &Rigid, some: &[String], by: XY) -> R<Option<HashSet<(String, String)>>> {
         let (project, rules) = self.rules.texts();
-        if project.is_empty() || rigid.moved.is_empty() {
+        if project.is_empty() || some.is_empty() {
             return Ok(None);
         }
+        // The rest of what moves is not in the way of these.
+        let going: Vec<&String> = rigid.going.iter().chain(rigid.moved.iter().filter(|_| some.len() < rigid.moved.len())).collect();
         let ask = json!({
-            "uuids": rigid.moved, "going": rigid.going, "dx": units(by[0])?, "dy": units(by[1])?, "project": project, "rules": rules,
+            "uuids": some, "going": going, "dx": units(by[0])?, "dy": units(by[1])?, "project": project, "rules": rules,
             "copper": 0, "edge": 0, "hole": 0, "cached_pours": false, "slack": 500,
         });
-        let Ok(text) = self.zone_read("route.moved_hits", &ask) else { return Ok(None) };
+        let text = self.zone_read("route.moved_hits", &ask)?;
         let found: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid Blood reply: {e}"))?;
         let name = |h: &Value, k: &str| h[k].as_str().map(str::to_owned);
         Ok(found.as_array().and_then(|a| a.iter().map(|h| name(h, "item").zip(name(h, "uuid"))).collect()))
     }
-    /// Whether what moves as it is keeps away from what stays, by the net classes and the board's
-    /// limits. With `only` it is just about those items.
-    fn solid_fits(&mut self, block: &Block, by: XY, near: &dyn Fn(&Stroke) -> Vec<u32>, only: Option<&HashSet<&str>>) -> R<bool> {
+    /// Whether pairs that were too close from the start come no closer, whatever rule it is that they
+    /// break. One that cannot be measured, as a keepout, does not pass.
+    fn no_closer(&self, block: &Block, by: XY, pairs: &HashSet<(String, String)>) -> R<bool> {
+        for (ours, theirs) in pairs {
+            let of = |uuid: &str| -> R<Vec<Stroke>> {
+                let Some(id) = uuid_words(uuid).and_then(|k| self.stable.get(&k)) else { return Ok(vec![]) };
+                let t = self.get(*id)?;
+                if t.kind == KB_ITEM_ZONE { Ok(vec![]) } else { self.apart_of(&block.drawn.all, &t) }
+            };
+            let (ours, theirs) = (of(ours)?, of(theirs)?);
+            // Copper and holes each for themselves: which of them it is about is not said.
+            let least = |by: XY, holes: [bool; 2]| {
+                let mut gap: Option<f64> = None;
+                for a in ours.iter().filter(|a| a.hole == holes[0]).map(|a| a.by(by)) {
+                    for b in theirs.iter().filter(|b| b.hole == holes[1] && a.layers & b.layers != 0) {
+                        gap = Some(gap.map_or(a.gap(b), |g| g.min(a.gap(b))));
+                    }
+                }
+                gap
+            };
+            let all = [[false, false], [false, true], [true, false], [true, true]].map(|h| least([0.; 2], h).zip(least(by, h)));
+            if all.iter().all(Option::is_none) || all.iter().flatten().any(|(was, now)| *now < was - 2e-6) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Whether pads and vias that move keep away from what stays, by the net classes and the board's limits.
+    fn solid_fits(&mut self, block: &Block, by: XY, near: &dyn Fn(&Stroke) -> Vec<u32>) -> R<bool> {
         let least = self.least();
-        let lines = if only.is_some() { &block.lines[..] } else { &[] };
-        for (net, strokes) in block.solid.iter().chain(lines) {
+        for (net, strokes) in &block.solid {
             for was in strokes {
                 let now = was.by(by);
                 for i in near(&now) {
                     let t = self.items[i as usize];
-                    if only.is_some_and(|o| !o.contains(uuid_text(t.uuid_hi, t.uuid_lo).as_str())) {
-                        continue;
-                    }
                     let on_edge = t.kind == KB_ITEM_GRAPHIC;
                     if on_edge && t.layer != self.layers.iter().find(|l| l.name == "Edge.Cuts").map_or(-1, |l| l.id) || !matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK) {
                         continue;
@@ -592,16 +621,24 @@ impl Doc {
             out.dedup();
             out.into_iter().map(|i| about[i].0).collect()
         };
-        let hits = match &block.rigid {
-            Some(r) => self.rigid_hits(r, by)?.map(|h| (h, &r.before)),
-            None => None,
-        };
-        let by_engine = hits.is_some();
-        let fits = match &hits {
-            Some((hits, before)) if !hits.is_subset(before) => false,
-            // Only what was too close from the start is measured here: it may not come closer.
-            Some((hits, _)) => hits.is_empty() || self.solid_fits(block, by, &beside, Some(&hits.iter().map(|h| h.1.as_str()).collect()))?,
-            None => self.solid_fits(block, by, &beside, None)?,
+        let by_engine = block.rigid.is_some();
+        let fits = match &block.rigid {
+            // It could say so where all was as it is.
+            Some(r) => {
+                let portions: Vec<&[String]> = r.moved.chunks(PORTION).collect();
+                let mut fits = true;
+                for k in 0..portions.len() {
+                    let k = (r.stuck.get() + k) % portions.len();
+                    let hits = self.rigid_hits(r, portions[k], by)?.ok_or("What is dragged has changed meanwhile")?;
+                    if !(hits.is_subset(&r.before) && self.no_closer(block, by, &hits)?) {
+                        r.stuck.set(k);
+                        fits = false;
+                        break;
+                    }
+                }
+                fits
+            }
+            None => self.solid_fits(block, by, &beside)?,
         };
         if !fits {
             return Ok(false);

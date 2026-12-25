@@ -366,9 +366,11 @@ fn a_curve_pushes_a_track() {
     let ids = vec![doc.find("22222222-2222-4222-8222-222222222202").unwrap()];
     let (from, to) = ([m, 40. - m], [23.95, 16.05]);
     let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
-    assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
+    // Without pushing it goes round, and pushes nothing.
+    let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+    assert!(lead.pushed.is_empty() && lead.round == lead.clear, "{lead:?}");
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
-    assert!(lead.clear && !lead.pushed.is_empty(), "{lead:?}");
+    assert!(lead.clear && !lead.pushed.is_empty() && !lead.round, "{lead:?}");
     doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!(tree.all("arc").count(), 1, "it stays a curve");
