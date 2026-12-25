@@ -23,7 +23,8 @@ test -s "$tmp/board.net"
 "$bin" pcb export drill --generate-map --map-format svg -o "$tmp/" "$board"
 test -n "$(find "$tmp" -name '*.svg' -size +0c)"
 status=0
-BLOOD_KICAD_BRIDGE="$bin" "$bin" version --format commit 2>"$tmp/error" || status=$?
+# Any command that still goes to KiCad will do here.
+BLOOD_KICAD_BRIDGE="$bin" "$bin" pcb export u3d -o "$tmp/board.u3d" "$board" 2>"$tmp/error" || status=$?
 test "$status" = 2
 grep -q 'recursive KiCad bridge' "$tmp/error"
 echo 'CLI bridge checks passed'
