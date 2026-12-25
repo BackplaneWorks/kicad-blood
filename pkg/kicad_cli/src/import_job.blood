@@ -68,7 +68,7 @@ fn json_list(name: str, rows: [str]) -> str {
     out
 }
 
-struct Facts { source: str, format: str, output: str, counts: [(str, u64); 4], layers: Vec<(str, str)>, warnings: Vec<str>, errors: Vec<str> }
+struct Facts { source: str, format: str, output: str, counts: [(str, u64); 4], layers: Vec<(str, str)>, chosen: Set<str>, warnings: Vec<str>, errors: Vec<str> }
 
 fn report_json(f: Facts) -> str {
     let rows: Map<str, str> = Map.new()
@@ -77,7 +77,7 @@ fn report_json(f: Facts) -> str {
     names.sort()
     let out = "{\n${json_list("errors", f.errors)},\n  \"layer_mapping\": {"
     for i in 0..names.len() {
-        out.push("\n    ${json_text(names[i])}: {\n      \"kicad_layer\": ${json_text(rows.lookup(names[i]) ?? "")},\n      \"method\": \"auto\"\n    }${if i + 1 < names.len() { "," } else { "\n  " }}")
+        out.push("\n    ${json_text(names[i])}: {\n      \"kicad_layer\": ${json_text(rows.lookup(names[i]) ?? "")},\n      \"method\": \"${if f.chosen.contains(names[i]) { "explicit" } else { "auto" }}\"\n    }${if i + 1 < names.len() { "," } else { "\n  " }}")
     }
     out.push("},\n  \"output_file\": ${json_text(f.output)},\n  \"source_file\": ${json_text(f.source)},\n  \"source_format\": ${json_text(f.format)},\n  \"statistics\": {\n")
     for i in 0..4u64 { out.push("    \"${f.counts[i].0}\": ${f.counts[i].1}${if i < 3 { "," } else { "" }}\n") }
@@ -115,13 +115,39 @@ fn trimmed(s: str) -> str {
 /// The words KiCad knows for the kind of file.
 const FORMATS: [str; 10] = ["auto", "pads", "altium", "eagle", "cadstar", "fabmaster", "pcad", "solidworks", "easypc", "target3001"]
 
+/// Fills `map`, in the order of its names; or says what is wrong with the file.
+fn read_map(v: std.json.Value, mut map: Vec<(str, str)>) -> Option<str> {
+    let .Object { keys, values } = v else { return .Some("Layer map file '%FILE%' must be a JSON object mapping source layer names to KiCad layer names") }
+    // Of a name given twice the last counts.
+    let last: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..keys.len() { if !last.contains(keys[i]) { names.push(keys[i].clone()) }; last.insert(keys[i].clone(), i) }
+    names.sort_by() { a, b => a.cmp(b) }
+    for n in names {
+        let .Str(to) = values[last.lookup(n) ?? 0] else { return .Some("Layer map entry for '$n' must be a KiCad layer name string") }
+        map.push((n.clone(), to.clone()))
+    }
+    .None
+}
+
 /// 254 leaves the file to KiCad; nothing was written or said then.
 pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let a = read_args(args)
     if a.file.is_empty() { return 254 }
     if !FORMATS.any({ f => f == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return 1 }
     if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return 1 }
-    if a.map != "" { return 254 }
+    let map: Vec<(str, str)> = []
+    if a.map != "" {
+        let text = std.sys.Fs.read_text(kicad_cli.paths.portable(a.map)) catch { std.Malformed { .. } => return 254, _ => {
+            std.sys.Stdio.eprintln("Could not open layer map file '${a.map}'")
+            return 1
+        } }
+        let v = std.json.Value.parse(text) catch { _ => {
+            std.sys.Stdio.eprintln("Layer map file '${a.map}' is not valid JSON")
+            return 1
+        } }
+        if read_map(v, mut map) is .Some(wrong) { std.sys.Stdio.eprintln(wrong.replace("%FILE%", a.map)); return 1 }
+    }
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
@@ -137,7 +163,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { .. } => return 254 }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     let start = "Importing '${a.file}' using $kind format...\n"
-    let b = kicad_import.read_altium(file, maker, mut pens) catch { kicad_import.Broken { what } => {
+    let b = kicad_import.read_altium(file, maker, mut pens, map) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
         std.sys.Stdio.eprintln("Failed to load board: $what")
@@ -163,6 +189,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let warnings: Vec<str> = []
     let errors: Vec<str> = []
     for n in b.notes { if n.weight == 1 { warnings.push(trimmed(n.text)) }; if n.weight == 2 { errors.push(trimmed(n.text)) } }
+    for w in b.late { warnings.push(w.clone()) }
     if a.report == "none" {
         for w in warnings { say("$w\n") }
         for e in errors { std.sys.Stdio.eprintln(e) }
@@ -171,7 +198,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let layers: Vec<(str, str)> = []
     for l in b.layer_names { layers.push((l.0.clone(), if l.1 < 0 { "" } else { kicad_import.layer_text(l.1) })) }
     let facts = Facts {
-        source: kicad_cli.paths.leaf(a.file), format: kind, output: kicad_cli.paths.leaf(shown), layers, warnings, errors
+        source: kicad_cli.paths.leaf(a.file), format: kind, output: kicad_cli.paths.leaf(shown), layers, chosen: b.chosen.clone(), warnings, errors
         counts: [("footprints", b.foots.len()), ("tracks", b.tracks.len()), ("vias", b.vias.len()), ("zones", b.zones.len())]
     }
     let report = if a.report == "json" { report_json(facts) } else { report_text(facts) }
@@ -187,7 +214,18 @@ test "arguments and the report of an import" {
     let a = read_args(["-o", "x.kicad_pcb", "--report-format=json", "a b.PcbDoc", "--report-file", "r=1.json"])
     assert a.file == "a b.PcbDoc" && a.out == "x.kicad_pcb" && a.report == "json" && a.report_file == "r=1.json" && a.format == "auto"
     assert with_ending("d.x/a.b.PcbDoc", "kicad_pcb") == "d.x/a.b.kicad_pcb"
-    let f = Facts { source: "a", format: "b", output: "c", counts: [("footprints", 1), ("tracks", 2), ("vias", 3), ("zones", 4)], layers: [], warnings: ["w"], errors: [] }
+    let f = Facts { source: "a", format: "b", output: "c", counts: [("footprints", 1), ("tracks", 2), ("vias", 3), ("zones", 4)], layers: [], chosen: Set.new(), warnings: ["w"], errors: [] }
     assert report_text(f) == "Import Report\n=============\n\nSource file: a\nSource format: b\nOutput file: c\n\nStatistics:\n  Footprints: 1\n  Tracks: 2\n  Vias: 3\n  Zones: 4\n\nWarnings:\n  - w\n"
     assert json_text("a\"\n") == "\"a\\\"\\n\""
+}
+
+test "the file that says where layers go" {
+    let map: Vec<(str, str)> = []
+    let v = std.json.Value.parse("{\"b\": \"User.3\", \"a\": \"x\", \"b\": \"F.Fab\"}") catch { _ => std.json.Value.Null }
+    assert read_map(v, mut map) is .None
+    assert map.len() == 2 && map[0].0 == "a" && map[1].0 == "b" && map[1].1 == "F.Fab"
+    let list = std.json.Value.parse("[]") catch { _ => std.json.Value.Null }
+    assert read_map(list, mut map) is .Some(w) && w.starts_with("Layer map file '%FILE%' must be")
+    let number = std.json.Value.parse("{\"q\": 1}") catch { _ => std.json.Value.Null }
+    assert read_map(number, mut map) is .Some(w) && w == "Layer map entry for 'q' must be a KiCad layer name string"
 }
