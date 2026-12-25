@@ -23,7 +23,7 @@ fn boxed(n: &Sexpr) -> Option<(XY, XY)> {
     let (a, z) = (n.xy("at")?, n.xy("size")?);
     Some((a, [a[0] + z[0], a[1] + z[1]]))
 }
-fn figure(n: &Sexpr) -> Option<Figure> {
+pub(super) fn figure(n: &Sexpr) -> Option<Figure> {
     Some(match n.key() {
         "polyline" => {
             let mut v = corners(n)?;
@@ -72,7 +72,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
 fn exact(v: f64) -> f64 {
     (v * 1e4).round() / 1e4
 }
-fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
+pub(super) fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
     let pts = |v: &[XY]| pts(&v.iter().map(|p| p.map(exact)).collect::<Vec<_>>());
     // One that was closed by naming its first point again still is.
     let ring = |old: &Sexpr, v: &[XY]| {

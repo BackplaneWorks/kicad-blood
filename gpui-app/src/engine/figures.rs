@@ -4,7 +4,7 @@ use super::dimensions::Dimension;
 use super::*;
 use crate::editors::{
     corners::Figure,
-    sexpr::{Sexpr, list, num},
+    sexpr::{Sexpr, atom, list, num},
 };
 
 /// A figure as its item draws it.
@@ -79,10 +79,10 @@ fn ring(n: &Sexpr) -> Option<Vec<XY>> {
     }
     Some(out)
 }
-/// Every arc in outlines, with its points.
+/// Every arc in outlines, with its points. One that is all but flat has only its two ends.
 fn arcs<'a>(outlines: impl Iterator<Item = &'a Sexpr>) -> Vec<(Sexpr, Vec<XY>)> {
     let all = outlines.filter_map(|n| n.get("pts")).flat_map(|p| p.all("arc"));
-    all.filter_map(|a| Some((a.clone(), bent(a)?))).filter(|a| a.1.len() > 2).collect()
+    all.filter_map(|a| Some((a.clone(), bent(a)?))).filter(|a| a.1.len() > 1).collect()
 }
 /// The outline through these points. An arc that still has all of its own stays one, where KiCad makes
 /// straight pieces of every arc as soon as one point is moved.
@@ -203,6 +203,76 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
     Ok(())
 }
 
+/// A drawing of a footprint under the name that it has on a board. A symbol's go by the names of a sheet.
+fn on_board(n: &Sexpr) -> Option<Sexpr> {
+    let key = n.key();
+    let name = match key.strip_prefix("fp_") {
+        Some(shape) => format!("gr_{shape}"),
+        None if matches!(key, "zone" | "image" | "dimension") => key.to_owned(),
+        None => return None,
+    };
+    let mut n = n.clone();
+    n.items_mut()[0] = atom(&name);
+    Some(n)
+}
+/// A symbol has its Y up, and a text box in it goes down from its first corner.
+fn upright(n: &mut Sexpr) -> bool {
+    let (Some(at), Some(size)) = (n.xy("at"), n.xy("size")) else { return false };
+    let down = n.key() == "text_box" && size[1] < 0.;
+    if down {
+        lie(n, at, size);
+    }
+    down
+}
+/// The same box from its other end in Y.
+fn lie(n: &mut Sexpr, at: XY, size: XY) {
+    let turn = n.get("at").and_then(|a| a.num(2));
+    n.set(list("at", [at[0], at[1] + size[1]].into_iter().chain(turn).map(num)));
+    n.set(list("size", [num(size[0]), num(-size[1])]));
+}
+/// The points of a drawing in a footprint or a symbol, in the coordinates of its file.
+pub(crate) fn drawing(n: &Sexpr) -> Option<Figure> {
+    match on_board(n) {
+        Some(n) => figure(&n),
+        None => {
+            let mut n = n.clone();
+            upright(&mut n);
+            sheet_figures::figure(&n)
+        }
+    }
+}
+/// That drawing with other points.
+pub(crate) fn drawing_with(n: &Sexpr, new: &Figure) -> R<Sexpr> {
+    allowed(new, || drawing(n))?;
+    let Some(mut out) = on_board(n) else {
+        let mut out = n.clone();
+        let down = upright(&mut out);
+        sheet_figures::put(&mut out, new)?;
+        if let (true, Some(at), Some(size)) = (down, out.xy("at"), out.xy("size")) {
+            lie(&mut out, at, size);
+        }
+        return Ok(out);
+    };
+    put(&mut out, new)?;
+    out.items_mut()[0] = atom(n.key());
+    Ok(out)
+}
+/// Whether an item may get these points.
+fn allowed(new: &Figure, was: impl Fn() -> Option<Figure>) -> R<()> {
+    for p in new.grips() {
+        units(p.1[0])?;
+        units(p.1[1])?;
+    }
+    if new.flat() {
+        return Err("Nothing would be left of it".into());
+    }
+    // One that crosses itself already may be put right step by step.
+    if new.crosses() && !was().is_some_and(|f| f.crosses()) {
+        return Err("The outline would cross itself".into());
+    }
+    Ok(())
+}
+
 impl Doc {
     /// By item, as those in a footprint all go by its id.
     pub(super) fn read_dimensions(&self) -> HashMap<u32, Dimension> {
@@ -276,17 +346,9 @@ impl Doc {
     }
     /// New points for an item, and a second one like it with `also`.
     pub(super) fn redraw(&self, id: u64, figure: &Figure, also: Option<&Figure>) -> R<Batch> {
-        for p in [Some(figure), also].into_iter().flatten().flat_map(|f| f.grips()) {
-            units(p.1[0])?;
-            units(p.1[1])?;
-        }
-        if figure.flat() || also.is_some_and(Figure::flat) {
-            return Err("Nothing would be left of it".into());
-        }
         let mut n = self.expression(self.get(id)?)?;
-        // One that crosses itself already may be put right step by step.
-        if figure.crosses() && !self::figure(&n).is_some_and(|f| f.crosses()) {
-            return Err("The outline would cross itself".into());
+        for new in [Some(figure), also].into_iter().flatten() {
+            allowed(new, || self::figure(&n))?;
         }
         let mut batch = Batch::default();
         if let Some(also) = also {
@@ -438,6 +500,14 @@ mod tests {
         assert_eq!(after(Grip::Corner(0, at([0., 0.]) + 3), [1., -2.]), 1);
         // The point they share.
         assert_eq!(after(Grip::Corner(0, at([2., 0.])), [2.5, 0.5]), 0);
+        // An arc so flat that KiCad has only its ends stays too, until one of them is moved.
+        let was = of("(arc (start 0 0) (mid 1 -0.0004) (end 2 0)) (xy 2 2) (xy 0 2)");
+        for (corner, left) in [(3, 1), (2, 1), (0, 0), (1, 0)] {
+            let mut n = was.clone();
+            let f = figure(&was).unwrap().moved(Grip::Corner(0, corner), [-1., 3.]);
+            put(&mut n, &f).unwrap();
+            assert_eq!((figure(&n).unwrap(), n.get("pts").unwrap().all("arc").count()), (f, left));
+        }
         // Taking a corner away before them changes where the list begins, not the arcs.
         let mut n = of(&format!("(xy -3 0) (xy -3 6) (xy -4 7) {one} {two}"));
         let Some(crate::editors::corners::Left::Figure(less)) = figure(&n).unwrap().without(Grip::Corner(0, 0)) else { panic!() };

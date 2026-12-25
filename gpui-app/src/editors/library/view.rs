@@ -2,7 +2,8 @@
 use super::*;
 use crate::{
     canvas::{Marker, Scene, Viewport},
-    editors::{footprint_editor::{self, FootprintKind}, pad_shapes, symbol_editor::{self, OWN_FIELDS, SymbolKind}},
+    editors::{corners::{Grip, nearest_grip}, footprint_editor::{self, FootprintKind}, pad_shapes, symbol_editor::{self, OWN_FIELDS, SymbolKind}},
+    editors::tools::discs,
     theme::{Theme, layer_color},
     ui::icons::{icon, icon_button, tooltip},
 };
@@ -15,6 +16,8 @@ use std::rc::Rc;
 
 #[path = "import.rs"]
 mod import;
+#[path = "grips.rs"]
+mod grips;
 #[path = "outset.rs"]
 mod outset;
 #[path = "cleanup.rs"]
@@ -32,6 +35,8 @@ enum Drag {
     Pan(Point<Pixels>),
     Move { from: XY, to: XY },
     Marquee { from: XY, to: XY, add: bool },
+    /// A point of the selected item, in canvas millimetres once it has moved.
+    Grip { grip: Grip, to: Option<XY> },
 }
 
 /// What a value being typed belongs to.
@@ -237,6 +242,31 @@ impl LibraryEditor {
         cx.notify();
     }
 
+    /// How far the pointer reaches, in millimetres.
+    fn reach(&self) -> f64 {
+        5. / self.view.px_per_mm()
+    }
+
+    /// The one selected item that is drawn, when its points can be pulled.
+    fn held(&self) -> Option<(u64, &Sexpr)> {
+        let id = *self.selected.first().filter(|_| self.selected.len() == 1 && self.tool == Tool::Select)?;
+        self.scene.items().iter().any(|i| i.id == id).then_some(())?;
+        Some((id, node(self.cell()?, id)?))
+    }
+
+    /// Its points on the canvas.
+    fn grips(&self) -> Vec<(Grip, XY)> {
+        let mut all = self.held().map_or(vec![], |(_, n)| grips::grips(n, self.reach()));
+        all.iter_mut().for_each(|g| g.1[1] *= self.kind.y());
+        all
+    }
+
+    /// The selected item with that point at `to` on the canvas.
+    fn pulled(&self, grip: Grip, [x, y]: XY) -> Result<(u64, Sexpr), String> {
+        let (id, n) = self.held().ok_or("The item is gone")?;
+        Ok((id, grips::pulled(n, grip, [x, y * self.kind.y()])?))
+    }
+
     fn overlay(&self) -> Vec<Item> {
         let ghost = self.theme.accent << 8 | 0xc0;
         let line = |shape| Item { id: 0, layer: 0, color: ghost, shape };
@@ -254,6 +284,20 @@ impl LibraryEditor {
             Some(Drag::Marquee { from: [x, y], to: [r, b], .. }) => {
                 out.push(line(Shape::Polygon([[*x, *y], [*r, *y], [*r, *b], [*x, *b]].into(), hair)));
             }
+            Some(Drag::Grip { grip, to: Some(to) }) => {
+                if let (Ok((id, new)), Some(mut cell)) = (self.pulled(*grip, *to), self.cell().cloned()) {
+                    let place = |p: XY| [p[0], p[1] * self.kind.y()];
+                    let edge = grips::edge(&new);
+                    let at = grips::grips(&new, 0.).into_iter().find(|g| g.0 == *grip).map_or(*to, |g| place(g.1));
+                    if let Some(n) = node_mut(&mut cell, id) {
+                        *n = new;
+                    }
+                    out.extend(self.kind.draw(&self.doc, &cell, self.unit).into_iter().filter(|i| i.id == id));
+                    out.extend(edge.iter().flat_map(|v| v.windows(2)).map(|s| line(Shape::Line(place(s[0]), place(s[1]), hair))));
+                    out.extend(discs(&[(*grip, at)], Some(*grip), self.reach()));
+                }
+            }
+            None | Some(Drag::Pan(_) | Drag::Grip { .. }) => out.extend(discs(&self.grips(), None, self.reach())),
             _ => {}
         }
         if let (Some(&a), Some(c)) = (self.points.last(), self.view.cursor.map(|c| self.view.snap(c))) {
@@ -792,7 +836,9 @@ impl LibraryEditor {
         match self.tool {
             Tool::Select => {
                 let add = e.modifiers.shift || e.modifiers.control;
+                let grip = nearest_grip(&self.grips(), raw, self.reach()).filter(|_| !e.modifiers.modified());
                 match under {
+                    _ if grip.is_some() => self.drag = grip.map(|grip| Drag::Grip { grip, to: None }),
                     Some(id) => {
                         if add {
                             if !self.selected.remove(&id) {
@@ -885,6 +931,7 @@ impl LibraryEditor {
             }
             Some(Drag::Move { to, .. }) => *to = at,
             Some(Drag::Marquee { to, .. }) => *to = raw,
+            Some(Drag::Grip { to, .. }) => *to = Some(at),
             None => {}
         }
         self.scene.overlay = self.overlay();
@@ -893,6 +940,14 @@ impl LibraryEditor {
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         match self.drag.take() {
+            Some(Drag::Grip { grip, to: Some(to) }) => {
+                let new = self.pulled(grip, to);
+                self.edit(cx, |cell| {
+                    let (id, new) = new?;
+                    *node_mut(cell, id).ok_or("The item is gone")? = new;
+                    Ok(())
+                });
+            }
             Some(Drag::Move { from, to }) if from != to => self.move_selected([to[0] - from[0], to[1] - from[1]], cx),
             Some(Drag::Marquee { from: [x, y], to: [r, b], add }) => {
                 // As in KiCad: left to right takes what is inside, right to left what it touches.

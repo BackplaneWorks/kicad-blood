@@ -1515,6 +1515,7 @@ pub(crate) use blood::dimensions;
 pub(crate) use blood::ellipses;
 pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
+pub(crate) use blood::figures;
 pub use blood::pieces::{is_pad, is_piece, is_sheet_field};
 pub use blood::pivots::Pivot;
 pub(crate) use blood::pivots::clip_angle;
