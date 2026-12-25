@@ -1462,6 +1462,11 @@ impl Doc {
         if let Some((field, lock)) = fields.iter_mut().find(|f| f.0 == "Locked").zip(locked) {
             field.1 = lock.into();
         }
+        // The file may have a number for the net it is on.
+        if let Some(net) = fields.iter_mut().find(|f| f.0 == "Net").filter(|_| !changes.iter().any(|c| c.0 == "Net")) {
+            let t = self.get(id)?;
+            net.1 = self.text_at(t.net_off, t.net_len)?.into();
+        }
         fields.retain(|f| f.2);
         Ok(fields)
     }

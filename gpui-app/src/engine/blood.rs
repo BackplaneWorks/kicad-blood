@@ -2454,7 +2454,11 @@ impl Session for Doc {
                 // A part's fields are what people come for.
                 if matches!(node.key(), "symbol" | "sheet") { last = own } else { fields.extend(own) }
             } else {
-                let own = self.board_properties(&node);
+                let mut own = self.board_properties(&node);
+                // Boards from before KiCad 10 have a number there. The name is what people and the net's other items know.
+                if let Some(net) = own.iter_mut().find(|f| f.0 == "Net") {
+                    net.1 = self.text_at(t.net_off, t.net_len)?.into();
+                }
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 if let (Some(name), Some(kind)) = (plates::name(&node), fields.iter_mut().find(|f| f.0 == "Kind")) {
                     kind.1 = name.into();
@@ -2473,6 +2477,43 @@ impl Session for Doc {
         }
         Ok(fields)
     }
+}
+
+/// A net's name is shown also where the file has its number, and a name that looks like a number stays one.
+#[test]
+#[ignore = "requires the real Blood shared library"]
+fn nets_go_by_name_in_older_boards() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut open = |name: &str, version: u32, nets: [&str; 4]| {
+        let item = |i: usize, net: &str| {
+            let y = 10 + 10 * i;
+            format!(r#"(segment (start 10 {y}) (end 30 {y}) (width 0.2) (layer "F.Cu") (net {net}) (uuid "11111111-0000-4000-8000-00000000000{i}"))"#)
+        };
+        let zone = format!(r#"(zone (net {}) {} (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000009") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 50 10) (xy 60 10) (xy 60 20) (xy 50 20))))"#,
+            nets[3], if version < 20251028 { r#"(net_name "GND")"# } else { "" });
+        let items: String = (0..3).map(|i| item(i, nets[i])).collect();
+        let file = folder.path().join(name);
+        fs::write(&file, format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "GND") (net 2 "1") {items} {zone})"#)).unwrap();
+        Document::open(&file).unwrap()
+    };
+    let net = |doc: &mut Document, last: u32| {
+        let id = doc.find(&format!("11111111-0000-4000-8000-00000000000{last}")).unwrap();
+        let all: Vec<_> = doc.properties(id).unwrap().into_iter().filter(|p| p.0 == "Net").map(|p| p.1).collect();
+        assert_eq!(all.len(), 1);
+        (id, all[0].clone())
+    };
+    let mut old = open("old.kicad_pcb", 20241229, ["1", "2", "0", "1"]);
+    assert_eq!([0, 1, 2, 9].map(|i| net(&mut old, i).1), ["GND", "1", "", "GND"]);
+    let zone = net(&mut old, 9).0;
+    let mut tried = |key: &str, value: &str| old.tried(zone, &[(key.into(), value.into())]).unwrap().into_iter().find(|p| p.0 == "Net").unwrap().1;
+    assert_eq!((tried("Priority", "3"), tried("Net", "1")), ("GND".into(), "1".into()));
+    old.apply(&Edit::SetProperty { id: zone, key: "Net".into(), value: "1".into() }).unwrap();
+    assert_eq!(net(&mut old, 9).1, "1");
+    let node = crate::editors::sexpr::parse(&old.text().unwrap()).unwrap();
+    let zone = node.get("zone").unwrap();
+    assert_eq!((zone.get("net").unwrap().compact(), zone.get("net_name").unwrap().compact()), ("(net 2)".into(), "(net_name \"1\")".into()));
+    let mut new = open("new.kicad_pcb", 20260206, [r#""GND""#, r#""1""#, r#""""#, r#""GND""#]);
+    assert_eq!([0, 1, 2, 9].map(|i| net(&mut new, i).1), ["GND", "1", "", "GND"]);
 }
 
 #[test]
