@@ -42,7 +42,7 @@ CASES = {
     "pcb_drc": ({}, NAMED + [{"format": "json"}, {"units": "in"}, {"units": "mils"}, {"severity": 32}, {"severity": 16}, {"severity": 48}, {"severity": 52}, {"fail_on_error": False}, {"parity": False},
         {"report_all_track_errors": True}, {"refill_zones": True}]),
     "pcb_export_ps": (L, [{}, {"scale": 2.0}, {"scale": 0.0}, {"gen_mode": "single"}, {"gen_mode": "single", "output_filename": "one.ps"}, {"track_width_correction": 0.1}, {"x_scale_factor": 1.1, "y_scale_factor": 0.9},
-        {"force_a4": True}, {"color_theme": "_builtin_classic"}] + PLOT),
+        {"force_a4": True}, {"color_theme": "_builtin_classic"}] + [{"use_drill_origin": True, **c} for c in ({"scale": 2.0}, {"force_a4": True}, {"mirror": True})] + PLOT),
     "pcb_export_stackup": ({}, NAMED + [{"output_format": f, **c} for f in ("csv", "json") for c in [{}, {"units": "in"}] + [{"include_" + w: False} for w in
         ("color", "material", "thickness", "epsilon_r", "loss_tangent", "finish", "board_options")]]),
     "pcb_export_gencad": ({}, NAMED + [{w: True} for w in ("flip_bottom_pads", "use_individual_shapes", "store_origin_coords", "use_drill_origin", "use_unique_pins")]),
@@ -67,8 +67,12 @@ CASES = {
 SCH_PLOT = [{"plot_drawing_sheet": False}, {"black_and_white": True}, {"show_hop_over": True}, {"page_size": "A4"}, {"page_size": "A"}, {"use_background_color": False}, {"min_pen_width": 3000},
             {"plot_all": False}, {"color_theme": "_builtin_classic"}, {"color_theme": "user"},
             {"drawing_sheet": "/none.kicad_wks"}, {"variant_name": "Variant A"}, {"variant_name": "Variant A", "variant_names": ["None such"]}] + VARIANTS
+# A sheet of KiCad's demo complex_hierarchy; other projects have none of that name.
+AMPLI = "/5b9623a5-6d01-41fc-9865-e1bc779418c8/00000000-0000-0000-0000-00004b3a1333"
+SCH_PLOT += [{"min_pen_width": 0}, {"page_size": "A4", "plot_drawing_sheet": False, "min_pen_width": 3000}, {"page_size": "B"}, {"sheet_path": AMPLI}, {"plot_all": False, "sheet_path": AMPLI},
+             {"plot_all": False, "sheet_path": AMPLI + "/"}, {"plot_all": False, "sheet_path": AMPLI[37:]}, {"plot_all": False, "sheet_path": "/nowhere"}]
 for kind in ("svg", "pdf", "dxf", "ps"):
-    CASES["sch_export_plot_" + kind] = ({"format": "post"} if kind == "ps" else {}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}] + SCH_PLOT
+    CASES["sch_export_plot_" + kind] = ({"format": "post" if kind == "ps" else kind}, [{}, {"output_dir": "sub"}, {"output_filename": "named.out"}, {"format": "pdf"}, {"format": "pdf", "plot_all": False, "sheet_path": AMPLI}] + SCH_PLOT
         + ([{"pdf_property_popups": False}, {"pdf_hierarchical_links": False}, {"pdf_metadata": False}] if kind == "pdf" else []))
 
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.
@@ -128,6 +132,15 @@ def plain(data):
     data = re.sub(rb"<tstamps>[^<]*</tstamps>|\(tstamps( *\s*\"[0-9a-f-]+\")+", lambda m: b" ".join(sorted(re.findall(rb"[0-9a-f-]{36}", m[0]))), data)
     return b"\n".join(l for l in data.replace(b"\r\n", b"\n").split(b"\n") if l.strip())
 
+def sheet_drawing(data):
+    """What a schematic's DXF file draws; its header and handles are not KiCad's."""
+    from pathlib import Path
+    from sch_dxf_diff import drawing
+    with tempfile.TemporaryDirectory(dir=TMP) as tmp:
+        f = Path(tmp) / "a.dxf"
+        f.write_bytes(data)
+        return "\n".join(sorted(map(repr, drawing(f).items()))).encode()
+
 def same(a, b): return alike(a, b) if isinstance(a, tuple) and isinstance(b, tuple) else a == b
 
 def run(cli, pro, kind, settings):
@@ -161,7 +174,7 @@ def compare(cli, pro, kind, base, change):
     settings = {**base, **change}
     a, b = kicad(pro, kind, settings), run(cli, pro, kind, settings)
     if "unsupported command or options" in b[2]: return "BRIDGE", ""
-    a, b = [(r[0], {n: plain(d) for n, d in r[1].items()}) for r in (a, b)]
+    a, b = [(r[0], {n: sheet_drawing(d) if kind.startswith("sch_") and n.endswith(".dxf") else plain(d) for n, d in r[1].items()}) for r in (a, b)]
     if a[0] == b[0] and a[1].keys() == b[1].keys() and all(same(a[1][n], b[1][n]) for n in a[1]): return "SAME", ""
     why = [] if a[0] == b[0] else [f"exit {a[0]} != {b[0]}"]
     why += [f"missing {n}" for n in sorted(a[1].keys() - b[1].keys())] + [f"extra {n}" for n in sorted(b[1].keys() - a[1].keys())]
