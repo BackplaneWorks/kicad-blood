@@ -626,6 +626,19 @@ priv fn stage(mut s: Session, i: u64, id: str, move text: str) {
     s.txs[i].edits.push(kicad_doc.raw(id, text))
 }
 
+/// Rotate a free board `gr_rect` or `dimension` by an arbitrary angle about `(cx, cy)`
+/// via `pcbnew.turn.turned`, matching KiCad's RotatePoint convention.
+priv fn turned_free_item(old: str, udeg: i64, cx: i64, cy: i64) -> Option<str> {
+    let tree = kicad_sexpr.tree(old) catch { _ => return .None }
+    let h = tree.head()
+    if h != "gr_rect" && h != "dimension" { return .None }
+    let deg = udeg.to_f64() / 1_000_000.0
+    let c = pcbnew.geom.pt(cx, cy)
+    let rc = pcbnew.geom.rotate(c, deg)
+    let m = pcbnew.turn.Motion { deg, by: pcbnew.geom.pt(c.x - rc.x, c.y - rc.y) }
+    .Some(pcbnew.turn.turned(tree, m).pretty_at(1).trim().clone())
+}
+
 priv fn turn(mut s: Session, tx: u64, hi: u64, lo: u64, udeg: i64, cx: i64, cy: i64, dx: i64, dy: i64) -> i32 {
     let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
     let id = kicad_scene.uuid_text(hi, lo)
@@ -637,7 +650,16 @@ priv fn turn(mut s: Session, tx: u64, hi: u64, lo: u64, udeg: i64, cx: i64, cy: 
         else { kicad_scene.rotated(old, udeg, cx, cy, legacy, s.scene.kind == kicad_scene.SCHEMATIC)? }
     } catch {
         kicad_sexpr.Bad { .. } => return E_PARSE,
-        kicad_scene.Refused.Angle => return E_INVALID,
+        kicad_scene.Refused.Angle => {
+            if s.scene.kind == kicad_scene.BOARD {
+                match turned_free_item(old, udeg, cx, cy) {
+                    .Some(t) => move t,
+                    .None => return E_INVALID,
+                }
+            } else {
+                return E_INVALID
+            }
+        }
         _ => return E_REFUSED,
     }
     stage(mut s, i, id, move next)
@@ -889,4 +911,57 @@ test "kb_section_id accepts sheet_instances alongside existing sections" {
     let bad: [u8] = "not_a_section"
     assert c_section(bad, mut hi, mut lo) == E_INVALID
     assert hi == 0 && lo == 0
+}
+
+test "kb_tx_rotate turns free gr_rect and dimension at arbitrary angles and keeps schematic refusal" {
+    let board = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+	(layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+	(gr_rect (start 10 5) (end 20 15) (stroke (width 0.15) (type default)) (fill none) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000001"))
+	(gr_rect (start 0 0) (end 10 10) (radius 1) (stroke (width 0.15) (type default)) (fill none) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000002"))
+	(dimension (type orthogonal) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000003")
+		(pts (xy 10 5) (xy 20 5))
+		(height 3)
+		(orientation 0)
+		(gr_text "10 mm" (at 15 2 0) (layer "Edge.Cuts") (effects (font (size 1 1) (thickness 0.15))) (render_cache "KiCad Font" 0 (polygon (pts (xy 0 0)))))
+	)
+)"#
+    let doc: u64 = 0
+    assert c_open_bytes(board, mut doc) == OK
+    let actor: [u8] = "person"
+    let label: [u8] = "rotate"
+    let tx: u64 = 0
+    let rev: u64 = 0
+    let buf = [0u8; 8192]
+    let size: u64 = 0
+    assert c_begin(doc, actor, label, mut tx) == OK
+    // 1. Plain gr_rect rotated +30 deg about its top-left (10, 5) -> gr_poly keeping (10, 5).
+    assert c_rotate(doc, tx, 0x1000000000004000, 0x8000000000000001, 30_000_000, 10_000_000, 5_000_000) == OK
+    // 2. Rounded gr_rect rotated +45 deg about origin -> gr_poly with arcs.
+    assert c_rotate(doc, tx, 0x1000000000004000, 0x8000000000000002, 45_000_000, 0, 0) == OK
+    // 3. Free orthogonal dimension rotated +60 deg about (10, 5) -> orientation flips 0 -> 1, render_cache dropped.
+    assert c_rotate(doc, tx, 0x1000000000004000, 0x8000000000000003, 60_000_000, 10_000_000, 5_000_000) == OK
+    assert c_commit(doc, tx, mut rev) == OK
+    assert c_serialize(doc, mut buf, mut size) == OK
+    let after = utf8(buf[0..size]) ?? ""
+    assert !after.contains("(gr_rect")
+    assert after.contains("(gr_poly")
+    assert after.contains("(xy 10 5)")
+    assert after.contains("(arc")
+    assert after.contains("(orientation 1)")
+    assert !after.contains("render_cache")
+    // Undo restores exact original bytes.
+    assert c_undo(doc, actor) == OK
+    assert c_serialize(doc, mut buf, mut size) == OK
+    assert utf8(buf[0..size]) == .Some(board.clone())
+    assert c_close(doc) == OK
+    // Schematic non-90 rotation still returns E_INVALID.
+    let sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+	(uuid "20000000-0000-4000-8000-000000000001")
+	(wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "20000000-0000-4000-8000-000000000002"))
+)"#
+    let sdoc: u64 = 0
+    assert c_open_bytes(sch, mut sdoc) == OK
+    assert c_begin(sdoc, actor, label, mut tx) == OK
+    assert c_rotate(sdoc, tx, 0x2000000000004000, 0x8000000000000002, 30_000_000, 0, 0) == E_INVALID
+    assert c_close(sdoc) == OK
 }

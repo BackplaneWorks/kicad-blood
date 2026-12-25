@@ -1,0 +1,442 @@
+namespace kicad_import
+
+// Zones, tracks, arcs, fills and regions of an Altium board.
+
+const FINE_ERROR: i64 = 5000
+
+fn opening_key(what: u64, index: u64) -> u64 { what * 0x10000000000 + index }
+
+fn Board.add_openings(mut b: Board, mut r: Reader) fails { Broken } {
+    while r.left() >= 4 {
+        let o = read_opening(mut r)?
+        if o.index < 0 { continue }
+        let key = opening_key(o.what, o.index.to_u64())
+        let all = b.openings.remove(key) ?? []
+        all.push(o)
+        b.openings.insert(key, all)
+    }
+}
+
+/// The mask and paste layers a drawn thing is opened on, and by how much.
+fn Board.opened(b: Board, what: u64, index: u64, altium: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let .Some(all) = b.openings.lookup(opening_key(what, index)) else { return out }
+    let front = altium == A_TOP || altium == A_MULTI
+    let back = altium == A_BOTTOM || altium == A_MULTI
+    for o in all {
+        if !o.mask { continue }
+        if o.solder_mode == 1 || o.solder_mode == 2 {
+            if front { out.push((F_MASK, o.solder)) }
+            if back { out.push((B_MASK, o.solder)) }
+        }
+        if o.paste_mode == 1 || o.paste_mode == 2 {
+            if front { out.push((F_PASTE, o.paste)) }
+            if back { out.push((B_PASTE, o.paste)) }
+        }
+    }
+    out
+}
+
+/// An outline whose holes are cut into it; KiCad only writes the first of what that leaves.
+fn solid(rings: [Ring]) -> Vec<Ring> {
+    if rings.len() == 1 { return [rings[0].clone()] }
+    let cut = area_of(rings).fractured()
+    if cut.polys.is_empty() { return [] }
+    [ring_of(cut.polys[0][0])]
+}
+
+/// The outlines of an area as rings, each with its holes cut in.
+fn pieces(area: kicad_plot.PolySet) -> Vec<Ring> {
+    let whole = area.clone()
+    for p in area.polys { if p.len() > 1 { whole = area.clone().fractured(); break } }
+    let out: Vec<Ring> = []
+    for p in whole.polys { if !p.is_empty() { out.push(ring_of(p[0])) } }
+    out
+}
+
+fn poly_of(move rings: Vec<Ring>, layer: i64) -> Drawn {
+    Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings }
+}
+
+/// A region's outline and holes, or nothing when it has no area.
+fn rings_of(a: Area) -> Vec<Ring> {
+    let first = joined(a.outline)
+    if first.points().len() < 3 { return [] }
+    let out: Vec<Ring> = [first]
+    for h in a.holes {
+        let ring = joined(h)
+        if ring.points().len() >= 3 { out.push(ring) }
+    }
+    out
+}
+
+/// What a keep-out forbids: 1 vias, 2 tracks, 4 copper, 8 and 16 pads.
+fn Board.barred(mut b: Board, bars: u64, altium: u64) -> u64 {
+    if is_plane(altium) { return bars | 4 }
+    if bars != 0 { return bars }
+    if altium == A_KEEP_OUT { return ALL_KEPT_OUT }
+    b.tell(0, "Ignored a keep-out area with no restrictions.")
+    0
+}
+
+fn rule_area(layers: Layers, bars: u64, move rings: Vec<Ring>) -> Zone {
+    Zone { layers, rings, rule: true, clear: 0, no_vias: bars & 1 != 0, no_tracks: bars & 2 != 0, no_pour: bars & 4 != 0, no_pads: bars & 24 == 24 }
+}
+
+/// The area of a drawn shape as a keep-out on the board, or of a component.
+fn Board.keep_out(mut b: Board, shape: Drawn, altium: u64, bars: u64, foot: Option<u64>) {
+    let what = b.barred(bars, altium)
+    if what == 0 { return }
+    let area = shape.area(FINE_ERROR)
+    let rings: Vec<Ring> = []
+    if !area.polys.is_empty() { for p in area.polys[0] { rings.push(ring_of(p)) } }
+    let z = rule_area(b.layer_set(altium), what, rings)
+    if foot is .Some(i) { b.foots[i].zones.push(z) } else { b.zones.push(z) }
+}
+
+fn Board.add_polygon(mut b: Board, p: Polygon) fails { Broken } {
+    if p.lost > 0 { b.tell(2, "Polygon on layer '${b.shown_layer(b.layer(p.layer))}' has ${p.lost} vertices outside the coordinate range; they were dropped.") }
+    let ring = joined(p.corners)
+    if ring.points().len() < 3 { b.polygons.push(-1); return }
+    if p.hatch != 1 {
+        let grown = area_of([ring]).grown(p.track / 2, kicad_plot.Corners.Miter, FINE_ERROR)
+        if grown.polys.len() != 1 { b.tell(2, "Polygon outline count is ${grown.polys.len()}, expected 1.") }
+        if grown.polys.is_empty() { return }
+        ring = ring_of(grown.polys[0][0])
+    }
+    let z = Zone { layers: b.layer_set(p.layer), net: b.net(p.net)?, locked: p.locked, rings: [ring], priority: std.num.max(p.pour, 0) }
+    b.highest = std.num.max(b.highest, p.pour)
+    let clear: i64 = 0
+    let planes = false
+    let signals = false
+    for k in z.layers.list() {
+        let kind = b.kinds.lookup(k) ?? "signal"
+        if kind == "power" { planes = true } else if kind == "signal" { signals = true }
+    }
+    if planes { if b.polygon_rule(Kind.Plane) is .Some(r) { clear = std.num.max(clear, r.plane) } }
+    if signals { if b.polygon_rule(Kind.Clearance) is .Some(r) { clear = std.num.max(clear, r.gap) } }
+    if clear > 0 { z.clear = clear }
+    if b.polygon_rule(Kind.Connect) is .Some(r) {
+        z.join = match r.style { 1 => 1, 3 => 2, _ => 0 }
+        z.spoke = r.spoke
+        z.gap = r.air
+        if r.spoke < z.thin { z.thin = r.spoke }
+    }
+    let at = b.zones.len()
+    let (low, high) = bounds(z.rings[0].points())
+    if is_plane(p.layer) {
+        z.priority = 1
+        let known = false
+        for i in 0..b.planes.len() {
+            if b.planes[i].0 != p.layer { continue }
+            known = true
+            let (a, c) = bounds(b.zones[b.planes[i].1].rings[0].points())
+            if low.x <= a.x && low.y <= a.y && high.x >= c.x && high.y >= c.y { b.planes[i].1 = at }
+        }
+        if !known { b.planes.push((p.layer, at)) }
+    }
+    if p.hatch > 1 {
+        z.hatched = true
+        z.hatch = p.track
+        z.hatch_gap = if p.hatch == 6 { std.num.max(high.x - low.x, high.y - low.y) } else { p.grid - p.track }
+        if p.hatch == 2 { z.hatch_turn = 45 }
+    }
+    b.polygons.push(at.to_i64())
+    b.zones.push(z)
+}
+
+fn bounds(points: [kicad_plot.P]) -> (kicad_plot.P, kicad_plot.P) {
+    if points.is_empty() { return (pt(0, 0), pt(0, 0)) }
+    let (a, c) = (points[0], points[0])
+    for p in points {
+        a = pt(std.num.min(a.x, p.x), std.num.min(a.y, p.y))
+        c = pt(std.num.max(c.x, p.x), std.num.max(c.y, p.y))
+    }
+    (a, c)
+}
+
+fn Board.shown_layer(b: Board, k: i64) -> str { b.names.lookup(k) ?? layer_text(k) }
+
+/// The zone of a polygon's number, -1 for one that was left out.
+fn Board.polygon_zone(b: Board, id: u64, what: str) -> i64 fails { Broken } {
+    if id >= b.polygons.len() { fail broken("$what stream tries to access polygon id $id of ${b.polygons.len()} existing polygons.") }
+    b.polygons[id]
+}
+
+fn Zone.fill_at(z: Zone, layer: i64) -> Option<u64> {
+    for i in 0..z.fills.len() { if z.fills[i].0 == layer { return .Some(i) } }
+    .None
+}
+
+/// Copper that KiCad's fill of a polygon would have, as Altium left it.
+fn Board.add_fill(mut b: Board, a: Area) fails { Broken } {
+    if a.polygon == NO_POLYGON { return }
+    let at = b.polygon_zone(a.polygon, "Region")?
+    let k = b.layer(a.layer)
+    if at < 0 || k < 0 || a.outline.is_empty() { return }
+    let rings: Vec<Vec<kicad_plot.P>> = [plain_ring(a.outline)]
+    for h in a.holes { if !h.is_empty() { rings.push(plain_ring(h)) } }
+    let area = kicad_plot.PolySet { polys: [rings] }
+    let i = at.to_u64()
+    b.zones[i].filled = true
+    if b.zones[i].fill_at(k) is .Some(n) {
+        let (_, old) = b.zones[i].fills[n].clone()
+        b.zones[i].fills[n] = (k, area.with(kicad_plot.Joining.Union, old).fractured())
+    } else { b.zones[i].fills.push((k, area.fractured())) }
+}
+
+fn plain_ring(corners: [Corner]) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for c in corners { if out.is_empty() || !alike(out[out.len() - 1], c.at) { out.push(c.at) } }
+    while out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
+    out
+}
+
+/// A line that a polygon was hatched or outlined with.
+fn Board.add_to_fill(mut b: Board, polygon: u64, altium: u64, shape: Drawn) fails { Broken } {
+    let at = b.polygon_zone(polygon, "Tracks")?
+    let k = b.layer(altium)
+    if at < 0 || k < 0 { return }
+    let i = at.to_u64()
+    let .Some(n) = b.zones[i].fill_at(k) else { return }
+    let more = shape.area(FINE_ERROR)
+    let (_, old) = b.zones[i].fills[n].clone()
+    old.append(more)
+    b.zones[i].fills[n] = (k, old)
+}
+
+fn Board.add_region(mut b: Board, a: Area, index: u64) fails { Broken } {
+    if a.component == NO_COMPONENT || a.kind == 5 { return b.region_on_board(a, index)? }
+    let foot = b.foot(a.component)?
+    if a.kind == 0 && a.polygon == NO_POLYGON && !a.keep_out && a.net != NO_NET {
+        for k in b.each_layer(a.layer) {
+            if !is_inner(k) { b.region_in_foot_on(foot, a, k, index)?; continue }
+            let rings = rings_of(a)
+            if rings.is_empty() { continue }
+            b.hold(foot, k, a.net, poly_of(solid(rings), k), Origin.Region(a.clone(), index))?
+        }
+        return
+    }
+    if a.kind == 1 || a.keep_out { b.region_keep_out(a, .Some(foot)); return }
+    if a.kind == 0 {
+        if a.polygon != NO_POLYGON { return }
+        for k in b.each_layer(a.layer) { b.region_in_foot_on(foot, a, k, index)? }
+        return
+    }
+    if a.kind == 2 {
+        let name = b.foots[foot].reference.text.clone()
+        let k = b.layer(a.layer)
+        if k < 0 {
+            b.tell(2, "Footprint $name contains a dashed outline on Altium layer (${a.layer}) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.")
+            k = ECO1
+        }
+        if dashed(a, k) is .Some(d) { b.foots[foot].drawn.push(d) }
+        return
+    }
+    b.tell(2, "Footprint ${b.foots[foot].reference.text} contains polygon shape of kind ${a.kind} (not yet supported).")
+}
+
+fn dashed(a: Area, layer: i64) -> Option<Drawn> {
+    let ring = joined(a.outline)
+    if ring.points().len() < 3 { return .None }
+    let d = poly_of([ring], layer)
+    d.filled = false
+    d.pen = 2
+    d.width = 100000
+    .Some(d)
+}
+
+fn Board.region_keep_out(mut b: Board, a: Area, foot: Option<u64>) {
+    let ring = joined(a.outline)
+    if ring.points().len() < 3 { return }
+    let what = if a.keep_out { b.barred(a.bars, a.layer) } else { 4 }
+    if what == 0 { return }
+    let z = rule_area(b.layer_set(a.layer), what, [ring])
+    if foot is .Some(i) { b.foots[i].zones.push(z) } else { b.zones.push(z) }
+}
+
+fn Board.region_on_board(mut b: Board, a: Area, index: u64) fails { Broken } {
+    if a.kind == 5 { b.cutouts.push(joined(a.outline)); return }
+    if a.kind == 1 || a.keep_out { b.region_keep_out(a, .None); return }
+    if a.teardrop {
+        let ring = joined(a.outline)
+        if ring.points().len() < 3 { return }
+        let fill = area_of([ring.clone()]).fractured()
+        let z = Zone { layers: b.layer_set(a.layer), net: b.net(a.net)?, rings: [ring], tear: true, filled: true }
+        for k in b.each_layer(a.layer) { z.fills.push((k, fill.clone())) }
+        b.zones.push(z)
+        return
+    }
+    if a.kind == 2 {
+        let k = b.some_layer(a.layer, "Dashed outline", 2)
+        if dashed(a, k) is .Some(d) { b.drawn.push(d) }
+        return
+    }
+    if a.kind != 0 { b.tell(2, "Ignored polygon shape of kind ${a.kind} (not yet supported)."); return }
+    if a.polygon != NO_POLYGON { return }
+    let rings = rings_of(a)
+    if rings.is_empty() { return }
+    for k in b.each_layer(a.layer) {
+        let d = poly_of(solid(rings), k)
+        if is_copper(k) { d.net = b.net(a.net)? }
+        b.drawn.push(d)
+        if k != F_CU && k != B_CU { continue }
+        for o in b.opened(11, index, a.layer) {
+            if (o.0 == F_MASK || o.0 == F_PASTE) != (k == F_CU) { continue }
+            let grown = pieces(area_of(rings).grown(o.1, kicad_plot.Corners.Round, FINE_ERROR))
+            if !grown.is_empty() { b.drawn.push(poly_of([grown[0].clone()], o.0)) }
+        }
+    }
+}
+
+/// A region of a component: a pad of its own on the outer copper, a drawing elsewhere.
+fn Board.region_in_foot_on(mut b: Board, foot: u64, a: Area, layer: i64, index: u64) fails { Broken } {
+    let rings = rings_of(a)
+    if rings.is_empty() { return }
+    if layer != F_CU && layer != B_CU { b.foots[foot].drawn.push(poly_of(solid(rings), layer)); return }
+    let at = rings[0].nodes[0].p
+    let pad = shaped_pad(at, b.net(a.net)?, layers_of([layer]), 1)
+    let parts: Vec<Ring> = if rings.len() > 1 { pieces(area_of(rings)) } else { rings.clone() }
+    for part in parts {
+        let ring = part.clone()
+        ring.shift(pt(-at.x, -at.y))
+        pad.lands[0].parts.push(poly_of([ring], -1))
+    }
+    if b.openings.lookup(opening_key(11, index)) is .Some(all) {
+        let o = all[0]
+        if o.paste_mode == 2 { pad.paste = .Some(o.paste) }
+        if o.solder_mode == 2 { pad.mask = .Some(o.solder) }
+        if o.paste_mode != 0 { pad.layers.put(if layer == F_CU { F_PASTE } else { B_PASTE }) }
+        if o.solder_mode != 0 { pad.layers.put(if layer == F_CU { F_MASK } else { B_MASK }) }
+    }
+    b.foots[foot].pads.push(pad)
+}
+
+/// A pad of a drawn shape around an anchor of the size `anchor`.
+fn shaped_pad(at: kicad_plot.P, net: u64, layers: Layers, anchor: i64) -> Pad {
+    let land = Land { layer: F_CU, look: Look.Custom, size: pt(anchor, anchor), offset: pt(0, 0), spoke: .Some(90.0) }
+    Pad { name: "", net, at, angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers, mode: 0, lands: [land] }
+}
+
+/// Keeps a component's copper back until it is known whether it touches one of its pads.
+fn Board.hold(mut b: Board, foot: u64, layer: i64, net: u64, shape: Drawn, move from: Origin) fails { Broken } {
+    let s = shape.clone()
+    s.layer = layer
+    b.loose.push(Loose { foot, layer, net: b.net(net)?, shape: s, done: false, from })
+}
+
+fn Board.add_arc(mut b: Board, a: Arc, index: u64) fails { Broken } {
+    let shape = round_shape(a.center, a.radius, a.start, a.end, a.width, -1)
+    if a.component == NO_COMPONENT {
+        if a.polygon != NO_POLYGON && a.polygon != BOARD_POLYGON { return b.add_to_fill(a.polygon, a.layer, shape)? }
+        if a.keep_out || a.layer == A_KEEP_OUT || is_plane(a.layer) { b.keep_out(shape, a.layer, a.bars, .None) }
+        else { for k in b.each_layer(a.layer) { b.arc_on_board(a, k)? } }
+        for o in b.opened(1, index, a.layer) { if a.width + o.1 * 2 > 1 { b.drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width + o.1 * 2, o.0)) } }
+        return
+    }
+    let foot = b.foot(a.component)?
+    if a.polygon != NO_POLYGON { return }
+    if a.keep_out || a.layer == A_KEEP_OUT || is_plane(a.layer) { b.keep_out(shape, a.layer, a.bars, .Some(foot)) }
+    else {
+        for k in b.each_layer(a.layer) {
+            if is_copper(k) && a.net != NO_NET { b.hold(foot, k, a.net, shape, Origin.Arc(a))? }
+            else { b.foots[foot].drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width, k)) }
+        }
+    }
+    for o in b.opened(1, index, a.layer) { if a.width + o.1 * 2 > 1 { b.foots[foot].drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width + o.1 * 2, o.0)) } }
+}
+
+fn Board.arc_on_board(mut b: Board, a: Arc, layer: i64) fails { Broken } {
+    if !is_copper(layer) || a.net == NO_NET { b.drawn.push(round_shape(a.center, a.radius, a.start, a.end, a.width, layer)); return }
+    let net = b.net(a.net)?
+    let off = on_circle(a.end, a.radius)
+    let sweep = a.end - a.start
+    if std.f64.abs(sweep) >= 359.999 {
+        let half = if sweep < 0.0 { -180.0 } else { 180.0 }
+        b.tracks.push(round_track(a.center, plus(a.center, off), half, a.width, layer, net, a.union))
+        b.tracks.push(round_track(a.center, minus(a.center, off), half, a.width, layer, net, a.union))
+        return
+    }
+    if turned(sweep) >= 0.1 { b.tracks.push(round_track(a.center, plus(a.center, off), turned(sweep), a.width, layer, net, a.union)) }
+}
+
+fn round_track(center: kicad_plot.P, from: kicad_plot.P, sweep: f64, width: i64, layer: i64, net: u64, union: u64) -> Track {
+    let n = arc_around(center, from, sweep)
+    Track { a: n.p, m: n.m, b: n.e, center, round: true, width, layer, net, union }
+}
+
+fn Board.add_track(mut b: Board, t: TrackRecord, index: u64) fails { Broken } {
+    let shape = line(t.a, t.b, t.width, -1)
+    if t.component == NO_COMPONENT {
+        if t.polygon != NO_POLYGON && t.polygon != BOARD_POLYGON {
+            if t.polygon < b.polygons.len() { b.add_to_fill(t.polygon, t.layer, shape)? }
+            return
+        }
+        if t.keep_out || t.layer == A_KEEP_OUT || is_plane(t.layer) { b.keep_out(shape, t.layer, t.bars, .None) }
+        else { for k in b.each_layer(t.layer) { b.track_on_board(t, k)? } }
+        for o in b.opened(4, index, t.layer) { if t.width + o.1 * 2 > 1 { b.drawn.push(line(t.a, t.b, t.width + o.1 * 2, o.0)) } }
+        return
+    }
+    let foot = b.foot(t.component)?
+    if t.polygon != NO_POLYGON { return }
+    if t.keep_out || t.layer == A_KEEP_OUT || is_plane(t.layer) { b.keep_out(shape, t.layer, t.bars, .Some(foot)) }
+    else {
+        for k in b.each_layer(t.layer) {
+            if is_copper(k) && t.net != NO_NET { b.hold(foot, k, t.net, shape, Origin.Track(t))? } else { b.foots[foot].drawn.push(line(t.a, t.b, t.width, k)) }
+        }
+    }
+    for o in b.opened(4, index, t.layer) { if t.width + o.1 * 2 > 1 { b.foots[foot].drawn.push(line(t.a, t.b, t.width + o.1 * 2, o.0)) } }
+}
+
+fn Board.track_on_board(mut b: Board, t: TrackRecord, layer: i64) fails { Broken } {
+    if !is_copper(layer) || t.net == NO_NET { b.drawn.push(line(t.a, t.b, t.width, layer)); return }
+    b.tracks.push(Track { a: t.a, m: t.a, b: t.b, center: t.a, round: false, width: t.width, layer, net: b.net(t.net)?, union: t.union })
+}
+
+fn halfway(a: i64, b: i64) -> i64 { a / 2 + b / 2 }
+
+fn fill_shape(f: Fill, layer: i64) -> Drawn {
+    let d = Drawn { layer, form: Form.Box, a: f.a, m: f.a, b: f.b, filled: true, pen: 1 }
+    if f.angle != 0.0 { d.turn(pt(halfway(f.a.x, f.b.x), halfway(f.a.y, f.b.y)), f.angle) }
+    d
+}
+
+fn Board.add_block(mut b: Board, f: Fill) fails { Broken } {
+    let kept = f.keep_out || f.layer == A_KEEP_OUT
+    if f.component == NO_COMPONENT {
+        if kept { b.keep_out(fill_shape(f, -1), f.layer, f.bars, .None); return }
+        for k in b.each_layer(f.layer) { b.block_on_board(f, k)? }
+        return
+    }
+    let foot = b.foot(f.component)?
+    if kept { b.keep_out(fill_shape(f, -1), f.layer, f.bars, .Some(foot)); return }
+    if is_signal(f.layer) && f.net != NO_NET {
+        for k in b.each_layer(f.layer) { b.hold(foot, k, f.net, fill_shape(f, k), Origin.Fill(f))? }
+        return
+    }
+    for k in b.each_layer(f.layer) {
+        if k != F_CU && k != B_CU { b.foots[foot].drawn.push(fill_shape(f, k)); continue }
+        let (w, h) = (size_of(f.b.x - f.a.x), size_of(f.b.y - f.a.y))
+        let pad = shaped_pad(f.a, 0, layers_of([k]), std.num.min(w, h))
+        let turn = turned(f.angle)
+        if turn % 90.0 == 0.0 {
+            pad.lands[0].look = Look.Box
+            pad.lands[0].size = if turn == 90.0 || turn == 270.0 { pt(h, w) } else { pt(w, h) }
+            pad.at = pt(halfway(f.a.x, f.b.x), halfway(f.a.y, f.b.y))
+        } else {
+            let ring = ring_of([pt(0, 0), pt(f.b.x - f.a.x, 0), pt(f.b.x - f.a.x, f.b.y - f.a.y), pt(0, f.b.y - f.a.y)])
+            let part = poly_of([ring], -1)
+            part.turn(pt(halfway(f.a.x, f.b.x) - f.a.x, halfway(f.a.y, f.b.y) - f.a.y), f.angle)
+            pad.lands[0].parts.push(part)
+        }
+        // Such a pad stands on the footprint's own turn.
+        pad.angle = b.foots[foot].angle
+        b.foots[foot].pads.push(pad)
+    }
+}
+
+fn Board.block_on_board(mut b: Board, f: Fill, layer: i64) fails { Broken } {
+    let d = fill_shape(f, layer)
+    if is_copper(layer) { d.net = b.net(f.net)? }
+    b.drawn.push(d)
+}
