@@ -171,6 +171,74 @@ fn pieces_of_grouped_tracks_stay_in_the_group() {
     assert!(doc.text().unwrap() == was);
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn groups_hear_of_what_a_batch_does() {
+    let items = [
+        track(8, "D", [30., 5.], [40., 5.]), track(9, "D", [40., 5.], [40., 12.]), track(1, "E", [30., 9.], [35., 9.]),
+        format!(r#"(group "inner" (uuid "{}") (members "{}" "{}"))"#, id(20), id(8), id(9)),
+        format!(r#"(group "outer" (uuid "{}") (members "{}" "{}"))"#, id(21), id(1), id(20)),
+    ].concat();
+    let text = open("batches", &items).text().unwrap();
+    let path = std::env::temp_dir().join(format!("batches-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, &text).unwrap();
+    // Members of the inner and the outer group after both tracks of the inner one went.
+    let after = |pieces: usize, dropped: bool| {
+        let mut doc = super::super::super::open_doc(&path).unwrap();
+        let ids = [8, 9].map(|n| doc.stable[&uuid_words(&id(n)).unwrap()]);
+        let mut batch = Batch { gone: ids.map(|i| doc.get(i).unwrap()).to_vec(), ..Batch::default() };
+        for n in 0..pieces {
+            let mut piece = doc.expression(doc.get(ids[0]).unwrap()).unwrap();
+            piece.set(sexpr::list("uuid", [sexpr::quote(&id(30 + n as u32))]));
+            batch.put.push(piece);
+            batch.born.push((id(30 + n as u32), ids[0]));
+        }
+        if dropped {
+            batch.born.push((id(39), ids[1]));
+        }
+        doc.commit_batch("", "Test", batch).unwrap();
+        let text = decode_snapshot(doc.render().unwrap()).unwrap();
+        let tree = sexpr::parse(&text).unwrap();
+        ["inner", "outer"].map(|name| tree.all("group").find(|g| g.arg(0) == name).map(|g| {
+            let m = g.get("members").unwrap();
+            (1..m.items().len()).map(|j| m.arg(j - 1)).collect::<Vec<_>>()
+        }))
+    };
+    // The outer one hears that the inner one is gone, also when a piece of it was dropped again.
+    assert_eq!(after(0, false), [None, Some(vec![id(1)])]);
+    assert_eq!(after(0, true), [None, Some(vec![id(1)])]);
+    // A piece keeps the inner one.
+    assert_eq!(after(1, true), [Some(vec![id(30)]), Some(vec![id(1), id(20)])]);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+#[ignore = "requires the real Blood library with route.moved_hits"]
+fn pads_keep_to_custom_rules_and_keepouts() {
+    let area = |pads: &str| format!(r#"(zone (net "") (layer "F.Cu") (uuid "{}") (hatch edge 0.5) (keepout (tracks allowed) (vias allowed) (pads {pads}) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 42 17) (xy 46 17) (xy 46 23) (xy 42 23))))"#, id(40));
+    let clear = |rule: &str, pads: &str, to: XY| {
+        let text = open("ruled", &[track(8, "D", [14., 25.], [18., 25.]), area(pads)].concat()).text().unwrap();
+        let folder = std::env::temp_dir().join(format!("ruled-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = folder.join("ruled.kicad_pcb");
+        std::fs::write(&at, text).unwrap();
+        std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{}}},"meta":{"filename":"ruled.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
+        std::fs::write(at.with_extension("kicad_dru"), format!("(version 1)\n{rule}")).unwrap();
+        let mut doc = Document::open(&at).unwrap();
+        let part = doc.find(&id(50)).unwrap();
+        let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+        let Grip::Block(b) = &held.grip else { panic!() };
+        assert!(b.rigid.is_some(), "the engine was not asked");
+        let clear = doc.drag_lead(&held, to, Way::Walk).unwrap().clear;
+        std::fs::remove_dir_all(&folder).unwrap();
+        clear
+    };
+    let far = r#"(rule "far" (condition "A.NetName == 'D'") (constraint clearance (min 1.5mm)))"#;
+    // A gap of 2.2, then of 1 mm.
+    assert_eq!([clear(far, "allowed", [20., 22.]), clear(far, "allowed", [20., 23.2]), clear("", "allowed", [20., 23.2])], [true, false, true]);
+    assert_eq!([clear("", "allowed", [41., 20.]), clear("", "not_allowed", [41., 20.])], [true, false]);
+}
+
 /// Grouped tracks of a real board broken and deleted; KiCad has to find the same groups in what is saved.
 #[test]
 #[ignore = "requires KICAD_TEST_GROUP_BOARD, KICAD_TEST_OUT and the real Blood library"]

@@ -643,9 +643,10 @@ pub fn settle_edited_nets(mut b: pcbnew.board.Board, project: str, dru: str, bef
     if !touched.is_empty() {
         let ids: Set<str> = Set.new()
         for id in touched { let _ = ids.insert(id.lower()) }
+        let tiles = Tiles {}
         for i in 0..b.items.len() {
             if b.items[i].kind != .Via || !loose(b, i) || !ids.contains(b.items[i].uuid.lower()) { continue }
-            let net = isolated_via_net(s, b, i)
+            let net = isolated_via_net(s, b, i, mut tiles)
             if net != b.items[i].net {
                 b.items[i].net = net
                 changed = true
@@ -655,17 +656,65 @@ pub fn settle_edited_nets(mut b: pcbnew.board.Board, project: str, dru: str, bef
     changed
 }
 
+/// Pours cut up for `holds_via`: the triangles of each outline.
+priv struct Tiles { cut: Map<u64, u64> = Map.new(), fills: Vec<pcbnew.parts.Fill> = [], done: Set<u64> = Set.new() }
+
+/// Cuts up all outlines of a pour on a layer.
+priv fn Tiles.take(mut t: Tiles, b: pcbnew.board.Board, span: pcbnew.geom.Span) {
+    if !t.done.insert(span.first) { return }
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for k in span.first..span.first + span.len {
+        let q = b.geo.prims[k]
+        polys.push([b.geo.pts[q.first..q.first + q.len].to_vec()])
+    }
+    let cut = pcbnew.triangles.cut_set(polys)
+    let own: Vec<Vec<pcbnew.triangles.Mesh>> = []
+    for _ in 0..span.len { own.push([]) }
+    for m in 0..cut.from.len() { own[cut.from[m]].push(cut.meshes[m].clone()) }
+    for k in 0..own.len() {
+        if own[k].is_empty() { continue }
+        t.cut.insert(span.first + k, t.fills.len())
+        t.fills.push(pcbnew.parts.fill(own[k]))
+    }
+}
+
+/// Does a via touch a fill as KiCad's connections see it? They go by the triangles as they come, which leave out what
+/// has no area, such as a line there and back; teardrops go by their outline. A pour that KiCad could only cut up in one
+/// go touches nothing.
+priv fn holds_via(s: State, b: pcbnew.board.Board, i: u64, h: u64, mut t: Tiles) -> bool {
+    let z = b.items[s.fills[h].item]
+    if b.zones[z.sub].teardrop { return true }
+    let k = s.fills[h].span.first
+    for part in z.shapes {
+        if k < part.span.first || k >= part.span.first + part.span.len { continue }
+        t.take(b, part.span)
+        let .Some(at) = t.cut.lookup(k) else { continue }
+        for own in b.items[i].shapes {
+            if own.mask & part.mask != 0 && pcbnew.parts.fill_meet(b, i, own.span, false, t.fills[at], 0) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
 // searchConnections defers zone assignment until it knows no track or pad touches
 // the moved via. Keep its own net when possible, regardless of contact order.
-priv fn isolated_via_net(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
+priv fn isolated_via_net(s: State, b: pcbnew.board.Board, i: u64, mut t: Tiles) -> u64 {
     let own = b.items[i].net
-    let best = NONE
+    let foreign = false
     for j in s.links.near[i] {
         if j < b.items.len() { return own }
+        if b.items[s.fills[j - b.items.len()].item].net != own { foreign = true }
+    }
+    if !foreign { return own }
+    let best = NONE
+    for j in s.links.near[i] {
         let z = b.items[s.fills[j - b.items.len()].item]
         if b.zones[z.sub].thieving { continue }
-        if z.net == own { return own }
-        best = std.num.min(best, z.net)
+        if z.net == own {
+            if holds_via(s, b, i, j - b.items.len(), mut t) { return own }
+            continue
+        }
+        if z.net < best && holds_via(s, b, i, j - b.items.len(), mut t) { best = z.net }
     }
     if best == NONE { own } else { best }
 }
@@ -680,6 +729,7 @@ priv fn ordered_air_nets(mut s: State, b: pcbnew.board.Board, before: [pcbnew.bo
     let n = b.items.len()
     let mixed = false
     let poured: Vec<(u64, u64)> = []
+    let tiles = Tiles {}
     for i in 0..n {
         for j in s.links.near[i] {
             if j < n && b.items[i].net != b.items[j].net { mixed = true
@@ -687,7 +737,7 @@ priv fn ordered_air_nets(mut s: State, b: pcbnew.board.Board, before: [pcbnew.bo
         }
         // An edited board has had this done for the vias it touched, by settle_edited_nets.
         if before.is_empty() && touched.is_empty() && b.items[i].kind == .Via && loose(b, i) {
-            let net = isolated_via_net(s, b, i)
+            let net = isolated_via_net(s, b, i, mut tiles)
             if net != b.items[i].net { poured.push((i, net)) }
         }
     }
