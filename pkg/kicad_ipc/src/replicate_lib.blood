@@ -9,9 +9,9 @@ pub const REPLICATE_LIB_RPCS: [(str, str, bool); 2] = [
     ("kiapi.backplane.SaveFootprintToLibrary", "kiapi.backplane.SaveFootprintToLibraryResponse", true),
 ]
 
-pub fn dispatch_replicate_lib(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
+pub fn dispatch_replicate_lib(mut d: Open, c: Call, body: [u8], config: Option<eeschema.erc.LibraryHome> = .None) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
     if c.kind == "kiapi.backplane.ReplicateLayout" { return .Some(replicate_layout(mut d, c, body)) }
-    if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { return .Some(save_footprint_to_library(mut d, c, body)) }
+    if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { return .Some(save_footprint_to_library(mut d, c, body, config)) }
     .None
 }
 
@@ -23,47 +23,39 @@ priv fn trim_trailing_slash(s: str) -> str {
     s[0..n].clone()
 }
 
-priv fn fp_library_path(uri: str, dir: str) -> str {
-    let path = kicad_cli.paths.portable(uri)
-    let prefix = r#"${KIPRJMOD}/"#
-    if path.starts_with(prefix) { return file_from(dir, path[prefix.len()..path.len()].clone()) }
-    if path == r#"${KIPRJMOD}"# { return normalize_path(dir) }
-    file_from(dir, path)
-}
-
-/// An explicit path can still identify a registered library for relinking.
-priv fn lookup_fp_lib_table(proj_dir: str, nickname: str, path: str) -> Option<(str, str, bool)> needs { std.sys.Fs } {
-    if proj_dir.is_empty() { return .None }
-    let table_path = "${trim_trailing_slash(proj_dir)}/fp-lib-table"
-    let raw = std.sys.Fs.read_text(table_path) catch { _ => return .None }
-    let nodes = kicad_sexpr.parse(raw) catch { _ => return .None }
-    if nodes.is_empty() { return .None }
-    let j: u64 = 2
-    while j < nodes[0].after {
-        if nodes[j].list && head(raw, nodes, j) == "lib" {
-            let lib_name = ""
-            let lib_uri = ""
-            let disabled = false
-            let k = j + 2
-            while k < nodes[j].after {
-                if nodes[k].list {
-                    let h = head(raw, nodes, k)
-                    if h == "disabled" { disabled = true }
-                    else if h == "name" && k + 2 < nodes[k].after { lib_name = atom(raw, nodes, k + 2) }
-                    else if h == "uri" && k + 2 < nodes[k].after { lib_uri = atom(raw, nodes, k + 2) }
-                }
-                k = nodes[k].after
-            }
-            if !lib_name.is_empty() && !lib_uri.is_empty() {
-                let resolved = fp_library_path(lib_uri, proj_dir)
-                if (!nickname.is_empty() && lib_name == nickname) || (!disabled && resolved == path) {
-                    return .Some((lib_name, resolved, disabled))
-                }
+/// Resolve nicknames and explicit paths from the same effective table as GetLibraryTable.
+/// A disabled project entry still shadows the global library with that name.
+priv fn fp_save_target(config: Option<eeschema.erc.LibraryHome>, dir: str, spec: str) -> Result<(str, str), Reply> needs { std.sys.Fs } {
+    let home = config ?? eeschema.erc.LibraryHome { config: "", stock: "", vars: Map.new() }
+    let rows: Vec<RpcLibRow> = []
+    let index: Map<str, u64> = Map.new()
+    if config.is_some() {
+        let global = kicad_cli.erc.global_table(home, "fp-lib-table")
+        if !rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0) {
+            return .Err(refuse(BAD, "invalid library table $global"))
+        }
+    }
+    if !dir.is_empty() {
+        let project = kicad_cli.paths.join(dir, "fp-lib-table")
+        if !rpc_lib_rows(mut rows, mut index, home, dir, project, 2, false, 0) {
+            return .Err(refuse(BAD, "invalid library table $project"))
+        }
+    }
+    if spec.contains("/") || spec.contains("\\") || spec.contains(r#"${"#) || spec.lower().ends_with(".pretty") {
+        let path = file_from(dir, kicad_cli.paths.portable(home.path(spec, dir)))
+        for row in rows {
+            if !row.disabled && !row.uri.is_empty() && file_from(dir, kicad_cli.paths.portable(home.path(row.uri, dir))) == path {
+                return .Ok((row.name.clone(), path))
             }
         }
-        j = nodes[j].after
+        return .Ok(("", path))
     }
-    .None
+    if index.lookup(spec) is .Some(pos) {
+        let row = rows[pos]
+        if row.disabled { return .Err(refuse(BAD, "footprint library '$spec' is disabled")) }
+        if !row.uri.is_empty() { return .Ok((spec.clone(), file_from(dir, kicad_cli.paths.portable(home.path(row.uri, dir))))) }
+    }
+    .Err(refuse(BAD, "footprint library '$spec' not found in library tables (add it with AddLibraryTableEntry or pass a .pretty path)"))
 }
 
 priv fn is_board_instance_fp_field(h: str) -> bool {
@@ -178,7 +170,7 @@ priv fn put_lib_id(mut o: std.bytes.Bytes, num: u64, nick: str, entry: str) {
 }
 
 /// Handle `kiapi.backplane.SaveFootprintToLibrary`.
-pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8], config: Option<eeschema.erc.LibraryHome> = .None) -> Reply needs { std.sys.Fs } {
     if d.kind != DOC_PCB { return refuse(BAD, "SaveFootprintToLibrary requires a PCB document") }
     let fp_id = text(part(body, 2), 1).lower()
     if fp_id.is_empty() { return refuse(BAD, "SaveFootprintToLibrary requires footprint_id") }
@@ -199,18 +191,11 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply need
         return refuse(BAD, "invalid footprint name '$entry_name'")
     }
 
-    let explicit = lib_arg.contains("/") || lib_arg.contains("\\") ||
-                   lib_arg.contains(r#"${"#) || lib_arg.lower().ends_with(".pretty")
-    let nick = if explicit { "" } else { lib_arg.clone() }
-    let lib_dir = if explicit { fp_library_path(lib_arg, d.dir) } else { "" }
-    if lookup_fp_lib_table(d.dir, nick, lib_dir) is .Some((name, resolved, disabled)) {
-        if disabled { return refuse(BAD, "footprint library '$lib_arg' is disabled") }
-        nick = name
-        lib_dir = resolved
-    } else if !explicit {
-        return refuse(BAD, "footprint library '$lib_arg' not found in library tables (add it with AddLibraryTableEntry or pass a .pretty path)")
+    let (nick, lib_dir) = match fp_save_target(config, trim_trailing_slash(d.dir), lib_arg) {
+        .Ok(target) => target,
+        .Err(err) => return err,
     }
-    if lib_dir.contains(r#"${"#) { return refuse(BAD, "unresolved footprint library path '$lib_dir'") }
+    if lib_dir.contains(r#"${"#) || lib_dir.contains("$(") { return refuse(BAD, "unresolved footprint library path '$lib_dir'") }
     if lib_dir.lower().ends_with(".mod") { return refuse(BAD, "legacy footprint library '$lib_arg' is read-only") }
 
     let .Some(mod_text) = strip_footprint_to_mod(fp_sexpr, entry_name) else {
