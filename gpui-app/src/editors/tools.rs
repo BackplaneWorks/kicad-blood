@@ -2,7 +2,7 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left, Oval};
-use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, Kind}};
+use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::rotation::{self, Rotation, Twist};
@@ -314,8 +314,10 @@ pub enum Edit {
     ChangeText { ids: Vec<u64>, to: Becomes, grid: f64 },
     /// Items in each other's places, in this order.
     SwapPlaces { ids: Vec<u64> },
-    /// Two pins of a symbol in each other's place, by their numbers.
-    SwapPins { id: u64, pins: [String; 2] },
+    /// Pins of a symbol, by their numbers, each in the place of the next and the last in that of the first.
+    SwapPins { id: u64, pins: Vec<String> },
+    /// The same on each of these ends.
+    PutOn { spots: Vec<PinSpot>, what: PutOn },
     /// The labels of each row take the names of those before them.
     SwapLabels { rows: Vec<Vec<u64>> },
     Route {
@@ -498,6 +500,22 @@ pub enum Starts {
     Line,
 }
 
+/// What a Pin Helper puts on each pin.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PutOn {
+    /// Wires whose other ends are moved by `delta` from one step of the grid off the pins.
+    Wires { delta: XY, step: f64 },
+    NoConnects,
+    Labels(LabelKind),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Helper {
+    Wires,
+    NoConnects,
+    Labels(LabelKind),
+}
+
 /// What a label or text on a sheet can be changed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -676,6 +694,10 @@ pub trait Picker {
     fn loose_end(&mut self, _item: u64, _raw: XY, _at: XY) -> Option<(XY, Starts)> {
         None
     }
+    /// What an edit of whole items takes when these are chosen.
+    fn workable(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        ids
+    }
     /// These with what is only selected together with them.
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
@@ -722,7 +744,10 @@ impl Default for RouteRules {
 enum Phase {
     Idle,
     /// Button down, not yet moved past the drag threshold.
-    Pressed { at: XY, hit: Option<u64>, with: Vec<u64>, mods: Mods },
+    /// `pulls`: what goes along when it is dragged from there.
+    Pressed { at: XY, hit: Option<u64>, with: Vec<u64>, pulls: Vec<u64>, mods: Mods },
+    /// Wires from several pins, one step of the grid long and on from there to the cursor.
+    Lead { spots: Vec<PinSpot>, step: f64 },
     Marquee { from: XY, to: XY, mods: Mods },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
@@ -1160,8 +1185,12 @@ impl Tools {
     }
     /// Take what is under the cursor when nothing is selected, as KiCad's hotkeys do.
     fn ensure_selection(&mut self, doc: &mut dyn Picker) -> bool {
+        if !self.selection.is_empty() {
+            self.selection = doc.workable(self.ids()).into_iter().collect();
+        }
         if self.selection.is_empty() {
             let hit: Vec<u64> = doc.hit(self.cursor).into_iter().collect();
+            let hit = doc.workable(hit);
             self.selection.extend(doc.whole(hit));
         }
         !self.selection.is_empty()
@@ -1238,6 +1267,25 @@ impl Tools {
         self.set_mode(Mode::Select);
         self.selection = ids.iter().copied().collect();
         self.phase = Phase::Part { ids, wires, labels, at, bends: vec![], slice };
+    }
+    /// Selected in this order.
+    pub fn choose(&mut self, ids: &[u64]) {
+        self.selection = ids.iter().copied().collect();
+        self.chosen_in.clear();
+        for id in ids {
+            if !self.chosen_in.contains(id) {
+                self.chosen_in.push(*id);
+            }
+        }
+    }
+    /// Wires from these ends, whose other ends follow the cursor until a click.
+    pub fn lead(&mut self, spots: Vec<PinSpot>, step: f64) {
+        self.set_mode(Mode::Select);
+        self.phase = Phase::Lead { spots, step };
+    }
+    /// How far the other ends of those wires are moved: the first of them is at the cursor.
+    fn led_by(&self, spots: &[PinSpot], step: f64) -> XY {
+        spots.first().map_or([0.; 2], |s| [0, 1].map(|i| self.cursor[i] - s.at[i] - s.away[i] * step))
     }
     pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
@@ -1859,24 +1907,34 @@ impl Tools {
         }
     }
     pub fn moved(&mut self, at: XY, threshold: f64) {
+        self.moved_to(at, at, threshold);
+    }
+    /// `raw` is the mouse itself, `at` where the grid puts it. As in KiCad a selection box goes by the mouse.
+    pub fn moved_to(&mut self, raw: XY, at: XY, threshold: f64) {
         self.point(at);
+        let grabbed = self.grabbed;
         match &mut self.phase {
-            Phase::Pressed { at: from, hit, with, mods } if dist(*from, at) > threshold => {
-                let (from, hit, with, mods) = (*from, *hit, std::mem::take(with), *mods);
+            Phase::Pressed { at: from, with, pulls, mods, .. } if dist(*from, at) > threshold || pulls.is_empty() && dist(grabbed, raw) > threshold => {
+                let (from, with, pulls, mods) = (*from, std::mem::take(with), std::mem::take(pulls), *mods);
                 (self.pulled, self.held, self.dragged) = (None, None, None);
                 self.twist = None;
                 self.free = false;
-                self.phase = match hit {
+                self.phase = match pulls.first() {
                     Some(id) => {
-                        if !self.selection.contains(&id) {
-                            self.select(with, mods);
+                        if !self.selection.contains(id) {
+                            // A pin is pulled with its symbol.
+                            self.select(if with.contains(id) { with } else { pulls }, mods);
+                        }
+                        if self.keeps_wires {
+                            self.selection.retain(|id| !crate::engine::is_piece(*id));
                         }
                         Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
                     }
-                    None => Phase::Marquee { from, to: at, mods },
+                    None => Phase::Marquee { from: grabbed, to: raw, mods },
                 };
             }
-            Phase::Marquee { to, .. } | Phase::Carry { to, .. } => *to = at,
+            Phase::Marquee { to, .. } => *to = raw,
+            Phase::Carry { to, .. } => *to = at,
             Phase::Shape { from, to, .. } if to.is_some() || dist(*from, at) > threshold => *to = Some(at),
             _ => {}
         }
@@ -1911,6 +1969,9 @@ impl Tools {
             // `KicadBloodPane::apply` gives what follows the new items.
             return [edit].into_iter().chain(Self::untwist(self.twist.take(), &[], d)).collect();
         }
+        if matches!(self.phase, Phase::Lead { .. }) {
+            return self.finish();
+        }
         if let Phase::Part { bends, slice, .. } = &mut self.phase {
             if bends.last() != Some(&at) {
                 bends.push(at);
@@ -1944,7 +2005,7 @@ impl Tools {
                     }
                     None => {
                         let hit = doc.hit(raw);
-                        Phase::Pressed { at, hit, with: doc.whole(hit.into_iter().collect()), mods }
+                        Phase::Pressed { at, hit, with: doc.whole(hit.into_iter().collect()), pulls: doc.workable(hit.into_iter().collect()), mods }
                     }
                 };
                 vec![]
@@ -2349,6 +2410,11 @@ impl Tools {
                 [] => vec![],
                 [to, ref more @ ..] => vec![Edit::BreakWires { ids, at, to, more: more.to_vec(), slice }],
             },
+            (Phase::Lead { spots, step }, _) => {
+                let delta = self.led_by(&spots, step);
+                let none = crate::engine::leads(&spots, delta, step).iter().all(Vec::is_empty);
+                if none { vec![] } else { vec![Edit::PutOn { spots, what: PutOn::Wires { delta, step } }] }
+            }
             (Phase::Path { points }, Mode::Unfold { net, at, label: Some(label) }) => {
                 let done = Edit::Unfold { at: *at, size: sub(points[0], *at), net: net.clone(), label: *label, turn: self.angle, points: simplify(&points) };
                 // The next wire starts wherever it is clicked.
@@ -2600,6 +2666,10 @@ impl Tools {
             }
             Phase::Paste { shapes, from, .. } => {
                 self.held_shapes(shapes.iter(), sub(self.cursor, *from)).collect()
+            }
+            Phase::Lead { spots, step } => {
+                let all = crate::engine::leads(spots, self.led_by(spots, *step), *step);
+                all.iter().flat_map(|path| run(path, 0.1524, color("Wires"))).collect()
             }
             Phase::Part { wires, labels, at, bends, slice, .. } => {
                 let corners: Vec<XY> = bends.iter().copied().chain([self.cursor]).collect();
@@ -2957,11 +3027,21 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_box_goes_by_the_mouse_and_not_by_the_grid() {
+        let mut t = Tools::default();
+        t.down([20.3, 20.4], [20., 20.], 1, Mods::default(), &mut Fake);
+        t.moved_to([20.4, 20.4], [20., 20.], 0.2);
+        assert!(!matches!(t.phase, Phase::Marquee { .. }));
+        t.moved_to([20.7, 20.8], [20., 20.], 0.2);
+        assert!(matches!(t.phase, Phase::Marquee { from, to, .. } if from == [20.3, 20.4] && to == [20.7, 20.8]), "{:?}", t.phase);
+    }
+
+    #[test]
     fn marquee_direction_decides_inside_or_touching() {
         for (from, to, want) in [([-2., -2.], [10., 2.], vec![1]), ([10., 2.], [-2., -2.], vec![1, 2])] {
             let mut t = Tools::default();
             // press off any item so it starts a marquee
-            t.down([5., 5.], from, 1, NONE, &mut Fake);
+            t.down(from, from, 1, NONE, &mut Fake);
             t.moved(to, 0.1);
             t.up(to, &mut Fake);
             assert_eq!(t.ids(), want);

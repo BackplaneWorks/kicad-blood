@@ -20,6 +20,10 @@ pub struct Marker {
 }
 
 impl LayerInfo {
+    /// The fields of symbols, sheets and labels, which KiCad does not count for where those are.
+    pub fn is_field(&self) -> bool {
+        matches!(self.name.as_str(), "References" | "Values" | "Fields")
+    }
     pub fn new(id: i32, name: String) -> Self {
         let rgb = match name.as_str() {
             "Junctions" => crate::theme::layer_color_u32("Wires"),
@@ -374,7 +378,11 @@ trait Session {
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
-    fn swappable(&mut self) -> Result<Vec<Swappable>, String>;
+    fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String>;
+    fn sheet_pin_spots(&mut self) -> Result<Vec<(u64, PinSpot)>, String>;
+    fn in_place_of_pins(&self, ids: &[u64]) -> Result<Vec<u64>, String>;
+    fn owner(&self, id: u64) -> Result<u64, String>;
+    fn pin_name(&self, id: u64) -> Result<String, String>;
     fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String>;
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
@@ -575,9 +583,26 @@ impl Document {
         self.engine.all_nets()
     }
     /// The pins of all symbols on the sheet, with the label that each has to itself.
-    pub fn swappable(&mut self) -> Result<Vec<Swappable>, String> {
+    pub fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String> {
         let _turn = agents::person();
         self.engine.swappable()
+    }
+    /// The pins of the sheets on this one, each by the number it is selected by.
+    pub fn sheet_pin_spots(&mut self) -> Result<Vec<(u64, PinSpot)>, String> {
+        let _turn = agents::person();
+        self.engine.sheet_pin_spots()
+    }
+    /// What an edit of whole items takes when these are chosen on a sheet, some of which may be pins.
+    pub fn in_place_of_pins(&self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        self.engine.in_place_of_pins(ids)
+    }
+    /// The name of a sheet's pin as the file has it.
+    pub fn pin_name(&self, id: u64) -> Result<String, String> {
+        self.engine.pin_name(id)
+    }
+    /// The item that a piece belongs to, or the item itself.
+    pub fn owner(&self, id: u64) -> Result<u64, String> {
+        self.engine.owner(id)
     }
     /// The ends on a sheet that nothing is connected to, where a click starts a wire.
     pub fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String> {
@@ -1267,6 +1292,7 @@ pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
+pub use blood::on_pins::{PinSpot, leads};
 pub use blood::{loose_ends::LooseEnd, pin_swaps::Swappable};
 pub(crate) use blood::renew;
 pub use blood::bulk::{Class, Line, NetSizes};

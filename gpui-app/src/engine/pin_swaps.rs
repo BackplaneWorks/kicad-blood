@@ -1,6 +1,7 @@
 //! Pins of a symbol in each other's place, and the labels on pins or units exchanged, by KiCad's rules.
 use super::back_annotate::{Sheets, exchange_pins};
 use super::back_nets::{Pin, library, pins};
+use super::on_pins::{self, PinSpot};
 use super::update_pcb::word;
 use super::*;
 use crate::editors::sexpr::{Sexpr, quote};
@@ -10,9 +11,15 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swappable {
     pub symbol: u64,
+    /// Its own number, by which it is selected.
+    pub id: Option<u64>,
+    /// What a Pin Helper puts on it.
+    pub spot: PinSpot,
     pub reference: String,
     pub number: String,
+    /// By the function chosen for it.
     pub name: String,
+    pub kind: String,
     pub at: XY,
     /// The one label on its wire, if no other pin is on that.
     pub label: Option<(u64, String)>,
@@ -149,17 +156,34 @@ impl Doc {
         let ids: HashMap<(u64, u64), u64> = self.items.iter().zip(&self.ids).filter(|(t, _)| t.parent == KB_NONE).map(|(t, id)| ((t.uuid_hi, t.uuid_lo), *id)).collect();
         let id = |i: usize| ids.get(&uuid_words(&word(&sheet.items()[i], "uuid"))?).copied();
         let labels = labels(&sheet, &all);
+        let mut own: HashMap<(u64, String, At), u64> = HashMap::new();
+        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| t.kind == KB_ITEM_PIN) {
+            if let Some(&piece) = self.pieces.of.get(i).filter(|p| **p != 0) {
+                own.entry((self.ids[i], self.text_at(t.name_off, t.name_len)?.to_owned(), (t.at_x, t.at_y))).or_insert(piece);
+            }
+        }
         Ok(all.iter().zip(labels).filter_map(|((i, pin), label)| {
             let n = &sheet.items()[*i];
+            let (symbol, reference) = (id(*i)?, self.unit_here(n).0.unwrap_or_else(|| update_pcb::said(n, "Reference")));
             Some(Swappable {
-                symbol: id(*i)?,
-                reference: self.unit_here(n).0.unwrap_or_else(|| update_pcb::said(n, "Reference")),
+                symbol,
+                id: own.get(&(symbol, pin.number.clone(), nm(pin.at))).copied(),
+                spot: on_pins::of_symbol(pin, &reference),
+                reference,
                 number: pin.number.clone(),
-                name: pin.name.clone(),
+                name: if pin.shown.is_empty() { pin.name.clone() } else { pin.shown.clone() },
+                kind: pin.kind.clone(),
                 at: pin.at,
                 label: label.and_then(|l| Some((id(l)?, sheet.items()[l].arg(0)))),
             })
         }).collect())
+    }
+    /// The pins of the sheets on this one, each by its own number.
+    pub(super) fn sheet_pin_spots(&mut self) -> R<Vec<(u64, PinSpot)>> {
+        let sheet = self.whole_sheet()?;
+        let vars = std::cell::OnceCell::new();
+        let ids: HashMap<(u64, u64), u64> = self.items.iter().zip(&self.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|(t, p)| ((t.uuid_hi, t.uuid_lo), *p)).collect();
+        Ok(sheet.all("sheet").flat_map(|s| s.all("pin")).filter_map(|p| Some((*ids.get(&uuid_words(&word(p, "uuid"))?)?, on_pins::of_sheet(p, self.spelled(&p.arg(0), "", None, &vars))?))).collect())
     }
     /// The rows of labels that change places when these units exchange theirs.
     pub(super) fn unit_labels(&mut self, ids: &[u64]) -> R<Vec<Vec<u64>>> {
@@ -200,8 +224,9 @@ impl Doc {
         }
         Ok(out)
     }
-    /// The symbol with these two pins in each other's place, and its new drawing when the sheet has none like it.
-    pub(super) fn swap_two_pins(&mut self, id: u64, two: [&str; 2]) -> R<Vec<Sexpr>> {
+    /// The symbol with each of these pins, by number, in the place of the next and the last in that of the first,
+    /// and its new drawing when the sheet has none like it.
+    pub(super) fn swap_two_pins<S: AsRef<str>>(&mut self, id: u64, row: impl AsRef<[S]>) -> R<Vec<Sexpr>> {
         let sheet = self.whole_sheet()?;
         let t = self.get(id)?;
         let at = *self.places(&sheet).get(&(t.uuid_hi, t.uuid_lo)).ok_or("The symbol is not on the sheet")?;
@@ -211,7 +236,11 @@ impl Doc {
         }
         let unit = self.unit_here(n).1;
         let mut sheets = Sheets::one(sheet);
-        exchange_pins(&mut sheets, (0, at), unit, &[two]).ok_or("The symbol has no such two pins")?;
+        let pairs: Vec<[&str; 2]> = row.as_ref().windows(2).map(|w| [w[0].as_ref(), w[1].as_ref()]).collect();
+        if pairs.is_empty() || pairs.iter().any(|p| p[0] == p[1]) {
+            return Err("Select two or more pins of one symbol".into());
+        }
+        exchange_pins(&mut sheets, (0, at), unit, &pairs).ok_or("The symbol has no such two pins")?;
         Ok(sheets.changed())
     }
 }
