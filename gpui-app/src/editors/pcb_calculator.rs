@@ -20,7 +20,7 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ShapedLine, SharedString,
-    TextRun, UTF16Selection, Window, div, fill, point, px, size,
+    UTF16Selection, Window, div, point, px, size,
 };
 
 use super::board_setup::{Clip, TextBox};
@@ -1607,24 +1607,6 @@ fn fmt_ohm(v: f64) -> String {
     }
 }
 
-/// The text in a field with its caret and selection. A text wider than the field shows the part with the caret.
-fn draw_edit(edit: &TextBox, bounds: Bounds<Pixels>, t: &Theme, drawn: &RefCell<Option<(Point<Pixels>, ShapedLine)>>, window: &mut Window, cx: &mut App) {
-    let (height, inset, font) = (px(14.), px(8.), window.text_style().font());
-    let range = edit.selected();
-    let run = |len: usize, color: gpui::Rgba| TextRun { len, font: font.clone(), color: color.into(), background_color: None, underline: None, strikethrough: None };
-    let runs: Vec<TextRun> = [run(range.start, t.text().into()), run(range.len(), t.on_accent().into()), run(edit.text.len() - range.end, t.text().into())].into_iter().filter(|r| r.len > 0).collect();
-    let line = window.text_system().shape_line(edit.text.clone().into(), px(11.), &runs, None);
-    let past = (line.x_for_index(edit.caret) + inset * 2. - bounds.size.width).max(px(0.));
-    let from = point(bounds.origin.x + inset - past, bounds.origin.y + (bounds.size.height - height) / 2.);
-    let x = |at: usize| from.x + line.x_for_index(at);
-    if !range.is_empty() {
-        window.paint_quad(fill(Bounds::new(point(x(range.start), from.y), size(x(range.end) - x(range.start), height)), t.accent()));
-    }
-    _ = line.paint(from, height, window, cx);
-    window.paint_quad(fill(Bounds::new(point(x(edit.caret), from.y), size(px(1.), height)), t.accent()));
-    *drawn.borrow_mut() = Some((from, line));
-}
-
 impl Render for PcbCalculatorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -1686,7 +1668,7 @@ impl Render for PcbCalculatorView {
                                         gpui::canvas(
                                             |_, _, _| {},
                                             move |bounds, _, window, cx| {
-                                                draw_edit(&edit, bounds, &t, &drawn, window, cx);
+                                                edit.draw_edit(bounds, &t, &drawn, window, cx);
                                                 window.handle_input(
                                                     &ime_focus,
                                                     ElementInputHandler::new(bounds, ime_entity.clone()),

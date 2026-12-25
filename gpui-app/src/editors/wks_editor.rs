@@ -5,6 +5,9 @@
 //! delete of `line`, `rect`, `tbtext`, `polygon`, and `bitmap` items, undo/redo, paper-size preview switching, and
 //! checked saves via [`crate::engine::replace_unchanged`].
 
+use super::board_setup::{Clip, TextBox};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -626,7 +629,8 @@ pub struct WksEditorView {
     theme: Theme,
     focus: FocusHandle,
     selected: Option<usize>,                      // root_idx
-    editing: Option<(PropField, String, String)>, // (field, original, current)
+    editing: Option<(PropField, String, TextBox)>, // (field, original, current)
+    drawn: Rc<RefCell<Option<(GpuiPoint<Pixels>, gpui::ShapedLine)>>>,
     ime_marked_utf16: usize,
     dragging: Option<[f64; 2]>,
     pulling: Option<(Grip, Point, Sexpr)>,
@@ -673,6 +677,7 @@ impl WksEditorView {
             focus: cx.focus_handle(),
             selected,
             editing: None,
+            drawn: Default::default(),
             ime_marked_utf16: 0,
             dragging: None,
             pulling: None,
@@ -692,7 +697,7 @@ impl WksEditorView {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Drawing Sheet".into());
-        if self.doc.is_unsaved() {
+        if self.is_unsaved() {
             format!("{base} *")
         } else {
             base
@@ -704,7 +709,7 @@ impl WksEditorView {
             || self
                 .editing
                 .as_ref()
-                .is_some_and(|(field, orig, cur)| *field != PropField::Variables && orig != cur)
+                .is_some_and(|(field, orig, cur)| *field != PropField::Variables && orig != &cur.text)
             || self.pulling.is_some()
     }
 
@@ -725,7 +730,7 @@ impl WksEditorView {
 
     fn refresh_scene(&mut self) {
         let vars = match &self.editing {
-            Some((PropField::Variables, _, draft)) => draft,
+            Some((PropField::Variables, _, draft)) => &draft.text,
             _ => &self.variables,
         };
         let mut root = self.doc.root.clone();
@@ -738,7 +743,7 @@ impl WksEditorView {
                 && item.key() == "tbtext"
                 && item.items().len() > 1
             {
-                item.items_mut()[1] = quote(text);
+                item.items_mut()[1] = quote(&text.text);
             }
         }
         let (scene, bounds) = self.doc.preview(self.paper, vars, root, Some(&self.scene));
@@ -827,7 +832,9 @@ impl WksEditorView {
     }
 
     fn commit_edit(&mut self) -> Result<(), String> {
-        let Some((field, orig, raw)) = self.editing.clone() else {
+        self.ime_marked_utf16 = 0;
+        let Some((field, orig, raw)) = self.editing.as_ref()
+            .map(|(f, orig, edit)| (*f, orig.clone(), edit.text.clone())) else {
             return Ok(());
         };
         if field == PropField::Variables {
@@ -949,17 +956,18 @@ impl WksEditorView {
         Ok(())
     }
 
-    fn insert_text(&mut self, text: &str) -> bool {
-        let Some((_, _, buf)) = &mut self.editing else {
-            return false;
-        };
-        let clean = filter_wks_input(text);
-        if clean.is_empty() {
-            return false;
+    fn point_in_field(&mut self, field: PropField, x: Pixels, extend: bool, whole: bool) {
+        if let Some((active, _, edit)) = &mut self.editing
+            && *active == field
+            && let Some((from, line)) = self.drawn.borrow().as_ref()
+            && line.text.as_ref() == edit.text
+        {
+            if whole {
+                edit.key("a", true, false, None);
+            } else {
+                edit.go(line.closest_index_for_x(x - from.x), extend);
+            }
         }
-        buf.push_str(&clean);
-        self.refresh_scene();
-        true
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -991,20 +999,20 @@ impl WksEditorView {
                         self.message = Some(err);
                     }
                 }
-                "backspace" => {
-                    text.pop();
-                }
-                "v" if ctrl => {
-                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        text.push_str(&filter_wks_input(t.trim()));
+                key => {
+                    let typed = e.keystroke.key_char.as_deref()
+                        .filter(|_| !m.control && !m.alt && !m.platform && !m.function)
+                        .map(filter_wks_input).filter(|t| !t.is_empty());
+                    match text.key(key, ctrl, m.shift, typed.as_deref()) {
+                        Some(Clip::Copy(t)) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(t)),
+                        Some(Clip::Paste) => {
+                            if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                                replace_property_text(text, None, &t);
+                            }
+                        }
+                        None => {}
                     }
                 }
-                _ if !m.control && !m.alt && !m.platform && !m.function => {
-                    if let Some(ch) = e.keystroke.key_char.as_deref() {
-                        text.push_str(&filter_wks_input(ch));
-                    }
-                }
-                _ => return,
             }
             self.refresh_scene();
             cx.stop_propagation();
@@ -1076,15 +1084,27 @@ fn filter_wks_input(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
+fn replace_property_text(edit: &mut TextBox, range: Option<std::ops::Range<usize>>, raw: &str) -> bool {
+    let clean = filter_wks_input(raw);
+    if clean.is_empty() && (!raw.is_empty() || range.is_none()) {
+        return false;
+    }
+    edit.replace_utf16_range(range, &clean);
+    true
+}
+
 impl EntityInputHandler for WksEditorView {
     fn text_for_range(
         &mut self,
-        _: std::ops::Range<usize>,
-        _: &mut Option<std::ops::Range<usize>>,
+        range: std::ops::Range<usize>,
+        actual: &mut Option<std::ops::Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        let (_, _, edit) = self.editing.as_ref()?;
+        let (text, adjusted) = edit.text_for_utf16_range(range);
+        *actual = Some(adjusted);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -1095,7 +1115,7 @@ impl EntityInputHandler for WksEditorView {
     ) -> Option<UTF16Selection> {
         self.editing
             .as_ref()
-            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+            .map(|(_, _, edit)| edit.utf16_selection())
     }
 
     fn marked_text_range(
@@ -1115,14 +1135,19 @@ impl EntityInputHandler for WksEditorView {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<std::ops::Range<usize>>,
+        range: Option<std::ops::Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let had_mark = self.ime_marked_utf16 != 0;
         self.ime_marked_utf16 = 0;
-        if self.insert_text(text) || had_mark {
+        if let Some((_, _, edit)) = &mut self.editing
+            && replace_property_text(edit, range, text)
+        {
+            self.refresh_scene();
+            cx.notify();
+        } else if had_mark {
             cx.notify();
         }
     }
@@ -1151,7 +1176,12 @@ impl EntityInputHandler for WksEditorView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+        let (_, _, edit) = self.editing.as_ref()?;
+        let mut at = element_bounds.origin;
+        if let Some((from, line)) = self.drawn.borrow().as_ref() {
+            at.x = from.x + line.x_for_index(edit.caret);
+        }
+        Some(Bounds::new(at, size(px(1.), px(16.))))
     }
 
     fn character_index_for_point(
@@ -1259,7 +1289,8 @@ impl Render for WksEditorView {
             })
             .collect();
 
-        let editing = self.editing.clone();
+        let editing = &self.editing;
+        let drawn = self.drawn.clone();
         let ime_focus_base = self.focus.clone();
         let ime_entity_base = cx.entity();
         let prop_row = |id_tag: &'static str,
@@ -1268,14 +1299,8 @@ impl Render for WksEditorView {
                         val: String,
                         cx: &mut Context<Self>| {
             let active = editing.as_ref().is_some_and(|(f, _, _)| *f == field);
-            let shown = if active {
-                format!(
-                    "{}|",
-                    editing.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or("")
-                )
-            } else {
-                val.clone()
-            };
+            let shown = if active { "\u{a0}".to_owned() } else { val.clone() };
+            let drawn = drawn.clone();
             let ime_focus = ime_focus_base.clone();
             let ime_entity = ime_entity_base.clone();
             div()
@@ -1297,12 +1322,16 @@ impl Render for WksEditorView {
                         .border_color(if active { t.accent() } else { t.line() })
                         .text_size(px(10.))
                         .text_color(t.text())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .child(SharedString::from(shown))
                         .when(active, |d| {
+                            let edit = editing.as_ref().unwrap().2.clone();
                             d.child(
                                 gpui::canvas(
                                     |_, _, _| {},
                                     move |bounds, _, window, cx| {
+                                        edit.draw_edit(bounds, &t, &drawn, window, cx);
                                         window.handle_input(
                                             &ime_focus,
                                             ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -1314,13 +1343,21 @@ impl Render for WksEditorView {
                                 .inset_0(),
                             )
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             this.focus.focus(window);
-                            if this.commit_edit().is_ok() {
-                                this.editing = Some((field, val.clone(), val.clone()));
-                                this.ime_marked_utf16 = 0;
+                            if active {
+                                this.point_in_field(field, e.position.x, e.modifiers.shift, e.click_count > 1);
+                            } else if this.commit_edit().is_ok() {
+                                this.editing = Some((field, val.clone(), TextBox::line(val.clone())));
+                                *this.drawn.borrow_mut() = None;
                             }
                             cx.notify();
+                        }))
+                        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                            if active && e.pressed_button == Some(MouseButton::Left) {
+                                this.point_in_field(field, e.position.x, true, false);
+                                cx.notify();
+                            }
                         })),
                 )
         };
@@ -1701,7 +1738,7 @@ impl Render for WksEditorView {
                                         "wks-p-px",
                                         PropField::PosX,
                                         "Start/Pos X",
-                                        format!("{x:.2}"),
+                                        x.to_string(),
                                         cx,
                                     ));
                                 }
@@ -1710,7 +1747,7 @@ impl Render for WksEditorView {
                                         "wks-p-py",
                                         PropField::PosY,
                                         "Start/Pos Y",
-                                        format!("{y:.2}"),
+                                        y.to_string(),
                                         cx,
                                     ));
                                 }
@@ -1719,7 +1756,7 @@ impl Render for WksEditorView {
                                         "wks-p-ex",
                                         PropField::EndX,
                                         "End X",
-                                        format!("{x:.2}"),
+                                        x.to_string(),
                                         cx,
                                     ));
                                 }
@@ -1728,7 +1765,7 @@ impl Render for WksEditorView {
                                         "wks-p-ey",
                                         PropField::EndY,
                                         "End Y",
-                                        format!("{y:.2}"),
+                                        y.to_string(),
                                         cx,
                                     ));
                                 }
@@ -1737,7 +1774,7 @@ impl Render for WksEditorView {
                                         "wks-p-lw",
                                         PropField::LineWidth,
                                         "Line width",
-                                        format!("{w:.3}"),
+                                        w.to_string(),
                                         cx,
                                     ));
                                 }
@@ -1887,6 +1924,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "SENTINEL");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn property_selection_replacement_and_undo() {
+        let mut edit = TextBox::line("A😀B".into());
+        edit.key("end", false, false, None);
+        edit.key("left", false, false, None);
+        edit.key("left", false, true, None);
+        let selection = edit.utf16_selection();
+        assert!(selection.reversed);
+        assert_eq!(selection.range, 1..3);
+        assert!(!replace_property_text(&mut edit, Some(1..3), "\r"));
+        assert_eq!(edit.text, "A😀B");
+        assert!(replace_property_text(&mut edit, Some(1..3), "C"));
+        assert_eq!(edit.text, "ACB");
+        edit.key("z", true, false, None);
+        assert_eq!(edit.text, "A😀B");
+        assert!(replace_property_text(&mut edit, Some(1..3), ""));
+        assert_eq!(edit.text, "AB");
     }
 
     #[test]

@@ -1,5 +1,9 @@
 //! Text being typed: one line in a table, or a whole file.
 
+use crate::theme::Theme;
+use gpui::{App, Bounds, Pixels, Point, ShapedLine, TextRun, Window, fill, point, px, size};
+use std::cell::RefCell;
+
 #[derive(Debug, Clone, Default)]
 pub struct TextBox {
     pub text: String,
@@ -23,6 +27,25 @@ pub enum Clip {
 }
 
 impl TextBox {
+    /// The text in a field with its caret and selection. A text wider than the field shows the part with the caret.
+    pub(crate) fn draw_edit(&self, bounds: Bounds<Pixels>, t: &Theme, drawn: &RefCell<Option<(Point<Pixels>, ShapedLine)>>, window: &mut Window, cx: &mut App) {
+        let (height, inset, font) = (px(14.), px(8.), window.text_style().font());
+        let range = self.selected();
+        let run = |len: usize, color: gpui::Rgba| TextRun { len, font: font.clone(), color: color.into(), background_color: None, underline: None, strikethrough: None };
+        let runs: Vec<TextRun> = [run(range.start, t.text().into()), run(range.len(), t.on_accent().into()), run(self.text.len() - range.end, t.text().into())].into_iter().filter(|r| r.len > 0).collect();
+        let line = window.text_system().shape_line(self.text.clone().into(), px(11.), &runs, None);
+        let past = (line.x_for_index(self.caret) + inset * 2. - bounds.size.width).max(px(0.));
+        let from = point(bounds.origin.x + inset - past, bounds.origin.y + (bounds.size.height - height) / 2.);
+        let x = |at: usize| from.x + line.x_for_index(at);
+        if !range.is_empty() {
+            window.paint_quad(fill(Bounds::new(point(x(range.start), from.y), size(x(range.end) - x(range.start), height)), t.accent()));
+        }
+        _ = line.paint(from, height, window, cx);
+        window.paint_quad(fill(Bounds::new(point(x(self.caret), from.y), size(px(1.), height)), t.accent()));
+        *drawn.borrow_mut() = Some((from, line));
+    }
+
+
     /// One line, all of it selected, so the first key replaces it.
     pub fn line(text: String) -> Self {
         Self { anchor: 0, caret: text.len(), text, ..Self::default() }
