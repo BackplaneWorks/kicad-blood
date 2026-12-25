@@ -763,3 +763,119 @@ test "jobs_rpc encodes DrcTaskResult, ErcTaskResult, and TaskStatusResponse" {
     let rc = encode_run_checks_response(7)
     assert rc.code == OK && uint(rc.body.view_of(), 1) == 7
 }
+
+priv fn run_drc_for_doc(s: Server, idx: u64, all_tracks: bool, parity: bool) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let d = s.docs[idx]
+    let now = kicad_doc.render(d.src) catch { _ => return (false, "the board cannot be written", std.bytes.Bytes.new()) }
+    if d.version < 20200922 { now = kicad_cli.plot.known_layers(now) }
+    if kicad_cli.plot.lettered(d.path, now, "") is .Some(full) { now = move full }
+    let home = s.libraries ?? kicad_cli.erc.library_home()
+    let req = "{\"path\":${std.json.encode(d.path)},\"text\":${std.json.encode(now)},\"all_track_errors\":$all_tracks,\"schematic_parity\":$parity,\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
+    let out: Option<str> = .None
+    provide { std.tasks.Tasks.Deterministic } {
+        out = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => return (false, "DRC failed", std.bytes.Bytes.new()) }
+    }
+    let raw = out ?? "{}"
+    (true, "", encode_drc_task_result_from_json(raw))
+}
+
+priv fn run_erc_for_doc(s: Server, idx: u64) -> (bool, str, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env } {
+    let d = s.docs[idx]
+    let now = kicad_doc.render(d.src) catch { _ => return (false, "the schematic cannot be written", std.bytes.Bytes.new()) }
+    let home = s.libraries ?? kicad_cli.erc.library_home()
+    let path_j = std.json.encode(d.path)
+    let req = "{\"path\":$path_j,\"texts\":{$path_j:${std.json.encode(now)}},\"config_dir\":${std.json.encode(home.config)},\"stock_dir\":${std.json.encode(home.stock)}}"
+    let out = eeschema.erc.dispatch("SchRunErc", req) catch { _ => return (false, "ERC failed", std.bytes.Bytes.new()) }
+    let raw = out ?? "{}"
+    (true, "", encode_erc_task_result_from_json(raw))
+}
+
+/// Dispatcher for `StartRefillZonesTask`, `StartDrcTask`, `GetDrcTaskResult`,
+/// `StartErcTask`, `GetErcTaskResult`, `GetTaskStatus`, and `RunChecks`.
+priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    if c.kind == "kiapi.common.tasks.GetTaskStatus" {
+        let tok = text(part(body, 1), 1)
+        for t in s.tasks {
+            if t.token == tok { return .Some(encode_task_status_response(t.state, t.error)) }
+        }
+        return .Some(refuse(BAD, "unknown task token: $tok"))
+    }
+    if c.kind == "kiapi.board.tasks.GetDrcTaskResult" || c.kind == "kiapi.schematic.tasks.GetErcTaskResult" {
+        let tok = text(part(body, 1), 1)
+        for t in s.tasks {
+            if t.token == tok {
+                if t.state != TS_COMPLETED { return .Some(refuse(INTERNAL, if t.error.is_empty() { "task did not complete" } else { t.error })) }
+                return .Some(good(t.result_kind, t.result_body.clone()))
+            }
+        }
+        return .Some(refuse(INTERNAL, "unknown task token: $tok"))
+    }
+    if c.kind == "kiapi.board.tasks.StartRefillZonesTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "refill-${s.jobs}"
+        let rep = refill_zones(mut s.docs[idx], c, body)
+        let ok = rep.code == OK
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "refill",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: if ok { "" } else { rep.words.clone() },
+            result_kind: "google.protobuf.Empty",
+            result_body: std.bytes.Bytes.new(),
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.board.tasks.StartDrcTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "drc-${s.jobs}"
+        let all_tracks = uint(body, 2) != 0
+        let parity = uint(body, 3) != 0
+        let (ok, err, res_bytes) = run_drc_for_doc(s, idx, all_tracks, parity)
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "drc",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: err,
+            result_kind: "kiapi.board.tasks.DrcTaskResult",
+            result_body: move res_bytes,
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.schematic.tasks.StartErcTask" {
+        let doc = part(body, 1)
+        let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        s.jobs += 1
+        let tok = "erc-${s.jobs}"
+        let (ok, err, res_bytes) = run_erc_for_doc(s, idx)
+        s.tasks.push(TaskRecord {
+            token: tok.clone(), kind: "erc",
+            state: if ok { TS_COMPLETED } else { TS_FAILED },
+            error: err,
+            result_kind: "kiapi.schematic.tasks.ErcTaskResult",
+            result_body: move res_bytes,
+        })
+        return .Some(encode_start_task_response(tok))
+    }
+    if c.kind == "kiapi.backplane.RunChecks" {
+        let fkind = uint(body, 1)
+        if fkind == 1 {
+            let .Some(idx) = find_doc(s, DOC_PCB, "") else { return .Some(unhandled(c.kind)) }
+            if uint(body, 2) != 0 {
+                let _ = refill_zones(mut s.docs[idx], c, [])
+            }
+            let _ = run_drc_for_doc(s, idx, false, uint(body, 3) != 0)
+            s.jobs += 1
+            return .Some(encode_run_checks_response(s.jobs))
+        }
+        if fkind == 2 {
+            let .Some(idx) = find_doc(s, DOC_SCH, "") else { return .Some(unhandled(c.kind)) }
+            let _ = run_erc_for_doc(s, idx)
+            s.jobs += 1
+            return .Some(encode_run_checks_response(s.jobs))
+        }
+        return .Some(refuse(BAD, "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"))
+    }
+    .None
+}
