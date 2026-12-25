@@ -111,8 +111,19 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
     out
 }
 
-/// What the items of a file need to know about it.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool }
+/// What the items of a file need to know about it. `sorts` is how often KiCad has sorted the shapes of a symbol it only just
+/// made before it writes them, 0 where that is not known.
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0 }
+
+/// Whether a library symbol has more than one unit.
+priv fn many_units(t: kicad_sexpr.Tree) -> bool {
+    for x in t.items() {
+        if !is_list(x, "symbol") { continue }
+        let name = x.arg(0).split("_")
+        if name.len() > 2 && whole_number(name[name.len() - 2]) > 1 { return true }
+    }
+    false
+}
 
 /// One item and all in it as KiCad writes them now.
 priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.Tree fails { NoUpgrade } {
@@ -126,6 +137,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         for i in 1..items.len() { rows.push(items[i].raw()) }
         return kicad_sexpr.strings("data", rows)
     }
+    // KiCad sorts the shapes of all units together, and how often is not known there.
+    let unsure = parent == "lib_symbols" && on.sorts > 0 && many_units(t)
     let children: Vec<kicad_sexpr.Tree> = []
     let words: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(match head { "convert" => "body_style", "directive_label" => "netclass_flag", _ => head })]
     for i in 1..items.len() {
@@ -160,7 +173,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
             children.push(kicad_sexpr.atoms("at", [from_steps(steps(x.arg(0))), from_steps(steps(x.arg(1))), if number(x.arg(2)) == 180.0 { "0" } else { "90" }]))
             continue
         }
-        let y = sheet_item(x, if parent == "lib_symbols" { "part" } else { head }, on)?
+        let y = if unsure { sheet_item(x, "part", Sheet { sorts: 0, ..on.clone() })? } else { sheet_item(x, if parent == "lib_symbols" { "part" } else { head }, on)? }
         // A hidden text says so itself.
         if name == "effects" && y.find("hide") is .Some(h) {
             if h.arg(0) == "yes" { children.push(flag("hide")) }
@@ -205,7 +218,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "project" && words.len() == 2 && on.rename && !on.fresh {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.parts()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.parts()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.sorts)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
@@ -325,8 +338,8 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
 /// A place in whole steps, with down as positive.
 priv fn step_key(x: i64, y: i64) -> str { "${wide((x + 1000000000000).to_u64(), 14)}${wide((y + 1000000000000).to_u64(), 14)}" }
 
-/// The drawings of one unit in KiCad's order: shapes, texts, then pins by number.
-priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+/// The drawings of one unit in KiCad's order: shapes, texts, then pins by number. `sorts`: see `Sheet`.
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 = 0) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     let own = ""
@@ -363,6 +376,17 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool) -> Vec<kica
         }
         keys.push("$key ${wide(i, 7)}")
         made.push(move x)
+    }
+    let placed: Vec<Placed> = []
+    let shapes: Vec<u64> = []
+    for i in 0..keys.len() {
+        if keys[i].byte(0) != '1' { continue }
+        shapes.push(i)
+        placed.push(Placed { x: whole_number(keys[i][1..15]).to_i64() - 1000000000000, y: whole_number(keys[i][15..29]).to_i64() - 1000000000000, rest: keys[i][29..keys[i].len()].clone() })
+    }
+    if sorts > 0 && far_out(placed) {
+        let order = left_order(placed, sorts)
+        for k in 0..order.len() { let i = shapes[order[k]]; keys[i] = "1${wide(k, 7)} ${wide(i, 7)}" }
     }
     keys.sort()
     let out: Vec<kicad_sexpr.Tree> = []
@@ -698,7 +722,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "schematic format $version" } }
-    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN, fresh: !seed.is_empty() }
+    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN, fresh: !seed.is_empty(), sorts: if seed.is_empty() { 0 } else { 3 } }
     let keyed: Map<str, u64> = Map.new()
     let rows: Vec<kicad_sexpr.Tree> = [node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["eeschema"]), kicad_sexpr.strings("generator_version", ["10.99"])]
     for x in whole.parts() {

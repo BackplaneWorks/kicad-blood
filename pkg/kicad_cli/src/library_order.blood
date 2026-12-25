@@ -1,0 +1,147 @@
+/// The order of a library symbol's shapes where one is an arc without a bend.
+///
+/// KiCad has the centre of such an arc at the edge of what 32 bits hold, and compares places by taking one from the other in
+/// 32 bits. That goes round, so "comes before" no longer holds from one shape to the next, and the order is what KiCad's
+/// sorted tree makes of the shapes as they come in.
+namespace kicad_cli.upgrade
+
+priv const NONE: u64 = 0xffffffff
+/// In place of a number of sorts: the shapes stay as they came, for a symbol that is written later.
+const AS_THEY_CAME: u64 = 99
+/// Further out than any drawing reaches.
+priv const FAR_OUT: i64 = 1000000000
+
+priv struct Leaf { left: u64, right: u64, up: u64, red: bool }
+
+/// A shape's place in KiCad's steps, and what decides between shapes in one place.
+priv struct Placed { x: i64, y: i64, rest: str }
+
+/// `a - b` in 32 bits.
+priv fn gap(a: i64, b: i64) -> i64 {
+    let d = a - b
+    if d > 2147483647 { d - 4294967296 } else if d < -2147483648 { d + 4294967296 } else { d }
+}
+
+priv fn comes_before(a: Placed, b: Placed) -> bool {
+    if a.x != b.x { return gap(a.x, b.x) < 0 }
+    if a.y != b.y { return gap(a.y, b.y) < 0 }
+    a.rest < b.rest
+}
+
+priv fn far_out(all: [Placed]) -> bool {
+    for p in all { if p.x > FAR_OUT || p.x < -FAR_OUT || p.y > FAR_OUT || p.y < -FAR_OUT { return true } }
+    false
+}
+
+/// Turns the branch at `n` over, to the left or to the right.
+priv fn turn_branch(mut t: Vec<Leaf>, mut root: u64, n: u64, left: bool) {
+    let c = if left { t[n].right } else { t[n].left }
+    let inner = if left { t[c].left } else { t[c].right }
+    if left { t[n].right = inner } else { t[n].left = inner }
+    if inner != NONE { t[inner].up = n }
+    let up = t[n].up
+    t[c].up = up
+    if up == NONE { root = c } else if t[up].left == n { t[up].left = c } else { t[up].right = c }
+    if left { t[c].left = n } else { t[c].right = n }
+    t[n].up = c
+}
+
+/// The order a `std::multiset` has the shapes in after they were put in one after the other.
+priv fn tree_order(all: [Placed]) -> Vec<u64> {
+    let t: Vec<Leaf> = []
+    let root = NONE
+    for k in 0..all.len() {
+        let up = NONE
+        let at = root
+        let left = true
+        while at != NONE {
+            up = at
+            left = comes_before(all[k], all[at])
+            at = if left { t[at].left } else { t[at].right }
+        }
+        t.push(Leaf { left: NONE, right: NONE, up, red: true })
+        if up == NONE { root = k } else if left { t[up].left = k } else { t[up].right = k }
+        let n = k
+        while n != root && t[t[n].up].red {
+            let p = t[n].up
+            let g = t[p].up
+            let on_left = t[g].left == p
+            let uncle = if on_left { t[g].right } else { t[g].left }
+            if uncle != NONE && t[uncle].red {
+                t[p].red = false
+                t[uncle].red = false
+                t[g].red = true
+                n = g
+                continue
+            }
+            if n == (if on_left { t[p].right } else { t[p].left }) {
+                n = p
+                turn_branch(mut t, mut root, n, on_left)
+            }
+            let q = t[n].up
+            t[q].red = false
+            t[g].red = true
+            turn_branch(mut t, mut root, g, !on_left)
+        }
+        t[root].red = false
+    }
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    let at = root
+    while at != NONE || !open.is_empty() {
+        while at != NONE { open.push(at); at = t[at].left }
+        let n = open.pop() ?? break
+        out.push(n)
+        at = t[n].right
+    }
+    out
+}
+
+/// One round of the insertion sort that `std::sort` does for up to 16 things.
+priv fn sorted_once(all: [Placed], order: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in order {
+        let at = out.len()
+        // What comes before the first goes there at once, whatever stands between.
+        if at > 0 && comes_before(all[n], all[out[0]]) { at = 0 }
+        else { while at > 0 && comes_before(all[n], all[out[at - 1]]) { at -= 1 } }
+        out.push(n)
+        let k = out.len() - 1
+        while k > at { out[k] = out[k - 1]; k -= 1 }
+        out[at] = n
+    }
+    out
+}
+
+/// The order KiCad writes the shapes in after it sorted them `sorts` times. Of more than 16 the sorts are left out.
+priv fn left_order(all: [Placed], sorts: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for k in 0..all.len() { order.push(k) }
+    if sorts == AS_THEY_CAME { return order }
+    if all.len() <= 16 { for _ in 0..sorts { order = sorted_once(all, order) } }
+    let rows: Vec<Placed> = []
+    for k in order { rows.push(all[k].clone()) }
+    let out: Vec<u64> = []
+    for k in tree_order(rows) { out.push(order[k]) }
+    out
+}
+
+test "shapes in a tree come out sorted, and an arc without a bend where the tree leaves it" {
+    let all: Vec<Placed> = []
+    for k in 0..200 { all.push(Placed { x: (k * 7919 % 211).to_i64() - 100, y: 0, rest: "" }) }
+    let out = tree_order(all)
+    assert out.len() == 200 && !far_out(all)
+    for k in 1..out.len() { assert all[out[k - 1]].x < all[out[k]].x }
+    // The far one comes before what is left of the middle and after what is right of it.
+    let far = Placed { x: -2147483548, y: 0, rest: "" }
+    assert comes_before(far, Placed { x: -500, y: 0, rest: "" }) && !comes_before(far, Placed { x: 500, y: 0, rest: "" })
+    let few = [Placed { x: 500, y: 0, rest: "" }, far.clone(), Placed { x: -500, y: 0, rest: "" }]
+    assert far_out(few) && tree_order(few) == [2, 0, 1]
+}
+
+test "an arc without a bend in a library and in a sheet of KiCad 17.4" {
+    // A made-up Easy-PC symbol, whose shapes the two files have in different orders.
+    let all: Vec<Placed> = []
+    for (x, y) in [(-25400i64, 57150i64), (51257, 26487), (-2147483548, 13250), (-25400, 25400), (-39641, -144322)] { all.push(Placed { x, y, rest: "" }) }
+    assert left_order(all, 2) == [4, 3, 0, 1, 2] && left_order(all, 3) == [2, 4, 3, 0, 1]
+}
