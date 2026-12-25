@@ -310,6 +310,13 @@ once around the whole group. If any path is blocked, nothing moves. `gap`
 is the least distance from that path to every other one. Paths of one net
 may touch, but their drills keep the hole-to-hole distance. `BoardShove.path` lists `path`, `mate_path`, then the `mates`
 in order.
+
+Tracks that are being dragged are still on the board in their old place.
+List their UUIDs in `moving` and that copper is no obstacle, for tracks
+and vias in a preview (`route.board_hits` with `shove`). The caller has
+to take them away in the same transaction. `plan_board_shove` refuses
+`moving`, as it would leave the old copper there.
+
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
 

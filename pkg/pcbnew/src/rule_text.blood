@@ -1,0 +1,512 @@
+namespace pcbnew.rules
+
+// The text of a `.kicad_dru`, read as KiCad's DRC_RULES_PARSER does. It stops at the first thing it finds
+// fault with, and then none of the rules count and KiCad runs no DRC at all.
+
+/// Why KiCad refuses a rule file. `rule` names the rule when it is no matter of a place in the text.
+pub struct Fault {
+    pub why: str
+    pub rule: str = ""
+    pub line: u64 = 0
+    pub offset: u64 = 0
+}
+
+/// KiCad's own words for it; `path` is the rule file.
+pub fn told(f: Fault, path: str) -> str {
+    let place = if f.line == 0 { f.rule } else { path }
+    "${f.why} in '$place', line ${f.line}, offset ${f.offset}."
+}
+
+@derive(Copy, Eq)
+priv enum Mark { None, Left, Right, Bar, Number, Symbol, Text, End }
+
+/// KiCad's lexer (DSNLEXER). Places are within `s`.
+priv struct Scan {
+    s: str
+    /// The line being read, and its number.
+    from: u64 = 0
+    to: u64 = 0
+    line: u64 = 0
+    next: u64 = 0
+    /// Where the last word ended in its line.
+    ended: u64 = 0
+    mark: Mark = .None
+    text: str = ""
+    /// Bytes in the text, which need not be letters.
+    size: u64 = 0
+    /// Blanks before the token.
+    blank: str = ""
+    /// The token's place in its line, from 0.
+    at: u64 = 0
+}
+
+priv fn blank(c: u8) -> bool { c is ' ' | '\n' | '\r' | '\t' | 0 }
+
+priv fn numeral(s: str) -> bool {
+    let i: u64 = 0
+    let some = false
+    if i < s.len() && (s.byte(i) is '-' | '+') { i += 1 }
+    while i < s.len() && digit(s.byte(i)) { i += 1; some = true }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && digit(s.byte(i)) { i += 1; some = true }
+    }
+    if some && i < s.len() && (s.byte(i) is 'e' | 'E') {
+        i += 1
+        some = false
+        if i < s.len() && (s.byte(i) is '-' | '+') { i += 1 }
+        while i < s.len() && digit(s.byte(i)) { i += 1; some = true }
+    }
+    some && i == s.len()
+}
+
+priv fn Scan.byte(q: Scan, i: u64) -> u8 { if i < q.to { q.s.byte(i) } else { 0 } }
+
+priv fn Scan.step(mut q: Scan) fails { Fault } {
+    q.blank = ""
+    if q.mark == .End {
+        // Asked again at the end, it is still where the last word ended.
+        q.at = q.ended
+        return
+    }
+    let cur = q.next
+    let gap = std.bytes.Bytes.new()
+    loop {
+        let fresh = cur >= q.to
+        if fresh {
+            q.line += 1
+            if q.to >= q.s.len() {
+                q.mark = .End
+                q.at = 0
+                return
+            }
+            q.from = q.to
+            while q.to < q.s.len() && q.s.byte(q.to) != '\n' { q.to += 1 }
+            if q.to < q.s.len() { q.to += 1 }
+            cur = q.from
+        }
+        while cur < q.to && blank(q.s.byte(cur)) {
+            gap.push_byte(q.s.byte(cur))
+            cur += 1
+        }
+        if fresh && cur < q.to && q.s.byte(cur) == '#' {
+            cur = q.to
+            continue
+        }
+        if cur < q.to { break }
+    }
+    q.blank = gap.to_str() ?? ""
+    let c = q.s.byte(cur)
+    q.size = 1
+    // A bar stands alone, as brackets do.
+    if c is '(' | ')' | '|' {
+        q.mark = if c == '(' { .Left } else if c == ')' { .Right } else { .Bar }
+        q.text = q.s[cur..cur + 1].clone()
+        q.next = cur + 1
+    } else if c == '"' {
+        cur += 1
+        q.quoted(cur)?
+    } else {
+        let e = cur
+        while e < q.to && !blank(q.s.byte(e)) && !(q.s.byte(e) is '(' | ')' | '|') { e += 1 }
+        q.text = q.s[cur..e].clone()
+        q.size = e - cur
+        q.mark = if numeral(q.text) { .Number } else { .Symbol }
+        q.next = e
+    }
+    q.at = cur - q.from
+    q.ended = q.next - q.from
+}
+
+/// A quoted text from behind its first quote. It ends on its line.
+priv fn Scan.quoted(mut q: Scan, from: u64) fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < q.to {
+        let c = q.s.byte(i)
+        i += 1
+        if c == '"' {
+            q.mark = .Text
+            q.size = out.len()
+            q.text = out.to_str() ?? ""
+            q.next = i
+            return
+        }
+        if c != '\\' { out.push_byte(c); continue }
+        if i >= q.to { break }
+        let e = q.s.byte(i)
+        i += 1
+        match e {
+            '"' | '\\' => out.push_byte(e)
+            'a' => out.push_byte(7)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'v' => out.push_byte(11)
+            'x' => {
+                let v: u64 = 0
+                let k: u64 = 0
+                while k < 2 {
+                    let h = q.byte(i)
+                    let d = if digit(h) { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 } else { 16 }
+                    if d == 16 { break }
+                    v = v * 16 + d.to_u64()
+                    i += 1
+                    k += 1
+                }
+                out.push_byte(if k > 0 { v.to_u8() } else { 'x' })
+            }
+            _ => {
+                i -= 1
+                let v: u64 = 0
+                let k: u64 = 0
+                while k < 3 && q.byte(i) >= '0' && q.byte(i) <= '7' {
+                    v = v * 8 + (q.byte(i) - '0').to_u64()
+                    i += 1
+                    k += 1
+                }
+                out.push_byte(if k > 0 { (v & 255).to_u8() } else { '\\' })
+            }
+        }
+    }
+    fail Fault { why: "Unterminated delimited string", line: q.line, offset: from - q.from + out.len() }
+}
+
+/// The word, where it is written without quotes.
+priv fn Scan.word(q: Scan) -> str { if q.mark == .Symbol { q.text.clone() } else { "" } }
+
+priv fn Scan.named(q: Scan) -> bool { q.mark == .Symbol || q.mark == .Text }
+
+/// The same rule file error with KiCad's prefix, `by` bytes on.
+priv fn Scan.wrong(q: Scan, why: str, by: u64) -> Fault { Fault { why: "ERROR: ${linked(why)}", line: q.line, offset: q.at + 1 + by } }
+
+/// A message without the first bar in it.
+priv fn linked(why: str) -> str {
+    for i in 0..why.len() { if why.byte(i) == '|' { return "${why[0..i]}${why[i + 1..why.len()]}" } }
+    why.clone()
+}
+
+/// A variable that nothing stands for. `${Class:...}` is none.
+priv fn Scan.resolved(q: Scan) fails { Fault } {
+    let i: u64 = 0
+    while i + 1 < q.text.len() {
+        if q.text.byte(i) != '$' || q.text.byte(i + 1) != '{' { i += 1; continue }
+        let e = i + 2
+        while e < q.text.len() && q.text.byte(e) != '}' { e += 1 }
+        if e == q.text.len() || !pcbnew.board.class_selector(q.text[i + 2..e]) { fail q.wrong("Unresolved text variable", i) }
+        i += 2
+    }
+}
+
+priv fn Scan.expected(q: Scan, what: str) -> Fault {
+    if q.text.starts_with(r"${") { return q.wrong("Unresolved text variable.", 0) }
+    q.wrong("Unrecognized item '${q.text}'.| Expected $what.", 0)
+}
+
+priv fn Scan.close(mut q: Scan) fails { Fault } {
+    q.step()?
+    if q.mark != .Right { fail q.wrong("Missing ')'.", 0) }
+}
+
+/// The words up to the closing bracket, with the blanks between them.
+priv fn Scan.expression(mut q: Scan) -> str fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    let deep: u64 = 1
+    loop {
+        q.step()?
+        if q.mark == .End { break }
+        if q.mark == .Left { deep += 1 }
+        if q.mark == .Right {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        if out.len() > 0 { out.push_str(q.blank) }
+        q.resolved()?
+        out.push_str(q.text)
+    }
+    out.to_str() ?? ""
+}
+
+/// The rules of a file, or why KiCad takes none of them. `text` has its variables replaced.
+priv fn read_rules(mut r: Rules, b: pcbnew.board.Board, text: str) -> Vec<Rule> fails { Fault } {
+    let q = Scan { s: text.clone() }
+    let out: Vec<Rule> = []
+    let version = false
+    // KiCad compiles the conditions once more when all is read, and then minds names it does not know.
+    let blamed: Option<str> = .None
+    loop {
+        q.step()?
+        if q.mark == .End { break }
+        q.resolved()?
+        if q.mark != .Left { fail q.wrong("Missing '('.", 0) }
+        q.step()?
+        let what = q.word()
+        if !version && what != "version" { fail q.wrong("Missing version statement.", 0) }
+        if what == "version" {
+            version = true
+            q.step()?
+            if q.mark == .Right { fail q.wrong("Missing version number.", 0) }
+            if q.mark != .Number { fail q.expected("version number") }
+            q.close()?
+        } else if what == "rule" {
+            let (rule, odd) = read_rule(mut r, b, mut q)?
+            if odd && blamed.is_none() { blamed = .Some(rule.name.clone()) }
+            out.push(move rule)
+        } else if q.mark == .End {
+            fail q.wrong("Incomplete statement.", 0)
+        } else {
+            fail q.expected("rule or version")
+        }
+    }
+    if blamed is .Some(rule) { fail Fault { why: "Parse error", rule: rule.clone() } }
+    out
+}
+
+/// Constraints that KiCad looks up for one item at a time.
+priv fn unary(k: Ct) -> bool {
+    k is .HoleSize | .TextHeight | .LineWidth | .TrackLength | .Annular | .MaskExpansion | .PasteAbs | .PasteRel | .Disallow | .ViaDiameter | .Length | .ChainLength | .StubLength | .ReturnPath | .Skew | .ViaCount | .Assertion | .ViaDangling | .BridgedMask | .StackDepth | .AspectRatio
+}
+
+/// One rule, and whether KiCad fails to compile its condition.
+priv fn read_rule(mut r: Rules, b: pcbnew.board.Board, mut q: Scan) -> (Rule, bool) fails { Fault } {
+    q.step()?
+    if !q.named() { fail q.wrong("Missing rule name.", 0) }
+    q.resolved()?
+    let rule = Rule { name: q.text.clone(), limits: [] }
+    let odd = false
+    let line: u64 = 0
+    let offset: u64 = 0
+    loop {
+        q.step()?
+        if q.mark == .Right || q.mark == .End { break }
+        q.resolved()?
+        if q.mark != .Left { fail q.wrong("Missing '('.", 0) }
+        q.step()?
+        match q.word() {
+            "constraint" => read_constraint(mut r, mut rule, mut q)?
+            "condition" => {
+                q.step()?
+                if q.mark == .Right { fail q.wrong("Missing condition expression.", 0) }
+                if !q.named() { fail q.expected("quoted expression") }
+                q.resolved()?
+                rule.source = q.text.clone()
+                line = q.line
+                offset = q.at + 1
+                let m = whole(mut r, q.text)
+                if !m.bad.is_empty() { fail q.wrong("Could not parse expression '${q.text}'.", 0) }
+                odd = !m.odd.is_empty()
+                rule.when = m.root
+                rule.pair = m.pair
+                rule.second = m.second
+                q.close()?
+            }
+            "layer" => {
+                // One for all layers goes unnoticed.
+                if rule.layers != 0xffffffffffffffff && rule.layers != layer_match(b, "*") { fail q.wrong("'layer' keyword already present.", 0) }
+                q.step()?
+                if q.mark == .Right { fail q.wrong("Missing layer name or type.", 0) }
+                rule.layers = match q.word() {
+                    "outer" => 5
+                    "inner" => pcbnew.board.ALL_CU & ~5u64
+                    _ => layer_match(b, q.text)
+                }
+                if rule.layers == 0 {
+                    q.resolved()?
+                    fail q.wrong("Unrecognized layer '${q.text}'.", 0)
+                }
+                q.close()?
+            }
+            "severity" => {
+                q.step()?
+                if q.mark == .Right || q.mark == .End { fail q.wrong("Missing severity name.", 0) }
+                rule.severity = match q.word() {
+                    "ignore" => .Ignore
+                    "warning" => .Warning
+                    "error" => .Error
+                    "exclusion" => .Exclusion
+                    _ => fail q.expected("ignore, warning, error, or exclusion")
+                }
+                q.close()?
+            }
+            _ => {
+                if q.mark == .End { fail q.wrong("Incomplete statement.", 0) }
+                fail q.expected("constraint, condition, or disallow")
+            }
+        }
+    }
+    if q.mark != .Right { fail q.wrong("Missing ')'.", 0) }
+    if rule.pair {
+        for l in rule.limits {
+            if !rule.second && (l.kind is .Length | .ChainLength | .Skew) { continue }
+            if unary(l.kind) {
+                fail Fault { why: "ERROR: ${linked("Item 'B' is not available for a single-item constraint in rule '${rule.name}'.")}", line, offset }
+            }
+        }
+    }
+    (rule, odd)
+}
+
+const FIRST_KINDS: str = "assertion, clearance, hole_clearance, edge_clearance, physical_clearance, physical_hole_clearance, courtyard_clearance, silk_clearance, hole_size, hole_to_hole, track_width, track_angle, track_segment_length, annular_width, disallow, zone_connection, thermal_relief_gap, thermal_spoke_width, min_resolved_spokes, microvia_stack_depth, hole_aspect_ratio, solder_mask_expansion, "
+
+priv fn read_constraint(mut r: Rules, mut rule: Rule, mut q: Scan) fails { Fault } {
+    q.step()?
+    q.resolved()?
+    if q.mark == .Right || q.mark == .End {
+        fail q.wrong("Missing constraint type.|  Expected ${FIRST_KINDS}solder_paste_abs_margin, solder_paste_rel_margin, length, net_chain_length, skew, via_count, via_dangling, via_diameter, diff_pair_gap or diff_pair_uncoupled.", 0)
+    }
+    let .Some(kind) = kind_of(q.word()) else {
+        fail q.expected("${FIRST_KINDS}solder_mask_sliver, solder_paste_abs_margin, solder_paste_rel_margin, length, line_width, net_chain_length, skew, via_count, via_dangling, via_diameter, diff_pair_gap, diff_pair_uncoupled or bridged_mask")
+    }
+    if rule.limits.any({ l => l.kind == kind }) { fail q.wrong("Rule already has a '${q.text}' constraint.", 0) }
+    let l = Limit { kind }
+    match kind {
+        .Disallow => {
+            loop {
+                q.step()?
+                if q.mark == .Right { break }
+                if q.mark == .End { fail q.wrong("Missing ')'.", 0) }
+                // Quotes make no difference here.
+                l.flags |= match if q.named() { q.text.clone() } else { "" } {
+                    "track" => NO_TRACK
+                    "via" => NO_THROUGH | NO_BLIND | NO_BURIED | NO_MICRO
+                    "through_via" => NO_THROUGH
+                    "blind_via" => NO_BLIND
+                    "buried_via" => NO_BURIED
+                    "micro_via" => NO_MICRO
+                    "pad" => NO_PAD
+                    "zone" => NO_ZONE
+                    "text" => NO_TEXT
+                    "graphic" => NO_GRAPHIC
+                    "hole" => NO_HOLE
+                    "footprint" => NO_FOOTPRINT
+                    _ => fail q.expected("track, via, through_via, blind_via, micro_via, buried_via, pad, zone, text, graphic, hole, or footprint.")
+                }
+            }
+        }
+        .ReturnPath => {
+            loop {
+                q.step()?
+                if q.mark == .Right { break }
+                if q.mark == .Left { q.step()? }
+                let what = q.word()
+                if what == "layer" || what == "net" {
+                    q.step()?
+                    if !q.named() && q.mark != .Number { fail q.wanted("a symbol or number. Got '${q.kind()}'") }
+                    if what == "layer" { rule.reference_layer = q.text.clone() } else { rule.reference_net = q.text.clone() }
+                    q.step()?
+                    if q.mark != .Right { fail q.wanted("'')''") }
+                    continue
+                }
+                // KiCad skips what it does not know, and hangs where that has no end.
+                while q.mark != .End {
+                    q.step()?
+                    if q.mark == .Right { break }
+                }
+                if q.mark == .End { fail q.wrong("Missing ')'.", 0) }
+            }
+        }
+        .ZoneConnect => {
+            q.step()?
+            if q.mark == .End { fail q.wrong("Missing ')'.", 0) }
+            l.flags = match if q.named() { q.text.clone() } else { "" } {
+                "solid" => 2
+                "thermal_reliefs" => 1
+                "none" => 0
+                _ => fail q.expected("solid, thermal_reliefs or none.")
+            }
+            q.close()?
+        }
+        .Spokes => {
+            q.step()?
+            if q.mark != .Number { fail q.expected("number") }
+            let from: u64 = if q.text.byte(0) is '-' | '+' { 1 } else { 0 }
+            let e = from
+            while e < q.text.len() && digit(q.text.byte(e)) { e += 1 }
+            let n = std.num.parse_i64(q.text[from..e]) ?? 0
+            l.min = .Some(if q.text.byte(0) == '-' { -n } else { n })
+            q.close()?
+        }
+        .Assertion => {
+            q.step()?
+            if q.mark == .Right { fail q.wrong("Missing assertion expression.", 0) }
+            if !q.named() { fail q.expected("quoted expression") }
+            let m = whole(mut r, q.text)
+            if m.pair { fail q.wrong("Item 'B' is not available in assertion expressions.", 0) }
+            // KiCad keeps an assertion it finds fault with. Every item fails one that it cannot read.
+            if !m.bad.is_empty() {
+                r.notes.push("assertion of rule '${rule.name}' never holds: ${m.bad}")
+                l.check = plain(mut r, 0.0)
+            } else {
+                if !m.odd.is_empty() { r.notes.push("assertion of rule '${rule.name}': ${linked(m.odd)}") }
+                l.check = m.root
+            }
+            q.close()?
+        }
+        _ => read_limits(mut r, mut l, mut q)?
+    }
+    rule.limits.push(l)
+}
+
+priv fn Scan.kind(q: Scan) -> str {
+    match q.mark { .Left => "'('", .Right => "')'", .Number => "'number'", .Text => "'quoted string'", .End => "'end of input'", _ => "'${q.text}'" }
+}
+
+priv fn Scan.wanted(q: Scan, what: str) -> Fault { Fault { why: "Expecting $what", line: q.line, offset: q.at + 1 } }
+
+/// The `(min ...)`, `(opt ...)` and `(max ...)` of a constraint.
+priv fn read_limits(mut r: Rules, mut l: Limit, mut q: Scan) fails { Fault } {
+    let units: Units = if l.kind is .AspectRatio | .ViaCount | .StackDepth | .ViaDangling | .BridgedMask { .Unitless } else if l.kind == .TrackAngle { .Degrees } else { .Needed }
+    let timed = l.kind is .Length | .ChainLength | .StubLength | .Skew
+    let before: Option<Measure> = .None
+    loop {
+        q.step()?
+        if q.mark == .Right || q.mark == .End { return }
+        if q.mark != .Left { fail q.wrong("Missing '('.", 0) }
+        q.step()?
+        let what = q.word()
+        if what == "within_diff_pairs" {
+            if l.kind != .Skew { fail q.wrong("within_diff_pairs option invalid for constraint type.", 0) }
+            l.flags |= 1
+            q.close()?
+            continue
+        }
+        if what != "min" && what != "max" && what != "opt" {
+            if q.mark == .End { fail q.wrong("Incomplete statement.", 0) }
+            fail q.expected("min, max, opt, or within_diff_pairs")
+        }
+        // KiCad counts the place of the word twice.
+        let by = q.at + 1 + 5
+        let text = q.expression()?
+        if text.is_empty() { fail q.wrong("Missing $what value.", 0) }
+        let (num, measure) = amount(mut r, text, units) catch { Wrong { why } => fail q.wrong(why, by) }
+        if !timed && measure == .Time { fail q.wrong("Time based units not allowed for constraint type.", 0) }
+        if before is .Some(m) { if m != measure { fail q.wrong("Mixed units for constraint values.", 0) } }
+        before = .Some(measure)
+        if timed && measure == .Time { l.flags |= 2 }
+        let v = pcbnew.geom.round(if l.kind == .AspectRatio { num * 1000.0 } else { num })
+        if what == "min" { l.min = .Some(v) } else if what == "max" { l.max = .Some(v) } else { l.opt = .Some(v) }
+    }
+}
+
+/// Reads a `.kicad_dru`. What is worth knowing about it lands in `notes`. If KiCad refuses it, `fault`
+/// says why and none of its rules count.
+pub fn load(mut r: Rules, b: pcbnew.board.Board, src: str) {
+    if !src.is_empty() {
+        let got: Vec<Rule> = read_rules(mut r, b, pcbnew.board.rule_text(b, src)) catch { Fault { why, rule, line, offset } => {
+            let f = Fault { why, rule, line, offset }
+            r.notes.push("rules are not used: ${told(f, "the rule file")}")
+            r.fault = .Some(move f)
+            []
+        } }
+        for rule in got {
+            let id = r.rules.len()
+            for k in 0..rule.limits.len() { r.index[slot_of(rule.limits[k].kind)].push((id, k)) }
+            r.rules.push(rule.clone())
+        }
+    }
+    fill(mut r, b)
+    fill_custom(mut r, b)
+    fill_stacked(mut r, b)
+}

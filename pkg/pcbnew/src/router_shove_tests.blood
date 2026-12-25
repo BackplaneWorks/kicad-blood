@@ -371,3 +371,87 @@ test "drills of one net keep their distance across lanes" {
         }
     }
 }
+
+test "drills on one shove lane keep their distance across a short trace" {
+    let snap = snapshot(pcbnew.board.parse(twin_fixture())?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.drill = 300000
+    let line = q.path[0].trace
+    let via = Trace { net:1,width:600000,layers:5 }
+    let a = pt(8000000,12000000)
+    for c in [(500000i64,false),(550000i64,true),(699999i64,false),(700000i64,true)] {
+        if c.0 > 550000 { q.project = r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.4}}}}"# }
+        let z = pt(a.x+c.0,a.y)
+        q.path = [Segment { a,b:a,trace:via },Segment { a,b:z,trace:line },
+                  Segment { a:z,b:z,trace:via }]
+        let fits = snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+        assert "${c.0} $fits" == "${c.0} ${c.1}"
+    }
+}
+
+// Four tracks 0.5 mm apart, the first three shorter than the last.
+priv fn bus_fixture() -> str {
+    let tracks = ""
+    for row in [("A","20","10","30"),("B","20.5","10","30"),("C","21","10","30"),("D","21.5","5","40")] {
+        let id = match row.0 { "A" => "0", "B" => "1", "C" => "2", _ => "3" }
+        tracks = "$tracks (segment (start ${row.2} ${row.1}) (end ${row.3} ${row.1}) (width 0.2) (layer \"F.Cu\") (net \"${row.0}\") (uuid \"5000000$id-0000-4000-8000-000000000000\"))"
+    }
+    "(kicad_pcb (version 20260206) $tracks (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)))"
+}
+
+priv fn bus_lane(net: str,y: i64,wait: i64) -> Lane {
+    let t = Trace { net:1,width:200000,layers:1 }
+    let a = pt(10000000+wait,y)
+    let b = pt(a.x+300000,y+300000)
+    let d = pt(30000000-wait,y)
+    let c = pt(d.x-300000,y+300000)
+    Lane { net:net.clone(),path:[Segment { a,b,trace:t },Segment { a:b,b:c,trace:t },Segment { a:c,b:d,trace:t }] }
+}
+
+test "a UUID used twice does not stand in for one that is missing" {
+    // B carries the UUID of C.
+    let source = bus_fixture().replace("50000001-","50000002-")
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.net = "C"
+    q.path = bus_lane("C",21000000,0).path
+    q.mates = [bus_lane("B",20500000,207108)]
+    let lists: [Vec<str>; 3] = [[""],["50000002-0000-4000-8000-000000000000","50000001-0000-4000-8000-000000000000"],["50000002-0000-4000-8000-000000000000"]]
+    for moving in lists {
+        q.moving = moving.clone()
+        let board = pcbnew.board.parse(source)?
+        assert board_preview(mut board,false,std.json.encode(q))?.is_none()
+    }
+}
+
+test "tracks moved side by side do not run into where they were" {
+    let source = bus_fixture()
+    for rules in ["","(version 1)"] {
+        let snap = snapshot(pcbnew.board.parse(source)?)
+        for count in [2u64,3u64] {
+            let q = std.json.decode<BoardQuery>(crossing_query())?
+            q.rules = rules.clone()
+            q.net = "C"
+            q.path = bus_lane("C",21000000,0).path
+            q.mates = [bus_lane("B",20500000,207108)]
+            if count == 3 { q.mates.push(bus_lane("A",20000000,414215)) }
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+            q.moving = ["50000002-0000-4000-8000-000000000000","50000001-0000-4000-8000-000000000000"]
+            if count == 3 { q.moving.push("50000000-0000-4000-8000-000000000000") }
+            let input = std.json.encode(q)
+            let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,input)? ?? "")?
+            assert plan.replaced == ["50000003-0000-4000-8000-000000000000"]
+            assert plan.path.len() == 3*count && highlight(plan.path,plan.displaced).is_empty()
+            let board = pcbnew.board.parse(source)?
+            assert board_preview(mut board,false,input)?.is_some()
+            // The engine's own commit would leave the old copper there.
+            for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000000${10 + i}") }
+            assert plan_board_shove(mut snap,"bus",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+            // Forgotten after each question; what is not on the board is refused.
+            q.ids.clear()
+            q.moving.push("50000009-0000-4000-8000-000000000000")
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+            q.moving.clear()
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+        }
+    }
+}

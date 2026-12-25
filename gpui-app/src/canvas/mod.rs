@@ -185,6 +185,11 @@ pub struct Scene {
 
     boxes: Arc<[Rect]>,
     bounds: Option<Rect>,
+    /// Names this list of items, 0 for one without a name.
+    state: u64,
+    /// The list this one was made from by changing the items at `dirty`, all others and their places the same.
+    base: u64,
+    dirty: Arc<[usize]>,
     pub hidden: HashSet<i32>,
     /// One set of `class` bits for each item, or empty when nothing can be told apart.
     pub(crate) classes: Arc<[u16]>,
@@ -216,6 +221,10 @@ pub fn net_key(name: &str) -> u64 {
     name.hash(&mut h);
     h.finish().max(1)
 }
+fn state() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 impl Scene {
     pub fn new(items: Vec<Item>) -> Self {
         let boxes = items.iter().map(Item::bounds).collect();
@@ -230,6 +239,53 @@ impl Scene {
             items: items.into(),
             boxes,
             bounds,
+            state: state(),
+            ..Self::default()
+        }
+    }
+    /// The scene with other shapes in some places and nothing else moved. `older` is the one this was made from: when
+    /// nobody shows it any more, its lists are brought up to date instead of copying all of this one's.
+    pub(crate) fn patched(&self, mut changes: Vec<(usize, Item)>, older: Option<Self>) -> Self {
+        changes.retain(|(i, item)| self.items[*i] != *item);
+        let mut lists = older.filter(|old| self.base != 0 && self.base == old.state).map(|old| (old.items, old.boxes));
+        if let Some((items, boxes)) = &mut lists
+            && let (Some(items), Some(boxes)) = (Arc::get_mut(items), Arc::get_mut(boxes))
+        {
+            for &i in self.dirty.iter() {
+                items[i] = self.items[i].clone();
+                boxes[i] = self.boxes[i];
+            }
+        } else {
+            lists = None;
+        }
+        let (mut items, mut boxes) = lists.unwrap_or_else(|| (self.items.clone(), self.boxes.clone()));
+        let dirty: Arc<[usize]> = changes.iter().map(|(i, _)| *i).collect();
+        let mut bounds = self.bounds;
+        if !changes.is_empty() {
+            let (items, boxes) = (Arc::make_mut(&mut items), Arc::make_mut(&mut boxes));
+            // What reached the edge may have been all that did.
+            let inside = |b: Rect| self.bounds.is_some_and(|a| b[0] > a[0] && b[1] > a[1] && b[2] < a[2] && b[3] < a[3]);
+            let safe = changes.iter().all(|(i, _)| inside(self.boxes[*i]));
+            for (i, item) in changes {
+                boxes[i] = item.bounds();
+                bounds = bounds.map(|b| union(b, boxes[i]));
+                items[i] = item;
+            }
+            if !safe {
+                bounds = boxes.iter().copied().reduce(union);
+            }
+        }
+        Self {
+            revisions: runs(0, items.len()).collect(),
+            bounds,
+            items,
+            boxes,
+            pictures: self.pictures.clone(),
+            classes: self.classes.clone(),
+            nets: self.nets.clone(),
+            state: state(),
+            base: self.state,
+            dirty,
             ..Self::default()
         }
     }
@@ -259,6 +315,19 @@ impl Scene {
         self.paper = next.paper;
         self.classes = next.classes.clone();
         self.nets = next.nets.clone();
+        let last = std::mem::replace(&mut self.state, next.state);
+        if next.base != 0 && next.base == last {
+            let mut revisions = self.revisions.to_vec();
+            for i in next.dirty.iter() {
+                let run = revisions.partition_point(|run| run.range.end <= *i);
+                revisions[run].key = Arc::new(());
+            }
+            self.revisions = revisions.into();
+            self.items = next.items;
+            self.boxes = next.boxes;
+            self.bounds = next.bounds;
+            return;
+        }
         if self.items == next.items {
             return;
         }
@@ -327,6 +396,7 @@ impl Scene {
         if removed_ids.is_empty() && replacements.is_empty() {
             return;
         }
+        self.state = 0;
         let mut edits: HashMap<u64, VecDeque<usize>> = removed_ids
             .iter()
             .map(|id| (*id, VecDeque::new()))
@@ -585,4 +655,42 @@ fn headless_camera_stream() {
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
     });
+}
+
+#[test]
+fn a_changed_scene_is_the_same_as_a_new_one() {
+    let dot = |id: u64, x: f64| Item { id, layer: 0, color: 1, shape: Shape::Circle([x, 0.], 1., 0.) };
+    let like = |scene: &Scene| {
+        let whole = Scene::new(scene.items().to_vec());
+        assert!(scene.boxes() == whole.boxes() && scene.bounds == whole.bounds);
+    };
+    let first = Scene::new((0..3000).map(|i| dot(i, i as f64)).collect());
+    let mut shown = first.clone();
+    let key = |scene: &Scene, run: usize| Arc::as_ptr(&scene.revisions[run].key);
+    let keys: Vec<_> = (0..3).map(|run| key(&shown, run)).collect();
+    // The last one was the edge: the bounds shrink. The first says nothing new.
+    let second = first.patched(vec![(0, dot(0, 0.)), (2999, dot(2999, 5.))], None);
+    like(&second);
+    assert_eq!(second.dirty[..], [2999]);
+    shown.refresh_from(second.clone());
+    assert!(shown.items() == second.items() && shown.bounds == second.bounds);
+    assert_eq!([0, 1].map(|run| key(&shown, run)), keys[..2]);
+    assert!(key(&shown, 2) != keys[2]);
+    // Nobody has the first any more, so its memory is taken, with what the second changed put right.
+    let memory = first.items.as_ptr();
+    let third = second.patched(vec![(7, dot(7, 9000.))], Some(first));
+    like(&third);
+    assert_eq!(third.items.as_ptr(), memory);
+    assert!(third.items()[2999] == dot(2999, 5.) && third.items()[7] == dot(7, 9000.));
+    // The second is still on show and stays as it is.
+    let fourth = third.patched(vec![(8, dot(8, 1.))], Some(second.clone()));
+    like(&fourth);
+    assert!(fourth.items.as_ptr() != second.items.as_ptr() && shown.items() == second.items());
+    // A list that is not the next after what is shown is compared, not trusted.
+    shown.refresh_from(fourth.clone());
+    assert!(shown.items() == fourth.items() && shown.bounds == fourth.bounds);
+    shown.apply_delta(&[], vec![dot(3, 2.)]);
+    let fifth = fourth.patched(vec![(9, dot(9, 1.))], None);
+    shown.refresh_from(fifth.clone());
+    assert!(shown.items() == fifth.items());
 }

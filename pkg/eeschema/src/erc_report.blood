@@ -5,12 +5,24 @@ pub struct Shown { pub id: str, pub text: str, pub at: Point }
 
 pub struct Row {
     pub violation: Violation
+    /// The finding as it was made, before the report puts it under a sheet.
+    given: Violation
     pub severity: Severity
     pub excluded: bool
     pub comment: str
     pub items: Vec<Shown>
     /// Stays the same while the finding does: rule, sheet and item ids. A stream compares by it.
     pub key: str
+    /// The first sheet with the file the finding is in. Those listed under the root sheet keep that order.
+    from: u64 = 0
+    /// For an excluded entry whose sheet is not in the schematic: that sheet's path.
+    pub lost: Option<str> = .None
+}
+
+/// The first sheet that shows the same file.
+priv fn first_use(m: Model, sheet: u64) -> u64 {
+    for i in 0..sheet { if m.sheets[i].screen == m.sheets[sheet].screen { return i } }
+    sheet
 }
 
 pub struct Report {
@@ -103,6 +115,8 @@ priv fn describe(m: Model, found: Vec<Violation>) -> Lookup {
     for y in m.sheet_symbols {
         if wanted.contains(y.id) { l.shown.insert((y.sheet, y.id.clone()), Shown { id: y.id.clone(), text: "Hierarchical Sheet '${y.name}'", at: y.at }) }
     }
+    for y in m.symbols { for f in y.fields { field_shown(mut l, wanted, y.sheet, y.id, f) } }
+    for y in m.sheet_symbols { for f in y.fields { field_shown(mut l, wanted, y.sheet, y.id, f) } }
     for t in m.texts {
         let key = (t.sheet, t.assertion_item.clone())
         if !wanted.contains(t.assertion_item) || l.shown.contains(key) { continue }
@@ -118,29 +132,45 @@ priv fn describe(m: Model, found: Vec<Violation>) -> Lookup {
     l
 }
 
-priv fn accepted(s: Settings, v: Violation) -> Option<(u64, str)> {
-    for idx in 0..s.exclusions.len() {
-        let x = s.exclusions[idx]
-        if x.rule != v.rule.key() || x.at != v.at || x.items.is_empty() || v.items.is_empty() { continue }
-        if x.items[0] != v.items[0] { continue }
-        if x.items.len() > 1 && (v.items.len() < 2 || x.items[1] != v.items[1]) { continue }
-        return .Some((idx, x.comment.clone()))
-    }
-    .None
+/// The first sheet that holds an item.
+priv fn Lookup.place(l: Lookup, m: Model, id: str) -> u64 {
+    for k in 0..m.sheets.len() { if l.shown.contains((k, id.clone())) { return k } }
+    NONE
 }
 
-pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
-    let l = describe(m, found)
+priv fn field_shown(mut l: Lookup, wanted: Set<str>, sheet: u64, owner: str, f: Field) {
+    let id = "~f$owner/${f.name}"
+    if wanted.contains(id) { l.shown.insert((sheet, id.clone()), Shown { id, text: "Field ${f.name} '${f.shown}'", at: f.at }) }
+}
+
+pub fn report(m: Model, s: Settings, given: Vec<Violation>) -> Report {
     let r = Report { rows: [], errors: 0, warnings: 0, exclusions: 0 }
+    let found: Vec<Violation> = []
     let seen: Set<str> = Set.new()
-    let matched_excl: Vec<bool> = Vec.filled(s.exclusions.len(), false)
-    for given in found {
-        let v = given.clone()
-        if !v.sheet_specific { v.sheet = 0 }
+    for v in given {
+        // One label pair can clash once on its own sheet and once more across two sheets.
+        let on = if v.sheet_specific { v.sheet } else { 0 }
+        if seen.insert("${v.rule.key()} $on ${std.text.join(v.items, " ")} ${v.aux_sheet} ${v.at.x} ${v.at.y} ${v.message}") { found.push(v.clone()) }
+    }
+    let taken = accept(m, s, found)
+    let first = found.len()
+    for e in taken.extra { found.push(e.0.clone()) }
+    let l = describe(m, found)
+    for i in 0..found.len() {
+        let v = found[i].clone()
+        let from = if v.sheet_specific { v.sheet } else { first_use(m, v.sheet) }
+        if i >= first {
+            // KiCad puts the mark in the file that holds the item, and shows it on the sheets of that file only.
+            let home = if v.items.is_empty() { NONE } else { l.place(m, v.items[0]) }
+            if home == NONE { home = 0 }
+            if !v.sheet_specific { from = first_use(m, home) }
+            else if m.sheets[home].screen != m.sheets[v.sheet].screen { continue }
+        }
+        if v.main_sheet != NONE { v.sheet = v.main_sheet } else if !v.sheet_specific { v.sheet = 0 }
         let key = "${v.rule.key()} ${m.sheets[v.sheet].uuid_path}"
         for i in v.items { key.push(" $i") }
-        if !seen.insert("$key ${v.at.x} ${v.at.y} ${v.message}") { continue }
         let items: Vec<Shown> = []
+        let stale = i >= first
         for i in 0..v.items.len() {
             if i > 1 { break }
             let on = if i == 1 && v.aux_sheet != NONE { v.aux_sheet } else { v.sheet }
@@ -150,54 +180,95 @@ pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
             if hit.is_none() {
                 for k in 0..m.sheets.len() { if hit.is_none() { hit = l.shown.lookup((k, v.items[i].clone())) } }
             }
+            // An entry may name an item that is gone. KiCad leaves it out.
+            if hit.is_none() && stale { continue }
             items.push(hit ?? Shown { id: v.items[i].clone(), text: "", at: v.at })
         }
         let severity = s.severity(v.rule)
-        let hit_excl = accepted(s, v)
-        let is_excl = hit_excl.is_some()
-        let comment = ""
-        if hit_excl is .Some(pair) {
-            matched_excl[pair.0] = true
-            comment = pair.1
-            r.exclusions += 1
-        } else if severity == Severity.Error { r.errors += 1 }
-        else { r.warnings += 1 }
-        r.rows.push(Row { violation: move v, severity, excluded: is_excl, comment, items, key })
+        let excluded = i >= first || taken.comments.contains(i)
+        let comment = if i >= first { taken.extra[i - first].1.clone() } else { taken.comments.lookup(i) ?? "" }
+        if excluded { r.exclusions += 1 } else if severity == Severity.Error { r.errors += 1 } else { r.warnings += 1 }
+        r.rows.push(Row { given: found[i].clone(), violation: move v, severity, excluded, comment, items, key, from })
     }
-    // Unresolved exclusions whose items no longer exist in the schematic are reported on the root sheet.
-    if !s.exclusions.is_empty() && !m.sheets.is_empty() {
-        let root: u64 = 0
-        for i in 0..m.sheets.len() { if m.sheets[i].parent == NONE { root = i; break } }
-        let known_ids: Set<str> = Set.new()
-        for f in m.facts { known_ids.insert(f.id.clone()) }
-        for y in m.symbols { known_ids.insert(y.id.clone()) }
-        for y in m.sheet_symbols { known_ids.insert(y.id.clone()) }
-        for idx in 0..s.exclusions.len() {
-            if matched_excl[idx] { continue }
-            let x = s.exclusions[idx]
-            let all_known = !x.items.is_empty()
-            for id in x.items { if !known_ids.contains(id) { all_known = false } }
-            if all_known { continue }
-            let .Some(rule) = Rule.from_key(x.rule) else { continue }
-            let severity = s.severity(rule)
-            let v = Violation {
-                rule, message: rule.title(), sheet: root, sheet_specific: false, at: x.at, items: [],
-            }
-            let key = "${rule.key()} ${m.sheets[root].uuid_path} unresolved $idx"
-            r.exclusions += 1
-            r.rows.push(Row { violation: move v, severity, excluded: true, comment: x.comment.clone(), items: [], key })
-        }
-    }
-    r.rows.sort_by { a, b =>
+    let order: Vec<(str, u64)> = []
+    for i in 0..r.rows.len() { order.push((place_key(m, r.rows[i].violation), i)) }
+    order.sort_by { p, q =>
+        let a = r.rows[p.1]
+        let b = r.rows[q.1]
         let x = a.violation
         let y = b.violation
         if x.sheet != y.sheet { num_cmp(x.sheet, y.sheet) }
-        else if a.severity != b.severity { if a.severity == Severity.Error { Ordering.Less } else { Ordering.Greater } }
+        // KiCad lists what is excluded after the warnings.
+        else if a.excluded != b.excluded { if b.excluded { Ordering.Less } else { Ordering.Greater } }
+        else if !a.excluded && a.severity != b.severity { if a.severity == Severity.Error { Ordering.Less } else { Ordering.Greater } }
+        else if a.from != b.from { num_cmp(a.from, b.from) }
         else if x.at.x != y.at.x { if x.at.x < y.at.x { Ordering.Less } else { Ordering.Greater } }
         else if x.at.y != y.at.y { if x.at.y < y.at.y { Ordering.Less } else { Ordering.Greater } }
-        else { std.text.cmp("${x.rule.key()} ${x.message}", "${y.rule.key()} ${y.message}") }
+        else if x.rule != y.rule { num_cmp(x.rule.api_number(), y.rule.api_number()) }
+        else {
+            let c = std.text.cmp(p.0, q.0)
+            if c != Ordering.Equal { c } else { std.text.cmp(x.message, y.message) }
+        }
     }
+    let rows: Vec<Row> = []
+    for p in order { rows.push(r.rows[p.1].clone()) }
+    lost_rows(s, taken.lost, mut rows)
+    for w in rows { if !w.lost.is_none() { r.exclusions += 1 } }
+    r.rows = rows
+    // Rows for lost sheets belong to the first sheet, so they go before those of the second.
+    r.rows.sort_by { a, b => num_cmp(a.violation.sheet, b.violation.sheet) }
     r
+}
+
+/// A place in KiCad's own list of codes, which differs from the API numbers for a few late rules.
+priv fn code_order(r: Rule) -> u64 {
+    let n = r.api_number()
+    if r == Rule.FieldNameWhitespace { return 91 }
+    if n >= 53 && n <= 58 { n * 2 + 100 } else { n * 2 }
+}
+
+/// Entries for a sheet that is not in the schematic: KiCad lists them last on the first sheet, without items.
+priv fn lost_rows(s: Settings, given: Vec<Exclusion>, mut rows: Vec<Row>) {
+    let lost: Vec<(Rule, str, Exclusion)> = []
+    for x in given {
+        let .Some(rule) = Rule.from_exclusion(x) else { continue }
+        lost.push((rule, if x.sheet.is_empty() { x.main.clone() } else { x.sheet.clone() }, x.clone()))
+    }
+    lost.sort_by { a, b =>
+        let c = std.text.cmp(a.1, b.1)
+        if c != Ordering.Equal { c }
+        else if a.0 != b.0 { num_cmp(code_order(a.0), code_order(b.0)) }
+        else if a.2.comment != b.2.comment { std.text.cmp(a.2.comment, b.2.comment) }
+        else { point_cmp(a.2.at, b.2.at) }
+    }
+    for x in lost {
+        let v = Violation { rule: x.0, message: x.0.title(), sheet: 0, sheet_specific: false, at: x.2.at, items: [] }
+        let key = "${x.0.key()} lost ${x.1} ${x.2.at.x} ${x.2.at.y} ${std.text.join(x.2.items, " ")}"
+        rows.push(Row { given: v.clone(), violation: v, severity: s.severity(x.0), excluded: true, comment: x.2.comment.clone(), items: [], key, lost: .Some(x.1.clone()) })
+    }
+}
+
+/// What KiCad compares for two findings of one rule at one place: the ids they name, a longer list first,
+/// then the sheets those are on.
+priv fn place_key(m: Model, v: Violation) -> str {
+    let out = ""
+    for i in v.items {
+        if i.starts_with("~f") {
+            let slash = std.text.find_from(i, "/", 0) ?? i.len()
+            out.push("1${i[2..slash]}1~${i[slash..i.len()]}")
+        } else { out.push("1$i") }
+    }
+    if v.sheet_specific { out.push("2") }
+    if v.main_sheet != NONE { out.push("3${m.sheets[v.main_sheet].uuid_path}") }
+    if v.aux_sheet != NONE { out.push("4${m.sheets[v.aux_sheet].uuid_path}") }
+    out
+}
+
+/// Every finding that is not excluded as the entry that would exclude it, as a JSON list.
+pub fn Report.entries(r: Report, m: Model, comment: str) -> str {
+    let out: Vec<str> = []
+    for w in r.rows { if !w.excluded { out.push(w.given.entry(m, comment)) } }
+    "[${std.text.join(out, ",\n")}]"
 }
 
 priv fn quote(s: str) -> str { std.json.encode(s) }
@@ -236,7 +307,9 @@ pub fn Report.json(r: Report, m: Model, s: Settings, source: str, date: str, ver
                 if j > 0 { o.push_str(", ") }
                 o.push_str("{\"description\": ${quote(x.text)}, \"pos\": {\"x\": ${mm(x.at.x)}, \"y\": ${mm(x.at.y)}}, \"uuid\": ${quote(x.id)}}")
             }
-            o.push_str("], \"severity\": ${quote(w.severity.text())}, \"type\": ${quote(w.violation.rule.key())}}")
+            o.push_str("], \"severity\": ${quote(w.severity.text())}, \"type\": ${quote(w.violation.rule.key())}")
+            if w.lost is .Some(p) { if !p.is_empty() { o.push_str(", \"unresolved_sheet_path\": ${quote(p)}") } }
+            o.push_str("}")
         }
         o.push_str("]}")
     }
@@ -251,23 +324,30 @@ pub fn Report.rpt(r: Report, m: Model, s: Settings, date: str) -> str {
     o.push_str("Report includes: Errors, Warnings, Exclusions\n")
     let at: u64 = 0
     let total: u64 = 0
+    // KiCad counts what is excluded here too.
+    let errors: u64 = 0
+    let warnings: u64 = 0
     for k in 0..m.sheets.len() {
         o.push_str("\n***** Sheet ${m.sheets[k].human_path}\n")
         while at < r.rows.len() && r.rows[at].violation.sheet == k {
             let w = r.rows[at]
             at += 1
+            if !w.lost.is_none() { continue }
             total += 1
-            let sev = if w.excluded { "excluded" } else { w.severity.text() }
+            if w.severity == Severity.Error { errors += 1 } else if w.severity == Severity.Warning { warnings += 1 }
+            let sev = if w.excluded { "${w.severity.text()} (excluded)" } else { w.severity.text() }
             o.push_str("[${w.violation.rule.key()}]: ${w.violation.message}\n")
             o.push_str("    ; $sev")
-            if w.excluded && !w.comment.is_empty() { o.push_str(" (${w.comment})") }
             o.push_str("\n")
             for x in w.items {
+                // Without the main item KiCad's text report names neither.
+                if w.items[0].id != w.violation.items[0] { break }
                 o.push_str("    @( ${mm(x.at.x)} mm, ${mm(x.at.y)} mm ): ${x.text}\n")
             }
+            if w.excluded && !w.comment.is_empty() { o.push_str("    ${w.comment}\n") }
         }
     }
-    o.push_str("\n ** ERC messages: $total  Errors ${r.errors}  Warnings ${r.warnings}\n")
+    o.push_str("\n ** ERC messages: $total  Errors $errors  Warnings $warnings\n")
     o.push_str("\n ** Ignored checks:\n")
     let any_ignored = false
     let i: u64 = 0

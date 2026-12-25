@@ -1,0 +1,502 @@
+namespace pcbnew.rules
+
+// Expressions of design rules, read by KiCad's grammar (libeval) with its messages.
+// `|` in a message ends the part that KiCad links to the source; it is not shown.
+
+priv struct Wrong { why: str }
+
+/// How a number without a unit is taken.
+@derive(Copy, Eq)
+priv enum Units { Needed, Unitless, Degrees }
+
+@derive(Copy, Eq)
+priv enum Token { End, Number, Unit, Text, Name, Open, Close, Not, Two, Stray }
+
+@derive(Copy, Eq)
+priv enum Part { Number, Text, Name, List, Ref, Call, Not, Two }
+
+priv struct Twig {
+    part: Part
+    op: Op = .Null
+    a: u64 = NONE
+    b: u64 = NONE
+    text: str = ""
+    /// One of UNITS, from 1.
+    unit: u8 = 0
+}
+
+const UNITS: [str; 6] = ["mil", "mm", "in", "deg", "fs", "ps"]
+
+struct Lex {
+    s: str
+    at: u64 = 0
+    units: Units = .Needed
+    token: Token = .End
+    text: str = ""
+    unit: u8 = 0
+    /// Strength of an operator, and which one.
+    rank: u8 = 0
+    op: Op = .Null
+    tree: Vec<Twig> = []
+}
+
+/// What an expression asks for, beside its meaning.
+struct Sense {
+    units: Units = .Needed
+    /// What KiCad reports about an expression that it can still work out.
+    odd: str = ""
+    /// Numbers in it, and one without a unit.
+    numbers: u64 = 0
+    missing: str = ""
+    /// Asks about the second item, as `AB` or by its name.
+    pair: bool = false
+    second: bool = false
+}
+
+/// An expression ready to work out. `bad` says why the text is none.
+struct Meaning {
+    root: u64 = NONE
+    bad: str = ""
+    odd: str = ""
+    pair: bool = false
+    second: bool = false
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn put(mut r: Rules, move n: Node) -> u64 {
+    r.nodes.push(move n)
+    r.nodes.len() - 1
+}
+
+priv fn two(mut r: Rules, op: Op, a: u64, b: u64) -> u64 { put(mut r, Node { op, a, b, args: [] }) }
+
+priv fn Lex.ahead(q: Lex, by: u64) -> u8 { if q.at + by < q.s.len() { q.s.byte(q.at + by) } else { 0 } }
+
+/// `==` and its like, which a third sign spoils.
+priv fn Lex.sign(q: Lex, a: u8, b: u8) -> bool { q.ahead(0) == a && q.ahead(1) == b && q.ahead(2) != b }
+
+priv fn Lex.operator(mut q: Lex, op: Op, rank: u8, size: u64) {
+    q.token = .Two
+    q.op = op
+    q.rank = rank
+    q.at += size
+}
+
+/// Reads the next token.
+priv fn Lex.next(mut q: Lex) fails { Wrong } {
+    q.text = ""
+    q.unit = 0
+    q.rank = 0
+    // Tabs and line ends are no blanks here.
+    while q.ahead(0) == ' ' { q.at += 1 }
+    let c = q.ahead(0)
+    if c == 0 {
+        q.token = .End
+        return
+    }
+    if digit(c) {
+        q.number()
+        return
+    }
+    if q.units != .Unitless {
+        for i in 0..6 {
+            let u: view str = UNITS[i]
+            let same = true
+            for k in 0..u.len() { if q.ahead(k) != u.byte(k) { same = false } }
+            if !same { continue }
+            let after = q.ahead(u.len())
+            if digit(after) || (letter(after) && after != '_') { continue }
+            q.at += u.len()
+            q.token = .Unit
+            q.unit = i.to_u8() + 1
+            return
+        }
+    }
+    if c == '\'' {
+        let out = std.bytes.Bytes.new()
+        q.at += 1
+        while q.at < q.s.len() && q.s.byte(q.at) != '\'' {
+            if q.s.byte(q.at) == '\\' && q.ahead(1) == '\'' { q.at += 1 }
+            out.push_byte(q.s.byte(q.at))
+            q.at += 1
+        }
+        // KiCad lets the end of the text close a string.
+        q.at = std.num.min(q.at + 1, q.s.len())
+        q.token = .Text
+        q.text = out.to_str() ?? ""
+        return
+    }
+    if letter(c) {
+        let from = q.at
+        while letter(q.ahead(0)) || digit(q.ahead(0)) { q.at += 1 }
+        q.token = .Name
+        q.text = q.s[from..q.at].clone()
+        return
+    }
+    if q.sign('=', '=') { q.operator(.Eq, 5, 2); return }
+    if q.sign('!', '=') { q.operator(.Ne, 5, 2); return }
+    if q.sign('<', '=') { q.operator(.Le, 5, 2); return }
+    if q.sign('>', '=') { q.operator(.Ge, 5, 2); return }
+    // `||` binds tighter than `&&`.
+    if q.sign('&', '&') { q.operator(.And, 2, 2); return }
+    if q.sign('|', '|') { q.operator(.Or, 3, 2); return }
+    if c == '$' && q.ahead(1) == '{' && q.ahead(2) != '{' { fail Wrong { why: "Unresolved text variable reference" } }
+    match c {
+        '<' => { q.operator(.Lt, 5, 1); return }
+        '>' => { q.operator(.Gt, 5, 1); return }
+        '+' => { q.operator(.Add, 7, 1); return }
+        '-' => { q.operator(.Sub, 7, 1); return }
+        '*' => { q.operator(.Mul, 8, 1); return }
+        '/' => { q.operator(.Div, 8, 1); return }
+        ',' => { q.operator(.List, 1, 1); return }
+        '.' => { q.operator(.Ref, 9, 1); return }
+        '!' => { q.token = .Not }
+        '(' => { q.token = .Open }
+        ')' => { q.token = .Close }
+        ';' => { q.token = .Stray }
+        _ => {
+            let e = q.at + 1
+            while e < q.s.len() && (q.s.byte(e) & 192) == 128 { e += 1 }
+            if e == q.at + 1 { fail Wrong { why: "Unrecognized character '${q.s[q.at..e]}'" } }
+            // KiCad keeps eight bits of a letter beyond ASCII and shows what is left if it can.
+            let low = ((q.s.byte(e - 2) & 3) << 6) | (q.s.byte(e - 1) & 63)
+            let kept = std.bytes.Bytes.new()
+            kept.push_byte(if low < 128 { low } else { '?' })
+            fail Wrong { why: "Unrecognized character '${kept.to_str() ?? "?"}'" }
+        }
+    }
+    q.at += 1
+}
+
+/// `4k7` is one number here, though only its 4 counts.
+priv fn Lex.number(mut q: Lex) {
+    let from = q.at
+    let point = false
+    let some = false
+    loop {
+        let c = q.ahead(0)
+        // Two ways to write a micro sign, both of two bytes.
+        let micro = some && ((c == 0xC2 && q.ahead(1) == 0xB5) || (c == 0xCE && q.ahead(1) == 0xBC)) && digit(q.ahead(2))
+        let split = micro || c is '.' | ',' || (some && digit(q.ahead(1)) && (c is 'p' | 'n' | 'u' | 'm' | 'L' | 'R' | 'F' | 'k' | 'K' | 'M' | 'G' | 'T'))
+        if !split && !digit(c) { break }
+        if split && point { break }
+        if split { point = true } else { some = true }
+        q.at += if micro { 2 } else { 1 }
+    }
+    q.token = .Number
+    q.text = std.text.replace(q.s[from..q.at].clone(), ",", ".")
+}
+
+priv fn Lex.grow(mut q: Lex, move t: Twig) -> u64 {
+    q.tree.push(move t)
+    q.tree.len() - 1
+}
+
+priv fn syntax() -> Wrong { Wrong { why: "Syntax error" } }
+
+/// Operands joined by operators of at least this rank.
+priv fn Lex.climb(mut q: Lex, least: u8) -> u64 fails { Wrong } {
+    let a = q.head()?
+    loop {
+        let rank = if q.token == .Two { q.rank } else { 0 }
+        if rank == 0 || rank < least { return a }
+        let op = q.op
+        q.next()?
+        let b = q.climb(rank + 1)?
+        a = q.grow(Twig { part: if op == .List { .List } else if op == .Ref { .Ref } else { .Two }, op, a, b })
+        // Comparisons do not follow each other.
+        if rank == 5 && q.token == .Two && q.rank == 5 { fail syntax() }
+    }
+}
+
+priv fn Lex.head(mut q: Lex) -> u64 fails { Wrong } {
+    let text = q.text.clone()
+    match q.token {
+        .Number => {
+            q.next()?
+            let unit = q.unit
+            if q.token == .Unit { q.next()? }
+            q.grow(Twig { part: .Number, text, unit })
+        }
+        .Text => {
+            q.next()?
+            q.grow(Twig { part: .Text, text })
+        }
+        .Name => {
+            q.next()?
+            if q.token != .Open { return q.grow(Twig { part: .Name, text }) }
+            q.next()?
+            let a = NONE
+            if q.token != .Close { a = q.climb(1)? }
+            if q.token != .Close { fail syntax() }
+            q.next()?
+            q.grow(Twig { part: .Call, text, a })
+        }
+        .Open => {
+            q.next()?
+            let a = q.climb(1)?
+            if q.token != .Close { fail syntax() }
+            q.next()?
+            a
+        }
+        .Not => {
+            q.next()?
+            let a = q.climb(7)?
+            q.grow(Twig { part: .Not, a })
+        }
+        .Two if q.op == .Add => {
+            q.next()?
+            q.climb(8)?
+        }
+        .Two if q.op == .Sub => {
+            q.next()?
+            let b = q.climb(8)?
+            let a = q.grow(Twig { part: .Number })
+            q.grow(Twig { part: .Two, op: .Sub, a, b })
+        }
+        _ => fail syntax()
+    }
+}
+
+/// Reads a whole expression; `NONE` for one without a word, which KiCad takes for true.
+priv fn Lex.all(mut q: Lex) -> u64 fails { Wrong } {
+    q.next()?
+    if q.token == .End { return NONE }
+    let root = q.climb(1)?
+    if q.token != .End { fail syntax() }
+    root
+}
+
+// ---- meaning ----
+
+priv fn odd(mut x: Sense, why: str) { if x.odd.is_empty() { x.odd = why.clone() } }
+
+/// The item a name stands for, 0 A, 1 B, 2 AB, 3 L, 4 null, and whether its parent is meant (CreateVarRef).
+priv fn item_named(mut x: Sense, chain: str, field: str) -> Option<(u8, bool)> {
+    if chain.lower() == "null" { return .Some((4, false)) }
+    let base = chain.clone()
+    let up = false
+    let first = true
+    for part in chain.split(".") {
+        if first {
+            base = part.clone()
+            first = false
+        } else {
+            if part.lower() != "parent" { return .None }
+            up = true
+        }
+    }
+    if up && base != "A" && base != "B" { return .None }
+    if base == "L" && field.lower() == "layer" { return .Some((3, false)) }
+    // Only the layer under test has a name behind `L`, and `AB` has none.
+    if !field.is_empty() && (base == "AB" || base == "L") { return .None }
+    let who: u8 = match base {
+        "A" => 0
+        "B" => 1
+        "AB" => 2
+        "L" => 3
+        _ => { return .None }
+    }
+    if who == 1 || who == 2 { x.pair = true }
+    if who == 1 { x.second = true }
+    .Some((who, up))
+}
+
+/// `A.Parent` as one name, if there is nothing but names in it.
+priv fn dotted(t: Vec<Twig>, i: u64) -> Option<str> {
+    if t[i].part == .Name { return .Some(t[i].text.clone()) }
+    if t[i].part != .Ref || t[t[i].b].part != .Name { return .None }
+    let .Some(a) = dotted(t, t[i].a) else { return .None }
+    .Some("$a.${t[t[i].b].text}")
+}
+
+priv fn plain(mut r: Rules, num: f64) -> u64 { put(mut r, Node { op: .Num, num, args: [] }) }
+
+priv fn figure(text: str) -> f64 {
+    let e: u64 = 0
+    while e < text.len() && (digit(text.byte(e)) || text.byte(e) == '.') { e += 1 }
+    if e > 0 && text.byte(e - 1) == '.' { e -= 1 }
+    std.num.parse_f64(text[0..e]) ?? 0.0
+}
+
+priv fn worth_of(text: str, unit: u8) -> f64 {
+    let v = figure(text)
+    match unit {
+        1 => v * 25400.0
+        2 => v * 1000000.0
+        3 => v * 25400000.0
+        5 => v * 1000.0
+        6 => v * 1000000.0
+        _ => v
+    }
+}
+
+/// Turns what was read into something to work out, in the order KiCad does, noting what it finds fault with.
+priv fn lower(mut r: Rules, mut x: Sense, t: Vec<Twig>, i: u64) -> u64 {
+    let n = t[i]
+    match n.part {
+        .Number => {
+            x.numbers += 1
+            if n.unit == 0 && !n.text.is_empty() && x.units == .Needed { x.missing = n.text.clone() }
+            plain(mut r, worth_of(n.text, n.unit))
+        }
+        .Text => put(mut r, Node { op: .Str, text: n.text.clone(), args: [] })
+        .Name => {
+            let .Some(it) = item_named(mut x, n.text, "") else {
+                odd(mut x, "Unrecognized item '${n.text}'")
+                return plain(mut r, 0.0)
+            }
+            if it.0 == 4 { return put(mut r, Node { op: .Null, args: [] }) }
+            put(mut r, Node { op: .Bare, who: it.0, up: it.1, args: [] })
+        }
+        .List => {
+            odd(mut x, "Unexpected argument list outside a function call")
+            plain(mut r, 0.0)
+        }
+        .Call => {
+            odd(mut x, "Unknown parent of function parameters")
+            plain(mut r, 0.0)
+        }
+        .Not => {
+            let a = lower(mut r, mut x, t, n.a)
+            put(mut r, Node { op: .Not, a, args: [] })
+        }
+        .Two => {
+            let a = lower(mut r, mut x, t, n.a)
+            let b = lower(mut r, mut x, t, n.b)
+            two(mut r, n.op, a, b)
+        }
+        .Ref => {
+            let .Some(chain) = dotted(t, n.a) else {
+                odd(mut x, "Unknown parent of property")
+                return plain(mut r, 0.0)
+            }
+            let m = t[n.b]
+            if m.part == .Call { return lower_call(mut r, mut x, t, chain, m) }
+            let field = if m.part is .Text | .Number | .Name { m.text.clone() } else { "" }
+            let found = item_named(mut x, chain, field)
+            if found.is_none() { odd(mut x, "Unrecognized item '$chain'") }
+            if m.part != .Name {
+                odd(mut x, "Unrecognized property '$field'")
+                return plain(mut r, 0.0)
+            }
+            let .Some(it) = found else { return put(mut r, Node { op: .Bare, args: [] }) }
+            if it.0 == 4 { return put(mut r, Node { op: .Null, args: [] }) }
+            let prop = match field.lower().replace("_", " ") { "origin x" => "start x", "origin y" => "start y", p => p }
+            if !has_property(prop) && prop != "componentclass" {
+                odd(mut x, "Unrecognized property '$field'")
+                return put(mut r, Node { op: .Bare, args: [] })
+            }
+            put(mut r, Node { op: .Prop, who: it.0, up: it.1, text: prop, args: [] })
+        }
+    }
+}
+
+priv fn lower_call(mut r: Rules, mut x: Sense, t: Vec<Twig>, chain: str, m: Twig) -> u64 {
+    let found = item_named(mut x, chain, "")
+    if found.is_none() { odd(mut x, "Unrecognized item '$chain'") }
+    let f = m.text.lower()
+    if arity(f).is_none() { odd(mut x, "Unrecognized function '${m.text}'") }
+    // KiCad looks at the last argument first.
+    let args: Vec<u64> = []
+    let i = m.a
+    while i != NONE {
+        let list = t[i].part == .List
+        args.push(lower(mut r, mut x, t, if list { t[i].b } else { i }))
+        i = if list { t[i].a } else { NONE }
+    }
+    args.reverse()
+    let .Some(it) = found else {
+        if args.len() > (arity(f) ?? 1) { r.crowded = true }
+        return put(mut r, Node { op: .Call, text: if arity(f).is_none() { "?" } else { "lost $f" }, args })
+    }
+    if arity(f).is_none() {
+        if args.len() > 1 { r.crowded = true }
+        return put(mut r, Node { op: .Call, text: "?", args })
+    }
+    let why = refused(r, f, args)
+    if !why.is_empty() { odd(mut x, why) }
+    if args.len() > (arity(f) ?? 0) { r.crowded = true }
+    put(mut r, Node { op: .Call, who: if it.0 == 4 { 0 } else { it.0 }, up: it.1, text: f, args })
+}
+
+priv fn settle(mut r: Rules, mut x: Sense, t: Vec<Twig>, root: u64) -> u64 {
+    let id = lower(mut r, mut x, t, root)
+    if x.numbers == 1 && !x.missing.is_empty() { odd(mut x, "Missing units for '${x.missing}'| (must be mm, in, mil, deg, fs, or ps)") }
+    id
+}
+
+/// Reads a condition or an assertion.
+priv fn whole(mut r: Rules, text: str) -> Meaning {
+    let q = Lex { s: text.clone() }
+    let root = q.all() catch { Wrong { why } => { return Meaning { bad: why } } }
+    if root == NONE { return Meaning { root: plain(mut r, 1.0) } }
+    let x = Sense {}
+    let id = settle(mut r, mut x, q.tree, root)
+    Meaning { root: id, odd: x.odd, pair: x.pair, second: x.second }
+}
+
+// ---- values of constraints ----
+
+@derive(Copy, Eq)
+priv enum Measure { Bare, Distance, Angle, Time }
+
+/// A worked out part of a value: undefined, null, a number or a text.
+priv struct Worth { sort: u8 = 0, num: f64 = 0.0, text: str = "", measure: Measure = .Bare }
+
+priv fn counted(num: f64, measure: Measure) -> Worth { Worth { sort: 2, num, measure } }
+
+priv fn evaluate(t: Vec<Twig>, i: u64) -> Worth {
+    let n = t[i]
+    match n.part {
+        .Number => counted(worth_of(n.text, n.unit), match n.unit { 0 => .Bare, 4 => .Angle, 5 => .Time, 6 => .Time, _ => .Distance })
+        .Text => Worth { sort: 3, text: n.text.clone() }
+        .Name => Worth { sort: if n.text.lower() == "null" { 1 } else { 0 } }
+        .Not => {
+            let a = evaluate(t, n.a)
+            counted(if a.num != 0.0 { 0.0 } else { 1.0 }, a.measure)
+        }
+        .Two => {
+            let a = evaluate(t, n.a)
+            let b = evaluate(t, n.b)
+            let same = a.sort != 0 && a.sort == b.sort && (a.sort == 1 || (a.sort == 2 && a.num == b.num) || (a.sort == 3 && like(b.text, a.text)))
+            let known = a.sort != 0 && b.sort != 0
+            let sum = if b.measure == .Bare { a.measure } else { b.measure }
+            let yes = match n.op {
+                .Add => { return counted(a.num + b.num, sum) }
+                .Sub => { return counted(a.num - b.num, sum) }
+                .Mul => { return counted(a.num * b.num, sum) }
+                .Div => { return counted(a.num / b.num, sum) }
+                .Eq => same
+                .Ne => known && !same
+                .Lt => a.num < b.num
+                .Gt => a.num > b.num
+                .Le => a.num <= b.num
+                .Ge => a.num >= b.num
+                .And => a.num != 0.0 && b.num != 0.0
+                .Or => a.num != 0.0 || b.num != 0.0
+                _ => false
+            }
+            counted(if yes { 1.0 } else { 0.0 }, .Bare)
+        }
+        .Ref if t[n.b].part == .Call => counted(0.0, .Bare)
+        _ => Worth {}
+    }
+}
+
+/// The value of a limit. KiCad stops at the first thing it finds fault with.
+priv fn amount(mut r: Rules, text: str, units: Units) -> (f64, Measure) fails { Wrong } {
+    let q = Lex { s: text.clone(), units }
+    let root = q.all()?
+    if root == NONE { return (1.0, .Bare) }
+    let kept = r.nodes.len()
+    let x = Sense { units }
+    let _ = settle(mut r, mut x, q.tree, root)
+    r.nodes.truncate(kept)
+    if !x.odd.is_empty() { fail Wrong { why: x.odd } }
+    let v = evaluate(q.tree, root)
+    // What is no number counts as 0 mm.
+    if v.sort == 2 { (v.num, v.measure) } else { (0.0, .Distance) }
+}

@@ -78,8 +78,9 @@ priv fn Lines.at(t: Lines, p: Point) -> Vec<u64> {
 }
 
 /// What other than lines sits at a point: pins, bus entry ends, labels and junctions.
+/// `near` counts the bus entries whose box holds the point, joined to it or not.
 @derive(Copy)
-priv struct Spot { pins: u64 = 0, entries: u64 = 0, wire_labels: u64 = 0, bus_labels: u64 = 0, dots: u64 = 0 }
+priv struct Spot { pins: u64 = 0, entries: u64 = 0, near: u64 = 0, wire_labels: u64 = 0, bus_labels: u64 = 0, dots: u64 = 0 }
 
 priv fn angle(from: Point, to: Point) -> i64 {
     let dx = (to.x - from.x).to_f64()
@@ -95,7 +96,7 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
     let here = spots.lookup(p) ?? Spot {}
     let found = t.at(p)
     let out = Meeting { junction: false, dot: here.dots > 0, allowed: false }
-    if found.len() + here.pins + here.entries + here.wire_labels + here.bus_labels + here.dots < 2 { return out }
+    if found.len() + here.pins + here.entries + here.near + here.wire_labels + here.bus_labels + here.dots < 2 { return out }
     let ends: [Set<i64>; 2] = [Set.new(), Set.new()]
     for i in found {
         let l = t.all[i]
@@ -108,56 +109,36 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
     let real_bus: u64 = 0
     let bus_ends = false
     for kind in 0..2 {
-        // Two collinear lines that meet here count as one line passing through.
-        let through: Vec<Set<i64>> = []
-        let stops = ends[kind].clone()
-        if !keep {
-            for i in found {
-                let l = t.all[i]
-                if l.bus != (kind == 1) || l.a == l.b || !(l.a == p || l.b == p) { continue }
-                let a = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
-                for j in found {
-                    let o = t.all[j]
-                    if o.bus != l.bus || o.stroke != l.stroke || o.a == o.b { continue }
-                    let b = if o.a == p { angle(p, o.b) } else { angle(p, o.a) }
-                    let back = if o.a == p || o.b == p { b } else { a }
-                    let straight = back - a == 180 || a - back == 180
-                    if !(o.a == p || o.b == p) {
-                        let r = angle(p, o.b)
-                        straight = b == a || r == a
-                    }
-                    if straight && stops.contains(a) {
-                        stops.remove(a)
-                        if o.a == p || o.b == p {
-                            stops.remove(b)
-                            let pair: Set<i64> = Set.new()
-                            pair.insert(a)
-                            pair.insert(b)
-                            through.push(pair)
-                        }
-                    }
-                }
-            }
+        // Collinear lines of one stroke that meet here count as one line, which may pass through.
+        let through: Set<i64> = Set.new()
+        let stops: Set<i64> = Set.new()
+        let sides: Set<(str, i64)> = Set.new()
+        for i in found {
+            let l = t.all[i]
+            if l.bus != (kind == 1) || l.a == l.b { continue }
+            if l.a != p { sides.insert((l.stroke.clone(), angle(p, l.a))) }
+            if l.b != p { sides.insert((l.stroke.clone(), angle(p, l.b))) }
         }
         for i in found {
             let l = t.all[i]
-            if l.bus != (kind == 1) || l.a == l.b || l.a == p || l.b == p { continue }
-            let pair: Set<i64> = Set.new()
-            pair.insert(angle(p, l.a))
-            pair.insert(angle(p, l.b))
-            through.push(pair)
+            if l.bus != (kind == 1) || l.a == l.b { continue }
+            let a = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
+            let back = if a > 0 { a - 180 } else { a + 180 }
+            let passes = l.a != p && l.b != p
+            if !passes && !keep { passes = sides.contains((l.stroke.clone(), back)) || (a == 0 && sides.contains((l.stroke.clone(), -180))) }
+            if passes { through.insert(a); through.insert(back) } else { stops.insert(a) }
         }
         let labels = if kind == 0 { here.wire_labels } else { here.bus_labels }
         let breaks = !stops.is_empty() || here.entries > 0 || labels > 0 || (kind == 0 && here.pins > 0)
             || (break_crossings && !through.is_empty())
         if kind == 1 { bus_ends = !stops.is_empty() }
-        if breaks { for pair in through { for a in pair.items() { stops.insert(a) } } }
+        if breaks { for a in through.items() { stops.insert(a) } }
         if kind == 1 { real_bus = stops.len() }
         total[kind] = stops.len() + here.entries + if kind == 0 { here.pins } else { 0 }
     }
     out.junction = total[0] >= 3 || total[1] >= 3
-    let fork = here.entries > 0 && ((total[0] > 2 && total[1] == 1) || (real_bus >= 3 && bus_ends))
-    out.allowed = out.junction && (here.entries == 0 || fork)
+    let fork = (total[0] > 2 && total[1] == 1) || (real_bus >= 3 && bus_ends)
+    out.allowed = out.junction && ((here.entries == 0 && here.near == 0) || fork)
     out
 }
 
@@ -165,7 +146,7 @@ priv fn spot(mut m: Map<Point, Spot>, mut order: Vec<Point>, p: Point, add: Spot
     let s = m.lookup(p) ?? Spot {}
     if !m.contains(p) { order.push(p) }
     m.insert(p, Spot {
-        pins: s.pins + add.pins, entries: s.entries + add.entries, wire_labels: s.wire_labels + add.wire_labels,
+        pins: s.pins + add.pins, entries: s.entries + add.entries, near: s.near + add.near, wire_labels: s.wire_labels + add.wire_labels,
         bus_labels: s.bus_labels + add.bus_labels, dots: s.dots + add.dots,
     })
 }
@@ -246,8 +227,29 @@ priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
     }
 }
 
-/// Adds implied junctions, splits the wires under them and joins collinear wires.
-pub fn Screen.repair(mut s: Screen) {
+/// Whether KiCad's box of a symbol holds a library point: its drawings and visible pins, with half a default pen around.
+/// The visible fields, which KiCad's box also takes in, are left out: their size needs the font.
+priv fn in_box(part: LibPart, y: RawSymbol, p: Point) -> bool {
+    let some = false
+    let lo = p
+    let hi = p
+    for b in part.boxes {
+        if b.hidden || (b.unit != 0 && b.unit != y.unit) || (b.style != 0 && b.style != y.style) { continue }
+        lo = Point { x: if some { std.num.min(lo.x, b.x0) } else { b.x0 }, y: if some { std.num.min(lo.y, b.y0) } else { b.y0 } }
+        hi = Point { x: if some { std.num.max(hi.x, b.x1) } else { b.x1 }, y: if some { std.num.max(hi.y, b.y1) } else { b.y1 } }
+        some = true
+    }
+    some && p.x >= lo.x - HALF_PEN && p.x <= hi.x + HALF_PEN && p.y >= lo.y - HALF_PEN && p.y <= hi.y + HALF_PEN
+}
+
+priv const HALF_PEN: i64 = 76200
+
+/// How far KiCad's box of a bus entry reaches past its ends: one and a half default pens and a unit.
+priv const ENTRY_REACH: i64 = 228700
+
+/// Adds the junctions a file from before `CURRENT_VERSION` only implies (`old`) and splits the wires under them,
+/// then drops the junctions that join nothing and merges collinear wires.
+pub fn Screen.repair(mut s: Screen, old: bool) {
     let t = Lines { all: [], alive: [], rows: Map.new(), columns: Map.new(), slanted: [] }
     for l in s.lines { t.add(l) }
     let spots: Map<Point, Spot> = Map.new()
@@ -255,18 +257,28 @@ pub fn Screen.repair(mut s: Screen) {
     for y in s.symbols {
         let .Some(part) = s.parts.get_view(y.part) else { continue }
         let sym_pts: Set<Point> = Set.new()
+        let alts: Map<str, str> = Map.new()
+        for q in y.pins { if !q.alt.is_empty() { alts.insert(q.number.clone(), q.alt.clone()) } }
         for p in part.pins {
-            if p.hidden || (p.unit != 0 && p.unit != y.unit) || (p.style != 0 && p.style != y.style) { continue }
+            if (p.unit != 0 && p.unit != y.unit) || (p.style != 0 && p.style != y.style) { continue }
             let pt = y.place(p.at)
+            // A pin of type "unconnected" is a point to look at, but no direction of its own.
+            let etype = if alternate(p, alts.lookup(p.number) ?? "") is .Some(a) { a.etype } else { p.etype }
+            // KiCad looks symbols up by their box, so a hidden pin outside it is missed.
+            if etype == PinType.NoConnect || (p.hidden && !in_box(part, y, p.at)) { spot(mut spots, mut points, pt, Spot {}); continue }
             if sym_pts.insert(pt) { spot(mut spots, mut points, pt, Spot { pins: 1 }) }
         }
     }
-    for c in s.sheets { for p in c.pins { spot(mut spots, mut points, p.at, Spot { pins: 1 }) } }
+    for c in s.sheets {
+        let seen: Set<Point> = Set.new()
+        for p in c.pins { if seen.insert(p.at) { spot(mut spots, mut points, p.at, Spot { pins: 1 }) } }
+    }
     for l in s.labels {
         let bus = l.kind == Kind.Label && (parse_vector(l.text).is_some() || parse_group(l.text).is_some())
         spot(mut spots, mut points, l.at, if l.kind == Kind.Directive { Spot {} } else if bus { Spot { bus_labels: 1 } } else { Spot { wire_labels: 1 } })
     }
     let marks: Vec<RawMark> = []
+    let none: Vec<Point> = []
     let flags: Set<Point> = Set.new()
     for m in s.marks {
         if m.kind == Kind.Junction {
@@ -283,7 +295,15 @@ pub fn Screen.repair(mut s: Screen) {
         marks.push(m.clone())
     }
     for l in s.lines { spot(mut spots, mut points, l.a, Spot {}); spot(mut spots, mut points, l.b, Spot {}) }
-    if s.version < CURRENT_VERSION {
+    for m in marks {
+        if m.kind is .Junction | .NoConnect { continue }
+        let x0 = std.num.min(m.at.x, m.end.x) - ENTRY_REACH
+        let x1 = std.num.max(m.at.x, m.end.x) + ENTRY_REACH
+        let y0 = std.num.min(m.at.y, m.end.y) - ENTRY_REACH
+        let y1 = std.num.max(m.at.y, m.end.y) + ENTRY_REACH
+        for p in points { if p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 { spot(mut spots, mut none, p, Spot { near: 1 }) } }
+    }
+    if old {
         let needed: Vec<Point> = []
         for p in points {
             let m = meeting(t, spots, p, false)
@@ -306,11 +326,21 @@ pub fn Screen.repair(mut s: Screen) {
             }
         }
     }
+    let kept: Vec<RawMark> = []
+    let loose: Vec<Point> = []
+    for m in marks {
+        if m.kind == Kind.Junction && !meeting(t, spots, m.at, true).allowed { loose.push(m.at) } else { kept.push(m.clone()) }
+    }
+    for p in loose {
+        let x = spots.lookup(p) ?? Spot {}
+        x.dots = 0
+        spots.insert(p, x)
+    }
     clean(mut t, spots)
     let lines: Vec<RawLine> = []
     for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
     s.lines = lines
-    s.marks = marks
+    s.marks = kept
 }
 
 /// Files from before editable power symbols: the hidden pin's name is the net, whatever the value says.

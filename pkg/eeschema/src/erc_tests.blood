@@ -62,7 +62,9 @@ priv const HEAD: str = "(kicad_sch (version 20250114) (uuid 11111111-1111-4111-8
 
 priv fn findings(body: str) -> Vec<str> fails { BadSheet } {
     let all: Vec<Screen> = []
-    all.push(Screen.parse("a.kicad_sch", "$HEAD $body)")?)
+    let screen = Screen.parse("a.kicad_sch", "$HEAD $body)")?
+    screen.repair(true)
+    all.push(move screen)
     let s = Settings.new()
     let m = Model.build(move all, s, "a")
     let out: Vec<str> = []
@@ -79,6 +81,109 @@ test "collinear wires join on load, and a label holds only one end" {
     assert(got.contains("unconnected_wire_endpoint Horizontal Wire, length 25.40 mm"))
     assert(got.contains("label_dangling Label 'A'"))
     assert(got.len() == 2)
+}
+
+/// A part `t:P` with the given pins, placed at (`x`, `y`) with the pin ids `ids` in the file's order.
+priv fn part(name: str, pins: str, power: bool) -> str {
+    let kind = if power { "(power global)" } else { "" }
+    "(symbol \"t:$name\" $kind (symbol \"${name}_1_1\" $pins))"
+}
+
+priv fn placed(name: str, reference: str, value: str, x: str, y: str, id: str, more: str) -> str {
+    let inst = "(instances (project \"a\" (path \"/11111111-1111-4111-8111-111111111111\" (reference \"$reference\") (unit 1))))"
+    "(symbol (lib_id \"t:$name\") (at $x $y 0) (unit 1) (in_bom yes) (on_board yes) (uuid \"$id\") (property \"Reference\" \"$reference\" (at 0 0 0)) (property \"Value\" \"$value\" (at 0 0 0)) $more $inst)"
+}
+
+priv fn pin(kind: str, x: str, y: str, angle: str, number: str, name: str) -> str {
+    "(pin $kind line (at $x $y $angle) (length 2.54) (name \"$name\") (number \"$number\"))"
+}
+
+priv fn having(all: Vec<str>, rule: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { if a.starts_with(rule) { out.push(a.clone()) } }
+    out
+}
+
+priv fn wire(id: str, x0: str, y0: str, x1: str, y1: str) -> str { "(wire (pts (xy $x0 $y0) (xy $x1 $y1)) (uuid $id))" }
+
+test "a pin of type unconnected implies no junction, a hidden pin does" {
+    // The pin sits in the middle of a wire, where another wire ends.
+    let lines = "${wire("a1", "0", "0", "20.32", "0")} ${wire("a2", "10.16", "0", "10.16", "10.16")}"
+    let open = findings("(lib_symbols ${part("P", pin("no_connect", "0", "0", "0", "1", "A"), false)}) $lines ${placed("P", "U1", "P", "5.08", "0", "c1", "(pin \"1\" (uuid d1))")}")?
+    assert(having(open, "no_connect_connected").len() == 1)
+    assert(having(open, "no_connect_connected")[0].contains("Horizontal Wire, length 10.16 mm"))
+    let bare = findings("(lib_symbols ${part("P", pin("no_connect", "0", "0", "0", "1", "A"), false)}) ${wire("a1", "0", "0", "20.32", "0")} ${wire("a2", "0", "0", "5.08", "0")} ${placed("P", "U1", "P", "5.08", "0", "c1", "(pin \"1\" (uuid d1))")}")?
+    assert(having(bare, "no_connect_connected")[0].contains("length 20.32 mm"))
+    // A hidden pin on a corner is the third direction, so the corner gets a junction and each wire stays as drawn.
+    let hidden = "(pin passive line (at 0 0 0) (length 2.54) (hide yes) (name \"A\") (number \"1\"))"
+    // KiCad finds the symbol by its box: a pin outside the body and hidden is not seen.
+    assert(marks_with("(rectangle (start -1 1) (end 5 -1)) $hidden")? == 1)
+    assert(marks_with("(rectangle (start 2 1) (end 5 -1)) $hidden")? == 0)
+}
+
+priv fn marks_with(body: str) -> u64 fails { BadSheet } {
+    let s = Screen.parse("a.kicad_sch", "$HEAD (lib_symbols ${part("P", body, false)}) ${wire("a1", "0", "0", "5.08", "0")} ${wire("a2", "5.08", "0", "5.08", "10.16")} ${placed("P", "U1", "P", "5.08", "0", "c1", "(pin \"1\" (uuid d1))")})")?
+    s.repair(true)
+    s.marks.len()
+}
+
+test "findings at one place are listed by their item ids" {
+    let lib = "(lib_symbols ${part("P", pin("passive", "0", "0", "0", "1", "A"), false)})"
+    for ids in [("a1", "d1"), ("d1", "a1")] {
+        let got = findings("$lib ${wire(ids.0, "0.5", "0", "12.7", "0")} ${placed("P", "U1", "P", "0.5", "0", "c1", "(pin \"1\" (uuid ${ids.1}))")}")?
+        let off = having(got, "endpoint_off_grid")
+        assert(off.len() == 2)
+        assert(off[0].contains(if ids.0 == "a1" { "Wire" } else { "Pin 1" }))
+    }
+}
+
+test "a junction that joins nothing is dropped on load" {
+    let s = Screen.parse("a.kicad_sch", "$HEAD ${wire("a1", "0", "0", "5.08", "0")} ${wire("a2", "5.08", "0", "5.08", "10.16")} ${wire("a3", "0", "5.08", "10.16", "5.08")} (junction (at 5.08 0) (uuid b1)) (junction (at 5.08 5.08) (uuid b2)))")?
+    s.repair(false)
+    assert(s.marks.len() == 1)
+    assert(s.marks[0].id == "b2")
+}
+
+test "pins on a bus and on a net without a name are checked too" {
+    let lib = "(lib_symbols ${part("O", pin("output", "0", "0", "0", "1", "A"), false)} ${part("G", pin("power_in", "0", "0", "90", "1", "~"), true)})"
+    let two = "${placed("O", "U1", "O", "0", "0", "c1", "(pin \"1\" (uuid d1))")} ${placed("O", "U2", "O", "10.16", "0", "c2", "(pin \"1\" (uuid d2))")}"
+    let bus = findings("$lib (bus (pts (xy 0 0) (xy 10.16 0)) (uuid a1)) (label \"D[0..3]\" (at 0 0 0) (uuid b1)) $two")?
+    assert(having(bus, "pin_to_pin").len() == 1)
+    // A power symbol with an empty value names its net with an empty text.
+    let none = findings("$lib ${placed("G", "#PWR1", "", "0", "0", "c3", "(pin \"1\" (uuid d3))")} ${wire("a1", "0", "0", "10.16", "0")}")?
+    assert(having(none, "power_pin_not_driven").len() == 1)
+}
+
+test "two pins with one number take the saved ids in KiCad's pin order" {
+    // The file lists the lower pin first; KiCad sorts the copy, so the upper one takes the first id.
+    let pins = "${pin("passive", "0", "-2.54", "0", "1", "LOW")} ${pin("input", "0", "2.54", "0", "1", "HIGH")}"
+    let s = Screen.parse("a.kicad_sch", "$HEAD (lib_symbols ${part("P", pins, false)}))")?
+    let p = s.parts.lookup("t:P") ?? s.parts.values()[0].clone()
+    assert(p.pins[0].name == "HIGH")
+    assert(p.pins[1].name == "LOW")
+}
+
+test "field names, off-grid pins and label variables report as KiCad does" {
+    let lib = "(lib_symbols ${part("P", "${pin("passive", "0", "0", "0", "1", "A")} ${pin("passive", "0", "10.16", "0", "2", "B")}", false)})"
+    let got = findings("$lib ${placed("P", "U1", "P", "0.5", "20.32", "c1", "(property \"Odd \" \"v\" (at 1 2 0)) (pin \"1\" (uuid d2)) (pin \"2\" (uuid d1))")} (label \"$${FOO}\" (at 50.8 50.8 0) (uuid b1)) (text \"$${FOO}\" (at 0 50.8 0) (uuid b2))")?
+    assert(got.contains("field_name_whitespace Symbol U1 [P] Field Odd  'v'"))
+    assert(having(got, "endpoint_off_grid").len() == 1)
+    assert(having(got, "endpoint_off_grid")[0].contains("Pin 2 "))
+    assert(having(got, "unresolved_variable").len() == 1)
+    assert(having(got, "unresolved_variable")[0].contains("Graphic Text"))
+}
+
+test "units report on the smallest id, and an empty value reads as a tilde" {
+    let unit = three_units()
+    let one = placed("M", "U1", "", "0", "0", "c9", "")
+    let two = placed("M", "U1", "X", "50.8", "0", "c1", "").replace("(unit 1)", "(unit 2)")
+    let got = findings("(lib_symbols $unit) $one $two")?
+    assert(having(got, "missing_unit") == ["missing_unit Symbol U1 [M]"])
+    assert(having(got, "unit_value_mismatch").len() == 1)
+}
+
+priv fn three_units() -> str {
+    "(symbol \"t:M\" (symbol \"M_1_1\" ${pin("passive", "0", "0", "0", "1", "A")}) (symbol \"M_2_1\" ${pin("passive", "0", "0", "0", "2", "B")}) (symbol \"M_3_1\" ${pin("passive", "0", "0", "0", "3", "C")}))"
 }
 
 test "two labels on one wire" {
@@ -633,7 +738,8 @@ test "an unnumbered root follows numbered children including a missing screen" {
     assert m.sheets[1].human_path == "/B/" && m.sheets[1].file == "missing.kicad_sch"
     assert m.sheets[2].human_path == "/" && m.sheets[2].page == "3"
     let rep = report(m, s, [])
-    assert rep.rows.len() == 1 && rep.rows[0].violation.sheet == 2
+    // KiCad 17.4 lists an entry for a missing item on the first sheet in page order, not on the root.
+    assert rep.rows.len() == 1 && rep.rows[0].violation.sheet == 0
 }
 
 test "page repair orders unnumbered roots and their children by local position then UUID path" {
@@ -660,4 +766,52 @@ test "page repair orders unnumbered roots and their children by local position t
     assert m.sheets[1].human_path == "/A/" && m.sheets[1].page == "2"
     assert m.sheets[2].human_path == "/A/One/" && m.sheets[2].page == "3"
     assert m.sheets[3].human_path == "/B/Two/" && m.sheets[3].page == "4"
+}
+
+priv fn with_exclusions(body: str, version: str, entries: str) -> Vec<str> fails { BadSheet, std.json.Bad } {
+    let screen = Screen.parse("a.kicad_sch", "$HEAD $body)")?
+    let s = Settings.parse("{\"erc\":{\"meta\":{\"version\":$version},\"erc_exclusions\":[$entries]}}")?
+    let m = Model.build([move screen], s, "a")
+    let out: Vec<str> = []
+    for r in report(m, s, check(m, s)).rows {
+        let lost = if r.lost is .Some(p) { " lost" } else { "" }
+        out.push("${r.violation.rule.key()} ${r.excluded} ${r.comment} ${r.items.len()}$lost")
+    }
+    out
+}
+
+test "an exclusion fits only the finding with the same place, items and sheet" {
+    let root = "11111111-1111-4111-8111-111111111111"
+    let two = "(wire (pts (xy 0 0) (xy 0 5.08)) (uuid a1)) (label \"A\" (at 0 0 0) (uuid b1))"
+    let here = ", \"sheet_specific_path\": {\"path\": [{\"value\": \"$root\"}]}"
+    let away = ", \"sheet_specific_path\": {\"path\": [{\"value\": \"$root\"}, {\"value\": \"c9\"}]}"
+    let head = "{\"comment\": \"ok\", \"marker\": {\"error_type\": \"ERCET_LABEL_NOT_CONNECTED\", \"position\": {\"x_nm\": \"0\", \"y_nm\": \"0\"}, \"items\": [{\"value\": "
+    assert(with_exclusions(two, "1", "")?.contains("label_dangling false  1"))
+    let whole = with_exclusions(two, "1", "$head\"b1\"}]$here}}")?
+    assert(whole.contains("label_dangling true ok 1") && !whole.contains("label_dangling false  1"))
+    // Without the sheet, or for an item that is gone, KiCad lists the entry beside the finding.
+    let bare = with_exclusions(two, "1", "$head\"b1\"}]}}")?
+    assert(bare.contains("label_dangling true ok 1") && bare.contains("label_dangling false  1"))
+    assert(with_exclusions(two, "1", "$head\"zz\"}]$here}}")?.contains("label_dangling true ok 0"))
+    assert(with_exclusions(two, "1", "$head\"b1\"}]$away}}")?.contains("label_dangling true ok 0 lost"))
+    // Version 0 of the settings holds lines of text only.
+    assert(!with_exclusions(two, "0", "$head\"b1\"}]$here}}")?.contains("label_dangling true ok 1"))
+    let text = "[\"label_dangling|0|0|b1|00000000-0000-0000-0000-000000000000|/$root||\", \"old\"]"
+    assert(with_exclusions(two, "0", text)?.contains("label_dangling true old 1"))
+    assert(!with_exclusions(two, "1", text)?.contains("label_dangling true old 1"))
+}
+
+test "an exclusion for another item of the same net fits, and an entry round-trips" {
+    let body = "(wire (pts (xy 0 0) (xy 0 5.08)) (uuid a1)) (wire (pts (xy 0 5.08) (xy 5.08 5.08)) (uuid a2))"
+    let screen = Screen.parse("a.kicad_sch", "$HEAD $body)")?
+    let s = Settings.new()
+    let m = Model.build([move screen], s, "a")
+    let entry = ""
+    for v in check(m, s) { if v.rule == Rule.WireDangling { entry = v.entry(m, "ok") } }
+    assert(with_exclusions(body, "1", entry)?.contains("wire_dangling true ok 2"))
+    // The same two wires the other way round, at the other wire's start.
+    let turned = entry.replace("\"a1\"", "\"a9\"").replace("\"a2\"", "\"a1\"").replace("\"a9\"", "\"a2\"").replace("\"y_nm\": \"0\"", "\"y_nm\": \"5080000\"")
+    assert(turned != entry)
+    let got = with_exclusions(body, "1", turned)?
+    assert(got.contains("wire_dangling true ok 2") && !got.contains("wire_dangling false  2"))
 }
