@@ -129,8 +129,8 @@ impl Place {
 #[derive(Default)]
 pub(super) struct Vars {
     names: HashMap<String, String>,
-    /// The parts by their number in small letters, and by their id.
-    parts: HashMap<String, u32>,
+    /// The parts by their id, listed when a text first asks for one.
+    parts: std::cell::OnceCell<HashMap<String, u32>>,
 }
 
 /// Unix seconds and seconds east of UTC at the same instant.
@@ -289,13 +289,11 @@ impl Doc {
         let path = self.folder.join(format!("{}.{}", self.project, if self.kind == KB_DOC_BOARD { "kicad_pcb" } else { "kicad_sch" }));
         names.insert("FILENAME".into(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
         names.insert("FILEPATH".into(), path.display().to_string());
-        let mut parts = HashMap::new();
-        for (i, t) in self.items.iter().enumerate() {
-            if matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL) {
-                parts.insert(uuid_text(t.uuid_hi, t.uuid_lo), i as u32);
-            }
-        }
-        Vars { names, parts }
+        Vars { names, parts: Default::default() }
+    }
+    fn parts_by_id(&self) -> HashMap<String, u32> {
+        let parts = self.items.iter().enumerate().filter(|(_, t)| matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL));
+        parts.map(|(i, t)| (uuid_text(t.uuid_hi, t.uuid_lo), i as u32)).collect()
     }
 
     /// The sheet symbol that an item is or belongs to.
@@ -321,10 +319,11 @@ impl Doc {
                 let reference = self.reference(&n).or_else(|| n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)));
                 Some((n, reference))
             };
-            let found = match vars.parts.get(&part.to_lowercase()) {
+            let parts = vars.parts.get_or_init(|| self.parts_by_id());
+            let found = match parts.get(&part.to_lowercase()) {
                 Some(&i) => of(i),
                 // By number, which few texts do.
-                None => vars.parts.values().filter_map(|&i| of(i)).find(|(_, r)| r.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(part))),
+                None => parts.values().filter_map(|&i| of(i)).find(|(_, r)| r.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(part))),
             };
             match found {
                 Some((n, r)) => Some(of_part(&n, r.clone(), field).unwrap_or_else(|| format!("<Unresolved: {}:{field}>", r.unwrap_or_default()))),

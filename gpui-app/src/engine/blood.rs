@@ -199,9 +199,19 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
 // Nothing is filled in beforehand, which would take as long as the read itself.
 pub(super) fn read<T: Default + Clone>(
     size: u64,
-    mut call: impl FnMut(*mut T, usize, *mut u64) -> i32,
+    call: impl FnMut(*mut T, usize, *mut u64) -> i32,
 ) -> R<Vec<T>> {
     let mut out = Vec::new();
+    read_into(&mut out, size, call)?;
+    Ok(out)
+}
+/// `read` into memory that is there already: the pages of a large new list take longer to get than to fill.
+fn read_into<T: Default + Clone>(
+    out: &mut Vec<T>,
+    size: u64,
+    mut call: impl FnMut(*mut T, usize, *mut u64) -> i32,
+) -> R<()> {
+    out.clear();
     let mut n = size;
     for _ in 0..2 {
         let len = usize::try_from(n).map_err(|e| e.to_string())?;
@@ -216,7 +226,7 @@ pub(super) fn read<T: Default + Clone>(
         }
         // SAFETY: there is room for `len`, `n` is no more, and the engine has written the first `n`.
         unsafe { out.set_len(n as usize) };
-        return Ok(out);
+        return Ok(());
     }
     Err("Blood result grew during read".into())
 }
@@ -264,6 +274,10 @@ struct Doc {
     /// Where the file was opened: the project's own libraries are beside it.
     folder: PathBuf,
     items: Vec<Raw>,
+    /// Memory for the next `items`, primitives and points.
+    spare: Vec<Raw>,
+    prims: Vec<kicad_scene_Prim>,
+    points: Vec<kicad_scene_Pt>,
     ids: Vec<u64>,
     index: HashMap<u64, usize>,
     stable: HashMap<(u64, u64), u64>,
@@ -436,15 +450,26 @@ impl Doc {
         self.rev = info.revision;
         self.redo_count = info.redo_count;
         self.remote_keys.get_mut().clear();
-        self.items = read(info.item_count, |p, n, r| unsafe {
+        if before.is_some() {
+            self.items = std::mem::take(&mut self.spare);
+        }
+        read_into(&mut self.items, info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
         })?;
-        self.strings = read(info.string_bytes, |p, n, r| unsafe {
+        read_into(&mut self.strings, info.string_bytes, |p, n, r| unsafe {
             a.kb_scene_strings(h, p, n, r)
         })?;
+        profile.mark("scene_items");
         self.refs = None;
         self.locked.clear();
-        let in_place = before.as_ref().is_some_and(|b| self.in_place(b));
+        let (mut steady, before) = match before.map(|b| self.steady(b, info.prim_count as usize)) {
+            Some(Ok(steady)) => (Some(steady), None),
+            Some(Err(before)) => (None, Some(before)),
+            None => (None, None),
+        };
+        // Lists that are made by looking at every item hold as long as none of their kind changed.
+        let calm = |kinds: &[u32]| steady.as_ref().is_some_and(|s| kinds.iter().all(|k| !s.kinds.contains(k)));
+        let in_place = steady.is_some() || before.as_ref().is_some_and(|b| self.in_place(b));
         if !in_place {
             self.ids.clear();
             self.index.clear();
@@ -467,7 +492,9 @@ impl Doc {
             };
             self.ids.push(id)
         }
-        self.groups = groups::Groups::read(self)?;
+        if !calm(&[KB_ITEM_GROUP]) {
+            self.groups = groups::Groups::read(self)?;
+        }
         let layers = read(info.layer_count, |p, n, r| unsafe {
             a.kb_scene_layers(h, p, n, r)
         })?;
@@ -479,22 +506,29 @@ impl Doc {
             ));
         }
         profile.mark("scene_index");
-        let prims = read(info.prim_count, |p, n, r| unsafe {
+        let mut prims = std::mem::take(&mut self.prims);
+        read_into(&mut prims, info.prim_count, |p, n, r| unsafe {
             a.kb_scene_prims(h, p, n, r)
         })?;
-        let pts = read(info.point_count, |p, n, r| unsafe {
+        let mut pts = std::mem::take(&mut self.points);
+        read_into(&mut pts, info.point_count, |p, n, r| unsafe {
             a.kb_scene_points(h, p, n, r)
         })?;
         profile.mark("scene_arrays");
         let named = self.named()?;
         profile.mark("references");
         self.read_looks()?;
-        self.dimensions = self.read_dimensions();
-        let (pictures, frames) = self.read_pictures();
+        if !calm(&[KB_ITEM_DIMENSION]) {
+            self.dimensions = self.read_dimensions();
+        }
+        let no_pictures = calm(&[KB_ITEM_IMAGE]) && !steady.as_ref().is_some_and(|s| s.before().has_pictures());
+        let no_drills = self.drills.is_empty() && steady.as_ref().is_some_and(|s| s.changed(&self.items).all(|t| matches!(self.charted(t), Ok(None))));
+        let (pictures, frames) = if no_pictures { Default::default() } else { self.read_pictures() };
         let drills = std::mem::take(&mut self.drills);
         let plain = frames.is_empty() && drills.is_empty();
         self.drills = drills;
-        let carry = before.filter(|_| plain).and_then(|b| self.carry(b, prims.len()));
+        steady = steady.filter(|s| plain && prims.len() as u64 == info.prim_count && s.before().same_layers(&self.layers));
+        let mut carry = before.filter(|_| plain).and_then(|b| self.carry(b, prims.len()));
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -517,7 +551,8 @@ impl Doc {
         let mut drawn = HashMap::new();
         let whole = [0..prims.len()];
         let mut spelled = vec![];
-        for p in carry.as_ref().map_or(&whole[..], |c| &c.fresh).iter().flat_map(|r| &prims[r.clone()]).copied() {
+        let fresh = steady.as_ref().map(|s| &s.fresh).or(carry.as_ref().map(|c| &c.fresh));
+        for p in fresh.map_or(&whole[..], |f| f).iter().flat_map(|r| &prims[r.clone()]).copied() {
             if p.kind == KB_PRIM_TEXT && slice(&self.strings, p.first, p.count)?.windows(2).any(|w| w == b"${" || w == b"@{") {
                 let mut t = self.items[p.item as usize];
                 while t.parent != KB_NONE {
@@ -769,8 +804,8 @@ impl Doc {
         if info.kind == KB_DOC_BOARD {
             let cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
             let edges: Vec<Shape> = passes.iter().flatten().filter(|(i, _)| Some(i.layer) == cuts).map(|(i, _)| i.shape.clone()).collect();
-            let drills = self.read_drills(&edges)?;
-            if carry.is_some() && !self.drills.is_empty() {
+            let drills = if no_drills { vec![] } else { self.read_drills(&edges)? };
+            if (carry.is_some() || steady.is_some()) && !self.drills.is_empty() {
                 // The first chart or map: it goes by all that is on the board.
                 return self.refresh();
             }
@@ -779,6 +814,35 @@ impl Doc {
             passes[8].extend(drills);
         }
         profile.mark("scene_draw");
+        if let Some(s) = steady {
+            match s.patch(self, passes, &rank) {
+                Ok(patched) => {
+                    let mut scene = patched.scene;
+                    self.owners = patched.owners;
+                    self.spare = patched.spare;
+                    if patched.classes {
+                        let classes = self.classes();
+                        scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
+                    }
+                    if patched.nets {
+                        let nets = patched.keep.nets();
+                        scene.nets = self.owners.iter().map(|&i| nets[i as usize]).collect();
+                    }
+                    self.keep = Some(patched.keep.at(info.revision, spelled));
+                    (self.prims, self.points) = (prims, pts);
+                    profile.mark("scene_patch");
+                    return self.finish(scene);
+                }
+                Err((before, back)) => {
+                    passes = back;
+                    carry = self.carry(before, prims.len());
+                    if carry.is_none() {
+                        // Nothing is kept now, so this one is drawn as a whole.
+                        return self.refresh();
+                    }
+                }
+            }
+        }
         let recycle::Merged { items: out, owners, boxes, ends } = match &carry {
             Some(c) => c.merge(passes, rank),
             None => recycle::Merged::whole(passes),
@@ -812,7 +876,11 @@ impl Doc {
             self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys, spelled));
         }
         profile.mark("scene_bounds");
-        if info.kind == KB_DOC_BOARD {
+        self.finish(scene)
+    }
+    /// What a scene has apart from the shapes of the items.
+    fn finish(&mut self, mut scene: Scene) -> R<()> {
+        if self.kind == KB_DOC_BOARD {
             scene.hidden.extend(
                 self.layers
                     .iter()

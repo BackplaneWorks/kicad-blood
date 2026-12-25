@@ -61,6 +61,7 @@ fn a_scene_goes_on_from_the_last() {
             let rev = doc.rev;
             let what = format!("{} step {step} {}", path.display(), edit.as_ref().map_or("undo or redo".into(), |e| format!("{e:?}").chars().take(60).collect::<String>()));
             CARRIED.set(false);
+            PATCHED.set(0);
             let start = std::time::Instant::now();
             let good = match &edit {
                 Some(e) => doc.apply("", e).is_ok(),
@@ -70,7 +71,7 @@ fn a_scene_goes_on_from_the_last() {
             if good && doc.rev != rev {
                 took.push(start.elapsed());
                 done += 1;
-                carried += usize::from(CARRIED.get());
+                carried += usize::from(CARRIED.get() || PATCHED.take() > 0);
             }
             same(&mut doc, &what);
         }
@@ -78,11 +79,23 @@ fn a_scene_goes_on_from_the_last() {
         eprintln!("{}: {done} edits, {carried} went on from the last scene, median {:?}, slowest {:?}", path.display(), took[took.len() / 2], took.last().unwrap());
         // One track at a time, as KiCad was measured.
         let tracks: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.kind == KB_ITEM_TRACK && t.uuid_hi | t.uuid_lo != 0).map(|(_, id)| *id).collect();
+        PATCHED.set(0);
+        // An editor holds the last scene until it has taken the next.
+        let mut shown = doc.scene().unwrap();
+        let mut taken = vec![];
         let mut took: Vec<_> = tracks.iter().step_by(tracks.len() / 20 + 1).map(|&id| {
             let start = std::time::Instant::now();
             doc.apply("", &Edit::Move { ids: vec![id], delta: [0.1, 0.] }).unwrap();
-            start.elapsed()
+            let edit = start.elapsed();
+            shown.refresh_from(doc.scene().unwrap());
+            taken.push(start.elapsed() - edit);
+            edit
         }).collect();
+        eprintln!("{}: {} items, {} shapes, {} roots with variables, {} without a name", path.display(), doc.items.len(), shown.items().len(), doc.keep.as_ref().map_or(0, |k| k.spelled.len()), doc.items.iter().filter(|t| t.parent == KB_NONE && t.uuid_hi | t.uuid_lo == 0).count());
+        eprintln!("{}: {} of {} changed in place", path.display(), PATCHED.get(), taken.len());
+        assert!(shown.items() == doc.scene().unwrap().items() && shown.boxes() == doc.scene().unwrap().boxes(), "{}: shown", path.display());
+        taken.sort();
+        eprintln!("{}: taking the scene over, median {:?}, slowest {:?}", path.display(), taken[taken.len() / 2], taken.last().unwrap());
         same(&mut doc, "track moves");
         took.sort();
         eprintln!("{}: track moves, median {:?}, slowest {:?}", path.display(), took[took.len() / 2], took.last().unwrap());
