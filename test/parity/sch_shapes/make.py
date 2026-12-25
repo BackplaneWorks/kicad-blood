@@ -167,14 +167,30 @@ def flag(said, x, y, way, form, long=2.54, tall=1.27):
 
 RED, GREEN, BLUE = (1, 0, 0, 1), (0, 1, 0, 0.5), (0, 0, 1, 1)
 
-def symbol(ref, x, y, way, mirror, items, dnp=False):
+def told(name, said, x, y):
+    """A field that shows."""
+    return '{ name: "%s" text { %s %s text: "%s" } visible: true }' % (name, spot("position", x, y), letters("LEFT", "BOTTOM"), said)
+
+
+def label(kind, said, x, y, fields, shape="", more="", way="RIGHT"):
+    """A label of KIND Local, Global, Hierarchical or Directive, with its FIELDS below it."""
+    return "kiapi.schematic.types.%sLabel" % kind, '%s text { %s text: "%s" } spin_style: SLSS_%s %s %s %s' % (
+        spot("position", x, y), letters("LEFT", "BOTTOM"), said, way, "shape: SLSH_" + shape if shape else "",
+        " ".join("fields " + told("F%d" % i, f, x, y + 2.54 * (i + 1)) for i, f in enumerate(fields)), more)
+
+
+def wire(*pts):
+    return [("kiapi.schematic.types.SchematicLine", "%s %s type: SLT_WIRE" % (spot("start", *a), spot("end", *b))) for a, b in zip(pts, pts[1:])]
+
+
+def symbol(ref, x, y, way, mirror, items, dnp=False, more=""):
     """A symbol with a body of its own, placed one way round."""
     kids = " ".join("items { item { [type.googleapis.com/%s] { %s } } }" % (i if isinstance(i, tuple) else (SHAPE, i)) for i in items)
     label = lambda name, said: '%s_field { name: "%s" text { %s attributes { %s } text: "%s" } visible: true }' % (
         name.lower(), name, spot("position", x, y), "size { x_nm: 1270000 y_nm: 1270000 }", said)
     return SYMBOL, """%s transform { orientation: SSO_%d %s } unit { unit: 1 } %s %s attributes { do_not_populate: %s }
-        definition { id { library_nickname: "shapes" entry_name: "Shapes" } %s unit_count: 1 }""" % (
-        spot("position", x, y), way, mirror, label("Reference", ref), label("Value", "Shapes"), "true" if dnp else "false", kids)
+        definition { id { library_nickname: "shapes" entry_name: "Shapes" } %s unit_count: 1 } %s""" % (
+        spot("position", x, y), way, mirror, label("Reference", ref), label("Value", "Shapes"), "true" if dnp else "false", kids, more)
 
 
 BODY = [
@@ -227,7 +243,33 @@ PHOTOS = [
     (90, 60, 1, 96, "-quality", "3", "-sample", "2x2"), (33, 50, 1, 96, "-quality", "100", "-sample", "2x2,1x2,2x1"),
 ]
 
+OF_PARTS = ["DNP", "UNIT", "VARIANT", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "SYMBOL_NAME", "SYMBOL_LIBRARY", "SYMBOL_DESCRIPTION",
+            "SYMBOL_KEYWORDS", "SHORT_REFERENCE", "NET_NAME(1)", "SHORT_NET_NAME(1)", "NET_CLASS(1)", "PIN_NAME(2)", "NET_NAME(9)", "UNIT(1)", "REFERENCE(1)"]
+OF_NETS = ["NET_NAME", "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "DNP", "EXCLUDE_FROM_BOM", "OP", "SHEETNAME"]
+TWO_PINS = [shape(rect(-5.08, -5.08, 10.16, 10.16), 0.254), pin("1", "A", -10.16, 0, "RIGHT"), pin("2", "B", 10.16, 0, "LEFT")]
+
+
+def asks(names, of=""):
+    return ["%s: ${%s%s}" % (n.replace("(", " ").replace(")", ""), of, n) for n in names]
+
+
 SHEETS = {
+    # What parts, labels of every kind, flags and texts say of themselves and of each other.
+    "names": [
+        *[symbol(ref, x, 50.8, 0, "", TWO_PINS + [text("${REFERENCE} ${VALUE} ${DNP}", -5.08, -10.16)], dnp,
+                 " ".join("user_fields " + told("F%d" % i, f, x - 5.08, 63.5 + 2.54 * i) for i, f in enumerate(asks(OF_PARTS))))
+          for ref, x, dnp in (("X1", 50.8, False), ("X2", 111.76, True))],
+        *wire((60.96, 50.8), (101.6, 50.8)), *wire((121.92, 50.8), (165.1, 50.8)), *wire((40.64, 50.8), (25.4, 50.8)),
+        label("Local", "MIDDLE", 66.04, 50.8, asks(OF_NETS)),
+        label("Global", "RIGHT", 165.1, 50.8, asks(OF_NETS), "OUTPUT"),
+        label("Hierarchical", "LEFT", 25.4, 50.8, asks(OF_NETS), "INPUT"),
+        label("Directive", "", 139.7, 50.8, asks(OF_NETS), "DOT", size("pin_length", 2.54)),
+        *[text(said, 25.4, 127 + 3.81 * i) for i, said in enumerate(asks(OF_PARTS[:12]) + asks(OF_NETS[:4]))],
+        *[text(said, 101.6, 127 + 3.81 * i) for i, said in enumerate(asks(OF_PARTS, "X2:"))],
+        box("\\n".join(asks(["VARIANT", "DNP", "NET_NAME", "SHEETNAME"]) + asks(OF_PARTS[:12], "X1:")), 177.8, 127, 76.2, 50.8),
+    ],
+    "spins": [label("Global", "WAY%d" % i, 50.8 + 50.8 * i, 50.8 + 63.5 * j, ["first", "${SHORT_NET_NAME}", "a longer third"], shape, way=way)
+              for j, shape in enumerate(["OUTPUT", "BIDI"]) for i, way in enumerate(["LEFT", "UP", "RIGHT", "BOTTOM"])],
     "photos": lambda: [
         *[image(33.02 + 27.94 * (i % 8), 33.02 + 33.02 * (i // 8), photo(*how), 0, None, 1.0) for i, how in enumerate(PHOTOS)],
         *[image(33.02 + 33.02 * i, 109.22, photo(*PHOTOS[n]), angle, dense, 1.0) for i, (n, angle, dense) in enumerate([(2, 90, None), (3, 30, None), (8, 0, 0.5), (6, 270, 0.25)])],

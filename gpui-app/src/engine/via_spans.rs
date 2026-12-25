@@ -10,7 +10,54 @@ use serde_json::json;
 /// KiCad tells buried from blind in files since this version.
 pub(super) const BURIED_SINCE: i64 = 20250926;
 
+impl crate::engine::Document {
+    /// Ask the retained router about the stackup at the actual via centre.
+    pub(crate) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
+        let _turn = self.turn()?;
+        self.engine.check_layer_change(from, next, pair, span, at)
+    }
+}
+
 impl Doc {
+    pub(super) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
+        let id = |name: &str| self.layers.iter()
+            .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))
+            .map(|l| l.id).ok_or_else(|| format!("{name} is not a copper layer here"));
+        let target = id(next)?;
+        let kind = match span {
+            Some(span) => self.sort(span)?.unwrap_or("through"),
+            None => "through",
+        };
+        let mut input = json!({"from": id(from)?, "at": at_nm(at)?, "via_kind": kind});
+        if let Some([top, bottom]) = pair {
+            input["toggle"] = json!({"top": id(top)?, "bottom": id(bottom)?});
+            // Engines predating toggle step through visible layers. Limit those
+            // engines to the intended destination even when hidden on screen.
+            input["visible"] = json!(1u64 << target);
+        } else {
+            // For microvias onward() has already selected the adjacent layer.
+            input["to"] = json!(target);
+        }
+        let op = "route.layer_change";
+        let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+        let mut unknown = false;
+        let reply = read(512, |p, n, r| {
+            let code = unsafe { api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r) };
+            unknown = code == KB_E_NOT_FOUND;
+            code
+        });
+        // Libraries without this operation use the editor's original layer pair.
+        if unknown {
+            return Ok(());
+        }
+        let result: Value = serde_json::from_slice(&reply?).map_err(|e| e.to_string())?;
+        if result["ok"] == true && result["layer"] == target {
+            return Ok(());
+        }
+        Err(result["message"].as_str().filter(|s| !s.is_empty())
+            .unwrap_or("Cannot switch routing layers here").into())
+    }
+
     /// All copper from the front to the back.
     fn stack(&self) -> Vec<(i32, &str)> {
         let mut all: Vec<_> = self.layers.iter().filter(|l| l.copper && (0..64).contains(&l.id)).map(|l| (l.id, l.name.as_str())).collect();

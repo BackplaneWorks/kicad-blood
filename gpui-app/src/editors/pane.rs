@@ -238,6 +238,9 @@ impl Picker for Pick<'_> {
             }
         }
     }
+    fn check_layer_change(&mut self, tools: &Tools, next: &str, toggle: bool, span: Option<&super::tools::Span>, at: XY) -> Result<(), String> {
+        self.doc.check_layer_change(tools.leg_layer(), next, toggle.then_some(&tools.rules.pair), span, at)
+    }
     fn via_fits(&mut self, tools: &Tools, at: XY, span: Option<&super::tools::Span>) -> bool {
         // A via dropped alone is checked where it lands.
         if tools.net.is_empty() || !tools.busy() {

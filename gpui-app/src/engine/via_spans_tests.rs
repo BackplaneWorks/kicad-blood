@@ -105,3 +105,57 @@ fn only_the_layers_of_a_via_count() {
     assert_eq!(got, [true, true, false, false, false]);
     assert!(!doc.via_fits(&other.net, b, sizes, None).unwrap());
 }
+
+#[test]
+#[ignore = "requires a four-or-more-layer KICAD_TEST_BOARD and the Blood router"]
+fn routing_toggle_works_with_current_and_legacy_routers() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let outer = ["F.Cu".into(), "B.Cu".into()];
+    let at = [12.5, 5.];
+    doc.check_layer_change("F.Cu", "B.Cu", Some(&outer), None, at).unwrap();
+    doc.check_layer_change("B.Cu", "F.Cu", Some(&outer), None, at).unwrap();
+    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at).unwrap();
+    assert!(doc.check_layer_change("F.Cu", "missing", None, None, at).is_err());
+    assert_eq!(doc.text().unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires a four-or-more-layer KICAD_TEST_BOARD and the rigid-flex router"]
+fn routing_toggle_respects_the_local_stack() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let outer = ["F.Cu".into(), "B.Cu".into()];
+    let inner = ["In1.Cu".into(), "In2.Cu".into()];
+    let at = [12.5, 5.];
+    // A resolved destination alone would also pass with an engine that ignores via_kind.
+    let query = json!({
+        "from": 0, "toggle": {"top": 0, "bottom": 2},
+        "at": at_nm(at).unwrap(), "via_kind": "micro"
+    });
+    let reply = doc.engine.zone_read("route.layer_change", &query).unwrap();
+    let result: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(result["ok"], true, "{reply}");
+    assert_eq!(result["layer"], 4, "{reply}");
+    assert_eq!(result["via_kind"], "micro", "{reply}");
+
+    let structure = json!({
+        "schema_version":1,
+        "stacks":[{"id":"f","name":"Flex","kind":"flex","copper_layers":[4,6],
+                   "materials":[{"id":"m","thickness_nm":100000}]}],
+        "regions":[{"id":"a","name":"Mid","stack_id":"f","shape":{"outline":[
+            [10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]
+        ]}}]
+    });
+    doc.engine.zone_read("route.set_structure", &structure).unwrap();
+    doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at).unwrap();
+    doc.check_layer_change("In2.Cu", "In1.Cu", Some(&inner), None, at).unwrap();
+    let micro = Span { ends: inner.clone(), micro: true, size: 0.3, drill: 0.12 };
+    doc.check_layer_change("In1.Cu", "In2.Cu", None, Some(&micro), at).unwrap();
+    let blind = Span { ends: ["In1.Cu".into(), "F.Cu".into()], micro: false, size: 0.6, drill: 0.3 };
+    assert!(doc.check_layer_change("In1.Cu", "F.Cu", None, Some(&blind), at).unwrap_err().contains("rigid-flex"));
+    let reason = doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at).unwrap_err();
+    assert!(reason.contains("rigid-flex"), "{reason}");
+    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, [21., 5.]).unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+}

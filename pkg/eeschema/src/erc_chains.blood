@@ -1,0 +1,225 @@
+/// Net chains: nets that parts with two pins join end to end. A file saves the ends of a chain, its class and its
+/// nets, but KiCad finds the nets again from the drawing. Follows SCH_CONNECTIVITY::NETCHAIN_MANAGER.
+namespace eeschema.erc
+
+/// A `(net_chain ...)` as the root file has it.
+pub struct RawChain {
+    pub name: str
+    pub class: str = ""
+    /// Reference and pin number of both ends.
+    pub from: (str, str)
+    pub to: (str, str)
+    pub nets: Vec<str>
+}
+
+/// A chain that the drawing bears out.
+pub struct NetChain {
+    pub name: str
+    pub class: str
+    pub from: (str, str)
+    pub to: (str, str)
+    /// In order of their names. A net without a name is left out.
+    pub nets: Vec<str>
+}
+
+/// Two nets on the sides of one part.
+priv struct Edge { a: u64, b: u64 }
+
+/// What each net touches, by component; a net without an entry touches nothing.
+priv struct Bridges { next: Map<u64, Vec<u64>> }
+
+priv fn Bridges.degree(g: Bridges, n: u64) -> u64 { if g.next.get_view(n) is .Some(v) { v.len() } else { 0 } }
+
+priv fn Bridges.without(g: Bridges, gone: Set<u64>) -> Bridges {
+    let out = Bridges { next: Map.new() }
+    for n in g.next.keys() {
+        if gone.contains(n) { continue }
+        for o in g.next.lookup(n) ?? [] { if !gone.contains(o) { Map.push_entry(mut out.next, n, o) } }
+    }
+    out
+}
+
+/// The nets that can be reached from `n`, itself among them.
+priv fn Bridges.around(g: Bridges, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = [n]
+    let seen: Set<u64> = Set.new()
+    seen.insert(n)
+    let i: u64 = 0
+    while i < out.len() {
+        for o in g.next.lookup(out[i]) ?? [] { if seen.insert(o) { out.push(o) } }
+        i += 1
+    }
+    out
+}
+
+/// The chains of `raw` that hold, those with nets of their own first and each kind in order of names.
+fn World.find_chains(w: World, m: Model, raw: Vec<RawChain>) -> Vec<NetChain> {
+    let listed: Vec<RawChain> = []
+    for r in raw {
+        // A later one of the same name replaces what it says.
+        if listed.find_index({ x => x.name == r.name }) is .Some(at) {
+            if !r.from.0.is_empty() && !r.to.0.is_empty() { listed[at].from = r.from.clone(); listed[at].to = r.to.clone() }
+            if !r.class.is_empty() { listed[at].class = r.class.clone() }
+            if !r.nets.is_empty() { listed[at].nets = r.nets.clone() }
+        } else { listed.push(r.clone()) }
+    }
+    listed.retain { x => !x.from.0.is_empty() && !x.to.0.is_empty() }
+    if listed.is_empty() { return [] }
+    listed.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let g = w.bridges(m)
+    let out: Vec<NetChain> = []
+    let left: Vec<u64> = []
+    for i in 0..listed.len() {
+        let r = listed[i]
+        let a = end_net(m, r.from)
+        let b = end_net(m, r.to)
+        if a == NONE || b == NONE { continue }
+        let nets = if g.degree(a) == 0 { [] } else { g.around(a) }
+        if !nets.contains(b) { left.push(i); continue }
+        let names: Vec<str> = []
+        for n in nets { if !m.components[n].name.is_empty() { names.push(m.components[n].name.clone()) } }
+        names.sort()
+        out.push(NetChain { name: r.name.clone(), class: r.class.clone(), from: r.from.clone(), to: r.to.clone(), nets: names })
+    }
+    // Where no parts join the ends, the nets the file lists count, unless another chain has one of them.
+    for i in left {
+        let r = listed[i]
+        if !allowed_name(r.name) || r.nets.is_empty() { continue }
+        let known = false
+        for f in m.facts { if f.pin.is_some() && f.component != NONE && r.nets.contains(m.components[f.component].name) { known = true; break } }
+        for c in out { for n in r.nets { if !n.is_empty() && c.nets.contains(n) { known = false } } }
+        if !known { continue }
+        let names = r.nets.clone()
+        names.retain { x => !x.is_empty() }
+        names.sort()
+        names.dedup()
+        out.push(NetChain { name: r.name.clone(), class: r.class.clone(), from: r.from.clone(), to: r.to.clone(), nets: names })
+    }
+    out
+}
+
+priv fn allowed_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() { if name.byte(i) is '"' | '\'' | '(' | ')' | ' ' { return false } }
+    true
+}
+
+/// The net of the one pin with this reference and number. None when there are two such pins.
+priv fn end_net(m: Model, end: (str, str)) -> u64 {
+    let found = NONE
+    for f in m.facts {
+        let .Some(p) = f.pin else { continue }
+        if f.reference != end.0 || p.number != end.1 { continue }
+        if found != NONE { return NONE }
+        found = f.component
+    }
+    found
+}
+
+priv fn World.bridges(w: World, m: Model) -> Bridges {
+    let pins: Map<str, Vec<u64>> = Map.new()
+    let power: Set<u64> = Set.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        let .Some(p) = f.pin else { continue }
+        Map.push_entry(mut pins, "${f.sheet} ${f.owner}", i)
+        if f.component != NONE && (p.global_power || p.local_power || p.global_parent || p.local_parent) { power.insert(f.component) }
+    }
+    let edges: Vec<Edge> = []
+    for s in 0..w.sheets.len() {
+        let sc = w.screens[w.sheets[s].screen]
+        for y in sc.symbols {
+            if y.passthrough == "block" { continue }
+            let two = pins.lookup("$s ${y.id}") ?? []
+            if two.len() != 2 { continue }
+            let f = m.facts[two[0]]
+            let h = m.facts[two[1]]
+            let .Some(a) = wire_at(sc.lines, f.ports[0].at) else { continue }
+            let .Some(b) = wire_at(sc.lines, h.ports[0].at) else { continue }
+            if y.passthrough != "force" {
+                if names_power(f) || names_power(h) { continue }
+                let upright = a.a.x == a.b.x && b.a.x == b.b.x && a.a.x == b.a.x
+                let level = a.a.y == a.b.y && b.a.y == b.b.y && a.a.y == b.a.y
+                if !upright && !level { continue }
+            }
+            if f.component == NONE || h.component == NONE || f.component == h.component { continue }
+            if m.components[f.component].bundle || m.components[h.component].bundle { continue }
+            edges.push(Edge { a: f.component, b: h.component })
+        }
+    }
+    let g = Bridges { next: Map.new() }
+    let beside: Set<u64> = Set.new()
+    for e in edges {
+        if power.contains(e.a) || power.contains(e.b) {
+            if !power.contains(e.a) { beside.insert(e.a) }
+            if !power.contains(e.b) { beside.insert(e.b) }
+            continue
+        }
+        Map.push_entry(mut g.next, e.a, e.b)
+        Map.push_entry(mut g.next, e.b, e.a)
+    }
+    g = cut_power_stubs(g, beside)
+    cut_short_stubs(m, g)
+}
+
+priv fn names_power(f: Fact) -> bool { if f.pin is .Some(p) { p.global_power || p.local_power } else { false } }
+
+/// The first level or upright wire that passes a point.
+priv fn wire_at(lines: Vec<RawLine>, p: Point) -> Option<RawLine> {
+    for l in lines {
+        if l.bus { continue }
+        let (x0, x1) = if l.a.x < l.b.x { (l.a.x, l.b.x) } else { (l.b.x, l.a.x) }
+        let (y0, y1) = if l.a.y < l.b.y { (l.a.y, l.b.y) } else { (l.b.y, l.a.y) }
+        if (y0 == y1 || x0 == x1) && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 { return .Some(l.clone()) }
+    }
+    .None
+}
+
+/// Takes away the nets at an end that a part also ties to power, one after the other.
+priv fn cut_power_stubs(g: Bridges, beside: Set<u64>) -> Bridges {
+    if g.next.len() <= 2 || beside.len() <= 2 { return g.clone() }
+    let degree: Map<u64, i64> = Map.new()
+    let queue: Vec<u64> = []
+    for n in g.next.keys() {
+        let d = g.degree(n).to_i64()
+        degree.insert(n, d)
+        if d <= 1 && beside.contains(n) { queue.push(n) }
+    }
+    let gone: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < queue.len() {
+        let n = queue[i]
+        i += 1
+        if !gone.insert(n) { continue }
+        for o in g.next.lookup(n) ?? [] {
+            if gone.contains(o) { continue }
+            let d = (degree.lookup(o) ?? 0) - 1
+            degree.insert(o, d)
+            if d <= 1 && beside.contains(o) { queue.push(o) }
+        }
+    }
+    if gone.is_empty() { g.clone() } else { g.without(gone) }
+}
+
+/// Shortens a group of more than four nets by the ends that hang on a branching point.
+priv fn cut_short_stubs(m: Model, g: Bridges) -> Bridges {
+    let seen: Set<u64> = Set.new()
+    let gone: Set<u64> = Set.new()
+    for start in g.next.keys() {
+        if seen.contains(start) { continue }
+        let all = g.around(start)
+        for n in all { seen.insert(n) }
+        if all.len() <= 4 { continue }
+        let ends: Vec<(str, u64)> = []
+        for n in all {
+            let next = g.next.lookup(n) ?? []
+            if next.len() == 1 && g.degree(next[0]) > 2 {
+                let name = m.components[n].name.clone()
+                ends.push((if name.is_empty() { "__sg_$n" } else { lower(name) }, n))
+            }
+        }
+        ends.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        for k in 0..ends.len() { if k < all.len() - 4 { gone.insert(ends[k].1) } }
+    }
+    if gone.is_empty() { g.clone() } else { g.without(gone) }
+}

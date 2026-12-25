@@ -314,55 +314,6 @@ pub fn board_body_prim_opts(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm
     })
 }
 
-priv fn push_quad_ribbon(mut pos: Vec<f32>, mut norm: Vec<f32>, mut idx: Vec<u32>,
-                         x1_m: f32, z1_m: f32, x2_m: f32, z2_m: f32, hw_m: f32, y_m: f32, top: bool) {
-    let dx = x2_m - x1_m
-    let dz = z2_m - z1_m
-    let len = std.f32.sqrt(dx * dx + dz * dz)
-    if len <= 1.0e-7 { return }
-    let px = (-dz / len) * hw_m
-    let pz = (dx / len) * hw_m
-    let ny: f32 = if top { 1.0 } else { -1.0 }
-    let base = (pos.len() / 3).to_u32()
-    // 4 corners in glTF Y-up metres: (x, y_m, z)
-    let pts: [(f32, f32); 4] = [
-        (x1_m - px, z1_m - pz), (x2_m - px, z2_m - pz),
-        (x2_m + px, z2_m + pz), (x1_m + px, z1_m + pz),
-    ]
-    for p in pts {
-        pos.push(p.0); pos.push(y_m); pos.push(p.1)
-        norm.push(0.0); norm.push(ny); norm.push(0.0)
-    }
-    if top {
-        idx.push(base); idx.push(base + 1); idx.push(base + 2)
-        idx.push(base); idx.push(base + 2); idx.push(base + 3)
-    } else {
-        idx.push(base); idx.push(base + 2); idx.push(base + 1)
-        idx.push(base); idx.push(base + 3); idx.push(base + 2)
-    }
-}
-
-priv fn push_rect_face(mut pos: Vec<f32>, mut norm: Vec<f32>, mut idx: Vec<u32>,
-                       cx_m: f32, cz_m: f32, hw_m: f32, hh_m: f32, y_m: f32, top: bool) {
-    let ny: f32 = if top { 1.0 } else { -1.0 }
-    let base = (pos.len() / 3).to_u32()
-    let pts: [(f32, f32); 4] = [
-        (cx_m - hw_m, cz_m - hh_m), (cx_m + hw_m, cz_m - hh_m),
-        (cx_m + hw_m, cz_m + hh_m), (cx_m - hw_m, cz_m + hh_m),
-    ]
-    for p in pts {
-        pos.push(p.0); pos.push(y_m); pos.push(p.1)
-        norm.push(0.0); norm.push(ny); norm.push(0.0)
-    }
-    if top {
-        idx.push(base); idx.push(base + 2); idx.push(base + 1)
-        idx.push(base); idx.push(base + 3); idx.push(base + 2)
-    } else {
-        idx.push(base); idx.push(base + 1); idx.push(base + 2)
-        idx.push(base); idx.push(base + 2); idx.push(base + 3)
-    }
-}
-
 priv fn empty_glb() -> std.bytes.Bytes {
     let json_str = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"kicad-blood\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"PCB\"}]}"
     let jb = std.bytes.Bytes.new()
@@ -379,176 +330,99 @@ priv fn empty_glb() -> std.bytes.Bytes {
     out
 }
 
-/// Export binary glTF 2.0 (`.glb`) for board-only with optional `--cut-vias-in-body`
-/// and optional surface overlays (`--include-pads`, `--include-tracks`, `--include-silkscreen`).
-pub fn export_glb_with_opts(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm: i64, opts: GlbOptions) -> std.bytes.Bytes {
-    if !opts.cut_vias && !opts.include_pads && !opts.include_tracks && !opts.include_silkscreen {
+priv fn add_face(mut prims: Vec<kicad_cli.models3d_glb.GlbPrim>, area: kicad_plot.PolySet,
+    ox: i64, oy: i64, y: i64, top: bool, rgba: [f32; 4], metallic: f32) fails { kicad_plot.Unsupported } {
+    if area.polys.is_empty() { return }
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for poly in area.polys {
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for ring in poly {
+            let path: Vec<pcbnew.geom.P> = []
+            for p in ring { path.push(pcbnew.geom.P { x: p.x - ox, y: p.y - oy }) }
+            rings.push(move path)
+        }
+        polys.push(move rings)
+    }
+    let cut = pcbnew.triangles.cut_set(polys)
+    if !cut.whole { fail kicad_plot.Unsupported { what: "GLB layer triangulation" } }
+    let pos: Vec<f32> = []
+    let norm: Vec<f32> = []
+    let idx: Vec<u32> = []
+    let height = (y.to_f64() / 1e9).to_f32()
+    for mesh in cut.meshes {
+        let base = (pos.len() / 3).to_u32()
+        for p in mesh.spots {
+            pos.push((p.x.to_f64() / 1e9).to_f32())
+            pos.push(height)
+            pos.push((p.y.to_f64() / 1e9).to_f32())
+            norm.push(0.0); norm.push(if top { 1.0 } else { -1.0 }); norm.push(0.0)
+        }
+        let i: u64 = 0
+        while i + 2 < mesh.corners.len() {
+            let a = mesh.corners[i]
+            let b = mesh.corners[i+1]
+            let c = mesh.corners[i+2]
+            let p = mesh.spots[a]
+            let q = mesh.spots[b]
+            let r = mesh.spots[c]
+            let up = (q.y-p.y).to_f64()*(r.x-p.x).to_f64() > (q.x-p.x).to_f64()*(r.y-p.y).to_f64()
+            idx.push(base + a.to_u32())
+            idx.push(base + (if up == top { b } else { c }).to_u32())
+            idx.push(base + (if up == top { c } else { b }).to_u32())
+            i += 3
+        }
+    }
+    if !idx.is_empty() {
+        prims.push(kicad_cli.models3d_glb.GlbPrim { positions: move pos, normals: move norm, indices: move idx,
+            r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3], blend: rgba[3] < 1.0, metallic, roughness: 0.5 })
+    }
+}
+
+pub fn glb_overlays(board: kicad_cli.model.BoardModel, src: str, path: str, ox: i64, oy: i64,
+    o: GlbOptions) -> Vec<kicad_cli.models3d_glb.GlbPrim> needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
+    if !o.include_tracks && !o.include_zones && !o.include_pads && !o.include_silkscreen && !o.include_soldermask { return [] }
+    let options = kicad_plot.BoardOptions { frame: false, drill: 0 }
+    kicad_cli.plot.configure_fonts(mut options)
+    let plot = kicad_plot.board_from(src.clone(), path, options)?
+    let rings: Vec<Vec<kicad_plot.P>> = []
+    for ring in kicad_cli.step.inferred_profiles(board, 16, false) {
+        let pts: Vec<kicad_plot.P> = []
+        for p in ring { pts.push(kicad_plot.P { x: p.x, y: -p.y }) }
+        rings.push(move pts)
+    }
+    if rings.is_empty() { fail kicad_plot.Unsupported { what: "GLB board outline" } }
+    let outline = kicad_plot.PolySet { polys: [move rings] }
+    let out: Vec<kicad_cli.models3d_glb.GlbPrim> = []
+    let stack = plot.stackup()?
+    for top in [true, false] {
+        let cu = if top { kicad_plot.F_CU } else { kicad_plot.B_CU }
+        let foil: i64 = 35000
+        for line in stack.lines {
+            if line.layer == .Some(cu) && !line.plies.is_empty() && line.plies[0].thickness > 0 { foil = line.plies[0].thickness }
+        }
+        let face = plot.glb_face(top, outline, o.include_pads, o.include_tracks, o.include_zones, o.include_silkscreen, o.include_soldermask, o.cut_vias)?
+        let base = if top { kicad_cli.models3d_glb.body_nm(board) } else { 0 }
+        let sign: i64 = if top { 1 } else { -1 }
+        add_face(mut out, face.copper, ox, oy, base + sign * foil, top, [0.70,0.61,0.0,1.0], 0.85)?
+        add_face(mut out, face.pads, ox, oy, base + sign * (foil + 5000), top, [0.5,0.5,0.5,1.0], 0.85)?
+        add_face(mut out, face.mask, ox, oy, base + sign * (foil + 15000), top, [0.08,0.20,0.14,0.83], 0.0)?
+        add_face(mut out, face.silk, ox, oy, base + sign * (foil + 40000), top, [1.0,1.0,1.0,0.9], 0.0)?
+    }
+    move out
+}
+
+pub fn export_glb_with_opts(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm: i64, opts: GlbOptions,
+    overlays: [kicad_cli.models3d_glb.GlbPrim]) -> std.bytes.Bytes {
+    if !opts.cut_vias && overlays.is_empty() {
         let bare = export_glb_with_origin(board, ox_nm, oy_nm)
         return if bare.is_empty() { empty_glb() } else { bare }
     }
-    let tris = substrate_opts(board, ox_nm, oy_nm, opts.cut_vias)
-    if tris.is_empty() { return empty_glb() }
-    let thick = kicad_cli.models3d_glb.body_nm(board)
-    let top_y: f32 = (thick.to_f64() / 1000000000.0).to_f32()
-
-    // Pack substrate triangles into glTF 2.0 (plus optional copper/silk overlays as additional triangles on the board)
-    let cu_pos: Vec<f32> = []
-    let cu_norm: Vec<f32> = []
-    let cu_idx: Vec<u32> = []
-    if opts.include_pads {
-        for fp in board.footprints {
-            for p in fp.pads {
-                if p.kind == "np_thru_hole" { continue }
-                let cx = ((p.x - ox_nm).to_f64() / 1000000000.0).to_f32()
-                let cz = ((p.y - oy_nm).to_f64() / 1000000000.0).to_f32()
-                let hw = (p.sx.to_f64() / 2000000000.0).to_f32()
-                let hh = (p.sy.to_f64() / 2000000000.0).to_f32()
-                let on_top = false; let on_bot = false
-                for l in p.layers {
-                    if l == "F.Cu" || l == "*.Cu" || l == "F.*" { on_top = true }
-                    if l == "B.Cu" || l == "*.Cu" || l == "B.*" { on_bot = true }
-                }
-                if on_top { push_rect_face(mut cu_pos, mut cu_norm, mut cu_idx, cx, cz, hw, hh, top_y + 0.000035, true) }
-                if on_bot { push_rect_face(mut cu_pos, mut cu_norm, mut cu_idx, cx, cz, hw, hh, -0.000035, false) }
-            }
-        }
-    }
-    if opts.include_tracks {
-        for seg in board.segments {
-            if seg.layer != "F.Cu" && seg.layer != "B.Cu" { continue }
-            let top = seg.layer == "F.Cu"
-            let y_m: f32 = if top { top_y + 0.000035 } else { -0.000035 }
-            let x1 = ((seg.x1 - ox_nm).to_f64() / 1000000000.0).to_f32()
-            let z1 = ((seg.y1 - oy_nm).to_f64() / 1000000000.0).to_f32()
-            let x2 = ((seg.x2 - ox_nm).to_f64() / 1000000000.0).to_f32()
-            let z2 = ((seg.y2 - oy_nm).to_f64() / 1000000000.0).to_f32()
-            let hw = (std.num.max(seg.width_nm, 50000).to_f64() / 2000000000.0).to_f32()
-            push_quad_ribbon(mut cu_pos, mut cu_norm, mut cu_idx, x1, z1, x2, z2, hw, y_m, top)
-        }
-    }
-    let silk_pos: Vec<f32> = []
-    let silk_norm: Vec<f32> = []
-    let silk_idx: Vec<u32> = []
-    if opts.include_silkscreen {
-        for l in board.gr_lines {
-            if l.layer != "F.SilkS" && l.layer != "F.Silkscreen" && l.layer != "B.SilkS" && l.layer != "B.Silkscreen" { continue }
-            let top = l.layer.starts_with("F.")
-            let y_m: f32 = if top { top_y + 0.000055 } else { -0.000055 }
-            let x1 = ((l.x1 - ox_nm).to_f64() / 1000000000.0).to_f32()
-            let z1 = ((l.y1 - oy_nm).to_f64() / 1000000000.0).to_f32()
-            let x2 = ((l.x2 - ox_nm).to_f64() / 1000000000.0).to_f32()
-            let z2 = ((l.y2 - oy_nm).to_f64() / 1000000000.0).to_f32()
-            let hw = (std.num.max(l.width_nm, 60000).to_f64() / 2000000000.0).to_f32()
-            push_quad_ribbon(mut silk_pos, mut silk_norm, mut silk_idx, x1, z1, x2, z2, hw, y_m, top)
-        }
-        for fp in board.footprints {
-            for l in fp.lines {
-                if l.layer != "F.SilkS" && l.layer != "F.Silkscreen" && l.layer != "B.SilkS" && l.layer != "B.Silkscreen" { continue }
-                let top = l.layer.starts_with("F.")
-                let y_m: f32 = if top { top_y + 0.000055 } else { -0.000055 }
-                let x1 = ((l.x1 - ox_nm).to_f64() / 1000000000.0).to_f32()
-                let z1 = ((l.y1 - oy_nm).to_f64() / 1000000000.0).to_f32()
-                let x2 = ((l.x2 - ox_nm).to_f64() / 1000000000.0).to_f32()
-                let z2 = ((l.y2 - oy_nm).to_f64() / 1000000000.0).to_f32()
-                let hw = (std.num.max(l.width_nm, 60000).to_f64() / 2000000000.0).to_f32()
-                push_quad_ribbon(mut silk_pos, mut silk_norm, mut silk_idx, x1, z1, x2, z2, hw, y_m, top)
-            }
-        }
-    }
-
-    // Build single-mesh multi-primitive GLB via existing substrate + optional copper/silk primitives
-    // If no overlays were generated (e.g. only --cut-vias-in-body), emit directly from tris
-    let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
-    if board_body_prim_opts(board, ox_nm, oy_nm, opts.cut_vias) is .Some(bp) { prims.push(move bp) }
-    if !cu_idx.is_empty() {
-        prims.push(kicad_cli.models3d_glb.GlbPrim {
-            positions: move cu_pos, normals: move cu_norm, indices: move cu_idx,
-            r: 0.85, g: 0.68, b: 0.28, a: 1.0, metallic: 0.85, roughness: 0.25,
-        })
-    }
-    if !silk_idx.is_empty() {
-        prims.push(kicad_cli.models3d_glb.GlbPrim {
-            positions: move silk_pos, normals: move silk_norm, indices: move silk_idx,
-            r: 0.95, g: 0.95, b: 0.95, a: 1.0, metallic: 0.0, roughness: 0.7,
-        })
-    }
-    pack_prims_glb(prims)
+    let .Some(bp) = board_body_prim_opts(board, ox_nm, oy_nm, opts.cut_vias) else { return empty_glb() }
+    let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = [move bp]
+    for pr in overlays { prims.push(pr.clone()) }
+    kicad_cli.models3d_glb.pack_glb([move prims], [("PCB", 0, [1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0])])
 }
 
-priv fn pack_prims_glb(prims: [kicad_cli.models3d_glb.GlbPrim]) -> std.bytes.Bytes {
-    if prims.is_empty() { return std.bytes.Bytes.new() }
-    let bin = std.bytes.Bytes.with_capacity(65536)
-    let views = std.bytes.Bytes.new()
-    let accs = std.bytes.Bytes.new()
-    let mats = std.bytes.Bytes.new()
-    let jprims = std.bytes.Bytes.new()
-    let vi: u64 = 0
-    let ai: u64 = 0
-    for pi in 0..prims.len() {
-        let pr = prims[pi]
-        let vcnt = pr.positions.len() / 3
-        let icnt = pr.indices.len()
-        if vcnt == 0 || icnt == 0 { continue }
-        while bin.len() % 4 != 0 { bin.push_byte(0) }
-        let p_off = bin.len()
-        let min_x = pr.positions[0]; let max_x = min_x
-        let min_y = pr.positions[1]; let max_y = min_y
-        let min_z = pr.positions[2]; let max_z = min_z
-        for k in 0..vcnt {
-            let x = pr.positions[k * 3]; let y = pr.positions[k * 3 + 1]; let z = pr.positions[k * 3 + 2]
-            if x < min_x { min_x = x }; if x > max_x { max_x = x }
-            if y < min_y { min_y = y }; if y > max_y { max_y = y }
-            if z < min_z { min_z = z }; if z > max_z { max_z = z }
-            push_f32_le(mut bin, x); push_f32_le(mut bin, y); push_f32_le(mut bin, z)
-        }
-        let p_len = bin.len() - p_off
-        let n_off = bin.len()
-        for k in 0..vcnt {
-            push_f32_le(mut bin, pr.normals[k * 3]); push_f32_le(mut bin, pr.normals[k * 3 + 1]); push_f32_le(mut bin, pr.normals[k * 3 + 2])
-        }
-        let n_len = bin.len() - n_off
-        let i_off = bin.len()
-        for idx in pr.indices { bin.push_u32_le(idx) }
-        let i_len = bin.len() - i_off
-
-        if vi > 0 { views.push_byte(',') }
-        views.push_str("{\"buffer\":0,\"byteOffset\":$p_off,\"byteLength\":$p_len,\"target\":34962},")
-        views.push_str("{\"buffer\":0,\"byteOffset\":$n_off,\"byteLength\":$n_len,\"target\":34962},")
-        views.push_str("{\"buffer\":0,\"byteOffset\":$i_off,\"byteLength\":$i_len,\"target\":34963}")
-
-        if ai > 0 { accs.push_byte(',') }
-        let mn = "[${std.json.encode(min_x.to_f64())},${std.json.encode(min_y.to_f64())},${std.json.encode(min_z.to_f64())}]"
-        let mx = "[${std.json.encode(max_x.to_f64())},${std.json.encode(max_y.to_f64())},${std.json.encode(max_z.to_f64())}]"
-        accs.push_str("{\"bufferView\":$vi,\"componentType\":5126,\"count\":$vcnt,\"type\":\"VEC3\",\"min\":$mn,\"max\":$mx},")
-        accs.push_str("{\"bufferView\":${vi + 1},\"componentType\":5126,\"count\":$vcnt,\"type\":\"VEC3\"},")
-        accs.push_str("{\"bufferView\":${vi + 2},\"componentType\":5125,\"count\":$icnt,\"type\":\"SCALAR\"}")
-
-        if pi > 0 { mats.push_byte(','); jprims.push_byte(',') }
-        mats.push_str("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[${std.json.encode(pr.r.to_f64())},${std.json.encode(pr.g.to_f64())},${std.json.encode(pr.b.to_f64())},${std.json.encode(pr.a.to_f64())}],\"metallicFactor\":${std.json.encode(pr.metallic.to_f64())},\"roughnessFactor\":${std.json.encode(pr.roughness.to_f64())}}}")
-        jprims.push_str("{\"attributes\":{\"POSITION\":$ai,\"NORMAL\":${ai + 1}},\"indices\":${ai + 2},\"material\":$pi}")
-        vi += 3; ai += 3
-    }
-    while bin.len() % 4 != 0 { bin.push_byte(0) }
-    let js = std.bytes.Bytes.new()
-    js.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"kicad-blood\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"PCB\"}],\"materials\":[")
-    js.push_bytes(mats.view_of())
-    js.push_str("],\"meshes\":[{\"primitives\":[")
-    js.push_bytes(jprims.view_of())
-    js.push_str("]}],\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[")
-    js.push_bytes(views.view_of())
-    js.push_str("],\"accessors\":[")
-    js.push_bytes(accs.view_of())
-    js.push_str("]}")
-    while js.len() % 4 != 0 { js.push_byte(' ') }
-    let total = 12 + 8 + js.len() + 8 + bin.len()
-    let glb = std.bytes.Bytes.with_capacity(total)
-    glb.push_str("glTF"); glb.push_u32_le(2); glb.push_u32_le(total.to_u32())
-    glb.push_u32_le(js.len().to_u32()); glb.push_u32_le(0x4E4F534A); glb.push_bytes(js.view_of())
-    glb.push_u32_le(bin.len().to_u32()); glb.push_u32_le(0x004E4942); glb.push_bytes(bin.view_of())
-    move glb
-}
-
-/// Export binary glTF 2.0 (`.glb`) with FR4 substrate PBR material.
 pub fn export_glb(board: kicad_cli.model.BoardModel) -> std.bytes.Bytes {
     export_glb_with_origin(board, 0, 0)
 }
@@ -563,8 +437,14 @@ test "mesh3d cut_vias and overlay options produce valid GLB with extra geometry"
   (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
 )"#
     let b = kicad_cli.model.parse_board(pcb, "mini")
-    let plain = export_glb_with_opts(b, 0, 0, GlbOptions {})
-    let cut = export_glb_with_opts(b, 0, 0, GlbOptions { cut_vias: true, include_tracks: true, include_silkscreen: true })
+    let plain = export_glb_with_opts(b, 0, 0, GlbOptions {}, [])
+    let opts = GlbOptions { cut_vias: true, include_tracks: true, include_silkscreen: true }
+    let layers = provide { std.sys.MemFs(), std.sys.Env.Empty } { glb_overlays(b, pcb, "/mini.kicad_pcb", 0, 0, opts)? }
+    // The through via contributes back copper even though the track is front only.
+    assert layers.len() == 3
+    assert layers[0].positions[1] > 0.0 && layers[2].positions[1] < 0.0
+    assert layers[1].positions[1] > layers[0].positions[1]
+    let cut = export_glb_with_opts(b, 0, 0, opts, layers)
     let pv = plain.view_of()
     let cv = cut.view_of()
     assert(pv.len() > 20 && pv[0] == 'g' && pv[1] == 'l' && pv[2] == 'T' && pv[3] == 'F')

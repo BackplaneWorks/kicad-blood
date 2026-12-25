@@ -1277,6 +1277,9 @@ impl Session for Doc {
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }
+    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY) -> R<()> {
+        self.check_layer_change(from, next, pair, span, at)
+    }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
     }

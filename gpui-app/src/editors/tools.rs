@@ -613,6 +613,9 @@ pub trait Picker {
     fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
         PairLead::default()
     }
+    fn check_layer_change(&mut self, _tools: &Tools, _next: &str, _toggle: bool, _span: Option<&Span>, _at: XY) -> Result<(), String> {
+        Ok(())
+    }
     /// `span`: one that does not go all the way through.
     fn via_fits(&mut self, _tools: &Tools, _at: XY, _span: Option<&Span>) -> bool {
         true
@@ -1299,13 +1302,19 @@ impl Tools {
         vec![]
     }
     /// Both halves of a pair down to `next` through a via each.
-    fn pair_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+    fn pair_to(&mut self, next: String, toggle: bool, raw: XY, doc: &mut dyn Picker) {
         self.guide_pair(raw, true, doc);
         let lead = self.pair_lead.take().unwrap_or_default();
         let (Some(at), true) = (lead.end, lead.clear) else {
             doc.refuse("Two vias do not fit here");
             return self.guide_pair(raw, false, doc);
         };
+        for centre in at {
+            if let Err(reason) = doc.check_layer_change(self, &next, toggle, None, centre) {
+                doc.refuse(&reason);
+                return self.guide_pair(raw, false, doc);
+            }
+        }
         if let Phase::Pairing { legs, drawn, vias, .. } = &mut self.phase {
             legs.push(PairLeg::new(next.clone(), at));
             drawn.push(lead.traces);
@@ -1358,7 +1367,7 @@ impl Tools {
     /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
     pub fn via(&mut self, raw: XY, doc: &mut dyn Picker) {
         let other = usize::from(self.leg_layer() == self.rules.pair[0]);
-        self.go_to(self.rules.pair[other].clone(), raw, doc);
+        self.change_layer(self.rules.pair[other].clone(), None, true, raw, doc);
         if !self.busy() {
             self.set_mode(Mode::Via);
         }
@@ -1369,11 +1378,14 @@ impl Tools {
     }
     /// The same through a via that only spans some layers.
     pub fn go_through(&mut self, next: String, span: Option<Span>, raw: XY, doc: &mut dyn Picker) {
+        self.change_layer(next, span, false, raw, doc);
+    }
+    fn change_layer(&mut self, next: String, span: Option<Span>, toggle: bool, raw: XY, doc: &mut dyn Picker) {
         if matches!(self.phase, Phase::Pairing { .. }) && self.leg_layer() != next {
             if span.is_some() {
                 return doc.refuse("A pair changes layers through vias that go all the way");
             }
-            return self.pair_to(next, raw, doc);
+            return self.pair_to(next, toggle, raw, doc);
         }
         if !matches!(self.phase, Phase::Routing { .. }) {
             // The via tool keeps the layer in hand.
@@ -1388,6 +1400,10 @@ impl Tools {
         let at = lead.points.last().or_else(|| legs.last()?.points.last()).copied().unwrap_or(self.cursor);
         if self.way != Way::Free && !lead.clear {
             return doc.refuse("The track cannot get here");
+        }
+        if let Err(reason) = doc.check_layer_change(self, &next, toggle, span.as_ref(), at) {
+            self.lead = Some(lead);
+            return doc.refuse(&reason);
         }
         if self.way != Way::Free && !doc.via_fits(self, at, span.as_ref()) {
             return doc.refuse("A via does not fit here");
@@ -2481,6 +2497,52 @@ mod tests {
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
             PairLead { corners: line, traces, clear: to[0] < 30., end, ..Default::default() }
         }
+    }
+
+    #[test]
+    fn layer_toggle_checks_each_guided_via_before_changing_either_leg() {
+        #[derive(Default)]
+        struct Flex(Vec<XY>, String);
+        impl Picker for Flex {
+            fn hit(&mut self, _: XY) -> Option<u64> { None }
+            fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+            fn pair_lead(&mut self, t: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+                Paired.pair_lead(t, nets, leg, raw, to, vias)
+            }
+            fn check_layer_change(&mut self, _: &Tools, next: &str, toggle: bool, _: Option<&Span>, at: XY) -> Result<(), String> {
+                if !toggle {
+                    assert_eq!(next, "In1.Cu");
+                    return Ok(());
+                }
+                self.0.push(at);
+                if at[1] <= 0. { Err("outside stack".into()) } else { Ok(()) }
+            }
+            fn refuse(&mut self, why: &str) { self.1 = why.into(); }
+        }
+        let mut t = Tools::default();
+        t.set_mode(Mode::Pair);
+        t.moved([0., 0.5], 0.1);
+        t.down([0., 0.5], [0., 0.5], 1, NONE, &mut Paired);
+        t.moved([10., 0.], 0.1);
+        let mut flex = Flex::default();
+        t.via([10.1, 0.1], &mut flex);
+        assert_eq!(flex.0, [[10.6, 0.5], [10.6, -0.5]]);
+        assert_eq!(flex.1, "outside stack");
+        assert_eq!(t.leg_layer(), "F.Cu");
+        assert!(matches!(&t.phase, Phase::Pairing { legs, vias, .. } if legs.len() == 1 && vias.is_empty()));
+
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.way = Way::Free;
+        t.moved([10., 0.], 0.1);
+        t.via([10.1, 0.1], &mut flex);
+        assert_eq!(flex.0.last(), Some(&[10., 0.]));
+        assert!(matches!(&t.phase, Phase::Routing { legs, vias, .. } if legs.len() == 1 && vias.is_empty()));
+        t.go_to("In1.Cu".into(), [10., 0.], &mut flex);
+        assert_eq!(t.leg_layer(), "In1.Cu");
+        assert_eq!(flex.0.len(), 3);
     }
 
     #[test]

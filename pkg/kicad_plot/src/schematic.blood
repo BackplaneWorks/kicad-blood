@@ -157,10 +157,13 @@ struct Placed {
     facts: Vec<str>
     /// The name and the shown text of every field.
     says: Vec<(str, str)>
+    id: str = ""
 }
 
 struct Plotter {
     links: bool
+    /// Drawn as one of the variants of the design.
+    varied: bool = false
     popups: bool
     /// Written before junctions were always stored.
     old: bool
@@ -250,15 +253,20 @@ fn with_folders(raw: str, shown: str) -> str fails { Unsupported } {
     out.into_str_lossy()
 }
 
-// Texts whose value only a running KiCad knows. Folders such as ${KICAD10_SYMBOL_DIR} and
-// ${KIPRJMOD} are none of them: KiCad fills them in for paths and links and draws them as written.
-fn check_text(s: str) fails { Unsupported } {
-    if !s.contains("$${") { return }
-    let odd = [
-        "DNP", "UNIT", "VARIANT", "CURRENT_TIME", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME"
-        "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "PIN_"
+// What a symbol says beyond its fields, which only the model knows.
+fn asks_model(s: str) -> bool {
+    if !s.contains("$${") { return false }
+    let said = [
+        "DNP", "UNIT", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME", "SHORT_NET_NAME", "NET_CLASS", "PIN_NAME", "REFERENCE("
+        "FOOTPRINT_", "PROPERTY."
     ]
-    for k in odd { if s.contains("$${$k") { fail Unsupported { what: "variable $k" } } }
+    said.any({ k => s.contains("$${$k") }) || s.contains(":")
+}
+
+// The model knows no variants, which change what a part says of being fitted.
+fn Plotter.check_text(p: Plotter, s: str) fails { Unsupported } {
+    if !p.varied || !s.contains("$${") { return }
+    if s.contains("DNP}") || s.contains("EXCLUDE_") { fail Unsupported { what: "variable of a variant" } }
 }
 
 fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
@@ -321,7 +329,7 @@ fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color,
     let name = x.arg(shift)
     let fx = effects_of(x, p.version, p.font)?
     if fx.hide || has_word(x, "hide") { return .None }
-    check_text(x.arg(shift + 1))?
+    p.check_text(x.arg(shift + 1))?
     let text = p.world.work(shown)?
     if has_word(x, "show_name") && !shown.is_empty() { text = "${if of_label && name == "Netclass" { "Net Class" } else { name }}: $text" }
     .Some(DrawnField { text, at: point(x, "at"), angle: number(x.value("at", 2)), fx, color: fx.color ?? color })
@@ -436,7 +444,11 @@ fn Plotter.mark_dnp(mut p: Plotter, s: Placed) {
 fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupported } {
     let text = eeschema.erc.unescape(raw)
     if !text.contains("$${") { return p.world.work(text)? }
-    check_text(text)?
+    if asks_model(text) {
+        let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
+        return p.world.work(with_folders(raw, said)?)?
+    }
+    p.check_text(text)?
     let facts = PageFacts {
         number: "", count: 0, name: "", path: "", file: "", paper: "", w: 0.0, h: 0.0, first: false, version: "", title: Map.new(), vars: Map.new()
     }
@@ -571,7 +583,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     let first: Option<(str, u64)> = if p.early { first_place(x) } else { .None }
     let s = Placed {
         body, at: point(x, "at"), turn: turn_of(x.value("at", 2), x), unit: if first is .Some(k) { k.1 } else { info.unit }, style: if style == 0 { 1 } else { style }
-        dnp: x.value("dnp", 0) == "yes", fields: [], alts: Map.new(), box: .None, name: info.reference.clone(), facts: [], says: []
+        dnp: x.value("dnp", 0) == "yes", fields: [], alts: Map.new(), box: .None, name: info.reference.clone(), facts: [], says: [], id: eeschema.erc.lower(x.value("uuid", 0))
     }
     if x.find("text_vars").is_some() { fail Unsupported { what: "symbol variables" } }
     let .List(items) = x else { return s }
@@ -604,7 +616,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         s.says.push((name.clone(), shown.clone()))
         if p.popups && shown.is_empty() { titles.push(name.clone()) }
         if p.popups && !shown.is_empty() {
-            check_text(listed ?? raw)?
+            p.check_text(listed ?? raw)?
             let says = shown.clone()
             // The names every symbol has are read in any case, once. KiCad renames a
             // second field of the same name.
@@ -862,6 +874,42 @@ fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
 
 fn is_refs(f: kicad_sexpr.Tree) -> bool { f.arg(0) == "Intersheetrefs" || eeschema.erc.lower(f.arg(0)) == "intersheet references" }
 
+/// Where a global label puts its fields when KiCad places them: the pages past its far end, the rest at its side.
+struct FieldSpots { angle: f64, hjust: i64, pages: P, x: i64, y: i64, side: i64 }
+
+// SCH_LABEL_BASE::AutoplaceFields
+fn Plotter.field_spots(mut p: Plotter, x: kicad_sexpr.Tree, pages_h: i64, model: eeschema.erc.Model) -> FieldSpots fails { Unsupported } {
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    let at = point(x, "at")
+    let big = effects_of(x, p.version, p.font)?
+    let way = way_of(x.value("at", 2))
+    if x.find("effects").is_some() { way = told_way(way, big) }
+    let shown = eeschema.erc.unescape(x.arg(0))
+    if p.facts.lookup("${p.sheet}|$id") is .Some(i) { shown = with_folders(x.arg(0), model.facts[i].shown)? }
+    let flat = way == 0 || way == 2
+    let angle = if flat { 0.0 } else { 90.0 }
+    let l = big.label(shown, at, angle)
+    let area = p.label_box(big, l, "global_label", x.value("shape", 0), at, way)
+    let margin = 2 * near(p.d.text_offset * big.h.to_f64())
+    let far = high(area.w, area.h) + margin
+    let step = if way == 0 { P { x: -far, y: 0 } } else if way == 1 { P { x: 0, y: -far } } else if way == 2 { P { x: far, y: 0 } } else { P { x: 0, y: far } }
+    let side = big.h / 2 + margin + big.pen(0) + margin + pages_h + margin
+    FieldSpots { angle, hjust: if way == 1 || way == 2 { LOW } else { HIGH }, pages: plus(at, step), x: if flat { 0 } else { 1 }, y: if flat { 1 } else { 0 }, side }
+}
+
+/// The place of the pages in the file. KiCad places all fields of a label anew if it is the origin and the pages are hidden.
+fn Plotter.unplaced(p: Plotter, x: kicad_sexpr.Tree) -> Option<i64> fails { Unsupported } {
+    let .List(items) = x else { return .None }
+    for f in items {
+        if f is .Atom(_) || f.head() != "property" || !is_refs(f) { continue }
+        let fx = effects_of(f, p.version, p.font)?
+        let pos = point(f, "at")
+        if pos.x != 0 || pos.y != 0 { return .None }
+        return if fx.hide || has_word(f, "hide") || !p.d.intersheet { .Some(fx.h) } else { .None }
+    }
+    .None
+}
+
 /// The pages of a global label, next to it.
 fn Plotter.shown_refs(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P, model: eeschema.erc.Model) fails { Unsupported } {
     let .List(items) = x else { return }
@@ -882,18 +930,11 @@ fn Plotter.shown_refs(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P,
     let pos = if own is .Some(f) { point(f, "at") } else { at }
     let angle = if own is .Some(f) { number(f.value("at", 2)) } else { 0.0 }
     // A field that was never placed goes behind the label.
-    if others == 0 && pos.x == at.x && pos.y == at.y {
-        let big = effects_of(x, p.version, p.font)?
-        let way = way_of(x.value("at", 2))
-        if x.find("effects").is_some() { way = told_way(way, big) }
-        let shown = eeschema.erc.unescape(x.arg(0))
-        if p.facts.lookup("${p.sheet}|$id") is .Some(i) { shown = with_folders(x.arg(0), model.facts[i].shown)? }
-        let l = big.label(shown, at, if way == 0 || way == 2 { 0.0 } else { 90.0 })
-        let area = p.label_box(big, l, "global_label", x.value("shape", 0), at, way)
-        let far = high(area.w, area.h) + 2 * near(p.d.text_offset * big.h.to_f64())
-        pos = plus(at, if way == 0 { P { x: -far, y: 0 } } else if way == 1 { P { x: 0, y: -far } } else if way == 2 { P { x: far, y: 0 } } else { P { x: 0, y: far } })
-        angle = if way == 0 || way == 2 { 0.0 } else { 90.0 }
-        fx.hjust = if way == 1 || way == 2 { LOW } else { HIGH }
+    if others == 0 && pos.x == at.x && pos.y == at.y || p.unplaced(x)?.is_some() {
+        let spots = p.field_spots(x, fx.h, model)?
+        pos = spots.pages
+        angle = spots.angle
+        fx.hjust = spots.hjust
     }
     let d = DrawnField { text, at: pos, angle, fx, color: fx.color ?? p.t.global }
     let l = d.fx.label(d.text.clone(), plus(d.at, by), d.angle)
@@ -911,27 +952,15 @@ fn Plotter.shown_refs(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P,
 /// The text of a label's field with its variables filled in.
 fn Plotter.field_text(p: Plotter, id: str, f: kicad_sexpr.Tree, model: eeschema.erc.Model) -> str fails { Unsupported } {
     let raw = f.arg(1)
-    check_text(raw)?
+    p.check_text(raw)?
     if !raw.contains("$${") {
         return p.world.work(eeschema.erc.unescape(raw))?
-    }
-    let on_net = false
-    if raw.starts_with("$${OP") && raw.ends_with("}") && p.facts.lookup("${p.sheet}|$id") is .Some(i) {
-        let k = model.facts[i].component
-        on_net = k < model.components.len()
-        // Ground has no voltage to show.
-        if k < model.components.len() {
-            let net = eeschema.erc.lower(model.components[k].name)
-            if net == "gnd" || net == "0" { return "" }
-        }
     }
     // The model has one name for the class field, whatever language it was saved in.
     let key = "${p.sheet}|~f$id/"
     let found = p.texts.lookup("$key${f.arg(0)}")
     if found.is_none() { found = p.texts.lookup("${key}Netclass") }
     let .Some(s) = found else { fail Unsupported { what: "variable in a label field" } }
-    // A net that nothing was simulated for. Without a net it is a question mark.
-    if on_net && s == "?" { return "--" }
     p.world.work(with_folders(raw, s)?)?
 }
 
@@ -963,6 +992,10 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
     let flagged = x.head() == "netclass_flag" || x.head() == "directive_label"
     let .List(items) = x else { return }
     if p.d.intersheet && x.head() == "global_label" { p.shown_refs(x, look, by, model)? }
+    let spots: Option<FieldSpots> = .None
+    if x.head() == "global_label" {
+        if p.unplaced(x)? is .Some(h) { spots = .Some(p.field_spots(x, h, model)?) }
+    }
     for f in items {
         if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
         let e = effects_of(f, p.version, p.font)?
@@ -974,6 +1007,12 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
         // On a net label these two have the color of a flag.
         let layer = if x.head() == "label" && (f.arg(0) == "Netclass" || f.arg(0) == "Component Class") { p.t.class_flag } else { p.t.field }
         let .Some(d) = p.read_field(f, says, layer, true)? else { continue }
+        if spots is .Some(o) {
+            let away = o.side + d.fx.h / 2
+            d.at = plus(point(x, "at"), P { x: o.x * away, y: o.y * away })
+            d.angle = o.angle
+            d.fx.hjust = o.hjust
+        }
         let color = if flagged { look.color ?? d.color } else { d.color }
         p.c.text(d.fx.label(d.text.clone(), plus(d.at, by), d.angle), color, field_pen(d, p.look.line))
     }
@@ -992,7 +1031,7 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let told = x.find("effects").is_some()
     if told { way = told_way(way, fx) }
     let raw = x.arg(0)
-    check_text(raw)?
+    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if raw.contains("$${") || raw.contains("@{") {
         let .Some(i) = p.facts.lookup("${p.sheet}|$id") else { fail Unsupported { what: "variable in a label" } }
@@ -1216,7 +1255,7 @@ fn Plotter.root_named(p: Plotter, raw: str, shown: str) -> str {
 fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
     let fx = effects_of(x, p.version, p.font)?
     let raw = x.arg(0)
-    check_text(raw)?
+    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if !raw.contains("$${") { shown = p.world.work(shown)? }
     if raw.contains("$${") {
@@ -1271,7 +1310,7 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
     p.c.pen.width = high(fx.pen(p.look.line), THIN)
     p.c.touch(p.c.pen.width)
     let raw = x.arg(0)
-    check_text(raw)?
+    p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
     if !raw.contains("$${") { shown = p.world.work(shown)? }
     if raw.contains("$${") {
@@ -2086,12 +2125,14 @@ fn plot_model(
     let p = Plotter {
         c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), held: Map.new(), sheets: [], footprints: Map.new(), root_name: base_name(path), world: world.clone(), links: options.links, popups: options.popups
+        varied: !options.variant.is_empty()
     }
     if options.places is .Some(places) { p.font.prefer(options.family, places)? }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }
     p.find_spots(model)
     for t in model.texts {
         p.texts.insert("${t.sheet}|${t.item}", t.shown.clone())
+        if !t.text.is_empty() { p.texts.insert("${t.sheet}|${eeschema.erc.lower(t.item)}|${t.text}", t.shown.clone()) }
         if t.assertion_item != t.item { p.texts.insert("${t.sheet}|${t.assertion_item}", t.shown.clone()) }
     }
     let out: Vec<Plotted> = []
@@ -2250,6 +2291,27 @@ test "folders in drawn texts, labels and fields are drawn as written" {
         assert svg.contains("T $${KIPRJMOD} $${KICAD7_SYMBOL_DIR}")
         assert svg.contains("L_$${KIPRJMOD}")
         assert svg.contains("V $${KICAD7_SYMBOL_DIR}")
+    }
+}
+
+priv fn label_page(pages: str) -> str needs { std.sys.Fs } fails { Unsupported } {
+    let field = "(effects (font (size 1.27 1.27)) (justify left bottom))"
+    let sheet = "(kicad_sch (version 20260306) (generator \"eeschema\") (uuid \"00000000-0000-4000-8000-000000000001\") (paper \"A4\") (lib_symbols)
+        (global_label \"RIGHT\" (shape output) (at 165.1 50.8 0) (effects (font (size 1.27 1.27)) (justify left)) (uuid \"00000000-0000-4000-8000-000000000002\")
+            (property \"Intersheetrefs\" \"\" (at $pages 0) (effects (font (size 1.27 1.27)))) (property \"F0\" \"first\" (at 165.1 63.5 0) $field))
+        (sheet_instances (path \"/\" (page \"1\"))))"
+    std.sys.Fs.write_atomic("a.kicad_sch", std.bytes.of_str(sheet)) catch { _ => fail Unsupported { what: "file" } }
+    let page = plot_schematic("a.kicad_sch", SchematicOptions { links: true, popups: true, frame: false })?[0].clone()
+    let font = Font.new()
+    let svg = write_svg(page.canvas, SvgPage { name: "", creator: "", date: "", view: Box { x: 0, y: 0, w: 2970000, h: 2100000 } }, mut font).into_str_lossy()
+    svg
+}
+
+// KiCad 10.99.0-bp.17.4 draws the field at y=54.7326 whatever the file says when the hidden pages are at the origin.
+test "the fields of a global label whose pages were never placed go below it" {
+    provide { std.sys.MemFs() } {
+        assert label_page("0 0")?.contains("y=\"54.7326\"")
+        assert !label_page("10 10")?.contains("y=\"54.7326\"")
     }
 }
 

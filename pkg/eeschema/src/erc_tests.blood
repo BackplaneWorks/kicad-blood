@@ -694,10 +694,11 @@ test "net chains report cross-net pin_to_pin conflicts and expand $(KIPRJMOD) in
             hits += 1
         }
     }
-    assert(hits == 1)
+    // KiCad keeps chains in the root sheet only.
+    assert(hits == 0)
 
-    // Schematic-embedded (net_chain ...) with empty .kicad_pro
-    let raw2 = raw.replace(r#"(label "B""#, r#"(net_chain "CHAIN_2" (nets "/A" "/B")) (label "B""#)
+    // No part joins the two nets, so the saved list counts, but only with both ends.
+    let raw2 = raw.replace(r#"(label "B""#, r#"(net_chain "C" (nets "/A" "/B")) (net_chain "CHAIN_2" (from "U1" "1") (to "U2" "1") (nets "/A" "/B")) (label "B""#)
     let sc2 = Screen.parse("root.kicad_sch", raw2)?
     let st2 = Settings.parse("{}")?
     let m2 = Model.build([move sc2], st2.clone(), "p")
@@ -864,4 +865,46 @@ test "a label's texts know its net, its kind and the rule area it stands on" {
     let want = "b1 |/GND|GND|Default|$kind||; b2 |/GND|GND|Default|$kind||; b3 --|G|G|Area,Default|Tri-State||; "
     want.push("b5 --|||Default|$kind|Excluded from BOM|DNP; b6 --|||Default|$kind||; ")
     assert got == want
+}
+
+test "a net chain follows the parts of the drawing and gives its class to every net on the way" {
+    let two = part("R", "${pin("passive", "-5.08", "0", "0", "1", "A")} ${pin("passive", "5.08", "0", "180", "2", "B")}", false)
+    let one = part("U", pin("output", "0", "0", "0", "1", "Q"), false)
+    let body = ""
+    let k: u64 = 0
+    for x in ["10", "40", "70"] {
+        k += 1
+        body.push("(symbol (lib_id \"t:R\") (at $x 0 0) (unit 1) (uuid r$k) ${if k == 2 { "(passthrough force)" } else { "" }} ${property("Reference", "R$k")} ${property("Value", "R")} ${property("Class", r"${NET_CLASS(2)}")})")
+    }
+    body.push("(symbol (lib_id \"t:U\") (at 0 0 0) (unit 1) (uuid u1) ${property("Reference", "U1")}) (symbol (lib_id \"t:U\") (at 80 0 0) (unit 1) (uuid u2) ${property("Reference", "U2")})")
+    for w in ["0 0,4.92 0", "15.08 0,25 0", "25 0,25 5", "25 5,34.92 5", "34.92 5,34.92 0", "45.08 0,64.92 0", "75.08 0,80 0"] {
+        let p = w.split(",")
+        k += 1
+        body.push("(wire (pts (xy ${p[0]}) (xy ${p[1]})) (uuid w$k))")
+    }
+    let file = "(kicad_sch (version 20260306) (uuid aaaa) (paper A4) (lib_symbols $two $one) $body (net_chain \"C\" (from \"U1\" \"1\") (to \"U2\" \"1\") (net_class \"Fast\") (nets \"/old\")))"
+    let st = Settings.parse(r#"{"net_settings": {"classes": [{"name": "Fast", "priority": 0}]}}"#)?
+    let through = Model.build([Screen.parse("a.kicad_sch", file)?], st.clone(), "p")
+    assert through.net_chains.len() == 1 && through.net_chains[0].nets.len() == 4
+    for id in ["r1", "r2", "r3"] { assert said_by(through, id).contains("Class=Fast,Default;") }
+    assert check(through, st).any { v => v.message == "Pins of type Output and Output are connected via net chain C" }
+    // Without the setting the bend at R2 ends the chain, and none of the saved nets is there.
+    let bent = Model.build([Screen.parse("a.kicad_sch", file.replace("(passthrough force)", ""))?], st, "p")
+    assert bent.net_chains.is_empty()
+}
+
+test "a file from before KiCad 6 has its overbars and empty pin numbers brought up to date" {
+    let lib = "(lib_symbols ${part("P", "${pin("passive", "0", "0", "0", "~", "~RST~x")} ${pin("passive", "0", "10.16", "0", "~2~", "B")}", false)})"
+    let one = "(symbol (lib_id \"t:P\") (at 0 0 0) (unit 1) (uuid c1) ${property("Reference", "R1")} ${property("Value", "~W~1")} ${property("Extra", "~e~")})"
+    let want = [
+        ("20210126", "Value=~{W}1;Extra=~e~;=~{RST}x@/~{N}1;~{2}=B@unconnected-(R1-B-Pad~{2});")
+        ("20210606", "Value=~W~1;Extra=~e~;=~RST~x@/~N~1;~2~=B@unconnected-(R1-B-Pad~2~);")
+    ]
+    for c in want {
+        let sc = Screen.parse("a.kicad_sch", "(kicad_sch (version ${c.0}) (uuid aaaa) (paper A4) $lib $one (label \"~N~1\" (at 0 0 0) (uuid b1)))")?
+        let m = Model.build([move sc], Settings.new(), "p")
+        let out = said_by(m, "c1")
+        for f in m.facts { if f.pin is .Some(p) { out.push("${p.number}=${p.name}@${m.components[f.component].name};") } }
+        assert out == c.1
+    }
 }

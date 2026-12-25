@@ -281,7 +281,10 @@ fn drags_on_a_real_board() {
         if i % 5 == 0 && !still {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
-            doc.undo().unwrap();
+            // One that its neighbours hold is no step, and the undo would take the drag before it.
+            if doc.text().unwrap() != was {
+                doc.undo().unwrap();
+            }
             let now = doc.text().unwrap();
             // Tracks made earlier in this session may come back in another order.
             let sorted = |t: &str| { let mut l: Vec<String> = t.lines().map(str::to_owned).collect(); l.sort(); l };
@@ -369,6 +372,51 @@ fn a_curve_pushes_a_track() {
     for n in tree.all("segment").filter(|n| n.get("net").unwrap().arg(0) == "B") {
         let b = [n.xy("start").unwrap(), n.xy("end").unwrap()];
         assert!(line.windows(2).all(|w| between([w[0], w[1]], b) > 0.4 - 1e-3), "{b:?}");
+    }
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was, "one step takes it back");
+}
+
+/// Rounded corners inside one another: the inner one with a smaller radius pushes the outer two.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_curve_pushes_curves() {
+    let edge = r#"(gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+    let line = |net: &str, k: usize, out: f64| {
+        let (y, x, m) = (15. - out, 25. + out, (5. + out) * std::f64::consts::FRAC_1_SQRT_2);
+        format!(r#"(segment (start 10 {y}) (end 20 {y}) (width 0.2) (layer "F.Cu") (net "{net}") (uuid "22222222-2222-4222-8222-2222222222{k}1"))
+        (arc (start 20 {y}) (mid {:.6} {:.6}) (end {x} 20) (width 0.2) (layer "F.Cu") (net "{net}") (uuid "22222222-2222-4222-8222-2222222222{k}2"))
+        (segment (start {x} 35) (end {x} 20) (width 0.2) (layer "F.Cu") (net "{net}") (uuid "22222222-2222-4222-8222-2222222222{k}3"))"#, 20. + m, 20. - m)
+    };
+    let path = std::env::temp_dir().join(format!("curves-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {} {} {})"#, line("A", 0, 0.), line("B", 1, 0.4), line("C", 2, 0.8))).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let ids = vec![doc.find("22222222-2222-4222-8222-222222222202").unwrap()];
+    let m = 5. * std::f64::consts::FRAC_1_SQRT_2;
+    let (from, to) = ([20. + m, 20. - m], [23.95, 16.05]);
+    let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
+    assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
+    let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+    assert!(lead.clear && !lead.pushed.is_empty(), "{lead:?}");
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!((tree.all("arc").count(), tree.all("segment").count()), (3, 6), "nothing is cut up");
+    let mut lines = vec![];
+    for k in 0..3 {
+        let [a, arc, b] = [1, 2, 3].map(|n| {
+            let id = format!("22222222-2222-4222-8222-2222222222{k}{n}");
+            tree.all(if n == 2 { "arc" } else { "segment" }).find(|s| s.get("uuid").unwrap().arg(0) == id).expect("each keeps its UUID")
+        });
+        let [s, m, e] = ["start", "mid", "end"].map(|p| arc.xy(p).unwrap());
+        assert!(a.xy("end") == Some(s) && b.xy("end") == Some(e), "the ends still meet");
+        assert!(s[0] > 20.5, "it has a smaller radius: {s:?}");
+        lines.push(super::super::arc_drag::curve([s, m, e]));
+    }
+    for w in lines.windows(2) {
+        let gap = w[0].windows(2).flat_map(|a| w[1].windows(2).map(move |b| between([a[0], a[1]], [b[0], b[1]]))).fold(f64::MAX, f64::min);
+        assert!((0.4 - 1e-3..0.42).contains(&gap), "{gap}");
     }
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == was, "one step takes it back");

@@ -211,6 +211,8 @@ pub struct RawSymbol {
     pub no_sim: bool = false
     pub dnp: bool = false
     pub in_pos_files: bool = true
+    /// `block` or `force` when the symbol says whether it joins the nets on its sides to a chain.
+    pub passthrough: str = ""
     pub fields: Vec<Field>
     pub pins: Vec<RawPin>
     pub instances: Vec<RawInstance>
@@ -264,7 +266,7 @@ pub struct Screen {
     pub rule_areas: Vec<Vec<Point>>
     pub rule_area_items: Vec<RawRuleArea> = []
     pub aliases: Vec<(str, Vec<str>)>
-    pub net_chains: Vec<(str, Vec<str>)> = []
+    pub net_chains: Vec<RawChain> = []
     /// Page numbers of old root files, by instance path.
     pub old_pages: Vec<(str, str)>
     /// Symbol instances of old root files, by symbol path.
@@ -275,7 +277,10 @@ priv fn read_field(s: Src, i: u64) -> Field {
     let name = s.arg(i, 0)
     // `(property private "Name" ...)`
     let shift: u64 = if name == "private" { 1 } else { 0 }
-    Field { name: s.arg(i, shift), text: s.plain(s.arg(i, shift + 1)), shown: "", at: s.at(i), hidden: shift == 1 }
+    let text = s.plain(s.arg(i, shift + 1))
+    // Of the fields only the value.
+    if lower(s.arg(i, shift)) == "value" { text = s.barred(text) }
+    Field { name: s.arg(i, shift), text, shown: "", at: s.at(i), hidden: shift == 1 }
 }
 
 priv fn read_fields(s: Src, list: u64) -> Vec<Field> {
@@ -331,6 +336,8 @@ pub fn field_text(fields: Vec<Field>, name: str) -> str {
 }
 
 /// Files before 2025-03-18 write `~` for an empty text.
+/// A text whose overbars KiCad brings up to date on loading.
+fn Src.barred(s: Src, move t: str) -> str { if s.version < 20210606 { new_overbars(t) } else { t } }
 fn Src.plain(s: Src, move t: str) -> str { if t == "~" && s.version < 20250318 { "" } else { t } }
 
 priv fn read_lib_pin(s: Src, i: u64, unit: u64, style: u64) -> LibPin {
@@ -343,7 +350,7 @@ priv fn read_lib_pin(s: Src, i: u64, unit: u64, style: u64) -> LibPin {
         }
     }
     LibPin {
-        number: s.value(i, "number"), name: s.plain(s.value(i, "name")),
+        number: s.barred(s.plain(s.value(i, "number"))), name: s.barred(s.plain(s.value(i, "name"))),
         etype: PinType.parse(s.arg(i, 0)), shape: s.arg(i, 1),
         hidden: s.flag(i, "hide", false), at: s.at(i), unit, style, alts,
     }
@@ -580,6 +587,7 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
     y.no_sim = s.flag(list, "exclude_from_sim", false)
     y.dnp = s.flag(list, "dnp", false)
     y.in_pos_files = s.flag(list, "in_pos_files", true)
+    y.passthrough = s.value(list, "passthrough")
     // Fields that said so before the flag did; KiCad drops them as it loads.
     let kept: Vec<Field> = []
     for f in y.fields {
@@ -621,7 +629,7 @@ priv fn read_label(s: Src, i: u64, kind: Kind) -> RawLabel {
         for name in NETCLASS_NAMES { if fields[k].name == name { fields[k].name = "Netclass" } }
     }
     RawLabel {
-        id: s.id(i), kind, text: s.arg(i, 0), shape: s.value(i, "shape"),
+        id: s.id(i), kind, text: s.barred(s.arg(i, 0)), shape: s.value(i, "shape"),
         at: s.at(i), fields,
     }
 }
@@ -756,7 +764,7 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
             }
             out.marks.push(RawMark { id: s.id(i), kind: .BusEntry, at, end })
         } else if head == "text" || head == "text_box" {
-            out.texts.push(RawText { id: s.id(i), text: s.arg(i, 0), at: s.at(i), boxed: head == "text_box", no_sim: s.flag(i, "exclude_from_sim", false) })
+            out.texts.push(RawText { id: s.id(i), text: if head == "text" { s.barred(s.arg(i, 0)) } else { s.arg(i, 0) }, at: s.at(i), boxed: head == "text_box", no_sim: s.flag(i, "exclude_from_sim", false) })
         } else if head == "rule_area" {
             let no_sim = s.flag(i, "exclude_from_sim", false)
             let in_bom = s.flag(i, "in_bom", true)
@@ -771,15 +779,17 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
             }
         } else if head == "bus_alias" {
             let members: Vec<str> = []
-            if s.child(i, "members") is .Some(m) { for k in s.args(m) { members.push(s.atom(k)) } }
-            out.aliases.push((s.arg(i, 0), members))
+            if s.child(i, "members") is .Some(m) { for k in s.args(m) { members.push(if s.version < 20210621 { new_overbars(s.atom(k)) } else { s.atom(k) }) } }
+            out.aliases.push((if s.version < 20210621 { new_overbars(s.arg(i, 0)) } else { s.arg(i, 0) }, members))
         } else if head == "net_chain" {
-            let cname = s.arg(i, 0)
             let nets: Vec<str> = []
             if s.child(i, "nets") is .Some(ns) {
                 for k in s.args(ns) { if !s.nodes[k].list { nets.push(s.atom(k)) } }
             }
-            if !nets.is_empty() { out.net_chains.push((cname, nets)) }
+            let c = RawChain { name: s.arg(i, 0), class: s.value(i, "net_class"), from: ("", ""), to: ("", ""), nets }
+            if s.child(i, "from") is .Some(e) { c.from = (s.arg(e, 0), s.arg(e, 1)) }
+            if s.child(i, "to") is .Some(e) { c.to = (s.arg(e, 0), s.arg(e, 1)) }
+            out.net_chains.push(move c)
         } else if head == "sheet_instances" {
             for k in s.args(i) { out.old_pages.push((s.arg(k, 0), read_page(s, k))) }
         } else if head == "symbol_instances" {
