@@ -175,6 +175,9 @@ impl KicadBloodPane {
         });
     }
     fn drop_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if at == self.tabs.at {
+            self.clear_live_probe(cx);
+        }
         let gone = self.goes_with(at).cloned();
         self.tabs.all.remove(at);
         if let Some(path) = gone {
@@ -273,6 +276,7 @@ impl KicadBloodPane {
                 if let Some(viewer) = &this.viewer {
                     viewer.update(cx, |v, _| v.hide());
                 }
+                this.clear_live_probe(cx);
                 group.take(id, cx);
                 let next = group.active.get();
                 window.defer(cx, move |window, cx| group.focus(next, window, cx));
@@ -506,6 +510,9 @@ impl KicadBloodPane {
             return;
         }
         let moved = self.probed.0.chosen != now.chosen;
+        if self.probed.0.file != now.file || self.probed.0.copy != now.copy {
+            self.clear_live_probe(cx);
+        }
         self.probed = (now, self.hover);
         if self.hover.is_some() {
             // The pointer is here, so it is no longer over any of them.

@@ -981,6 +981,8 @@ pub struct KicadBloodPane {
     hover: Option<u64>,
     /// What the other panes light up.
     probed: (tabs::Shown, Option<u64>),
+    probe_from: Option<EntityId>,
+    probe_clear: Option<live_probe::ProbeEvent>,
     focus: FocusHandle,
     theme: Theme,
     ui: UiState,
@@ -1277,6 +1279,8 @@ impl KicadBloodPane {
             seen_tree: 0,
             hover: None,
             probed: Default::default(),
+            probe_from: None,
+            probe_clear: None,
             focus,
             theme: Theme::default(),
             ui: UiState::default(),
