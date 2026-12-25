@@ -1,0 +1,132 @@
+/// Bake the selected variant into base attributes before the KiCad 9 writer drops the registry.
+namespace kicad_cli.downgrade;
+
+priv fn choice(t: kicad_sexpr.Tree, name: str) -> Option<kicad_sexpr.Tree> {
+    for v in t.parts() { if v.is("variant") && v.value("name", 0) == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn varied_fields(t: kicad_sexpr.Tree, v: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let items = t.items()
+    for i in 0..items.len() {
+        if !items[i].is("property") || items[i].parts().len() < 3 { continue }
+        let name = items[i].arg(0)
+        if t.is("symbol") && name == "Reference" { continue }
+        if t.is("sheet") && has(["Sheetname", "Sheetfile", "Reference Suffix"], name) { continue }
+        for field in v.parts() {
+            if !field.is("field") || field.value("name", 0) != name { continue }
+            let prop = items[i].items()
+            prop[2] = kicad_sexpr.quoted(field.value("value", 0))
+            items[i] = .List(move prop)
+        }
+    }
+    .List(move items)
+}
+
+priv fn varied_footprint(fp: kicad_sexpr.Tree, v: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out = varied_fields(fp, v)
+    let attr = out.find("attr") ?? kicad_sexpr.Tree.List([])
+    let flags: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("attr")]
+    let order = ["smd", "through_hole", "board_only", "exclude_from_pos_files", "exclude_from_bom", "exclude_from_sim", "allow_missing_courtyard", "dnp", "allow_soldermask_bridges"]
+    for key in order {
+        let enabled = attr.parts().any({ x => x.raw() == key })
+        if v.find(key) is .Some(value) { enabled = value.arg(0) == "yes" }
+        if enabled { flags.push(kicad_sexpr.atom(key)) }
+    }
+    for x in attr.parts() { if x.raw() != "attr" && !has(order, x.raw()) { flags.push(x.clone()) } }
+    if flags.len() == 1 { return out.without(["attr"]) }
+    if out.find("attr").is_some() { return out.with("attr", .List(move flags)) }
+    let items = out.items()
+    items.push(.List(move flags))
+    .List(move items)
+}
+
+priv const BASE_BOARD: str = "The board has no variant data. The base board is exported."
+
+priv fn board_choice(mut src: str, name: str) -> str fails { kicad_cli.upgrade.NoUpgrade } {
+    if name.is_empty() { return "" }
+    let board = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
+    let .Some(registry) = board.find("variants") else { return BASE_BOARD.clone() }
+    if !registry.parts().any({ x => x.is("variant") }) { return BASE_BOARD.clone() }
+    if choice(registry, name).is_none() { return "The board has no variant named '$name'." }
+    let items = board.items()
+    for i in 0..items.len() {
+        if !items[i].is("footprint") { continue }
+        if choice(items[i], name) is .Some(v) { items[i] = varied_footprint(items[i], v) }
+    }
+    src = kicad_sexpr.Tree.List(move items).pretty()
+    ""
+}
+
+priv fn at_instance(t: kicad_sexpr.Tree, ids: str, name: str) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let .Some(all) = t.find("instances") else { return t.clone() }
+    for p in all.parts() {
+        if !p.is("project") { continue }
+        for q in p.parts() {
+            if !q.is("path") || q.arg(0) != ids { continue }
+            let .Some(v) = choice(q, name) else { continue }
+            if v.find("symbol_override").is_some() || v.find("pin_map_override").is_some() { fail refuse("alternate symbol or pin map in selected variant") }
+            let out = varied_fields(t, v)
+            for key in ["dnp", "exclude_from_sim", "in_bom", "on_board", "in_pos_files"] {
+                let .Some(value) = v.find(key) else { continue }
+                if out.find(key).is_none() { fail refuse("missing base attribute $key") }
+                out = out.with(key, value.clone())
+            }
+            return out
+        }
+    }
+    t.clone()
+}
+
+// One physical file can represent several paths only when every baked value agrees.
+priv fn bake_sheets(mut h: Hierarchy, name: str) -> str fails { kicad_cli.upgrade.NoUpgrade } {
+    for i in 0..h.leaves.len() {
+        let items = h.leaves[i].tree.items()
+        for j in 0..items.len() {
+            let x = items[j].clone()
+            if x.is("rule_area") && (x.find("instances").is_some() || x.value("dnp", 0) == "yes" || x.value("exclude_from_sim", 0) == "yes" || x.value("in_bom", 0) == "no" || x.value("on_board", 0) == "no") { fail refuse("variant with rule area flags") }
+            if !x.is("symbol") && !x.is("sheet") { continue }
+            let first = true
+            for spot in h.spots {
+                if spot.leaf != i { continue }
+                let now = at_instance(x, spot.ids, name)?
+                if !first && items[j].pretty() != now.pretty() {
+                    let id = x.value("property", 1)
+                    return "Cannot export selected variant '$name': Shared ${x.head()} '$id' has different effective values between sheet instances."
+                }
+                items[j] = move now
+                first = false
+            }
+        }
+        h.leaves[i].tree = .List(move items)
+    }
+    ""
+}
+
+test "downgrade variant replaces footprint flags and existing fields only" {
+    let board = r#"(kicad_pcb (variants (variant (name "A"))) (footprint "X" (attr smd dnp) (property "Value" "old")
+        (variant (name "A") (dnp no) (exclude_from_bom yes) (field (name "Value") (value "new")))))"#.clone()
+    let original = board.clone()
+    assert board_choice(mut board, "missing")? == "The board has no variant named 'missing'."
+    assert board == original
+    assert board_choice(mut board, "A")? == ""
+    let fp = kicad_sexpr.tree(board)?
+    assert board.contains("(attr smd exclude_from_bom)")
+    if fp.find("footprint") is .Some(f) { assert f.value("property", 1) == "new" } else { assert false }
+}
+
+test "downgrade variant selects the schematic instance path and keeps its reference" {
+    let x = kicad_sexpr.tree(r#"(symbol (dnp no) (property "Reference" "U1") (instances (project "p"
+        (path "/a" (variant (name "B") (dnp yes) (field (name "Reference") (value "U8")))))))"#)?
+    let v = at_instance(x, "/a", "B")?
+    assert v.value("dnp", 0) == "yes" && v.value("property", 1) == "U1"
+    assert at_instance(x, "/b", "B")?.value("dnp", 0) == "no"
+}
+
+test "downgrade variant refuses incompatible values in a reused sheet" {
+    let tree = kicad_sexpr.tree(r#"(kicad_sch (symbol (dnp no) (property "Reference" "U1")
+        (instances (project "p" (path "/a" (variant (name "B") (dnp yes))) (path "/b")))))"#)?
+    let h = Hierarchy { project: "p", folder: "", lost: [], leaves: [Leaf { rel: "child", path: "child", tree: move tree }],
+        spots: [Spot { ids: "/a", page: "2", leaf: 0 }, Spot { ids: "/b", page: "3", leaf: 0 }] }
+    assert bake_sheets(mut h, "B")?.contains("Shared symbol 'U1' has different effective values")
+}
