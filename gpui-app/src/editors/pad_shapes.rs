@@ -259,14 +259,28 @@ pub fn put_together(cell: &mut Sexpr, Apart { pad: name, own }: &Apart) -> Resul
     for i in gone.into_iter().rev() {
         cell.items_mut().remove(i);
     }
-    for group in cell.items_mut().iter_mut().filter(|n| n.key() == "group") {
-        if let Some(m) = group.get_mut("members") {
-            m.items_mut().retain(|m| !went.contains(&m.text()));
-        }
-    }
+    leave_groups(cell, went);
     Ok(count)
 }
 
+/// Takes these out of their groups. A group that is left with nothing goes too, and out of its own.
+pub(super) fn leave_groups(cell: &mut Sexpr, mut went: Vec<String>) {
+    while !went.is_empty() {
+        let mut empty = vec![];
+        cell.items_mut().retain_mut(|group| {
+            let Some(m) = Some(&mut *group).filter(|n| n.key() == "group").and_then(|g| g.get_mut("members")) else { return true };
+            let before = m.items().len();
+            m.items_mut().retain(|m| !went.contains(&m.text()));
+            let left = m.items().len();
+            if left > 1 || left == before {
+                return true;
+            }
+            empty.extend(group.get("id").map(|i| i.arg(0)).or_else(|| identity(group)));
+            false
+        });
+        went = empty;
+    }
+}
 /// The pad numbers of a net tie group, where a backslash takes the next letter as it is.
 fn tied(group: &str) -> Vec<String> {
     let mut all = vec![String::new()];

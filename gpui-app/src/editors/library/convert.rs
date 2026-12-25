@@ -60,9 +60,17 @@ fn made(rows: &[Field], picked: &[(&Sexpr, Vec<Shape>)], layer: &str) -> Result<
     let (new, used) = filled(&nodes.iter().collect::<Vec<_>>(), &to, layer, around, &solid)?;
     Ok((new.iter().map(|n| renamed(n, "gr_", "fp_")).collect(), used))
 }
+/// Older files have the reference and the value as texts.
+fn fixed(n: &Sexpr) -> bool {
+    match n.key() {
+        "property" => FIXED.contains(&n.arg(0).as_str()),
+        "fp_text" => matches!(n.arg(0).as_str(), "reference" | "value"),
+        _ => false,
+    }
+}
 /// The originals go, but for the fields that every footprint has.
 fn remove(cell: &mut Sexpr, used: &[usize]) {
-    let (stay, go): (Vec<usize>, Vec<usize>) = used.iter().partition(|i| cell.items().get(**i).is_some_and(|n| n.key() == "property" && FIXED.contains(&n.arg(0).as_str())));
+    let (stay, go): (Vec<usize>, Vec<usize>) = used.iter().partition(|i| cell.items().get(**i).is_some_and(fixed));
     for i in stay {
         if let Some(n) = cell.items_mut().get_mut(i) {
             n.items_mut().retain(|c| c.key() != "hide" && !matches!(c, Sexpr::Atom(_) if c.text() == "hide"));
@@ -149,6 +157,10 @@ mod tests {
     fn the_fields_of_every_footprint_are_only_hidden() {
         let mut cell = parse("(footprint \"x\" (property \"Reference\" \"R\" (at 0 0) (layer \"F.SilkS\") (uuid \"a\") (effects (font (size 1 1)))) (property \"My\" \"1\" (at 0 0)) (fp_text user \"t\" (at 0 0)) (fp_line (start 0 0) (end 1 1)))").unwrap();
         remove(&mut cell, &[2, 3, 4]);
+        let mut old = parse("(module x (fp_text reference R (at 0 0) (layer F.SilkS) (effects (font (size 1 1)))) (fp_text value V (at 0 0) (layer F.Fab) hide (effects (font (size 1 1)))) (fp_text user U (at 0 0) (layer F.Fab)))").unwrap();
+        remove(&mut old, &[2, 3, 4]);
+        let kept: Vec<_> = old.all("fp_text").map(|t| (t.arg(0), t.flag("hide"))).collect();
+        assert_eq!(kept, [("reference".into(), true), ("value".into(), true)]);
         assert_eq!(cell.items().len(), 4);
         assert_eq!(cell.get("property").unwrap().get("hide").unwrap().arg(0), "yes");
         assert_eq!(cell.items()[3].key(), "fp_line");

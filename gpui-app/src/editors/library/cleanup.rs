@@ -21,14 +21,6 @@ pub(super) fn renamed(n: &Sexpr, from: &str, to: &str) -> Sexpr {
     }
     n
 }
-/// The members of groups that are gone.
-pub(super) fn leave_groups(cell: &mut Sexpr, went: &[String]) {
-    for group in cell.items_mut().iter_mut().filter(|n| n.key() == "group") {
-        if let Some(m) = group.get_mut("members") {
-            m.items_mut().retain(|m| !went.contains(&m.text()));
-        }
-    }
-}
 /// Takes these out by their places, and out of their groups.
 pub(super) fn take_out(cell: &mut Sexpr, gone: &[usize]) {
     let went: Vec<String> = gone.iter().filter_map(|i| pad_shapes::identity(cell.items().get(*i)?)).collect();
@@ -37,7 +29,7 @@ pub(super) fn take_out(cell: &mut Sexpr, gone: &[usize]) {
         at += 1;
         !gone.contains(&(at - 1))
     });
-    leave_groups(cell, &went);
+    pad_shapes::leave_groups(cell, went);
 }
 
 /// Does what is ticked, and says what it did.
@@ -105,7 +97,7 @@ mod tests {
             line("0 0", "3 0", "g", "F.Cu"), line("10 0", "12 0", "h", "F.Cu"), line("-2 1", "2 1", "i", "F.Cu"),
             pad("1", 0.), pad("2", 3.), pad("A,B", 10.), pad("A", 20.),
         ];
-        let cell = parse(&format!("(footprint \"x\" (net_tie_pad_groups \"A\\\\,B, 9\") {} (group \"\" (uuid \"z\") (members \"a\" \"e\" \"g\" \"i\")))", parts.join(" "))).unwrap();
+        let cell = parse(&format!("(footprint \"x\" (net_tie_pad_groups \"A\\\\,B, 9\") {} (group \"\" (uuid \"y\") (members \"a\" \"e\" \"g\")) (group \"\" (uuid \"z\") (members \"y\" \"i\")))", parts.join(" "))).unwrap();
         let all = Tidying { redundant: true, rectangles: true, outline: None };
         let mut c = cell.clone();
         assert_eq!(clean(&mut c, all, true).unwrap(), "1 empty drawing deleted, 1 double drawing deleted, 4 lines turned into 1 rectangle, 1 drawing merged into 1 pad");
@@ -113,7 +105,8 @@ mod tests {
         assert_eq!((keys("fp_rect"), keys("fp_line"), keys("pad")), (1, 2, 4));
         let shapes: Vec<bool> = c.all("pad").map(|p| p.get("primitives").is_some()).collect();
         assert_eq!(shapes, [true, false, false, false]);
-        assert_eq!(c.at(&["group", "members"]).unwrap().compact(), "(members \"i\")");
+        // The inner group has nothing left, the outer one keeps what it has besides.
+        assert_eq!((keys("group"), c.at(&["group", "members"]).unwrap().compact()), (1, "(members \"i\")".into()));
         // Nothing more to do, and nothing asked for.
         assert!(clean(&mut c, all, true).is_err() && clean(&mut cell.clone(), Tidying::default(), false).is_err());
     }
