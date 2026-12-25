@@ -1,0 +1,268 @@
+namespace pcbnew.router;
+
+// Curved tracks that give way. A curve between two straight tracks gets
+// another radius and those tracks end where it now begins, as when it is
+// dragged. The world holds it as chords that cover it.
+@derive(Copy, std.Json)
+priv struct Curve {
+    /// Its chords in the world.
+    priv first: u64,
+    priv len: u64,
+    priv a: Point,
+    priv mid: Point,
+    priv b: Point,
+    priv width: i64,
+    /// The straight tracks at `a` and at `b`, in the world.
+    priv before: u64,
+    priv after: u64,
+}
+
+// One that moved: `added` has its chords from `at` on, after the two tracks.
+@derive(Copy)
+priv struct Bent {
+    curve: Curve,
+    at: u64,
+    len: u64,
+}
+
+// How far a curve may be off the arc that fits its two tracks.
+const TANGENT_NM: f64 = 5000.0
+
+priv fn curve_at(curves: Vec<Curve>,i: u64) -> Option<u64> {
+    for k in 0..curves.len() {
+        if i >= curves[k].first && i < curves[k].first+curves[k].len { return .Some(k) }
+    }
+    .None
+}
+
+// All chords of a curve stand for one item.
+priv fn chord_of(curves: Vec<Curve>,i: u64) -> u64 {
+    if curve_at(curves,i) is .Some(k) { return curves[k].first }
+    i
+}
+
+// The corner that a curve rounds off, seen from there.
+@derive(Copy)
+priv struct Corner {
+    ux: f64, uy: f64, vx: f64, vy: f64,
+    /// From the corner to the ends of the curve.
+    s: f64, t: f64,
+    /// To the far ends of the two tracks.
+    most: f64,
+    /// Radius per length of tangent, and how far the middle moves for it.
+    turn: f64, lift: f64,
+    /// Half the angle that the curve turns through, and its cosine to the corner.
+    half: f64, co: f64,
+}
+
+priv fn far_end(s: Segment,p: Point) -> Point { if s.a == p { s.b } else { s.a } }
+
+priv fn corner(c: Curve,world: Vec<Segment>) -> Option<Corner> {
+    let p = world[c.before]
+    let n = world[c.after]
+    if (p.a != c.a && p.b != c.a) || (n.a != c.b && n.b != c.b) { return .None }
+    let f = far_end(p,c.a)
+    let g = far_end(n,c.b)
+    let first = sketch_distance(c.a,f)
+    let last = sketch_distance(c.b,g)
+    if first < 1.0 || last < 1.0 { return .None }
+    let ux = (f.x-c.a.x).to_f64()/first
+    let uy = (f.y-c.a.y).to_f64()/first
+    let vx = (g.x-c.b.x).to_f64()/last
+    let vy = (g.y-c.b.y).to_f64()/last
+    let det = ux*vy-uy*vx
+    let co = ((ux+vx)*(ux+vx)+(uy+vy)*(uy+vy)).sqrt()/2.0
+    let si = ((ux-vx)*(ux-vx)+(uy-vy)*(uy-vy)).sqrt()/2.0
+    // No corner to speak of where the tracks go on straight or turn back.
+    if co < 0.02 || si < 0.02 { return .None }
+    // a - u*s == b - v*t
+    let dx = (c.a.x-c.b.x).to_f64()
+    let dy = (c.a.y-c.b.y).to_f64()
+    let s = (dx*vy-dy*vx)/det
+    let t = (dx*uy-dy*ux)/det
+    if s <= 0.0 || t <= 0.0 || s-t > TANGENT_NM || t-s > TANGENT_NM { return .None }
+    let out = Corner { ux,uy,vx,vy,s,t,most:std.num.min(first+s,last+t),turn:si/co,lift:(1.0-si)/co,half:co.atan2(si),co }
+    // A curve that bulges another way is not of this corner.
+    let m = middle(c,out,(s+t)/2.0)
+    if sketch_distance(m,c.mid) > TANGENT_NM { return .None }
+    .Some(out)
+}
+
+priv fn middle(c: Curve,q: Corner,tangent: f64) -> Point {
+    let bx = q.ux+q.vx
+    let by = q.uy+q.vy
+    let len = (bx*bx+by*by).sqrt()
+    let x = c.a.x.to_f64()-q.ux*q.s
+    let y = c.a.y.to_f64()-q.uy*q.s
+    let d = tangent*q.lift
+    Point { x:(x+bx/len*d).round().to_i64(),y:(y+by/len*d).round().to_i64() }
+}
+
+// Off the end it has, so that a track at 45 degrees keeps its angle exactly.
+priv fn along(p: Point,x: f64,y: f64,d: f64) -> Point {
+    shift(p,(x*d).round().to_i64(),(y*d).round().to_i64())
+}
+
+// What the curve covers, as straight pieces of its own width: one line
+// through points on it for the inside and one that touches it from outside.
+// The outer one starts along the straight tracks, so that a neighbour at
+// exactly its clearance from those is still clear. Neither is off by more.
+const COVER_NM: f64 = 2000.0
+
+priv fn cover(c: Curve,q: Corner,tangent: f64,trace: Trace) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let r = tangent*q.turn
+    let bx = q.ux+q.vx
+    let by = q.uy+q.vy
+    let d = tangent/q.co/(bx*bx+by*by).sqrt()
+    let x = c.a.x.to_f64()-q.ux*q.s+bx*d
+    let y = c.a.y.to_f64()-q.uy*q.s+by*d
+    let sx = c.a.x.to_f64()-x
+    let sy = c.a.y.to_f64()-y
+    let turned = sx*(c.b.y.to_f64()-y)-sy*(c.b.x.to_f64()-x)
+    let n: u64 = 2
+    while n < 180 && r*(1.0-(q.half/n.to_f64()).cos()) > COVER_NM { n += 1 }
+    let h = q.half/n.to_f64()
+    let spin = if turned < 0.0 { -h } else { h }
+    let past = r*h.sin()/h.cos()
+    let on: Vec<Point> = [c.a]
+    let off: Vec<Point> = [c.a]
+    for i in 0..n {
+        let angle = spin*(2*i+1).to_f64()
+        let k = 1.0/h.cos()
+        off.push(if i == 0 { along(c.a,-q.ux,-q.uy,past) } else if i == n-1 { along(c.b,-q.vx,-q.vy,past) }
+                 else { turned_by(x,y,sx*k,sy*k,angle) })
+        on.push(if i == n-1 { c.b } else { turned_by(x,y,sx,sy,angle+spin) })
+    }
+    off.push(c.b)
+    for line in [on,off] {
+        for i in 1..line.len() { if line[i-1] != line[i] { out.push(Segment { a:line[i-1],b:line[i],trace }) } }
+    }
+    move out
+}
+
+priv fn turned_by(x: f64,y: f64,dx: f64,dy: f64,angle: f64) -> Point {
+    let c = angle.cos()
+    let s = angle.sin()
+    Point { x:(x+dx*c-dy*s).round().to_i64(),y:(y+dx*s+dy*c).round().to_i64() }
+}
+
+// The track with its end `from` at `to`, unless it would leave a branch behind.
+priv fn trimmed(k: u64,from: Point,to: Point,world: Vec<Segment>) -> Option<Segment> {
+    let s = world[k]
+    let out = s
+    if s.a == from { out.a = to } else { out.b = to }
+    for o in world {
+        if o.trace.net != s.trace.net || (o.trace.layers & s.trace.layers) == 0 { continue }
+        for p in [o.a,o.b] { if on_span(s,p) && p != to && !on_span(out,p) { return .None } }
+    }
+    .Some(out)
+}
+
+priv fn bent_at(c: Curve,q: Corner,tangent: f64,world: Vec<Segment>,fixed: Vec<Segment>) -> Option<Displacement> {
+    // The inside of the curve must not close up, and both tracks remain.
+    if tangent*q.turn < c.width.to_f64() || tangent > q.most-c.width.to_f64() { return .None }
+    let next = c
+    next.a = along(c.a,q.ux,q.uy,tangent-q.s)
+    next.b = along(c.b,q.vx,q.vy,tangent-q.t)
+    next.mid = middle(c,q,tangent)
+    let .Some(before) = trimmed(c.before,c.a,next.a,world) else { return .None }
+    let .Some(after) = trimmed(c.after,c.b,next.b,world) else { return .None }
+    let here = q
+    here.s = tangent
+    here.t = tangent
+    let added = cover(next,here,tangent,world[c.first].trace)
+    let len = added.len()
+    if len < 2 { return .None }
+    added.push(before)
+    added.push(after)
+    if !valid_segments(added) { return .None }
+    for s in added { if !visible(s,fixed) { return .None } }
+    let removed: Vec<u64> = [c.before,c.after]
+    for k in c.first..c.first+c.len { removed.push(k) }
+    .Some(Displacement { removed:move removed,added:move added,bent:[Bent { curve:next,at:0,len }] })
+}
+
+// The nearest radius, smaller or larger, that has room.
+priv fn rebend(c: Curve,world: Vec<Segment>,fixed: Vec<Segment>,removed: Vec<u64>,margin: i64) -> Option<Displacement> {
+    if removed.contains(c.before) || removed.contains(c.after) { return .None }
+    let .Some(q) = corner(c,world) else { return .None }
+    let from = (q.s+q.t)/2.0
+    let step = 25000.0/q.lift
+    for k in 1..81i64 {
+        if k*25000 > margin { return .None }
+        for side in [-1.0f64,1.0] {
+            let good = k.to_f64()
+            let .Some(found) = bent_at(c,q,from+side*step*good,world,fixed) else { continue }
+            let best = move found
+            let bad = good-1.0
+            for _ in 0..5 {
+                let half = (bad+good)/2.0
+                if bent_at(c,q,from+side*step*half,world,fixed) is .Some(nearer) {
+                    best = move nearer
+                    good = half
+                } else { bad = half }
+            }
+            return .Some(move best)
+        }
+    }
+    .None
+}
+
+// A curve of the board with the straight tracks at its ends. False when it
+// has to stay: held by anything else, locked, or not a plain rounded corner.
+priv fn add_curve(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,gap: i64,mut seen: Set<u64>) -> bool {
+    let it = b.items[i]
+    if it.kind != .Arc || it.net == 0 || it.locked || it.uuid.is_empty() || it.mask_margin.is_some() || it.shapes.is_empty() { return false }
+    for leg in r.path { if leg.trace.net == it.net.to_i64() { return false } }
+    for g in b.groups { if g.members.contains(it.uuid) { return false } }
+    let ends: [pcbnew.geom.P; 2] = [it.at,it.end]
+    let beside: [Option<u64>; 2] = [.None,.None]
+    for j in live_entries(idx,rect_of(it.bb,1)) {
+        let e = idx.entries[j]
+        if e.item == i || e.kind != .Clearance || e.net != it.net.to_i64() || (e.layers & it.layers) == 0 { continue }
+        let other = b.items[e.item]
+        if other.kind == .Zone { continue }
+        if pcbnew.geom.prim_gap(b.geo,b.geo.prims[it.shapes[0].span.first],b.geo.prims[e.prim],1).d > 0.0 { continue }
+        if other.kind != .Track || other.width != it.width || other.layers != it.layers { return false }
+        let known = false
+        for k in 0..2 {
+            if other.at != ends[k] && other.end != ends[k] { continue }
+            if known || beside[k].is_some() { return false }
+            beside[k] = .Some(e.item)
+            known = true
+        }
+        if !known { return false }
+    }
+    let sides: Vec<u64> = []
+    for k in 0..2 {
+        let .Some(j) = beside[k] else { return false }
+        if seen.insert(j) {
+            let at = r.world.len()
+            if !add_copper(mut r,b,j,gap) { return false }
+            if r.world[at].trace.movable && !contacts(mut r,b,idx,j,mut seen,0) {
+                for n in at..r.world.len() { r.world[n].trace.movable = false }
+            }
+        }
+        let there: Option<u64> = .None
+        for n in 0..r.world.len() {
+            if r.world_ids[n] == b.items[j].uuid && r.world[n].a != r.world[n].b { there = .Some(n) }
+        }
+        let .Some(n) = there else { return false }
+        if !r.world[n].trace.movable { return false }
+        sides.push(n)
+    }
+    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width,clearance:gap,movable:true }
+    if !valid_trace(trace) { return false }
+    let c = Curve { first:r.world.len(),len:0,a:Point { x:it.at.x,y:it.at.y },mid:Point { x:it.mid.x,y:it.mid.y },
+        b:Point { x:it.end.x,y:it.end.y },width:it.width,before:sides[0],after:sides[1] }
+    let .Some(q) = corner(c,r.world) else { return false }
+    for s in cover(c,q,(q.s+q.t)/2.0,trace) {
+        r.world.push(s)
+        r.world_ids.push(it.uuid.clone())
+        c.len += 1
+    }
+    if c.len < 2 { return false }
+    r.curves.push(c)
+    true
+}

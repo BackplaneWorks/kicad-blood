@@ -480,3 +480,188 @@ test "physical rules separate same-net shove lanes even when electrical contact 
         }
     }
 }
+
+// Rounded corners inside one another, 0.4 mm apart: A at 15 mm, the others
+// outside of it (B, C) or inside (D). `extra` goes into the arc of B.
+priv fn nested_fixture(names: str,extra: str) -> str {
+    let out = ""
+    for row in [("A",0i64,"0"),("B",-400000i64,"1"),("C",-800000i64,"2"),("D",400000i64,"3")] {
+        if !names.contains(row.0) { continue }
+        let y = 15000000+row.1
+        let x = 25000000-row.1
+        let r = 5000000-row.1
+        let off = (r.to_f64()*0.70710678118654757).round().to_i64()
+        let tail = "(width 0.2) (layer \"F.Cu\") (net \"${row.0}\")"
+        let more = if row.0 == "B" { extra } else { "" }
+        out = "$out (segment (start 10 ${coordinate(y)}) (end 20 ${coordinate(y)}) $tail (uuid \"6000000${row.2}-0000-4000-8000-000000000000\"))"
+        out = "$out (arc (start 20 ${coordinate(y)}) (mid ${coordinate(20000000+off)} ${coordinate(20000000-off)}) (end ${coordinate(x)} 20) $tail $more (uuid \"6000000${row.2}-0000-4000-8000-000000000001\"))"
+        out = "$out (segment (start ${coordinate(x)} 35) (end ${coordinate(x)} 20) $tail (uuid \"6000000${row.2}-0000-4000-8000-000000000002\"))"
+    }
+    "(kicad_pcb (version 20260206) $out (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)))"
+}
+
+priv fn coordinate(n: i64) -> str {
+    let part = "${1000000+n%1000000}"
+    "${n/1000000}.${part[1..7]}"
+}
+
+// The line of A with another radius.
+priv fn rounded_lane(r: i64) -> Vec<Segment> {
+    let t = Trace { net:1,width:200000,layers:1 }
+    let a = pt(25000000-r,15000000)
+    let b = pt(25000000,15000000+r)
+    let off = (r.to_f64()*0.70710678118654757).round().to_i64()
+    let out: Vec<Segment> = [Segment { a:pt(10000000,15000000),b:a,trace:t }]
+    for s in envelope(PairLeg { span:Segment { a,b,trace:t },mid:.Some(pt(a.x+off,b.y-off)) }) {
+        let chord = s
+        chord.trace.width = t.width
+        out.push(chord)
+    }
+    out.push(Segment { a:b,b:pt(25000000,35000000),trace:t })
+    move out
+}
+
+priv fn drawn(plan: BoardShove) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for one in plan.reshaped {
+        let trace = one.trace
+        trace.clearance = 199990
+        for s in envelope(PairLeg { span:Segment { a:one.a,b:one.b,trace },mid:one.mid }) {
+            let chord = s
+            chord.trace.width = one.trace.width
+            out.push(chord)
+        }
+    }
+    move out
+}
+
+test "curves make room with another radius" {
+    for rules in ["","(version 1) (rule gap (constraint clearance (min 0.2mm)))"] {
+        // The names, the radius that A gets, and which others move.
+        for c in [("AB",3000000i64,"1"),("ABC",3000000i64,"12"),("AD",8000000i64,"3"),("ABCD",3000000i64,"12")] {
+            let source = nested_fixture(c.0,"")
+            let snap = snapshot(pcbnew.board.parse(source)?)
+            let q = std.json.decode<BoardQuery>(crossing_query())?
+            q.rules = rules.clone()
+            q.copper = if rules.is_empty() { 200000 } else { 0 }
+            q.net = "A"
+            q.path = rounded_lane(c.1)
+            // Only for a caller that knows how to write them.
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+            q.curves = true
+            let input = std.json.encode(q)
+            let reply = snapshot_preview(mut snap,false,input)? ?? ""
+            assert "${c.0} ${reply.len() > 0}" == "${c.0} true"
+            let plan = std.json.decode<BoardShove>(reply)?
+            assert plan.replaced.is_empty() && plan.displaced.is_empty()
+            assert plan.reshaped.len() == 3*c.2.len()
+            for i in 0..c.2.len() {
+                let id = "6000000${c.2[i..i+1]}-0000-4000-8000-00000000000"
+                let arc = plan.reshaped[3*i]
+                assert arc.uuid == "${id}1" && arc.mid.is_some()
+                let first = plan.reshaped[3*i+1]
+                let last = plan.reshaped[3*i+2]
+                assert first.uuid == "${id}0" && last.uuid == "${id}2"
+                // They still meet, on the lines they were on, and the far ends stay.
+                assert first.b == arc.a && last.b == arc.b
+                assert first.a.x == 10000000 && first.a.y == first.b.y && last.a.y == 35000000 && last.a.x == last.b.x
+            }
+            // All of the clearance everywhere, but for 10 nm of rounding.
+            let there = drawn(plan)
+            assert highlight(q.path,there).is_empty()
+            for i in 0..there.len() {
+                for j in 0..i { assert there[i].trace.net == there[j].trace.net || !collision(there[i],there[j]) }
+            }
+            let board = pcbnew.board.parse(source)?
+            assert board_preview(mut board,false,input)? == .Some(reply)
+            // The engine's own commit does not write curves.
+            for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000001${10 + i}") }
+            assert plan_board_shove(mut snap,"curve",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+        }
+    }
+}
+
+test "a curve that is held stays where it is" {
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.curves = true
+    q.net = "A"
+    q.path = rounded_lane(3000000)
+    let plain = nested_fixture("AB","")
+    let end = " (layers (0 \"F.Cu\""
+    let third = "(segment (start 20 14.6) (end 18 12.6) (width 0.2) (layer \"F.Cu\") (net \"B\") (uuid \"60000009-0000-4000-8000-000000000000\"))"
+    let branch = "(segment (start 21 5) (end 21 14.6) (width 0.2) (layer \"F.Cu\") (net \"B\") (uuid \"60000009-0000-4000-8000-000000000000\"))"
+    let group = "(group \"\" (uuid \"60000008-0000-4000-8000-000000000000\") (members \"60000001-0000-4000-8000-000000000001\"))"
+    let cases: Vec<(str,str,bool)> = [
+        ("free",plain.clone(),true),
+        ("duplicate arc UUID",plain.replace("60000000-0000-4000-8000-000000000001","60000001-0000-4000-8000-000000000001"),false),
+        ("locked",nested_fixture("AB","(locked yes)"),false),
+        ("mask",nested_fixture("AB","(solder_mask_margin 0.1)"),false),
+        ("third track",plain.replace(end," $third$end"),false),
+        ("on the curve",plain.replace(end," $branch$end"),false),
+        ("group",plain.replace(end," $group$end"),false),
+        ("wider beside it",plain.replace("(end 20 14.600000) (width 0.2)","(end 20 14.600000) (width 0.3)"),false),
+        ("no track there",plain.replace("(start 25.400000 35) (end 25.400000 20)","(start 25.400000 35) (end 25.400000 24)"),false),
+    ]
+    for c in cases {
+        let snap = snapshot(pcbnew.board.parse(c.1)?)
+        assert "${c.0} ${snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()}" == "${c.0} ${c.2}"
+    }
+    let snap = snapshot(pcbnew.board.parse(plain)?)
+    let original = snapshot_preview(mut snap,false,std.json.encode(q))?
+    assert original.is_some()
+    q.margin = 50000
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.margin = 4000000
+    assert snapshot_preview(mut snap,false,std.json.encode(q))? == original
+}
+
+test "a curve is where it bulges and not on its chord" {
+    let source = nested_fixture("B","").replace(" (layers (0 \"F.Cu\"",
+        " (via (at 40 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"60000007-0000-4000-8000-000000000000\")) (layers (0 \"F.Cu\"")
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.curves = true
+    q.net = "A"
+    let t = Trace { net:1,width:200000,layers:1 }
+    // Both short and at 45 degrees like the curve there: 0.25 mm inside of
+    // its middle, 1.5 mm off the chord, and then right on the chord.
+    let bulge = pt(23641600,16358400)
+    let chord = pt(22700000,17300000)
+    for c in [(bulge,true),(chord,false)] {
+        q.path = [Segment { a:pt(c.0.x-100000,c.0.y-100000),b:pt(c.0.x+100000,c.0.y+100000),trace:t }]
+        let snap = snapshot(pcbnew.board.parse(source)?)
+        let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+        assert "${plan.reshaped.len()}" == if c.1 { "3" } else { "0" }
+        assert plan.replaced.is_empty() && plan.displaced.is_empty()
+        assert highlight(q.path,drawn(plan)).is_empty()
+    }
+}
+
+test "what a curve's tracks end on stays joined" {
+    // B ends on a via, and on a track that goes on from it.
+    let more = "(via (at 10 14.6) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"B\") (uuid \"60000009-0000-4000-8000-000000000000\")) (segment (start 25.4 35) (end 27.4 37) (width 0.2) (layer \"F.Cu\") (net \"B\") (uuid \"60000009-0000-4000-8000-000000000001\"))"
+    // And has a branch, which the shorter curve leaves on its track.
+    let branch = "(segment (start 15 5) (end 15 14.6) (width 0.2) (layer \"F.Cu\") (net \"B\") (uuid \"60000009-0000-4000-8000-000000000002\"))"
+    let end = " (layers (0 \"F.Cu\""
+    let snap = snapshot(pcbnew.board.parse(nested_fixture("AB","").replace(end," $more $branch$end"))?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.curves = true
+    q.net = "A"
+    q.path = rounded_lane(3000000)
+    // The via needs more room than the tracks beside one another.
+    q.path[0].a = pt(12000000,15000000)
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert plan.replaced.is_empty() && plan.displaced.is_empty() && plan.reshaped.len() == 3
+    assert plan.reshaped[1].a == pt(10000000,14600000) && plan.reshaped[2].a == pt(25400000,35000000)
+}
+
+test "only board previews supply curve indices" {
+    let p = pt(0,0)
+    let c = Curve { first:0,len:1,a:p,mid:p,b:p,width:200000,before:1,after:2 }
+    let r = Request { op:"shove",world:[],curves:[c] }
+    assert !valid_request(r)
+    assert dispatch(std.json.encode(r)) == "null"
+    assert plan_delta("curve",0,std.json.encode(r),pcbnew.coedit.LeaseRegistry.new()).is_none()
+}

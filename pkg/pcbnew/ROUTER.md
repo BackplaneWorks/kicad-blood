@@ -318,6 +318,21 @@ and vias in a preview (`route.board_hits` with `shove`). The caller has
 to take them away in the same transaction. `plan_board_shove` refuses
 `moving`, as it would leave the old copper there.
 
+### Curved shove previews
+
+With `"shove":true,"curves":true`, `route.board_hits` may change the
+radius of a rounded corner between two straight tracks of the same
+width and net. The outer endpoints stay fixed. The search samples
+midpoint changes up to 2 mm within the requested margin and checks
+the arc with inner and outer line segments. Locked or grouped corners,
+branches at the arc and unsupported shapes can prevent the shove.
+
+Apply each `reshaped` entry in place by UUID, in the same transaction
+as the other changes. Coordinates `a` and `b` are in nm. A non-null
+`mid` denotes an arc. These items do not consume new IDs or appear in
+`replaced` or `displaced`. Callers that cannot apply those edits must
+omit `curves`. The engine's `plan_board_shove` refuses curve previews.
+
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
 
