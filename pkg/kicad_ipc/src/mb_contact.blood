@@ -1,0 +1,168 @@
+/// ValidateMultiBoard at zero clearance compares individual solids in the STEP frame.
+namespace kicad_ipc
+
+priv struct ContactPart {
+    board: str
+    name: str
+    connector: bool
+    mesh: bool
+    shape: kicad_cli.step.Solid
+    path: str = ""
+    local: pcbnew.assembly.Pose = pcbnew.assembly.Pose {}
+    pose: pcbnew.assembly.Pose = pcbnew.assembly.Pose {}
+}
+
+priv fn contact_place(xyz: [f64], local: pcbnew.assembly.Pose, board: pcbnew.assembly.Pose) -> kicad_cli.step.Solid {
+    let world: Vec<f64> = []
+    let i = 0u64
+    while i + 3 <= xyz.len() {
+        let p = pcbnew.assembly.vec3(xyz[i], xyz[i+1], xyz[i+2])
+        let v = pcbnew.assembly.transform_point(board, pcbnew.assembly.transform_point(local, p))
+        world.push(v.x)
+        world.push(v.y)
+        world.push(v.z)
+        i += 3
+    }
+    kicad_cli.step.solid(world)
+}
+
+priv fn contact_xyz(r: Reader, m: u64, tag: str) -> [f64; 3] {
+    if kicad_sexpr.child(r.text, r.nodes, m, tag) is .Some(k) {
+        if kicad_sexpr.child(r.text, r.nodes, k, "xyz") is .Some(j) {
+            return [std.num.parse_f64(word(r,j,0)) ?? 0.0, std.num.parse_f64(word(r,j,1)) ?? 0.0, std.num.parse_f64(word(r,j,2)) ?? 0.0]
+        }
+    }
+    [0.0f64,0.0,0.0]
+}
+
+/// The server owns Process. The IPC core only names the files and consumes triangles.
+pub struct ContactTask {
+    pub paths: Vec<str> = []
+    assembly: pcbnew.mb.Assembly
+    parts: Vec<ContactPart> = []
+}
+
+priv fn contact_board(mut parts: Vec<ContactPart>, x: pcbnew.mb.Instance, src: str) needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
+    let g = pcbnew.mb.geometry(src)?
+    if !g.valid { fail pcbnew.mb.Bad { why: "Collision check incomplete for ${x.id}" } }
+    let pose = pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(x.at[0],x.at[1],x.at[2]), rot: pcbnew.assembly.vec3(x.deg[0],x.deg[1],x.deg[2]) }
+    let box = kicad_cli.step.block(g.x0,-g.y1,0.0,g.x1-g.x0,g.y1-g.y0,g.thickness)
+    parts.push(ContactPart { board:x.id.clone(), name:"BOARD", connector:false, mesh:false, shape:contact_place(box,pcbnew.assembly.Pose {},pose) })
+    let nodes = kicad_sexpr.parse(src) catch { _ => fail pcbnew.mb.Bad { why: "Collision check incomplete for ${x.id}" } }
+    let r = Reader { text:src.clone(), nodes:move nodes }
+    let i = 2u64
+    let n = 0u64
+    while i < r.nodes[0].after {
+        let f = i
+        i = r.nodes[f].after
+        if head(r.text,r.nodes,f) != "footprint" { continue }
+        let p = g.parts[n]
+        n += 1
+        let bot = p.side == "bottom"
+        let yaw = 0.0
+        if kicad_sexpr.child(r.text,r.nodes,f,"at") is .Some(k) { yaw = std.num.parse_f64(word(r,k,2)) ?? 0.0 }
+        let (offset,rot) = ([0.0f64,0.0,0.0],[0.0f64,0.0,0.0])
+        let path = ""
+        let j = f+2
+        while j < r.nodes[f].after {
+            let m = j
+            j = r.nodes[m].after
+            if head(r.text,r.nodes,m) != "model" { continue }
+            path = word(r,m,0)
+            if path.is_empty() { continue }
+            offset = contact_xyz(r,m,"offset")
+            rot = contact_xyz(r,m,"rotate")
+            break
+        }
+        let local = pcbnew.assembly.Pose {
+            pos:pcbnew.assembly.vec3(p.x+offset[0],-p.y+offset[1],(if bot { 0.0 } else { g.thickness })+offset[2]),
+            rot:pcbnew.assembly.vec3((if bot { 180.0 } else { 0.0 })+rot[0],rot[1],yaw+rot[2])
+        }
+        let mesh = !path.is_empty() && (try std.sys.Fs.stat(path)).ok().is_some()
+        let xyz = if mesh { [] } else { kicad_cli.step.block(-p.width*0.5,-p.depth*0.5,0.0,p.width,p.depth,p.height) }
+        parts.push(ContactPart { board:x.id.clone(), name:p.reference.clone(), connector:p.connector, mesh, path, local, pose, shape:contact_place(xyz,local,pose) })
+    }
+}
+
+priv fn contact_pairs(parts: [ContactPart], a: pcbnew.mb.Assembly) -> Vec<pcbnew.mb.Collision> fails { pcbnew.mb.Bad } {
+    let mated: Set<str> = Set.new()
+    for m in a.mates {
+        let (x,y) = ("${m.from_instance}:${m.from_connector}", "${m.to_instance}:${m.to_connector}")
+        let _ = mated.insert("$x\n$y")
+        let _ = mated.insert("$y\n$x")
+    }
+    let out: Vec<pcbnew.mb.Collision> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        for j in i+1..parts.len() {
+            let q = parts[j]
+            if p.board == q.board { continue }
+            if p.connector && q.connector && mated.contains("${p.board}:${p.name}\n${q.board}:${q.name}") { continue }
+            // BRepBndLib inflates each box face by Precision::Confusion().
+            let pen = kicad_cli.step.box_overlap(p.shape,q.shape,1.0e-7)
+            if pen <= 0.05 { continue }
+            let off = if p.mesh || q.mesh { kicad_cli.step.MESH_OFF } else { 0.0 }
+            match kicad_cli.step.touching(p.shape,q.shape,0.02,off) {
+                .No => continue,
+                .Unsure => fail pcbnew.mb.Bad { why:"Uncertain contact between ${p.board}:${p.name} and ${q.board}:${q.name}" },
+                .Yes => out.push(pcbnew.mb.Collision { first_instance:p.board.clone(), first_component:p.name.clone(), second_instance:q.board.clone(), second_component:q.name.clone(), clearance_mm:-pen }),
+            }
+        }
+    }
+    out
+}
+
+priv fn mb_contact(q: pcbnew.mb.Request) -> ContactTask needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
+    let a = if q.source.is_empty() { pcbnew.mb.load_assembly(q.path)? } else { pcbnew.mb.read_assembly(q.source)? }
+    a.base = std.path.parent_in(std.path.host_flavor(),q.path) ?? ""
+    let parts: Vec<ContactPart> = []
+    for x in a.instances {
+        contact_board(mut parts,x,std.sys.Fs.read_text(pcbnew.mb.resolved(a.base,x.pcb)) ?? "")?
+    }
+    let paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in parts {
+        if p.mesh && !seen.contains(p.path) {
+            let _ = seen.insert(p.path.clone())
+            paths.push(p.path.clone())
+        }
+    }
+    ContactTask { paths, assembly:move a, parts:move parts }
+}
+
+priv fn contact_answer(move task: ContactTask, models: Map<str, Vec<f64>>) -> pcbnew.mb.Answer needs { std.sys.Fs } fails { pcbnew.mb.Bad } {
+    let a = task.assembly
+    let parts = move task.parts
+    for i in 0..parts.len() {
+        if !parts[i].mesh { continue }
+        let xyz = models.get(parts[i].path) ?? []
+        if xyz.is_empty() { fail pcbnew.mb.Bad { why: "Collision check incomplete for ${parts[i].board}:${parts[i].name} (could not mesh ${parts[i].path})" } }
+        parts[i].shape = contact_place(xyz,parts[i].local,parts[i].pose)
+    }
+    let out = pcbnew.mb.Answer { source:a.text(), manifest_json:pcbnew.mb.manifest(a), collisions:contact_pairs(parts,a)? }
+    if !a.schematic.is_empty() { out.alignment = pcbnew.mb.alignment(pcbnew.mb.load_schematic(pcbnew.mb.resolved(a.base,a.schematic))?,a,0.25)? }
+    out
+}
+
+pub fn contact_result(s: Server, move task: ContactTask, models: Map<str, Vec<f64>>) -> Answer needs { std.sys.Fs } {
+    let a = contact_answer(move task,models) catch {
+        pcbnew.mb.Bad { why } => return Answer { bytes:envelope(s,refuse(BAD,why)) }
+    }
+    Answer { bytes:envelope(s,mb_response(a)) }
+}
+
+test "mb_contact skips intentional mates and coplanar faces, reports solid overlap" {
+    let parts: Vec<ContactPart> = []
+    for id in ["a","b","c"] {
+        let z = if id == "c" { 1.0 } else { 0.0 }
+        parts.push(ContactPart { board:id.clone(), name:"J1", connector:true, mesh:false,
+            shape:kicad_cli.step.solid(kicad_cli.step.block(0.0,0.0,z,2.0,2.0,1.0)) })
+    }
+    let a = pcbnew.mb.Assembly {}
+    let hits = contact_pairs(parts,a) catch { _ => [] }
+    assert hits.len() == 1
+    assert hits[0].first_instance == "a" && hits[0].second_instance == "b"
+    assert hits[0].clearance_mm < -0.99
+    a.mates.push(pcbnew.mb.Mate { id:"m", from_instance:"b", from_connector:"J1", to_instance:"a", to_connector:"J1" })
+    assert (try contact_pairs(parts,a)).ok() is .Some(rest) && rest.is_empty()
+}
