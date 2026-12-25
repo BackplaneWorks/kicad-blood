@@ -1,0 +1,224 @@
+namespace kicad_import
+
+// Keeps the wires of one net off the pins, junctions and wire ends of the others, as KiCad's SCH_IO_WIRE_DETOUR.
+// Other tools join a pin to a wire only where the file says so; in KiCad one that lies on a wire is always joined.
+// All lengths are in KiCad's 100 nm units for schematics.
+
+const STEP: i64 = 12700
+
+/// A straight line on a sheet.
+@derive(Copy)
+pub struct Seg { pub a: kicad_plot.P, pub b: kicad_plot.P }
+
+fn geom_of(p: kicad_plot.P) -> pcbnew.geom.P { pcbnew.geom.pt(p.x, p.y) }
+fn plot_of(p: pcbnew.geom.P) -> kicad_plot.P { pt(p.x, p.y) }
+
+/// SEG::Contains, which allows for rounding.
+pub fn Seg.holds(s: Seg, p: kicad_plot.P) -> bool { pcbnew.parts.away(geom_of(s.a), geom_of(s.b), geom_of(p)) <= 3 }
+
+/// SEG::NearestPoint
+pub fn Seg.nearest(s: Seg, p: kicad_plot.P) -> kicad_plot.P { plot_of(pcbnew.parts.foot(geom_of(s.a), geom_of(s.b), geom_of(p), false)) }
+
+/// VECTOR2I::Resize
+pub fn stretched(v: kicad_plot.P, long: i64) -> kicad_plot.P { plot_of(pcbnew.parts.resized(geom_of(v), long)) }
+
+fn cross_of(a: kicad_plot.P, b: kicad_plot.P) -> i64 { a.x * b.y - a.y * b.x }
+
+/// SEG::Intersect; `open` passes over lines that only share an end.
+pub fn Seg.meets(s: Seg, t: Seg, open: bool) -> Option<kicad_plot.P> {
+    let (a, b, c, d) = (s.a, s.b, t.a, t.b)
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x)
+        || std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return .None }
+    let (e, f, o) = (minus(b, a), minus(d, c), minus(c, a))
+    let det = cross_of(f, e)
+    if det == 0 {
+        if cross_of(e, o) != 0 { return .None }
+        let level = size_of(e.x) >= size_of(e.y)
+        let (s0, s1, t0, t1) = if level { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
+        let (low1, high1, low2, high2) = (std.num.min(s0, s1), std.num.max(s0, s1), std.num.min(t0, t1), std.num.max(t0, t1))
+        let (from, to) = (std.num.max(low1, low2), std.num.min(high1, high2))
+        if from > to { return .None }
+        if open && from == to && (from == low1 || from == high1) && (from == low2 || from == high2) { return .None }
+        let at = (from + to) / 2
+        let (u0, u1) = if level { (a.y, b.y) } else { (a.x, b.x) }
+        let other = if s1 == s0 { u0 } else { u0 + pcbnew.parts.rescale(at - s0, u1 - u0, s1 - s0) }
+        return .Some(if level { pt(at, other) } else { pt(other, at) })
+    }
+    let (p, q) = (cross_of(f, o), cross_of(e, o))
+    if det > 0 { if q < 0 || q > det || p < 0 || p > det { return .None } }
+    else { if q > 0 || q < det || p > 0 || p < det { return .None } }
+    if open && (q == 0 || q == det) && (p == 0 || p == det) { return .None }
+    .Some(pt(c.x + pcbnew.parts.rescale(q, f.x, det), c.y + pcbnew.parts.rescale(q, f.y, det)))
+}
+
+@derive(Copy)
+struct NetWire { seg: Seg, net: i64 }
+
+@derive(Copy)
+struct Contact { at: kicad_plot.P, net: i64 }
+
+/// The wires and what lies on them, on one sheet. Nets are any numbers above 0.
+pub struct Detour { wires: Vec<NetWire> = [], contacts: Vec<Contact> = [], loose: i64 = 0 }
+
+/// The wire itself when nothing foreign lies on it, or the pieces of the way around, in order.
+/// `failed`: something foreign lies on it and there is no safe way around.
+pub struct Bypass { pub pieces: Vec<Seg>, pub failed: bool = false }
+
+pub fn Detour.new() -> Detour { Detour {} }
+
+/// A net of its own, for what belongs to none.
+pub fn Detour.no_net(mut d: Detour) -> i64 { d.loose -= 1; d.loose }
+
+pub fn Detour.wire(mut d: Detour, s: Seg, net: i64) { d.wires.push(NetWire { seg: s, net }) }
+
+/// A pin or a junction.
+pub fn Detour.contact(mut d: Detour, at: kicad_plot.P, net: i64) { d.contacts.push(Contact { at, net }) }
+
+fn Detour.all(d: Detour) -> Vec<Contact> {
+    let out = d.contacts.clone()
+    for w in d.wires { out.push(Contact { at: w.seg.a, net: w.net }); out.push(Contact { at: w.seg.b, net: w.net }) }
+    out
+}
+
+/// Whether a pin, a junction or a wire end of another net is exactly there.
+pub fn Detour.foreign(d: Detour, at: kicad_plot.P, net: i64) -> bool {
+    for c in d.contacts { if c.net != net && alike(c.at, at) { return true } }
+    for w in d.wires { if w.net != net && (alike(w.seg.a, at) || alike(w.seg.b, at)) { return true } }
+    false
+}
+
+fn Seg.inside(s: Seg, p: kicad_plot.P) -> bool { !alike(p, s.a) && !alike(p, s.b) && s.holds(p) }
+fn Seg.ends_at(s: Seg, p: kicad_plot.P) -> bool { alike(p, s.a) || alike(p, s.b) }
+
+/// Whether a piece would join another net. What the wire touches at its own ends is no worse than before.
+fn Detour.joins(d: Detour, piece: Seg, whole: Seg, net: i64, all: [Contact]) -> bool {
+    for c in all { if c.net != net && !whole.ends_at(c.at) && piece.holds(c.at) { return true } }
+    for w in d.wires {
+        if w.net == net { continue }
+        if (!whole.ends_at(piece.a) && w.seg.holds(piece.a)) || (!whole.ends_at(piece.b) && w.seg.holds(piece.b)) { return true }
+    }
+    false
+}
+
+/// A way around the stretch between two points of a wire, or nothing.
+fn Detour.around(d: Detour, whole: Seg, enter: kicad_plot.P, leave: kicad_plot.P, net: i64, all: [Contact]) -> Vec<Seg> {
+    let v = minus(whole.b, whole.a)
+    let side = stretched(pt(-v.y, v.x), STEP)
+    let gone = Seg { a: enter, b: leave }
+    // A branch of this net there would be left hanging.
+    for c in all { if c.net == net && gone.inside(c.at) { return [] } }
+    let best: Vec<Seg> = []
+    let fewest: u64 = 0
+    let tries: [i64; 6] = [1, -1, 2, -2, 3, -3]
+    for k in tries {
+        let off = pt(side.x * k, side.y * k)
+        let (up, down) = (plus(enter, off), plus(leave, off))
+        let pieces: Vec<Seg> = [Seg { a: enter, b: up }, Seg { a: up, b: down }, Seg { a: down, b: leave }]
+        let bad = false
+        for p in pieces { if d.joins(p, whole, net, all) { bad = true; break } }
+        if bad { continue }
+        // The side where it crosses the fewest other wires.
+        let count: u64 = 0
+        for w in d.wires { if w.net != net { for p in pieces { if p.meets(w.seg, true).is_some() { count += 1 } } } }
+        if best.is_empty() || count < fewest { best = pieces; fewest = count }
+    }
+    best
+}
+
+fn Detour.replace(mut d: Detour, s: Seg, net: i64, pieces: [Seg]) {
+    let kept: Vec<NetWire> = []
+    for w in d.wires { if !(w.net == net && alike(w.seg.a, s.a) && alike(w.seg.b, s.b)) { kept.push(w) } }
+    for p in pieces { kept.push(NetWire { seg: p, net }) }
+    d.wires = kept
+}
+
+/// Leads a wire around what is foreign on it, and keeps the result as that wire.
+pub fn Detour.route(mut d: Detour, s: Seg, net: i64) -> Bypass {
+    let all = d.all()
+    let foreign: Vec<kicad_plot.P> = []
+    for c in all {
+        if c.net == net || !s.inside(c.at) { continue }
+        let known = false
+        for f in foreign { if alike(f, c.at) { known = true; break } }
+        if !known { foreign.push(c.at) }
+    }
+    if foreign.is_empty() { d.replace(s, net, [s]); return Bypass { pieces: [s] } }
+    // On a slant the ends of a way around would not lie exactly on the wire.
+    if s.a.x != s.b.x && s.a.y != s.b.y { d.replace(s, net, [s]); return Bypass { pieces: [s], failed: true } }
+    let v = minus(s.b, s.a)
+    let step = stretched(v, STEP)
+    let from = s.a
+    let sign_x: i64 = if v.x < 0 { -1 } else if v.x > 0 { 1 } else { 0 }
+    let sign_y: i64 = if v.y < 0 { -1 } else if v.y > 0 { 1 } else { 0 }
+    let spots: Vec<(i64, i64)> = []
+    for i in 0..foreign.len() { let o = minus(foreign[i], from); spots.push((o.x * o.x + o.y * o.y, i.to_i64())) }
+    spots.sort()
+    let branches: Vec<kicad_plot.P> = []
+    for c in all { if c.net == net && s.inside(c.at) { branches.push(c.at) } }
+    // The wire is level or upright, so its direction alone orders the points along it.
+    let groups: Vec<(kicad_plot.P, kicad_plot.P)> = []
+    for q in spots {
+        let p = foreign[q.1.to_u64()]
+        let n = groups.len()
+        if n > 0 {
+            let last = groups[n - 1].1
+            let between = false
+            for b in branches { if ahead(b, last, sign_x, sign_y) > 0 && ahead(p, b, sign_x, sign_y) > 0 { between = true } }
+            if nearest(apart(p, last)) <= 3 * STEP && !between { groups[n - 1].1 = p; continue }
+        }
+        groups.push((p, p))
+    }
+    let way: Vec<kicad_plot.P> = [s.a]
+    let failed = false
+    for g in groups {
+        let (enter, leave) = (minus(g.0, step), plus(g.1, step))
+        if ahead(enter, s.a, sign_x, sign_y) < 0 { enter = s.a }
+        if ahead(leave, s.b, sign_x, sign_y) > 0 { leave = s.b }
+        for b in branches {
+            if ahead(b, enter, sign_x, sign_y) > 0 && ahead(b, g.0, sign_x, sign_y) < 0 { enter = b }
+            if ahead(b, leave, sign_x, sign_y) < 0 && ahead(b, g.1, sign_x, sign_y) > 0 { leave = b }
+        }
+        let pieces = d.around(s, enter, leave, net, all)
+        if pieces.is_empty() { failed = true; continue }
+        for p in [pieces[0].a, pieces[0].b, pieces[1].b, pieces[2].b] { if !alike(p, way[way.len() - 1]) { way.push(p) } }
+    }
+    if !alike(s.b, way[way.len() - 1]) { way.push(s.b) }
+    let out: Vec<Seg> = []
+    for i in 1..way.len() { out.push(Seg { a: way[i - 1], b: way[i] }) }
+    // What this net has on the wire must stay on it.
+    for b in branches {
+        let on = false
+        for p in out { if p.holds(b) { on = true; break } }
+        if !on { out = [s]; failed = true; break }
+    }
+    d.replace(s, net, out)
+    Bypass { pieces: out, failed }
+}
+
+/// How far `p` is past `q` on a wire that goes this way.
+fn ahead(p: kicad_plot.P, q: kicad_plot.P, x: i64, y: i64) -> i64 { (p.x - q.x) * x + (p.y - q.y) * y }
+
+test "a wire goes around a pin of another net" {
+    let d = Detour.new()
+    let w = Seg { a: pt(0, 0), b: pt(100000, 0) }
+    d.wire(w, 1)
+    let far = d.route(w, 1)
+    assert far.pieces.len() == 1 && !far.failed
+    let n = d.no_net()
+    d.contact(pt(50000, 0), n)
+    let way = d.route(w, 1)
+    assert !way.failed && way.pieces.len() == 5
+    assert alike(way.pieces[0].b, pt(37300, 0)) && alike(way.pieces[1].b, pt(37300, 12700)) && alike(way.pieces[3].b, pt(62700, 0))
+    // Its own pieces stand in for the wire now, and a slanting wire is left as it is.
+    let slant = Seg { a: pt(0, 50000), b: pt(20000, 70000) }
+    d.contact(pt(10000, 60000), n)
+    assert d.route(slant, 2).failed
+    assert d.foreign(pt(50000, 0), 1) && !d.foreign(pt(37300, 0), 1)
+}
+
+test "lines that share an end do not meet" {
+    let a = Seg { a: pt(0, 0), b: pt(100, 0) }
+    assert a.meets(Seg { a: pt(100, 0), b: pt(200, 0) }, true).is_none() && a.meets(Seg { a: pt(100, 0), b: pt(100, 50) }, true).is_none()
+    assert a.meets(Seg { a: pt(100, 0), b: pt(100, 50) }, false).is_some()
+    if a.meets(Seg { a: pt(50, -50), b: pt(50, 0) }, true) is .Some(p) { assert alike(p, pt(50, 0)) } else { assert false }
+}
