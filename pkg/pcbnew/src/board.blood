@@ -1122,7 +1122,9 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
                 if name == "Inner" { v.one_inner = true }
                 let m = it.layers & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(doc_layer_id(d, name)) })
                 let size = length(d, j, "size")
-                if m != 0 {
+                // One without a size says nothing.
+                if m != 0 && kid(d, j, "size") != NONE {
+                    if name == "Inner" && bare_back(d, stack, true) { m |= rest & 4 }
                     let id = b.geo.seg(it.at, it.at, size / 2)
                     it.shapes.push(LayerShape { mask: m, span: one(id), size })
                     rest &= ~m
@@ -1509,6 +1511,19 @@ priv fn least_part(d: Doc, i: u64) -> Option<i64> {
     least
 }
 
+/// Mask, silkscreen, glue, paste, courtyard and fabrication layer of the back.
+const BACK_TECH: u64 = 8 | 128 | 2048 | 32768 | 536870912 | 8589934592
+
+/// Does a pad stack say nothing of the back? KiCad then takes the inner layers for it.
+priv fn bare_back(d: Doc, stack: u64, sized: bool) -> bool {
+    let j = stack + 2
+    while j < d.n[stack].after {
+        if d.n[j].list && head(d, j) == "layer" && word(d, j, 0) == "B.Cu" && (!sized || kid(d, j, "size") != NONE) { return false }
+        j = d.n[j].after
+    }
+    true
+}
+
 priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let it = listed(.Pad, d, i)
     let at = kid(d, i, "at")
@@ -1632,6 +1647,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
                 let name = word(d, j, 0)
                 if name == "Inner" { p.one_inner = true }
                 let m = rest & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(doc_layer_id(d, name)) })
+                if name == "Inner" && bare_back(d, stack, false) { m |= rest & (4 | BACK_TECH) }
+                if name == "B.Cu" { m |= rest & BACK_TECH }
                 if m != 0 {
                     let lf = layer_shape(d, j)
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
@@ -1645,7 +1662,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     }
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
     let unturned = custom_copper(mut b, d, i, form, it.deg, g)
-    // Technical layers of a pad follow the front copper shape.
+    // Technical layers of a pad follow the front copper shape, but in a stack those of the back follow the back.
     it.shapes.push(cut_corners(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g, it.deg), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), form, unturned }, d, i, g))
     it.sub = b.pads.len()
     b.pads.push(move p)
@@ -2014,6 +2031,15 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         } else {
             let _ = b.geo.ring(c, e, r)
         }
+        let id = b.geo.prims.len() - 1
+        if f.pad && b.geo.prims[id].bow != NONE {
+            // The line round a circle of a custom pad is an arc from its end to its end, turned by its points.
+            let own = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: f.sx, sy: f.sy, fp: f.fp }
+            let hub = place(own, point(d, kid(d, i, "center")))
+            let from = place(own, point(d, kid(d, i, "end")))
+            let over = pcbnew.geom.pt(2 * hub.x - from.x, 2 * hub.y - from.y)
+            b.geo.bows[b.geo.prims[id].bow].across = .Some(pcbnew.geom.add(f.at, pcbnew.geom.rotate(over, f.deg)))
+        }
         return (Shape { form: .Circle, filled: fill, radius: rad }, c, e, c)
     }
     if h.ends_with("_rect") {
@@ -2091,7 +2117,15 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
     let id = NONE
     if pts.len() == 4 {
         let q = [place(f, pts[0]), place(f, pts[1]), place(f, pts[2]), place(f, pts[3])]
-        for p in pcbnew.bezier.points(q[0], q[1], q[2], q[3]) { b.geo.pts.push(p) }
+        if f.pad {
+            // The chords of a curve in a custom pad are worked out in the pad and turned with it afterwards.
+            let own = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: f.sx, sy: f.sy, fp: f.fp }
+            for p in pcbnew.bezier.points(place(own, pts[0]), place(own, pts[1]), place(own, pts[2]), place(own, pts[3])) {
+                b.geo.pts.push(pcbnew.geom.add(f.at, pcbnew.geom.rotate(p, f.deg)))
+            }
+        } else {
+            for p in pcbnew.bezier.points(q[0], q[1], q[2], q[3]) { b.geo.pts.push(p) }
+        }
         id = b.beziers.len()
         b.beziers.push(q)
     } else {
