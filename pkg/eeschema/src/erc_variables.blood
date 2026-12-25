@@ -38,7 +38,7 @@ struct World {
     named: bool = false
 }
 
-struct NetSaid { full: str, local: str }
+struct NetSaid { full: str, local: str, class: str = "" }
 
 priv const MANDATORY: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
 
@@ -155,7 +155,58 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
         let number = if e > x.len() { token[x.len()..e - 1].clone() } else { "" }
         return .Some(w.of_pin(scope, y, part, x[0..x.len() - 1].clone(), number))
     }
+    if token.starts_with("PROPERTY.") {
+        let name = token[9..token.len()].clone().replace("_", " ")
+        let said = property_of(scope, y, part, name)
+        if said is .Some(v) { return .Some(v.clone()) }
+    }
     w.of_sheet(scope.sheet, token, level + 1)
+}
+
+/// `PROPERTY.NAME`: what the properties panel says about the symbol. The case of a name does not count.
+priv fn property_of(scope: Scope, y: RawSymbol, part: Option<view LibPart>, name: str) -> Option<str> {
+    let key = lower(name)
+    match key {
+        "position x" => return .Some("${in_mils(y.at.x)} mils")
+        "position y" => return .Some("${in_mils(y.at.y)} mils")
+        "reference" => return .Some(scope.who.reference.clone())
+        "value" => return .Some(field_text(scope.fields, "Value"))
+        "library link" => return .Some(y.lib_id.clone())
+        "library description" => return .Some(if part is .Some(p) { p.description.clone() } else { "" })
+        "keywords" => return .Some(if part is .Some(p) { p.keywords.clone() } else { "" })
+        "exclude from simulation" => return .Some(said_bool(y.no_sim))
+        "exclude from bill of materials" => return .Some(said_bool(!y.in_bom))
+        "exclude from board" => return .Some(said_bool(!y.on_board))
+        "exclude from position files" => return .Some(said_bool(!y.in_pos_files))
+        "do not populate" => return .Some(said_bool(y.dnp))
+        "locked" | "private" => return .Some("false")
+        "orientation" | "mirror x" | "mirror y" => {
+            // A mirrored symbol counts as mirrored in X, or in Y where X would need a half turn.
+            let turn = y.angle
+            let x = y.mirror_x != y.mirror_y
+            if y.mirror_y { turn = (turn + 180) % 360 }
+            let in_y = x && turn == 180
+            if in_y { turn = 0 }
+            return .Some(if key == "orientation" { "$turn" } else if key == "mirror y" { said_bool(in_y) } else { said_bool(x && !in_y) })
+        }
+        _ => {}
+    }
+    if part is .Some(p) {
+        if key == "pin numbers" { return .Some(said_bool(p.numbers_shown)) }
+        if key == "pin names" { return .Some(said_bool(p.names_shown)) }
+        if key == "local power" && p.power != 0 { return .Some(said_bool(p.power == 2)) }
+    }
+    for f in scope.fields { if f.name != "Reference" && f.name != "Value" && !f.hidden && lower(f.name) == lower(name) { return .Some(f.text.clone()) } }
+    .None
+}
+
+priv fn said_bool(on: bool) -> str { if on { "true" } else { "false" } }
+
+/// A length in mils, as short as it can be written.
+priv fn in_mils(nm: i64) -> str {
+    let v = std.f64.round(nm.to_f64() / 25.4) / 1000.0
+    let whole = std.f64.round(v)
+    if whole == v { "${whole.to_i64()}" } else { "$v" }
 }
 
 fn World.unit_said(w: World, part: Option<view LibPart>, unit: u64, separator: bool) -> str {
@@ -205,7 +256,7 @@ fn World.of_pin(w: World, scope: Scope, y: RawSymbol, part: Option<view LibPart>
     if what == "PIN_NAME" { return if alt.is_empty() { q.name.clone() } else { alt } }
     let said = w.nets.lookup("$sheet $id $number") ?? NetSaid { full: "", local: "" }
     if what == "NET_NAME" { return said.full.clone() }
-    if what == "NET_CLASS" { return w.settings.default_netclass.clone() }
+    if what == "NET_CLASS" { return if said.class.is_empty() { w.settings.default_netclass.clone() } else { said.class.clone() } }
     if lower(said.local).starts_with("unconnected") { "NC" } else { said.local.clone() }
 }
 
@@ -214,7 +265,7 @@ fn World.of_label(w: World, scope: Scope, token: str, level: u64) -> Option<str>
     if token is "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" {
         if !w.named { return .Some("") }
         let said = w.nets.lookup("${scope.sheet} ${scope.id} ") ?? NetSaid { full: "", local: "" }
-        return .Some(if token == "NET_NAME" { said.full.clone() } else if token == "NET_CLASS" { if said.full.is_empty() { "" } else { w.settings.default_netclass.clone() } } else { said.local.clone() })
+        return .Some(if token == "NET_NAME" { said.full.clone() } else if token == "NET_CLASS" { said.class.clone() } else { said.local.clone() })
     }
     if operating_point(token, false).is_some() { return .Some(if w.named { "?" } else { "" }) }
     if token.contains(":") { return .Some(w.reference(token, level + 1)) }
@@ -240,7 +291,7 @@ fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
             if name == token { return .Some(w.kept(f.text, sheet_scope(up), deep + 1)) }
         }
         if w.sheet_fields[up].is_empty() {
-            if token == "SHEETNAME" { return .Some(w.sheet_names[up].clone()) }
+            if token == "SHEETNAME" { return .Some(if w.sheet_names[up].is_empty() { leaf(w.screens[sh.screen].file).replace(".kicad_sch", "") } else { w.sheet_names[up].clone() }) }
             if token == "SHEETFILE" { return .Some(leaf(w.screens[sh.screen].file)) }
         }
         let t = sh.title_block
@@ -324,7 +375,10 @@ fn World.reference(w: World, token: str, level: u64) -> str {
     let spot = w.spots[at]
     let y = w.screens[w.sheets[spot.sheet].screen].symbols[spot.symbol]
     let scope = w.symbol_scope(y, spot.symbol, spot.who, spot.sheet)
-    if w.of_symbol(scope, name, level + 1) is .Some(v) { return v }
+    if w.of_symbol(scope, name, level + 1) is .Some(v) {
+        // A title that names itself is not found, yet KiCad has already changed the name.
+        return if v == "$${$${$name}}" { "<Unresolved: ${spot.who.reference}:$${$name}>" } else { v }
+    }
     "<Unresolved: ${spot.who.reference}:$name>"
 }
 
@@ -333,6 +387,8 @@ fn World.find_symbols(mut w: World, old: Map<str, u64>) {
     let spots: Vec<Stood> = []
     for i in 0..w.sheets.len() {
         let sc = w.screens[w.sheets[i].screen]
+        // Of several units KiCad finds the one its drawing tree lists first, which hangs on the box of every item on the
+        // sheet. This takes the first in the file.
         for n in 0..sc.symbols.len() {
             let y = sc.symbols[n]
             spots.push(Stood { sheet: i, symbol: n, who: w.placed(y, sc.parts.get_view(y.part), i, old) })
@@ -351,15 +407,54 @@ fn World.find_symbols(mut w: World, old: Map<str, u64>) {
     w.spots = spots
 }
 
-/// Remembers the names of the nets for the texts that ask for them.
+/// Remembers the names of the nets, and their classes where a text asks for one.
 fn World.name_nets(mut w: World, m: Model) {
+    let titles = if w.asks_class() { w.class_titles(m) } else { Vec.new() }
     for f in m.facts {
         if f.component == NONE { continue }
         let c = m.components[f.component]
-        let said = NetSaid { full: c.name.clone(), local: c.name.clone() }
+        let said = NetSaid { full: c.name.clone(), local: c.name.clone(), class: if titles.is_empty() { "" } else { titles[f.component].clone() } }
         if !c.path.is_empty() && c.name.starts_with(c.path) { said.local = c.name[c.path.len()..c.name.len()].clone() }
         if f.pin is .Some(p) { w.nets.insert("${f.sheet} ${f.owner} ${p.number}", said) }
         else if label_like(f.kind) { w.nets.insert("${f.sheet} ${f.id} ", said) }
     }
     w.named = true
+}
+
+fn World.asks_class(w: World) -> bool {
+    for k in w.settings.text_vars.keys() { if (w.settings.text_vars.lookup(k) ?? "").contains("NET_CLASS") { return true } }
+    for sc in w.screens {
+        for y in sc.symbols { for f in y.fields { if f.text.contains("NET_CLASS") { return true } } }
+        for l in sc.labels { if l.text.contains("NET_CLASS") { return true }; for f in l.fields { if f.text.contains("NET_CLASS") { return true } } }
+        for t in sc.texts { if t.text.contains("NET_CLASS") { return true } }
+    }
+    false
+}
+
+/// The class of every net, from the project's patterns and from directive labels on the net or on a bus it is in.
+/// Classes that come from a rule area or a net chain are not among them.
+fn World.class_titles(w: World, m: Model) -> Vec<str> {
+    let extra: Vec<Vec<str>> = Vec.filled(m.components.len(), [])
+    for f in m.facts {
+        if f.kind != Kind.Directive || f.component == NONE { continue }
+        for l in w.screens[w.sheets[f.sheet].screen].labels {
+            if l.id != f.id { continue }
+            let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet: f.sheet, id: l.id.clone() }
+            for x in l.fields {
+                if x.name != "Netclass" { continue }
+                let name = w.shown(x.text, scope)
+                if name.is_empty() { continue }
+                extra[f.component].push(name.clone())
+                for k in m.components[f.component].members { if k != NONE { extra[k].push(name.clone()) } }
+            }
+        }
+    }
+    let root = std.json.Value.parse(w.settings.project_text) ?? std.json.Value.Null
+    let all = kicad_doc.netclass.read(root)
+    let out: Vec<str> = []
+    for k in 0..m.components.len() {
+        let of = all.of(unescape(m.components[k].name), extra[k])
+        out.push(all.title(of))
+    }
+    out
 }
