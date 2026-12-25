@@ -16,7 +16,7 @@ use gpui::{
     prelude::*, px,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     f64::consts::PI,
     path::{Path, PathBuf},
     sync::Arc,
@@ -66,14 +66,43 @@ pub enum Aperture {
     Rect(f64, f64),
     Obround(f64, f64),
     Polygon(f64, usize, f64),
+    Macro(Vec<GerbPrimitive>),
 }
 
 impl Aperture {
     fn stroke_width(&self) -> f64 {
-        match *self {
+        match self {
             Self::Circle(d) => d.max(0.05),
-            Self::Rect(w, h) | Self::Obround(w, h) => w.min(h).max(0.05),
+            Self::Rect(w, h) | Self::Obround(w, h) => w.min(*h).max(0.05),
             Self::Polygon(d, _, _) => d.max(0.05),
+            Self::Macro(_) => 0.2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GerbMeta {
+    pub dcode: u32,
+    pub net: Option<String>,
+    pub component: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GerbHighlight {
+    #[default]
+    None,
+    Dcode(u32),
+    Net(String),
+    Component(String),
+}
+
+impl GerbHighlight {
+    pub fn matches(&self, meta: &GerbMeta) -> bool {
+        match self {
+            Self::None => true,
+            Self::Dcode(d) => meta.dcode == *d,
+            Self::Net(n) => meta.net.as_deref() == Some(n.as_str()),
+            Self::Component(c) => meta.component.as_deref() == Some(c.as_str()),
         }
     }
 }
@@ -86,6 +115,34 @@ pub enum GerbPrimitive {
     Polygon { pts: Vec<XY>, clear: bool },
 }
 
+impl GerbPrimitive {
+    fn translated(&self, dx: f64, dy: f64, invert_polarity: bool) -> Self {
+        match self {
+            Self::Stroke { a, b, width, clear } => Self::Stroke {
+                a: [a[0] + dx, a[1] + dy],
+                b: [b[0] + dx, b[1] + dy],
+                width: *width,
+                clear: *clear ^ invert_polarity,
+            },
+            Self::Circle { center, radius, clear } => Self::Circle {
+                center: [center[0] + dx, center[1] + dy],
+                radius: *radius,
+                clear: *clear ^ invert_polarity,
+            },
+            Self::Rect { center, w, h, clear } => Self::Rect {
+                center: [center[0] + dx, center[1] + dy],
+                w: *w,
+                h: *h,
+                clear: *clear ^ invert_polarity,
+            },
+            Self::Polygon { pts, clear } => Self::Polygon {
+                pts: pts.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(),
+                clear: *clear ^ invert_polarity,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GerbLayer {
     pub path: PathBuf,
@@ -94,6 +151,7 @@ pub struct GerbLayer {
     pub color_rgb: u32,
     pub visible: bool,
     pub primitives: Vec<GerbPrimitive>,
+    pub meta: Vec<GerbMeta>,
     pub bounds: Option<Rect>,
 }
 
@@ -311,15 +369,274 @@ fn tessellate_arc(
     pts
 }
 
-fn push_flash(prims: &mut Vec<GerbPrimitive>, ap: &Aperture, pos: [f64; 2], clear: bool) {
+fn rotate_pt_ccw(p: [f64; 2], deg: f64) -> [f64; 2] {
+    if deg.abs() < 1e-9 {
+        return p;
+    }
+    let (s, c) = deg.to_radians().sin_cos();
+    [p[0] * c - p[1] * s, p[0] * s + p[1] * c]
+}
+
+fn eval_macro_expr(expr: &str, vars: &BTreeMap<usize, f64>) -> f64 {
+    let s = expr.trim().replace(['x', 'X'], "*");
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+
+    fn parse_add(bytes: &[u8], pos: &mut usize, vars: &BTreeMap<usize, f64>) -> f64 {
+        let mut lhs = parse_mul(bytes, pos, vars);
+        loop {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                break;
+            }
+            match bytes[*pos] {
+                b'+' => {
+                    *pos += 1;
+                    lhs += parse_mul(bytes, pos, vars);
+                }
+                b'-' => {
+                    *pos += 1;
+                    lhs -= parse_mul(bytes, pos, vars);
+                }
+                _ => break,
+            }
+        }
+        lhs
+    }
+
+    fn parse_mul(bytes: &[u8], pos: &mut usize, vars: &BTreeMap<usize, f64>) -> f64 {
+        let mut lhs = parse_unary(bytes, pos, vars);
+        loop {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                break;
+            }
+            match bytes[*pos] {
+                b'*' => {
+                    *pos += 1;
+                    lhs *= parse_unary(bytes, pos, vars);
+                }
+                b'/' => {
+                    *pos += 1;
+                    let rhs = parse_unary(bytes, pos, vars);
+                    if rhs.abs() > 1e-12 {
+                        lhs /= rhs;
+                    }
+                }
+                _ => break,
+            }
+        }
+        lhs
+    }
+
+    fn parse_unary(bytes: &[u8], pos: &mut usize, vars: &BTreeMap<usize, f64>) -> f64 {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'-' {
+            *pos += 1;
+            return -parse_unary(bytes, pos, vars);
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'+' {
+            *pos += 1;
+            return parse_unary(bytes, pos, vars);
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'(' {
+            *pos += 1;
+            let v = parse_add(bytes, pos, vars);
+            while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < bytes.len() && bytes[*pos] == b')' {
+                *pos += 1;
+            }
+            return v;
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'$' {
+            *pos += 1;
+            let start = *pos;
+            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            let idx = std::str::from_utf8(&bytes[start..*pos])
+                .ok()
+                .and_then(|d| d.parse::<usize>().ok())
+                .unwrap_or(0);
+            return vars.get(&idx).copied().unwrap_or(0.0);
+        }
+        let start = *pos;
+        while *pos < bytes.len() && (bytes[*pos].is_ascii_digit() || bytes[*pos] == b'.') {
+            *pos += 1;
+        }
+        std::str::from_utf8(&bytes[start..*pos])
+            .ok()
+            .and_then(|d| d.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    }
+
+    parse_add(bytes, &mut pos, vars)
+}
+
+fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> Vec<GerbPrimitive> {
+    let mut vars: BTreeMap<usize, f64> = BTreeMap::new();
+    for (i, &p) in raw_params.iter().enumerate() {
+        vars.insert(i + 1, p);
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('0') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('$') {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                if let Ok(idx) = lhs.trim().parse::<usize>() {
+                    let val = eval_macro_expr(rhs, &vars);
+                    vars.insert(idx, val);
+                }
+            }
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let Ok(code) = parts[0].trim().parse::<u32>() else { continue };
+        let val = |idx: usize| -> f64 {
+            parts
+                .get(idx)
+                .map(|e| eval_macro_expr(e, &vars))
+                .unwrap_or(0.0)
+        };
+        match code {
+            // 1: Circle (exposure, dia, cx, cy [, rot])
+            1 => {
+                let clear = val(1) < 0.5;
+                let dia = val(2) * unit_scale;
+                let c = rotate_pt_ccw([val(3) * unit_scale, val(4) * unit_scale], val(5));
+                out.push(GerbPrimitive::Circle {
+                    center: [c[0], -c[1]],
+                    radius: (dia * 0.5).max(0.025),
+                    clear,
+                });
+            }
+            // 4: Outline polygon (exposure, n_verts, x0, y0, ..., xn, yn, rot)
+            4 => {
+                let clear = val(1) < 0.5;
+                let n = val(2).round().max(0.0) as usize;
+                let rot = val(3 + 2 * (n + 1));
+                let mut pts = Vec::with_capacity(n + 1);
+                for k in 0..=n {
+                    let p = rotate_pt_ccw(
+                        [val(3 + 2 * k) * unit_scale, val(4 + 2 * k) * unit_scale],
+                        rot,
+                    );
+                    pts.push([p[0], -p[1]]);
+                }
+                if pts.len() >= 3 {
+                    out.push(GerbPrimitive::Polygon { pts, clear });
+                }
+            }
+            // 5: Regular polygon (exposure, n_verts, cx, cy, dia, rot)
+            5 => {
+                let clear = val(1) < 0.5;
+                let n = (val(2).round() as usize).max(3);
+                let cx = val(3) * unit_scale;
+                let cy = val(4) * unit_scale;
+                let r = (val(5) * unit_scale * 0.5).max(0.025);
+                let rot = val(6).to_radians();
+                let pts = (0..n)
+                    .map(|k| {
+                        let a = rot + (k as f64) * 2.0 * PI / (n as f64);
+                        [cx + r * a.cos(), -(cy + r * a.sin())]
+                    })
+                    .collect();
+                out.push(GerbPrimitive::Polygon { pts, clear });
+            }
+            // 20: Vector line (exposure, width, sx, sy, ex, ey, rot)
+            20 => {
+                let clear = val(1) < 0.5;
+                let width = (val(2) * unit_scale).max(0.05);
+                let rot = val(7);
+                let a = rotate_pt_ccw([val(3) * unit_scale, val(4) * unit_scale], rot);
+                let b = rotate_pt_ccw([val(5) * unit_scale, val(6) * unit_scale], rot);
+                out.push(GerbPrimitive::Stroke {
+                    a: [a[0], -a[1]],
+                    b: [b[0], -b[1]],
+                    width,
+                    clear,
+                });
+            }
+            // 21: Center line rectangle (exposure, w, h, cx, cy, rot)
+            21 => {
+                let clear = val(1) < 0.5;
+                let w = val(2) * unit_scale;
+                let h = val(3) * unit_scale;
+                let cx = val(4) * unit_scale;
+                let cy = val(5) * unit_scale;
+                let rot = val(6);
+                let corners = [
+                    [cx - w * 0.5, cy - h * 0.5],
+                    [cx + w * 0.5, cy - h * 0.5],
+                    [cx + w * 0.5, cy + h * 0.5],
+                    [cx - w * 0.5, cy + h * 0.5],
+                ];
+                let pts = corners
+                    .into_iter()
+                    .map(|p| {
+                        let r = rotate_pt_ccw(p, rot);
+                        [r[0], -r[1]]
+                    })
+                    .collect();
+                out.push(GerbPrimitive::Polygon { pts, clear });
+            }
+            // 22: Lower-left rectangle (exposure, w, h, lx, ly, rot)
+            22 => {
+                let clear = val(1) < 0.5;
+                let w = val(2) * unit_scale;
+                let h = val(3) * unit_scale;
+                let lx = val(4) * unit_scale;
+                let ly = val(5) * unit_scale;
+                let rot = val(6);
+                let corners = [
+                    [lx, ly],
+                    [lx + w, ly],
+                    [lx + w, ly + h],
+                    [lx, ly + h],
+                ];
+                let pts = corners
+                    .into_iter()
+                    .map(|p| {
+                        let r = rotate_pt_ccw(p, rot);
+                        [r[0], -r[1]]
+                    })
+                    .collect();
+                out.push(GerbPrimitive::Polygon { pts, clear });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_flash(
+    prims: &mut Vec<GerbPrimitive>,
+    metas: &mut Vec<GerbMeta>,
+    ap: &Aperture,
+    pos: [f64; 2],
+    clear: bool,
+    meta: &GerbMeta,
+) {
     let c = [pos[0], -pos[1]];
-    match *ap {
+    let before = prims.len();
+    match ap {
         Aperture::Circle(d) => prims.push(GerbPrimitive::Circle {
             center: c,
             radius: (d * 0.5).max(0.025),
             clear,
         }),
-        Aperture::Rect(w, h) => prims.push(GerbPrimitive::Rect { center: c, w, h, clear }),
+        Aperture::Rect(w, h) => prims.push(GerbPrimitive::Rect { center: c, w: *w, h: *h, clear }),
         Aperture::Obround(w, h) => {
             if (w - h).abs() < 1e-6 {
                 prims.push(GerbPrimitive::Circle {
@@ -346,7 +663,7 @@ fn push_flash(prims: &mut Vec<GerbPrimitive>, ap: &Aperture, pos: [f64; 2], clea
             }
         }
         Aperture::Polygon(od, sides, rot_deg) => {
-            let n = sides.max(3);
+            let n = (*sides).max(3);
             let r = (od * 0.5).max(0.025);
             let base = rot_deg.to_radians();
             let pts = (0..n)
@@ -356,6 +673,49 @@ fn push_flash(prims: &mut Vec<GerbPrimitive>, ap: &Aperture, pos: [f64; 2], clea
                 })
                 .collect();
             prims.push(GerbPrimitive::Polygon { pts, clear });
+        }
+        Aperture::Macro(sub) => {
+            for p in sub {
+                prims.push(p.translated(c[0], c[1], clear));
+            }
+        }
+    }
+    for _ in before..prims.len() {
+        metas.push(meta.clone());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StepRepeat {
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    start_idx: usize,
+}
+
+fn flush_step_repeat(
+    sr: &mut Option<StepRepeat>,
+    prims: &mut Vec<GerbPrimitive>,
+    metas: &mut Vec<GerbMeta>,
+) {
+    let Some(s) = sr.take() else { return };
+    if s.nx <= 1 && s.ny <= 1 {
+        return;
+    }
+    let orig_prims: Vec<GerbPrimitive> = prims[s.start_idx..].to_vec();
+    let orig_metas: Vec<GerbMeta> = metas[s.start_idx..].to_vec();
+    for ix in 0..s.nx {
+        for iy in 0..s.ny {
+            if ix == 0 && iy == 0 {
+                continue;
+            }
+            let ox = ix as f64 * s.dx;
+            let oy = -(iy as f64 * s.dy);
+            for (p, m) in orig_prims.iter().zip(orig_metas.iter()) {
+                prims.push(p.translated(ox, oy, false));
+                metas.push(m.clone());
+            }
         }
     }
 }
@@ -371,12 +731,17 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut multi_quad = true;
     let mut in_region = false;
     let mut region_pts: Vec<[f64; 2]> = Vec::new();
+    let mut macros: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut apertures: BTreeMap<u32, Aperture> = BTreeMap::new();
     let mut current_ap: Option<u32> = None;
     let mut cur = [0.0f64, 0.0f64];
     let mut modal_draw = false;
     let mut function = String::new();
+    let mut cur_net: Option<String> = None;
+    let mut cur_comp: Option<String> = None;
+    let mut step_repeat: Option<StepRepeat> = None;
     let mut prims: Vec<GerbPrimitive> = Vec::new();
+    let mut metas: Vec<GerbMeta> = Vec::new();
 
     // Split into extended commands (%...%) and normal commands (...*).
     let bytes = text.as_bytes();
@@ -397,6 +762,18 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             let block = &text[start..i];
             if i < bytes.len() {
                 i += 1;
+            }
+            let trimmed_block = block.trim();
+            if let Some(rest) = trimmed_block.strip_prefix("AM") {
+                let mut parts = rest.split('*');
+                if let Some(name) = parts.next().map(str::trim).filter(|n| !n.is_empty()) {
+                    let body: Vec<String> = parts
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    macros.insert(name.to_owned(), body);
+                }
+                continue;
             }
             for raw in block.split('*') {
                 let cmd = raw.trim();
@@ -420,8 +797,58 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     clear = false;
                 } else if cmd == "LPC" {
                     clear = true;
+                } else if let Some(rest) = cmd.strip_prefix("SR") {
+                    flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
+                    if !rest.is_empty() {
+                        let nx = take_axis(rest, 'X')
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        let ny = take_axis(rest, 'Y')
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        let dx = take_axis(rest, 'I')
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                            * unit_scale;
+                        let dy = take_axis(rest, 'J')
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                            * unit_scale;
+                        step_repeat = Some(StepRepeat {
+                            nx,
+                            ny,
+                            dx,
+                            dy,
+                            start_idx: prims.len(),
+                        });
+                    }
                 } else if let Some(rest) = cmd.strip_prefix("TF.FileFunction,") {
                     function = rest.trim().to_owned();
+                } else if let Some(rest) = cmd.strip_prefix("TO.N,") {
+                    let net = rest.trim();
+                    cur_net = (!net.is_empty()).then(|| net.to_owned());
+                } else if let Some(rest) = cmd.strip_prefix("TO.C,") {
+                    let comp = rest.trim();
+                    cur_comp = (!comp.is_empty()).then(|| comp.to_owned());
+                } else if let Some(rest) = cmd.strip_prefix("TO.P,") {
+                    if let Some((comp, _pin)) = rest.split_once(',') {
+                        let comp = comp.trim();
+                        if !comp.is_empty() {
+                            cur_comp = Some(comp.to_owned());
+                        }
+                    }
+                } else if let Some(rest) = cmd.strip_prefix("TD") {
+                    match rest.trim() {
+                        "" => {
+                            cur_net = None;
+                            cur_comp = None;
+                        }
+                        ".N" => cur_net = None,
+                        ".C" | ".P" => cur_comp = None,
+                        _ => {}
+                    }
                 } else if let Some(rest) = cmd.strip_prefix("ADD") {
                     let digits_end = rest
                         .bytes()
@@ -430,11 +857,11 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     if let Ok(code) = rest[..digits_end].parse::<u32>() {
                         let spec = &rest[digits_end..];
                         let (kind, params_str) = spec.split_once(',').unwrap_or((spec, ""));
-                        let params: Vec<f64> = params_str
+                        let raw_params: Vec<f64> = params_str
                             .split('X')
                             .filter_map(|p| p.trim().parse::<f64>().ok())
-                            .map(|v| v * unit_scale)
                             .collect();
+                        let params: Vec<f64> = raw_params.iter().map(|v| v * unit_scale).collect();
                         let ap = match kind {
                             "C" => Aperture::Circle(params.first().copied().unwrap_or(0.2)),
                             "R" => {
@@ -461,7 +888,13 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                                     .unwrap_or(0.0);
                                 Aperture::Polygon(od, raw_sides, rot)
                             }
-                            _ => Aperture::Circle(params.first().copied().unwrap_or(0.4)),
+                            other => {
+                                if let Some(body) = macros.get(other) {
+                                    Aperture::Macro(instantiate_macro(body, &raw_params, unit_scale))
+                                } else {
+                                    Aperture::Circle(params.first().copied().unwrap_or(0.4))
+                                }
+                            }
                         };
                         apertures.insert(code, ap);
                     }
@@ -477,8 +910,16 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             if cmd.is_empty() || cmd.starts_with("G04") || cmd == "M02" || cmd == "M00" {
+                if cmd == "M02" || cmd == "M00" {
+                    flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
+                }
                 continue;
             }
+            let cur_meta = GerbMeta {
+                dcode: current_ap.unwrap_or(0),
+                net: cur_net.clone(),
+                component: cur_comp.clone(),
+            };
             let mut rest = cmd;
             // Handle leading G-codes (e.g. G01X...Y...D01, G36, G37, G74, G75, G54D10).
             while let Some(after_g) = rest.strip_prefix('G') {
@@ -500,6 +941,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                         if region_pts.len() >= 3 {
                             let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
                             prims.push(GerbPrimitive::Polygon { pts, clear });
+                            metas.push(cur_meta.clone());
                         }
                         region_pts.clear();
                         in_region = false;
@@ -585,6 +1027,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                                     width,
                                     clear,
                                 });
+                                metas.push(cur_meta.clone());
                             }
                             Interp::Cw | Interp::Ccw => {
                                 let arc = tessellate_arc(
@@ -601,6 +1044,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                                         width,
                                         clear,
                                     });
+                                    metas.push(cur_meta.clone());
                                 }
                             }
                         }
@@ -611,6 +1055,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     if in_region && region_pts.len() >= 3 {
                         let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
                         prims.push(GerbPrimitive::Polygon { pts, clear });
+                        metas.push(cur_meta.clone());
                         region_pts.clear();
                     }
                     if in_region {
@@ -621,7 +1066,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 3 => {
                     modal_draw = false;
                     if let Some(ap) = current_ap.and_then(|c| apertures.get(&c)) {
-                        push_flash(&mut prims, ap, next, clear);
+                        push_flash(&mut prims, &mut metas, ap, next, clear, &cur_meta);
                     }
                 }
                 _ => {}
@@ -629,6 +1074,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             cur = next;
         }
     }
+    flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
 
     let name = path
         .file_name()
@@ -643,6 +1089,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         color_rgb,
         visible: true,
         primitives: prims,
+        meta: metas,
         bounds,
     })
 }
@@ -652,28 +1099,50 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
 /// Parses an Excellon `.drl` / `.xln` drill file into a [`GerbLayer`].
 pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut unit_scale = 1.0f64;
+    let mut int_digits = 3u32;
     let mut dec_digits = 3u32;
     let mut trailing_zeros = false;
     let mut tools: BTreeMap<u32, f64> = BTreeMap::new();
     let mut cur_tool: Option<u32> = None;
     let mut cur = [0.0f64, 0.0f64];
     let mut prims: Vec<GerbPrimitive> = Vec::new();
+    let mut metas: Vec<GerbMeta> = Vec::new();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(';') || line == "%" || line == "M48" || line == "M30"
-        {
+        if line.is_empty() || line == "%" || line == "M48" || line == "M30" {
             continue;
         }
         let upper = line.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix(";FILE_FORMAT=") {
+            if let Some((a, b)) = rest.split_once(':') {
+                if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                    int_digits = id;
+                    dec_digits = dd;
+                }
+            }
+            continue;
+        }
+        if upper.starts_with(';') {
+            continue;
+        }
         if upper.starts_with("METRIC") {
             unit_scale = 1.0;
+            int_digits = 3;
             dec_digits = 3;
+            if upper.contains("0000.00") {
+                int_digits = 4;
+                dec_digits = 2;
+            } else if upper.contains("00.0000") {
+                int_digits = 2;
+                dec_digits = 4;
+            }
             trailing_zeros = upper.contains("LZ");
             continue;
         }
         if upper.starts_with("INCH") {
             unit_scale = 25.4;
+            int_digits = 2;
             dec_digits = 4;
             trailing_zeros = upper.contains("LZ");
             continue;
@@ -697,25 +1166,27 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             }
         }
         if upper.contains('X') || upper.contains('Y') {
+            let tcode = cur_tool.unwrap_or(0);
             let dia = cur_tool
                 .and_then(|t| tools.get(&t).copied())
                 .unwrap_or(0.8)
                 .max(0.1);
+            let meta = GerbMeta { dcode: tcode, net: None, component: None };
             if let Some((left, right)) = upper.split_once("G85") {
                 let x1 = take_axis(left, 'X')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(cur[0]);
                 let y1 = take_axis(left, 'Y')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(cur[1]);
                 let x2 = take_axis(right, 'X')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(x1);
                 let y2 = take_axis(right, 'Y')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(y1);
                 prims.push(GerbPrimitive::Stroke {
@@ -724,14 +1195,15 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     width: dia,
                     clear: false,
                 });
+                metas.push(meta);
                 cur = [x2, y2];
             } else {
                 let x = take_axis(&upper, 'X')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(cur[0]);
                 let y = take_axis(&upper, 'Y')
-                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
                     .map(|v| v * unit_scale)
                     .unwrap_or(cur[1]);
                 prims.push(GerbPrimitive::Circle {
@@ -739,6 +1211,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     radius: dia * 0.5,
                     clear: false,
                 });
+                metas.push(meta);
                 cur = [x, y];
             }
         }
@@ -756,6 +1229,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         color_rgb: 0xf2f4f8,
         visible: true,
         primitives: prims,
+        meta: metas,
         bounds,
     })
 }
@@ -809,7 +1283,18 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
 
 /// Builds a GPUI `canvas::Scene` from visible Gerber layers.
 pub fn build_scene(layers: &[GerbLayer], xray: bool, bg_rgb: u32) -> Scene {
-    let alpha = if xray { 0x99u32 } else { 0xe6u32 };
+    build_scene_highlighted(layers, xray, bg_rgb, &GerbHighlight::None)
+}
+
+/// Builds a GPUI `canvas::Scene` with optional D-code, Net, or Component highlight filtering.
+pub fn build_scene_highlighted(
+    layers: &[GerbLayer],
+    xray: bool,
+    bg_rgb: u32,
+    highlight: &GerbHighlight,
+) -> Scene {
+    let base_alpha = if xray { 0x99u32 } else { 0xe6u32 };
+    let filtering = *highlight != GerbHighlight::None;
     let clear_color = (bg_rgb << 8) | 0xff;
     let mut items = Vec::new();
     let mut next_id = 1u64;
@@ -818,9 +1303,20 @@ pub fn build_scene(layers: &[GerbLayer], xray: bool, bg_rgb: u32) -> Scene {
         if !layer.visible {
             continue;
         }
-        let fg = (layer.color_rgb << 8) | alpha;
         let z = layer_idx as i32;
-        for prim in &layer.primitives {
+        for (p_idx, prim) in layer.primitives.iter().enumerate() {
+            let matched = !filtering
+                || layer
+                    .meta
+                    .get(p_idx)
+                    .is_some_and(|m| highlight.matches(m));
+            let fg = if filtering && matched {
+                0xfff066ff // bright highlight yellow, full opacity
+            } else if filtering {
+                (layer.color_rgb << 8) | 0x28 // dimmed non-matching background
+            } else {
+                (layer.color_rgb << 8) | base_alpha
+            };
             let (color, shape) = match prim {
                 GerbPrimitive::Stroke { a, b, width, clear } => (
                     if *clear { clear_color } else { fg },
@@ -844,7 +1340,12 @@ pub fn build_scene(layers: &[GerbLayer], xray: bool, bg_rgb: u32) -> Scene {
                     Shape::Polygon(Arc::from(pts.as_slice()), 0.0),
                 ),
             };
-            items.push(Item { id: next_id, layer: z, color, shape });
+            items.push(Item {
+                id: next_id,
+                layer: if filtering && matched { z + 1000 } else { z },
+                color,
+                shape,
+            });
             next_id += 1;
         }
     }
@@ -871,6 +1372,7 @@ pub struct GerbView {
     theme: Theme,
     focus: FocusHandle,
     xray: bool,
+    highlight: GerbHighlight,
     dragging: Option<[f64; 2]>,
     message: Option<String>,
 }
@@ -901,6 +1403,7 @@ impl GerbView {
             theme,
             focus: cx.focus_handle(),
             xray: true,
+            highlight: GerbHighlight::None,
             dragging: None,
             message: None,
         })
@@ -936,7 +1439,22 @@ impl GerbView {
     }
 
     fn rebuild(&mut self) {
-        self.scene = build_scene(&self.layers, self.xray, self.theme.canvas_bg);
+        self.scene = build_scene_highlighted(
+            &self.layers,
+            self.xray,
+            self.theme.canvas_bg,
+            &self.highlight,
+        );
+    }
+
+    pub fn set_highlight(&mut self, highlight: GerbHighlight, cx: &mut Context<Self>) {
+        self.highlight = if self.highlight == highlight {
+            GerbHighlight::None
+        } else {
+            highlight
+        };
+        self.rebuild();
+        cx.notify();
     }
 
     pub fn fit(&mut self, cx: &mut Context<Self>) {
@@ -1138,6 +1656,59 @@ impl Render for GerbView {
             })
             .collect();
 
+        let mut nets = BTreeSet::new();
+        let mut comps = BTreeSet::new();
+        let mut dcodes = BTreeSet::new();
+        for l in self.layers.iter().filter(|l| l.visible) {
+            for m in &l.meta {
+                if let Some(n) = &m.net {
+                    nets.insert(n.clone());
+                }
+                if let Some(c) = &m.component {
+                    comps.insert(c.clone());
+                }
+                if m.dcode >= 10 {
+                    dcodes.insert(m.dcode);
+                }
+            }
+        }
+        let has_attrs = !nets.is_empty() || !comps.is_empty() || !dcodes.is_empty();
+        let highlight_chips: Vec<_> = nets
+            .into_iter()
+            .take(8)
+            .map(|n| (format!("Net:{n}"), GerbHighlight::Net(n)))
+            .chain(
+                comps
+                    .into_iter()
+                    .take(8)
+                    .map(|c| (format!("Comp:{c}"), GerbHighlight::Component(c))),
+            )
+            .chain(
+                dcodes
+                    .into_iter()
+                    .take(8)
+                    .map(|d| (format!("D{d}"), GerbHighlight::Dcode(d))),
+            )
+            .enumerate()
+            .map(|(i, (label, target))| {
+                let active = self.highlight == target;
+                div()
+                    .id(("gv-hl", i))
+                    .px(px(5.))
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .bg(if active { t.active() } else { t.raise() })
+                    .border_1()
+                    .border_color(if active { t.accent() } else { t.line() })
+                    .text_size(px(10.))
+                    .text_color(if active { t.accent() } else { t.dim() })
+                    .child(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_highlight(target.clone(), cx);
+                    }))
+            })
+            .collect();
+
         div()
             .size_full()
             .flex()
@@ -1281,7 +1852,54 @@ impl Render for GerbView {
                                         self.layers.len()
                                     ))),
                             )
-                            .child(div().flex_1().min_h_0().flex().flex_col().children(layer_rows)),
+                            .child(div().flex_1().min_h_0().flex().flex_col().children(layer_rows))
+                            .when(has_attrs, |d| {
+                                d.child(
+                                    div()
+                                        .p_2()
+                                        .bg(t.panel())
+                                        .border_t_1()
+                                        .border_color(t.line())
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(t.faint())
+                                                        .child("HIGHLIGHT (X2 / D-CODE)"),
+                                                )
+                                                .when(self.highlight != GerbHighlight::None, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .id("gv-hl-clear")
+                                                            .px(px(4.))
+                                                            .cursor_pointer()
+                                                            .text_size(px(10.))
+                                                            .text_color(t.warn())
+                                                            .child("Clear")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.highlight = GerbHighlight::None;
+                                                                this.rebuild();
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(highlight_chips),
+                                        ),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1421,5 +2039,61 @@ M30
         assert!(!is_gerber_file(Path::new("board.kicad_pcb")));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_aperture_macros_step_repeat_x2_attributes_and_inch_excellon() {
+        let gerber = r#"%FSLAX46Y46*%
+%MOMM*%
+%AMROUNDRECT*
+21,1,$1,$2,0,0,0*
+1,1,$2,-$1/2,0*
+1,1,$2,$1/2,0*%
+%ADD15ROUNDRECT,2.0X0.8*%
+%TO.N,GND*%
+%TO.C,U1*%
+%SRX3Y2I5.0J4.0*%
+D15*
+X1000000Y2000000D03*
+%SR*%
+%TD*%
+M02*
+"#;
+        let layer = parse_gerber(PathBuf::from("panel.gbr"), gerber).unwrap();
+        // 3 primitives per macro flash × (3 × 2) step-and-repeat = 18 primitives.
+        assert_eq!(layer.primitives.len(), 18);
+        assert_eq!(layer.meta.len(), 18);
+        assert_eq!(layer.meta[0].dcode, 15);
+        assert_eq!(layer.meta[0].net.as_deref(), Some("GND"));
+        assert_eq!(layer.meta[0].component.as_deref(), Some("U1"));
+
+        // Highlighting GND boosts all 18 items to highlight yellow; non-matching net dims them.
+        let hl_hit = build_scene_highlighted(
+            std::slice::from_ref(&layer),
+            true,
+            0x10161e,
+            &GerbHighlight::Net("GND".into()),
+        );
+        assert!(hl_hit.items().iter().all(|it| it.color == 0xfff066ff));
+        let hl_miss = build_scene_highlighted(
+            std::slice::from_ref(&layer),
+            true,
+            0x10161e,
+            &GerbHighlight::Net("VCC".into()),
+        );
+        assert!(hl_miss.items().iter().all(|it| (it.color & 0xff) == 0x28));
+
+        // Excellon INCH,TZ without decimal points: X010000Y020000 = 1.0 in × 2.0 in = 25.4 × 50.8 mm.
+        let inch_drl = "M48\nINCH,TZ\nT1C0.0315\n%\nT1\nX010000Y020000\nM30\n";
+        let drill = parse_excellon(PathBuf::from("board.drl"), inch_drl).unwrap();
+        assert_eq!(drill.primitives.len(), 1);
+        match drill.primitives[0] {
+            GerbPrimitive::Circle { center, radius, .. } => {
+                assert!((center[0] - 25.4).abs() < 1e-4);
+                assert!((center[1] - (-50.8)).abs() < 1e-4);
+                assert!((radius * 2.0 - 0.8001).abs() < 1e-3);
+            }
+            _ => panic!("expected drill circle"),
+        }
     }
 }
