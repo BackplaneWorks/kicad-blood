@@ -105,3 +105,31 @@ fn only_the_layers_of_a_via_count() {
     assert_eq!(got, [true, true, false, false, false]);
     assert!(!doc.via_fits(&other.net, b, sizes, None).unwrap());
 }
+
+#[test]
+#[ignore = "requires a four-or-more-layer KICAD_TEST_BOARD and the Blood router"]
+fn routing_toggle_respects_the_local_stack() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let outer = ["F.Cu".into(), "B.Cu".into()];
+    let inner = ["In1.Cu".into(), "In2.Cu".into()];
+    let at = [12.5, 5.];
+    doc.check_toggle("F.Cu", &outer, at).unwrap();
+    doc.check_toggle("B.Cu", &outer, at).unwrap();
+    doc.check_toggle("In1.Cu", &outer, at).unwrap();
+    let structure = json!({
+        "schema_version":1,
+        "stacks":[{"id":"f","name":"Flex","kind":"flex","copper_layers":[4,6],
+                   "materials":[{"id":"m","thickness_nm":100000}]}],
+        "regions":[{"id":"a","name":"Mid","stack_id":"f","shape":{"outline":[
+            [10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]
+        ]}}]
+    });
+    doc.engine.zone_read("route.set_structure", &structure).unwrap();
+    doc.check_toggle("In1.Cu", &inner, at).unwrap();
+    doc.check_toggle("In2.Cu", &inner, at).unwrap();
+    let reason = doc.check_toggle("In1.Cu", &outer, at).unwrap_err();
+    assert!(reason.contains("rigid-flex"), "{reason}");
+    doc.check_toggle("In1.Cu", &outer, [21., 5.]).unwrap();
+    assert_eq!(doc.text().unwrap(), before);
+}

@@ -10,6 +10,32 @@ use serde_json::json;
 /// KiCad tells buried from blind in files since this version.
 pub(super) const BURIED_SINCE: i64 = 20250926;
 
+impl crate::engine::Document {
+    /// Ask the retained router about the stackup at the actual via centre.
+    pub(crate) fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
+        let _turn = self.turn()?;
+        let layers = self.layers()?;
+        let id = |name: &str| layers.iter()
+            .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))
+            .map(|l| l.id).ok_or_else(|| format!("{name} is not a copper layer here"));
+        let (from, top, bottom) = (id(from)?, id(&pair[0])?, id(&pair[1])?);
+        let target = if from == top { bottom } else { top };
+        // Engines predating toggle step through visible layers. Only the intended
+        // destination may be considered, even when it is hidden on screen.
+        let input = json!({
+            "from": from, "at": at_nm(at)?, "toggle": {"top":top, "bottom":bottom},
+            "spans":"through", "visible": 1u64 << target
+        });
+        let reply = self.engine.zone_read("route.layer_change", &input)?;
+        let result: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+        if result["ok"] == true && result["layer"] == target {
+            return Ok(());
+        }
+        Err(result["message"].as_str().filter(|s| !s.is_empty())
+            .unwrap_or("Cannot switch routing layers here").into())
+    }
+}
+
 impl Doc {
     /// All copper from the front to the back.
     fn stack(&self) -> Vec<(i32, &str)> {
