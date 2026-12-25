@@ -313,7 +313,11 @@ impl Scene {
         self.pictures = next.pictures.clone();
         self.page_source = next.page_source.clone();
         self.paper = next.paper;
-        self.classes = next.classes.clone();
+        let classes = std::mem::replace(&mut self.classes, next.classes.clone());
+        // A veiled class is not in the mesh, so items of another class are drawn anew though they look the same.
+        let reclassed = |old: std::ops::Range<usize>, now: std::ops::Range<usize>| {
+            !Arc::ptr_eq(&classes, &next.classes) && classes.get(old) != next.classes.get(now)
+        };
         self.nets = next.nets.clone();
         let last = std::mem::replace(&mut self.state, next.state);
         if next.base != 0 && next.base == last {
@@ -322,13 +326,18 @@ impl Scene {
                 let run = revisions.partition_point(|run| run.range.end <= *i);
                 revisions[run].key = Arc::new(());
             }
+            for run in &mut revisions {
+                if reclassed(run.range.clone(), run.range.clone()) {
+                    run.key = Arc::new(());
+                }
+            }
             self.revisions = revisions.into();
             self.items = next.items;
             self.boxes = next.boxes;
             self.bounds = next.bounds;
             return;
         }
-        if self.items == next.items {
+        if self.items == next.items && !reclassed(0..classes.len(), 0..next.classes.len()) {
             return;
         }
         let mut revisions = Vec::new();
@@ -372,7 +381,7 @@ impl Scene {
             cursor = at + old.len();
             revisions.push(Run {
                 range: at..cursor,
-                key: run.key.clone(),
+                key: if reclassed(run.range.clone(), at..cursor) { Arc::new(()) } else { run.key.clone() },
             });
             shift = at as isize - run.range.start as isize;
         }
@@ -693,4 +702,39 @@ fn a_changed_scene_is_the_same_as_a_new_one() {
     let fifth = fourth.patched(vec![(9, dot(9, 1.))], None);
     shown.refresh_from(fifth.clone());
     assert!(shown.items() == fifth.items());
+}
+
+#[test]
+fn an_item_of_another_class_is_drawn_anew() {
+    let dots = |n: u64| (0..n).map(|id| Item { id, layer: 0, color: 1, shape: Shape::Circle([id as f64, 0.], 1., 0.) }).collect::<Vec<_>>();
+    let classes = |n: usize, text: usize| -> Arc<[u16]> { (0..n).map(|i| if i == text { class::TEXT } else { class::VALUES }).collect() };
+    let keys = |scene: &Scene| scene.revisions.iter().map(|run| Arc::as_ptr(&run.key)).collect::<Vec<_>>();
+    let differ = |a: &[*const ()], b: &[*const ()]| a.iter().zip(b).map(|(a, b)| a != b).collect::<Vec<_>>();
+    let mut first = Scene::new(dots(3000));
+    first.classes = classes(3000, 5);
+    let mut shown = first.clone();
+    // Changed in place, with the same shapes.
+    let old = shown.clone();
+    let mut next = first.patched(vec![], None);
+    next.classes = classes(3000, 2999);
+    shown.refresh_from(next);
+    assert_eq!(differ(&keys(&old), &keys(&shown)), [true, false, true]);
+    // A list made anew, with the same shapes.
+    let old = shown.clone();
+    let mut next = Scene::new(dots(3000));
+    next.classes = classes(3000, 1500);
+    shown.refresh_from(next);
+    assert_eq!(differ(&keys(&old), &keys(&shown)), [false, true, true]);
+    // And with one more at the end.
+    let old = shown.clone();
+    let mut next = Scene::new(dots(3001));
+    next.classes = classes(3001, 0);
+    shown.refresh_from(next);
+    assert_eq!(differ(&keys(&old), &keys(&shown))[..2], [true, true]);
+    // The same classes in another list change nothing.
+    let old = shown.clone();
+    let mut next = Scene::new(dots(3001));
+    next.classes = classes(3001, 0);
+    shown.refresh_from(next);
+    assert_eq!(keys(&old), keys(&shown));
 }

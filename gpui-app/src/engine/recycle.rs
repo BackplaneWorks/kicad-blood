@@ -269,16 +269,18 @@ impl Steady {
         PATCHED.set(PATCHED.get() + 1);
         let mut owners = std::mem::take(&mut old.owners);
         let mut changes = Vec::with_capacity(places.len());
+        let mut moved = false;
         for (place, (item, owner)) in places.into_iter().zip(passes.into_iter().flatten()) {
-            owners[place] = owner;
+            // Another child of the same root may be of another net or class.
+            moved |= std::mem::replace(&mut owners[place], owner) != owner;
             changes.push((place, item));
         }
-        let mut classes = false;
+        let mut classes = moved;
         for i in self.items.iter().cloned().flatten() {
             classes |= doc.items[i].kind == KB_ITEM_FIELD || doc.items[i].layer != old.items[i].layer;
         }
         let mut keep = std::mem::take(&mut old.keep);
-        let mut nets = false;
+        let mut nets = moved;
         for i in self.items.iter().cloned().flatten() {
             let t = &doc.items[i];
             // (a name that cannot be read is refused where all are read)
