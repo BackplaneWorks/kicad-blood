@@ -59,7 +59,7 @@ impl KicadBloodPane {
                     return Err(e);
                 }
             }
-            if mode == EditorMode::Schematic && let Some(again) = Self::to_repeat(self.sheet()?, first, &made) {
+            if mode == EditorMode::Schematic && new && let Some(again) = Self::as_it_is(self.sheet()?, &made) {
                 self.last_made = Some(again);
             }
             Ok(made)

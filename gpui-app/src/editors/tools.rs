@@ -740,6 +740,8 @@ pub struct Tools {
     pub keeps_wires: bool,
     /// How what is carried or pasted is held, once `R` or `F` changed that.
     twist: Option<Twist>,
+    /// What is in the hand on a sheet as the engine draws it with this twist.
+    pub laid: Option<(Twist, Vec<Item>)>,
     /// What a paste stands at, on a board.
     clip_angle: Option<f64>,
     /// By layer, the colour of the one on the other side.
@@ -848,6 +850,7 @@ impl Default for Tools {
             ghost: vec![],
             over: false,
             twist: None,
+            laid: None,
             clip_angle: None,
             far: HashMap::new(),
             straight_first: true,
@@ -1255,7 +1258,9 @@ impl Tools {
     }
     /// Shapes in the hand, `d` from where they were.
     fn held_shapes<'a>(&'a self, items: impl Iterator<Item = &'a Item> + 'a, d: XY) -> impl Iterator<Item = Item> + 'a {
-        items.map(move |i| {
+        let laid = self.laid.as_ref().filter(|l| Some(l.0) == self.twist);
+        let drawn = laid.into_iter().flat_map(|l| &l.1).map(move |i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i });
+        drawn.chain(items.filter(move |_| laid.is_none()).map(move |i| {
             let color = if self.twist.is_some_and(|t| t.over) { *self.far.get(&i.layer).unwrap_or(&i.color) } else { i.color };
             let shape = match (&self.twist, &i.shape) {
                 (None, shape) => shifted(shape, d),
@@ -1267,7 +1272,15 @@ impl Tools {
                 (Some(t), shape) => shifted(&t.shape(shape), d),
             };
             Item { id: 0, shape, color: (color & !0xff) | 0xb0, ..*i }
-        })
+        }))
+    }
+    /// How it is held, when that is on a sheet.
+    pub fn on_sheet_twist(&self) -> Option<Twist> {
+        self.twist.filter(|_| self.keeps_wires && matches!(self.phase, Phase::Paste { .. } | Phase::Carry { .. }))
+    }
+    /// What `R`, `X` and `Y` came to so far, where it was picked up.
+    pub fn turns_in_hand(&self) -> Vec<Edit> {
+        Self::untwist(self.twist, &[], [0.; 2]).collect()
     }
     /// The same for the document, once it is `d` away.
     fn untwist(twist: Option<Twist>, ids: &[u64], d: XY) -> impl Iterator<Item = Edit> + use<> {

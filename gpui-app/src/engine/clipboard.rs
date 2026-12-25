@@ -572,9 +572,12 @@ impl Doc {
     /// What an edit would add, as it looks after the flips and turns that follow it.
     pub(super) fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
         let (edit, then) = edits.split_first().ok_or("Nothing to draw")?;
-        let mut drawn = self.apart(edit)?;
+        self.apart(edit)?.seen_after(then)
+    }
+    /// All that is in it, as it looks after these flips and turns.
+    fn seen_after(mut self, then: &[Edit]) -> R<Vec<Item>> {
         for edit in then {
-            let mut all: Vec<u64> = drawn.scene.as_ref().ok_or("This cannot be drawn")?.items().iter().map(|i| i.id).collect();
+            let mut all: Vec<u64> = self.scene.as_ref().ok_or("This cannot be drawn")?.items().iter().map(|i| i.id).collect();
             all.sort();
             all.dedup();
             let edit = match edit.clone() {
@@ -582,9 +585,9 @@ impl Doc {
                 Edit::Rotate { center, degrees, .. } => Edit::Rotate { ids: all, center, degrees },
                 _ => return Err("Only a flip or a turn can follow".into()),
             };
-            Session::apply(&mut drawn, "", &edit)?;
+            Session::apply(&mut self, "", &edit)?;
         }
-        Ok(drawn.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
+        Ok(self.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
     }
     /// What an edit would add, in a document of its own.
     fn apart(&mut self, edit: &Edit) -> R<Doc> {
@@ -889,11 +892,15 @@ pub fn is_symbol_clip(text: &str) -> bool {
 }
 
 pub fn glimpse(text: &str, board: bool) -> R<Glimpse> {
+    glimpse_after(text, board, &[])
+}
+/// The same once it was flipped and turned.
+pub fn glimpse_after(text: &str, board: bool, then: &[Edit]) -> R<Glimpse> {
     let clip = Clip::parse(text)?;
     if clip.board != board {
         return Err(wrong_kind(clip.board));
     }
-    let shapes = Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("The clipboard cannot be drawn")?.items().to_vec();
+    let shapes = Doc::drawn_from(clip.document().as_bytes())?.seen_after(then)?;
     Ok(Glimpse { board, shapes })
 }
 

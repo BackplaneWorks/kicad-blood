@@ -1241,7 +1241,7 @@ mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
-pub use blood::clipboard::{Glimpse, counted_clip, glimpse, is_symbol_clip};
+pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};

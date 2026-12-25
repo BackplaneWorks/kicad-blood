@@ -14,6 +14,22 @@ impl Sheet {
             self.tools.ghost = if now.is_empty() { vec![] } else { self.doc.ghost(&now).unwrap_or_default() };
             self.ghosted = now;
         }
+        // What is turned in the hand on a sheet is drawn by the engine, as its letters stay readable.
+        let laid = self.tools.on_sheet_twist().map(|t| (self.doc.revision(), t));
+        if self.laid != laid {
+            let shapes = laid.and_then(|_| self.lay().ok());
+            self.tools.laid = laid.map(|l| l.1).zip(shapes);
+            self.laid = laid;
+        }
+    }
+    fn lay(&mut self) -> Result<Vec<crate::canvas::Item>, String> {
+        let mut then = self.tools.turns_in_hand();
+        if self.tools.holding() {
+            then.insert(0, self.pasting.clone().ok_or("Nothing is pasted")?);
+            return self.doc.ghost(&then);
+        }
+        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+        Ok(crate::engine::glimpse_after(&self.doc.copy_out(&ids, [0.; 2])?, false, &then)?.shapes)
     }
 }
 
