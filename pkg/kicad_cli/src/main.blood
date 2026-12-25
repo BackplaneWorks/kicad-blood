@@ -692,14 +692,17 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if (fmt == "step" || fmt == "stpz") && a == "--folded" {
             if fold.is_none() { fold = .Some(1.0) }
             i += 1
-        } else if (fmt == "step" || fmt == "stpz") && a == "--fold-percent" && i+1 < args.len() {
-            let share = std.num.parse_f64(args[i+1]) ?? -1.0
+        } else if (fmt == "step" || fmt == "stpz") && (a == "--fold-percent" || a.starts_with("--fold-percent=")) {
+            // Without a number it is the whole way.
+            let given = a != "--fold-percent"
+            let next = !given && i + 1 < args.len() && (!args[i+1].starts_with("-") || (try std.num.parse_f64(args[i+1])).ok().is_some())
+            let share = if given { std.num.parse_f64(a[15..a.len()]) ?? -1.0 } else if next { std.num.parse_f64(args[i+1]) ?? -1.0 } else { 100.0 }
             if !(share >= 0.0 && share <= 100.0) {
                 std.sys.Stdio.eprintln("--fold-percent must be between 0 and 100")
                 return 1
             }
             fold = .Some(share / 100.0)
-            i += 2
+            i += if next { 2 } else { 1 }
         } else if mesh_format && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
             if a == "--drill-origin" { use_drill_origin = true }
             if a == "--board-only" || a == "--no-components" { bare = true }
@@ -1013,24 +1016,17 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 return 2
             }
             let layout = kicad_cli.gerber.load_structure(input_path) ?? pcbnew.structure.Structure {}
-            let flex = bare && (fold.is_some() || !pcbnew.structure.is_empty(layout))
-            if !bare {
-                if fold.is_some() {
-                    std.sys.Stdio.eprintln("error: a folded board can only be exported with --no-components so far")
-                    return 1
-                }
-                if !pcbnew.structure.is_empty(layout) {
-                    std.sys.Stdio.write_out(std.bytes.of_str("Warning: ${input_path} has rigid-flex layers that are left out of this export.\n")) ?? ()
-                }
+            let flex: Option<kicad_cli.step.FlexBoard> = .None
+            if fold.is_some() || !pcbnew.structure.is_empty(layout) {
+                flex = .Some(kicad_cli.step.flex_board(board, src, layout, fold, use_drill_origin) catch { pcbnew.structure.Bad { why } => {
+                    std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
+                    return 2
+                } })
             }
             let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
             let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(dest), timestamp: kicad_cli.plot.timestamp() }
-            let (step_txt, step_status) = if flex {
-                let solids = kicad_cli.step.flex_solids(board, src, layout, fold, use_drill_origin) catch { pcbnew.structure.Bad { why } => {
-                    std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n\n** Error building STEP board model. Export aborted. **")
-                    return 2
-                } }
-                (kicad_cli.step.export_solids(board.name, solids, file), 0u8)
+            let (step_txt, step_status) = if bare && flex is .Some(made) {
+                (kicad_cli.step.export_solids(board.name, made.solids, file), 0u8)
             } else if bare {
                 if kicad_cli.step.profiles(board, 16).is_empty() {
                     std.sys.Stdio.write_out(std.bytes.of_str("Warning: Board outline is malformed. Run DRC for a full analysis.\n")) ?? ()
@@ -1038,7 +1034,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: use_drill_origin, infer_outline: true }, file), 0u8)
             } else {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
-                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body, selection, file)
+                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body, selection, file, false, flex)
             }
             if step_txt.is_empty() {
                 if step_status == 2 { return 2 }

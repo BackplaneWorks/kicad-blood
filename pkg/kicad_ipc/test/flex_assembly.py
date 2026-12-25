@@ -3,8 +3,8 @@
 usage: flex_assembly.py SERVER READER BOARD.kicad_pcb...
 
 READER is a build of `test/step/verify.cpp`. KiCad leaves slivers out of bent strips, so each
-board's volume is held to 0.2 percent and its box to 0.1 micrometres. Models are taken out of
-the boards first, since our server does not place them in assemblies yet."""
+board's volume is held to 0.2 percent and its box to 0.1 micrometres. The boards' own models give
+way to a part of KiCad's library beyond the last bend, another on the back and one that is missing."""
 import json
 import math
 from pathlib import Path
@@ -36,12 +36,31 @@ def whole(rows):
             [min(r[1 + j] for r in rows) for j in range(3)] + [max(r[4 + j] for r in rows) for j in range(3)])
 
 
+MODEL = RUNTIME + "/share/kicad/3dmodels/Resistor_SMD.3dshapes/R_0603_1608Metric.step"
+
+
+def part(n, x, y, side, model=MODEL):
+    return (f'(footprint "x:part" (layer "{side}.Cu") (uuid "00000000-0000-4000-8000-0000000001{n:02d}") (at {x} {y} 30)'
+            f'(property "Reference" "P{n}" (at 0 0 0) (layer "{side}.SilkS") (uuid "00000000-0000-4000-8000-0000000002{n:02d}")) (attr smd)'
+            f'(model "{model}" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))\n')
+
+
+def with_parts(board, model=MODEL):
+    text = re.sub(r'\(model "[^"]*"', '(model "none.step"', board.read_text()).rstrip()
+    meta = json.loads(Path(f"{board}.backplane.json").read_text())
+    regions = (meta.get("items") or meta["extensions"])["root"]["board_structure"]["regions"]
+    outer = [r["shape"]["outline"] for r in regions]
+    middles = sorted((sum(p[0] for p in o) / len(o) / 1e6, sum(p[1] for p in o) / len(o) / 1e6) for o in outer)
+    (x, y), (u, v) = middles[0], middles[-1]
+    return text[:-1] + part(1, x, y, "F") + part(2, u, v, "B", model) + part(3, x, y, "F", "gone.step") + ")\n"
+
+
 def run(server, reader, *boards):
     with tempfile.TemporaryDirectory() as root:
         copies = []
         for board in map(Path, boards):
             to = Path(root) / board.name
-            to.write_text(re.sub(r'\(model "[^"]*"', '(model "none.step"', board.read_text()))
+            to.write_text(with_parts(board))
             shutil.copy(f"{board}.backplane.json", f"{to}.backplane.json")
             copies.append(str(to))
         oracle = Side("oracle", [RUNTIME + "/bin/kicad-cli", "api-server"], root, copies[0])
@@ -68,20 +87,31 @@ def run(server, reader, *boards):
                 name = " + ".join(f"{Path(b).stem}{' folded' if f else ''}{' turned' if t else ''}" for b, f, t in case)
                 print(f"{name}: KiCad {v:.6f} mm3, ours {w:.6f}, box off by {far:.2e} mm")
                 assert math.isclose(v, w, rel_tol=2e-3) and far < 1e-4, (b, c)
-            # The same board through the 3D job, which our server folds without parts only.
-            for folded in (True, False):
+            # The same board through the 3D job, with its parts and without.
+            for folded, bare in ((True, True), (False, True), (True, False), (False, False)):
                 got = []
                 for side in (oracle, native):
-                    out = Path(root) / f"job{side is native}{folded}.step"
+                    out = Path(root) / f"job{side is native}{folded}{bare}.step"
                     settings = ld(1, b"\x08\x03" + ld(4, side.file)) + ld(2, str(out))
-                    flags = b"".join(varint(n << 3) + b"\x01" for n in (3, 8, 17, 19))
+                    flags = b"".join(varint(n << 3) + b"\x01" for n in ((3, 8, 17, 19) if bare else (3, 8, 15, 19, 20)))
                     reply = side.ask(BP + "RunBoardStructureExport3D", ld(1, ld(1, settings) + flags) + (b"\x10\x01" if folded else b""))
                     assert reply[0] == "AS_OK" and out.exists(), (side is native, reply)
                     got.append(whole(solids(reader, out)))
                 (v, b), (w, c) = got
                 far = max(abs(x - y) for x, y in zip(b, c))
-                print(f"3D job{' folded' if folded else ''}: KiCad {v:.6f} mm3, ours {w:.6f}, box off by {far:.2e} mm")
+                print(f"3D job{' folded' if folded else ''}{'' if bare else ' with parts'}: KiCad {v:.6f} mm3, ours {w:.6f}, box off by {far:.2e} mm")
                 assert math.isclose(v, w, rel_tol=2e-3) and far < 1e-4, (b, c)
+            # A board with a part that cannot be used gives nothing. KiCad's server also refuses all later assemblies then.
+            wrl = Path(root) / "part.wrl"
+            wrl.write_text("#VRML V2.0 utf8\nShape { geometry Box { size 1 1 1 } }\n")
+            odd = Path(root) / "odd.kicad_pcb"
+            odd.write_text(with_parts(Path(boards[0]), str(wrl)))
+            shutil.copy(f"{boards[0]}.backplane.json", f"{odd}.backplane.json")
+            for folded in (True, False):
+                got = [one(call(side, "ExportAssemblyStep", {"schema": 1, "instances": [{"id": "p", "source": str(odd), "folded": folded}]},
+                                ld(3, str(Path(root) / f"odd{side is native}.step"))), 1) for side in (oracle, native)]
+                print(f"unusable part{' folded' if folded else ''}: KiCad {got[0]}, ours {got[1]}")
+                assert got[0] == got[1]
             plain = Path(root) / "plain.kicad_pcb"
             shutil.copy(copies[0], plain)
             for side in (oracle, native):

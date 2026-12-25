@@ -2,17 +2,74 @@ namespace kicad_cli.step
 
 // Flex and rigid-flex boards in STEP: each solid of `pcbnew.fold_body` with flat faces and shared edges.
 
+/// A flex or rigid-flex board for an export with its parts.
+pub struct FlexBoard { layout: pcbnew.structure.Structure, input: pcbnew.fold_body.Input, solids: Vec<pcbnew.fold_body.Solid> }
+
 /// The board from its text and its construction, as KiCad exports it. `fold` is the share of each bend's angle,
 /// or nothing for the flat board. The origin is the drill origin when that is asked for.
-pub fn flex_solids(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool) -> Vec<pcbnew.fold_body.Solid> fails { pcbnew.structure.Bad } {
+pub fn flex_board(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool) -> FlexBoard fails { pcbnew.structure.Bad } {
     let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { why } => fail pcbnew.structure.Bad { why } }
     let part = fold ?? 0.0
-    pcbnew.fold_body.solids(s, pcbnew.fold_body.Input {
+    let input = pcbnew.fold_body.Input {
         fold: pcbnew.rigid_flex.Fold { folded: fold.is_some(), fraction: part }
         body_mm: kicad_cli.models3d_glb.body_nm(board).to_f64() * 0.000001
         cutouts: pcbnew.fold_body.cutouts(b)
         origin: if drill_origin { pcbnew.polygon.point(board.aux_x, board.aux_y) } else { pcbnew.polygon.point(0, 0) }
-    })?
+    }
+    let solids = pcbnew.fold_body.solids(s, input)?
+    FlexBoard { layout: s.clone(), input, solids }
+}
+
+/// Only the solids, for an export without parts.
+pub fn flex_solids(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool) -> Vec<pcbnew.fold_body.Solid> fails { pcbnew.structure.Bad } {
+    let made = flex_board(board, src, s, fold, drill_origin)?
+    made.solids.clone()
+}
+
+/// Where a part ends up on the board, as a 4x4 row-major matrix. It stands on the stack of the region under it rather
+/// than on the board as a whole, whose faces are `top` and `bottom`, and moves with the fold beyond a bend.
+fn on_board(flex: Option<FlexBoard>, p: pcbnew.models3d.Model3DPlacement, top: f64, bottom: f64) -> Vec<f64> fails { pcbnew.structure.Bad } {
+    let flat = p.matrix.clone()
+    let .Some(f) = flex else { return flat }
+    let anchor = pcbnew.polygon.point(step_nm(p.board_x_mm), step_nm(p.board_y_mm))
+    if pcbnew.structure.region_at(f.layout, anchor) is .Some(r) {
+        if pcbnew.structure.stack_at(f.layout, f.layout.regions[r]) is .Some(k) {
+            if pcbnew.structure.faces_mm(f.layout.stacks[k]) is .Some((lo, hi)) { flat[11] += if p.side == "bottom" { lo - bottom } else { hi - top } }
+        }
+    }
+    let .Some(to) = pcbnew.fold_body.seat(f.layout, f.input, anchor, p.reference)? else { return flat }
+    let (across, up, out) = ([to.x.x, to.x.y, to.x.z], [to.y.x, to.y.y, to.y.z], [to.z.x, to.z.y, to.z.z])
+    let from = [(anchor.x - f.input.origin.x).to_f64() * 0.000001, (f.input.origin.y - anchor.y).to_f64() * 0.000001]
+    let corner = [to.at.x, to.at.y, to.at.z]
+    for k in 0..3 { corner[k] -= across[k] * from[0] + up[k] * from[1] }
+    // Bends that run into each other can shear a part. OpenCASCADE makes a turn and a scale of that.
+    let det = across[0] * (up[1] * out[2] - up[2] * out[1]) - up[0] * (across[1] * out[2] - across[2] * out[1]) + out[0] * (across[1] * up[2] - across[2] * up[1])
+    let scale = if det < 0.0 { -std.f64.pow(-det, 1.0 / 3.0) } else { std.f64.pow(det, 1.0 / 3.0) }
+    if scale == 0.0 { fail pcbnew.structure.Bad { why: "The bends of the board press ${p.reference} flat." } }
+    let m = turned(turned([[across[0] / scale, across[1] / scale, across[2] / scale], [up[0] / scale, up[1] / scale, up[2] / scale], [out[0] / scale, out[1] / scale, out[2] / scale]]))
+    let got = flat.clone()
+    for i in 0..3 {
+        for j in 0..4 {
+            // The last column is a place, the others are directions.
+            let v = m[0][i] * flat[j] + m[1][i] * flat[4 + j] + m[2][i] * flat[8 + j]
+            got[i * 4 + j] = if j == 3 { scale * v + corner[i] } else if scale < 0.0 { -v } else { v }
+        }
+    }
+    got
+}
+
+/// Three vectors squared up one after the other, the parts of each spread over the three of the result (`gp_Trsf::Orthogonalize`).
+priv fn turned(v: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let u = [v[0], v[1], v[2]]
+    for i in 0..3 {
+        for k in 0..i {
+            let along = v[i][0] * u[k][0] + v[i][1] * u[k][1] + v[i][2] * u[k][2]
+            for c in 0..3 { u[i][c] -= u[k][c] * along }
+        }
+        let len = std.f64.sqrt(u[i][0] * u[i][0] + u[i][1] * u[i][1] + u[i][2] * u[i][2])
+        for c in 0..3 { u[i][c] = u[i][c] / len }
+    }
+    [[u[0][0], u[1][0], u[2][0]], [u[0][1], u[1][1], u[2][1]], [u[0][2], u[1][2], u[2][2]]]
 }
 
 /// One product with all solids.
