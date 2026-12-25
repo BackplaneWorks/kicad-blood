@@ -235,3 +235,46 @@ fn a_copy_elsewhere_names_the_same_files() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn choices_go_between_the_system_and_its_boards() {
+    let mut s = system();
+    s.base = "/sys".into();
+    for m in &mut s.modules {
+        m.pcb = format!("{0}/{0}.kicad_pcb", m.id);
+        m.schematic = format!("{0}/{0}.kicad_sch", m.id);
+    }
+    s.connections[0].pins.push(MbMapping { from_pin: "2".into(), to_pin: "".into(), ..MbMapping::default() });
+    let from = |project: &str| ProbeEvent { project: Some(project.into()), ..ProbeEvent::default() };
+
+    // A connection is a connector on each board, and a row of it a pin. The board and its schematic share a project.
+    let events = lit::of_link(&s, 0, None);
+    let said = |e: &ProbeEvent| (e.project.clone().unwrap(), e.references.clone(), e.pins.clone());
+    let j1 = || vec!["J1".to_owned()];
+    assert_eq!(events.iter().map(said).collect::<Vec<_>>(), [("/sys/a/a.kicad_pro".into(), j1(), vec![]), ("/sys/b/b.kicad_pro".into(), j1(), vec![])]);
+    let pin = lit::of_link(&s, 0, Some(0));
+    assert_eq!(pin.len(), 2);
+    assert_eq!(said(&pin[0]), ("/sys/a/a.kicad_pro".into(), vec![], vec![("J1".into(), "1".into())]));
+    // A pin that meets none points at one board only.
+    assert_eq!(lit::of_link(&s, 0, Some(1)).len(), 1);
+
+    // Coming back, both connectors are the connection, one is not.
+    let on = lit::lit(&s, &events);
+    assert_eq!((on.entries, on.links, on.pins), ([(0, 0), (1, 0)].into(), [0].into(), [].into()));
+    let on = lit::lit(&s, &lit::of_entry(&s, 1, 0));
+    assert_eq!((on.entries, on.links), ([(1, 0)].into(), [].into()));
+
+    // A net of one board lights its connectors there, and the connections and rows that carry it on.
+    let net = ProbeEvent { nets: vec!["+5V".into()], ..from("/sys/a/a.kicad_pro") };
+    let on = lit::lit(&s, [&net]);
+    assert_eq!((on.entries, on.links, on.pins), ([(0, 0), (0, 1)].into(), [0].into(), [(0, 0)].into()));
+    // Another design with the same names has nothing to do with it.
+    let other = ProbeEvent { references: j1(), ..from("/else/a.kicad_pro") };
+    assert_eq!(lit::lit(&s, [&other]), lit::Lit::default());
+
+    // One board in two places is asked once.
+    s.modules[1].pcb = s.modules[0].pcb.clone();
+    s.modules[1].schematic = s.modules[0].schematic.clone();
+    let events = lit::of_link(&s, 0, None);
+    assert_eq!(events.iter().map(said).collect::<Vec<_>>(), [("/sys/a/a.kicad_pro".into(), j1(), vec![])]);
+}

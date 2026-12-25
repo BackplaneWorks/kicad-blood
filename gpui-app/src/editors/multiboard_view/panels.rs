@@ -169,14 +169,17 @@ impl MultiBoardView {
             .flex()
             .items_center()
             .when(on, |d| d.bg(t.active()))
+            .when(!on && self.lit.pins.contains(&(i, k)), |d| d.bg(t.raise()).text_color(t.accent()))
             .when(!on, |d| d.hover(move |s| s.bg(t.hover())))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, _| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 let Some(p) = this.pins() else { return };
                 if !(e.modifiers.secondary() || e.modifiers.shift) {
                     p.chosen = [(i, k)].into();
                 } else if !p.chosen.remove(&(i, k)) {
                     p.chosen.insert((i, k));
                 }
+                let events = lit::of_link(&this.s, i, Some(k));
+                this.point_at(events, cx);
             }))
             .child(share(0).child(c.id.clone()))
             .child(share(1).child(c.kind.clone()))

@@ -208,9 +208,9 @@ impl MultiBoardView {
             boxed([8., (row(m, k) - m.at[1]) * z - high / 2.], w - 18., high)
                 .px(px(6.))
                 .overflow_hidden()
-                .bg(t.bg())
+                .bg(if self.lit.entries.contains(&(index, k)) { t.active() } else { t.bg() })
                 .border_1()
-                .border_color(t.line())
+                .border_color(if self.lit.entries.contains(&(index, k)) { t.accent() } else { t.line() })
                 .children(line(high - 2., format!("{} ({}P)", e.reference, e.pins.len()), false, t.text()).map(|d| d.font_weight(FontWeight::BOLD)))
                 .children(line(high - 18., format!("{what} [{}]", e.side), true, t.dim()))
         });
@@ -274,6 +274,7 @@ impl MultiBoardView {
                         this.focus.focus(window);
                         this.commit(cx);
                         this.picked = Picked::Link(id.clone());
+                        this.point_at_link(&id, None, cx);
                         if e.click_count == 2 {
                             this.open_pins(Some(&id), cx);
                         }
@@ -322,7 +323,7 @@ impl MultiBoardView {
         for (i, c) in self.s.connections.iter().enumerate() {
             let Some(points) = route(&self.s, i, &eye) else { continue };
             let (color, width, inner) = look(&c.kind, &t);
-            let on = self.picked == Picked::Link(c.id.clone());
+            let on = self.picked == Picked::Link(c.id.clone()) || self.lit.links.contains(&i);
             if on {
                 lines.push((points.to_vec(), width + 5., vec![], Rgba { a: 0.45, ..t.accent() }));
             }

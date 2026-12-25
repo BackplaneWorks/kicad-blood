@@ -396,6 +396,7 @@ impl KicadBloodPane {
             let path = guest.path(cx);
             if !guest.unsaved(cx) {
                 guest.hide(cx);
+                self.guest_probe(id, vec![], cx);
                 return group.take(id, cx);
             }
             let answer = window.prompt(gpui::PromptLevel::Warning, "Save changes before closing?", Some(&file_name(&path)), &["Save", "Discard", "Cancel"], cx);
@@ -405,6 +406,7 @@ impl KicadBloodPane {
                     let saved = if choice == 0 { guest.save(cx) } else { Ok(()) };
                     if saved.is_ok() && choice < 2 {
                         guest.hide(cx);
+                        this.guest_probe(id, vec![], cx);
                         group.take(id, cx);
                     }
                     this.say(saved);
@@ -663,6 +665,10 @@ impl KicadBloodPane {
         }
         if switched || self.probed.0.revision != now.revision {
             self.refresh_received_probe(cx);
+        }
+        if switched {
+            // What a system's view points at may be on the board that is shown now.
+            self.ask_guests(cx);
         }
         self.probed = (now, self.hover);
         if self.hover.is_some() {

@@ -4,27 +4,33 @@
 //! and jumping straight into any child board's PCB or linked `.kicad_mbsch`.
 
 use super::multiboard::{
-    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, MbValue, export_mb_step, find_blood_cli, mate_connectors,
+    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, MbMate, MbValue, export_mb_step, find_blood_cli, mate_connectors,
     new_mate, resolve_rel, run_mb_collisions_for_mates,
 };
 use super::board_setup::{Clip, TextBox};
-use super::multiboard_view::typed;
+use super::multiboard_view::{lit, typed};
+use super::pane::live_probe::ProbeEvent;
 use crate::{
     theme::Theme,
     ui::{Icon, icon, tooltip},
     viewer3d::{bridge::Board3dSummary, view::Viewer3dView},
 };
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, SharedString,
+    App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, SharedString,
     PathPromptOptions, Stateful, Div, Window, canvas, div, prelude::*, px, relative,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Events emitted by [`AssemblyView`] to its host pane or split container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssemblyEvent {
     /// Open a child `.kicad_pcb` or linked `.kicad_mbsch` (in a split pane when `beside` is true).
     Open { path: PathBuf, beside: bool },
+    /// A mate or a collision was chosen: these are its parts on the boards. Nothing, when it no longer is.
+    Probe { events: Vec<ProbeEvent> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +65,42 @@ pub struct AssemblyView {
     typing: Option<(MbValue, TextBox)>,
     mating: Option<Mating>,
     exporting: bool,
+    /// What is chosen here and what another view points at, on the boards.
+    own: Vec<ProbeEvent>,
+    heard: Option<(EntityId, Vec<ProbeEvent>)>,
+    lit: Lit,
+}
+
+/// The boards and mates, by their places in the assembly, that are pointed at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Lit {
+    boards: BTreeSet<usize>,
+    mates: BTreeSet<usize>,
+}
+
+/// What `events` are about: a board by anything on it, a mate by one of its connectors.
+fn lit_by<'a>(a: &MbAssembly, events: impl IntoIterator<Item = &'a ProbeEvent>) -> Lit {
+    let mut out = Lit::default();
+    for e in events {
+        for (i, inst) in a.instances.iter().enumerate().filter(|(_, i)| lit::about(e, &a.base, &[&i.pcb])) {
+            out.boards.insert(i);
+            let on = |part: &String| e.references.contains(part) || e.pins.iter().any(|p| p.0 == *part);
+            let ends = |m: &MbMate| (m.from_instance == inst.id && on(&m.from_connector)) || (m.to_instance == inst.id && on(&m.to_connector));
+            out.mates.extend(a.mates.iter().enumerate().filter(|(_, m)| ends(m)).map(|(k, _)| k));
+        }
+    }
+    out
+}
+
+/// The event for each board of these parts, given as the board and the reference.
+fn point_out(a: &MbAssembly, parts: &[(&str, &str)]) -> Vec<ProbeEvent> {
+    let mut events = vec![];
+    for (board, part) in parts {
+        if let Some(i) = a.instance_index(board) {
+            lit::add(&mut events, &a.base, &[&a.instances[i].pcb], &[part], &[]);
+        }
+    }
+    events
 }
 
 /// A mate being made: one connector is chosen after the other.
@@ -336,6 +378,9 @@ impl AssemblyView {
             typing: None,
             mating: None,
             exporting: false,
+            own: vec![],
+            heard: None,
+            lit: Lit::default(),
         };
         this.find_poses(cx);
         this
@@ -438,6 +483,7 @@ impl AssemblyView {
 
     fn sync_viewer(&mut self, cx: &mut Context<Self>) {
         self.editor.select_what_is_there();
+        self.relight();
         invalidate_check_state(
             &mut self.check_seq,
             &mut self.checking,
@@ -465,6 +511,46 @@ impl AssemblyView {
             self.sync_viewer(cx);
             cx.notify();
         }
+    }
+
+    /// Points at these parts and pins in the views of their boards.
+    fn point_at(&mut self, events: Vec<ProbeEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() && self.own.is_empty() {
+            return;
+        }
+        self.own = events;
+        self.relight();
+        cx.emit(AssemblyEvent::Probe { events: self.own.clone() });
+        cx.notify();
+    }
+
+    /// What is chosen here, for a view that comes up later.
+    pub fn pointed_at(&self) -> &[ProbeEvent] {
+        &self.own
+    }
+
+    /// Another view points at something. Only the one that did so last can take it back.
+    pub fn receive_probe(&mut self, source: EntityId, events: &[ProbeEvent], cx: &mut Context<Self>) {
+        let nothing = events.iter().all(|e| e.references.is_empty() && e.pins.is_empty() && e.nets.is_empty());
+        if nothing && self.heard.as_ref().is_none_or(|h| h.0 != source) {
+            return;
+        }
+        self.heard = (!nothing).then(|| (source, events.to_vec()));
+        if self.relight() {
+            cx.notify();
+        }
+    }
+
+    fn relight(&mut self) -> bool {
+        let new = lit_by(&self.editor.assembly, self.own.iter().chain(self.heard.iter().flat_map(|h| &h.1)));
+        std::mem::replace(&mut self.lit, new) != self.lit
+    }
+
+    fn point_at_mate(&mut self, cx: &mut Context<Self>) {
+        let a = &self.editor.assembly;
+        let mate = self.editor.selected_mate.as_deref().and_then(|m| a.mate_index(m)).map(|i| &a.mates[i]);
+        let events = mate.map_or(vec![], |m| point_out(a, &[(&m.from_instance, &m.from_connector), (&m.to_instance, &m.to_connector)]));
+        self.point_at(events, cx);
     }
 
     /// Shows what an edit did, or why it was refused.
@@ -859,8 +945,9 @@ impl AssemblyView {
             return cx.stop_propagation();
         }
         match k.key.as_str() {
-            "escape" if self.mating.is_some() => {
+            "escape" => {
                 self.mating = None;
+                self.point_at(vec![], cx);
                 cx.notify();
             }
             "delete" if self.tab == InspectorTab::Mates && self.mating.is_none() => self.remove_mate(cx),
@@ -1084,8 +1171,10 @@ impl Render for AssemblyView {
                             .gap_2()
                             .cursor_pointer()
                             .bg(if is_sel { t.active() } else { t.bg() })
+                            .relative()
                             .border_b_1()
                             .border_color(t.line())
+                            .when(self.lit.boards.contains(&i), |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(t.accent())))
                             .hover(move |s| s.bg(t.hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus.focus(window);
@@ -1093,6 +1182,7 @@ impl Render for AssemblyView {
                                     return;
                                 }
                                 this.editor.selected_instance = Some(id.clone());
+                                this.point_at(vec![], cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1304,8 +1394,10 @@ impl Render for AssemblyView {
                             .flex_col()
                             .cursor_pointer()
                             .bg(if is_sel { t.active() } else { t.bg() })
+                            .relative()
                             .border_b_1()
                             .border_color(t.line())
+                            .when(self.lit.mates.contains(&i), |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(t.accent())))
                             .hover(move |s| s.bg(t.hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus.focus(window);
@@ -1313,6 +1405,7 @@ impl Render for AssemblyView {
                                     return;
                                 }
                                 this.editor.selected_mate = Some(id.clone());
+                                this.point_at_mate(cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1438,8 +1531,19 @@ impl Render for AssemblyView {
                                     report.max_lateral_error_mm
                                 ))),
                         )
-                        .children(report.collisions.iter().map(|c| {
+                        .children(report.collisions.iter().enumerate().map(|(i, c)| {
+                            let ends = [&c.first_instance, &c.first_component, &c.second_instance, &c.second_component].map(String::clone);
                             div()
+                                .id(("collision", i))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.hover()))
+                                .tooltip(tooltip("Show both parts on their boards", None, t))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus.focus(window);
+                                    let [a, x, b, y] = &ends;
+                                    let events = point_out(&this.editor.assembly, &[(a, x), (b, y)]);
+                                    this.point_at(events, cx);
+                                }))
                                 .p_1()
                                 .bg(t.raise())
                                 .border_1()
@@ -1928,5 +2032,18 @@ mod tests {
         assert!(new_mate(&a, &at("a", "J2"), &at("c", "J1")).is_err());
         assert!(new_mate(&a, &at("a", "J1"), &at("a", "J2")).is_err());
         assert!(new_mate(&a, &at("a", "J1"), &at("b", "R1")).unwrap_err().contains("no connector R1"));
+    }
+
+    #[test]
+    fn a_mate_is_lit_by_its_connectors() {
+        let on = |id: &str| MbInstance { id: id.into(), pcb: format!("{id}/{id}.kicad_pcb"), ..MbInstance::default() };
+        let mate = |a: (&str, &str), b: (&str, &str)| MbMate { id: format!("{}{}", a.1, b.1), from_instance: a.0.into(), from_connector: a.1.into(), to_instance: b.0.into(), to_connector: b.1.into(), ..MbMate::default() };
+        let a = MbAssembly { instances: vec![on("a"), on("b"), on("c")], mates: vec![mate(("a", "J1"), ("b", "J1")), mate(("a", "J2"), ("c", "J1"))], base: "/sys".into(), ..MbAssembly::default() };
+        let events = point_out(&a, &[("a", "J1"), ("b", "J1"), ("gone", "J1")]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(lit_by(&a, &events), Lit { boards: [0, 1].into(), mates: [0].into() });
+        // Another part of a board lights the board alone.
+        assert_eq!(lit_by(&a, &point_out(&a, &[("c", "R7")])), Lit { boards: [2].into(), mates: [].into() });
+        assert_eq!(lit_by(&a, &[]), Lit::default());
     }
 }

@@ -151,6 +151,38 @@ impl KicadBloodPane {
         self.probe_from_view(None, event, center, cx);
     }
 
+    /// What a view of a whole system points at, on each of its boards: the event for the design shown here counts.
+    pub(crate) fn receive_system_probe(&mut self, source: EntityId, events: &[ProbeEvent], center: bool, cx: &mut Context<Self>) {
+        let scope = self.probe_scope(cx);
+        let mine = scope.as_ref().and_then(|s| events.iter().find(|e| e.project.as_ref().is_some_and(|p| super::super::multiboard_view::same_place(p, s))));
+        let event = ProbeEvent { project: scope.clone(), ..mine.cloned().unwrap_or_default() };
+        self.probe_from_view(Some(source), &event, center, cx);
+    }
+
+    /// A guest points at something in the designs beside it, or at nothing any more.
+    pub(crate) fn guest_probe(&mut self, source: EntityId, events: Vec<ProbeEvent>, cx: &mut Context<Self>) {
+        let group = self.group.clone();
+        cx.defer(move |cx| {
+            for pane in group.editors() {
+                pane.update(cx, |p, cx| p.receive_system_probe(source, &events, true, cx));
+            }
+            for guest in group.guests().iter().filter(|g| g.id() != source) {
+                guest.probe(source, &events, cx);
+            }
+        });
+    }
+
+    /// The design that has just come up here can be another board of what a guest points at. What an editor
+    /// beside it points at here comes first.
+    pub(super) fn ask_guests(&mut self, cx: &mut Context<Self>) {
+        for guest in self.group.guests() {
+            let events = guest.pointed_at(cx);
+            if self.probe_from.is_none() && !events.is_empty() {
+                self.receive_system_probe(guest.id(), &events, false, cx);
+            }
+        }
+    }
+
     fn remove_probe(&mut self, source: Option<EntityId>, cx: &mut Context<Self>) {
         let scenes = self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.scene);
         if clear_from(&mut self.probe_from, source, scenes) { cx.notify(); }
@@ -234,12 +266,15 @@ impl KicadBloodPane {
     fn send_probe(&self, event: ProbeEvent, center: bool, cx: &mut Context<Self>) {
         cx.emit(event.clone());
         let source = self.id();
-        let peers = self.other_panes();
-        if peers.is_empty() { return }
+        let (peers, guests) = (self.other_panes(), self.group.guests());
+        if peers.is_empty() && guests.is_empty() { return }
         // A parent can still be rendering its child. Update after that borrow ends.
         cx.defer(move |cx| {
             for peer in peers {
                 peer.update(cx, |pane, cx| pane.probe_from_view(Some(source), &event, center, cx));
+            }
+            for guest in guests {
+                guest.probe(source, std::slice::from_ref(&event), cx);
             }
         });
     }

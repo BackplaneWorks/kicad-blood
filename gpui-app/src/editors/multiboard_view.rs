@@ -6,10 +6,11 @@
 use super::{
     board_setup::{Clip, TextBox},
     multiboard::{self as mb, MbConnection, MbEcoAction, MbEcoReport, MbErcReport, MbErcViolation, MbSchematic},
+    pane::live_probe::ProbeEvent,
 };
 use crate::{engine, theme::Theme};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    App, Bounds, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollWheelEvent, SharedString,
     Window, prelude::*, px,
 };
@@ -28,6 +29,8 @@ mod draw;
 pub(super) use draw::typed;
 #[path = "multiboard_view/layout.rs"]
 mod layout;
+#[path = "multiboard_view/lit.rs"]
+pub(super) mod lit;
 #[path = "multiboard_view/panels.rs"]
 mod panels;
 #[cfg(test)]
@@ -42,6 +45,8 @@ pub enum MultiBoardEvent {
     Changed,
     /// A board, schematic or assembly of the system is asked for: beside this view, or in its place.
     Open { path: PathBuf, beside: bool },
+    /// Something was chosen: these are its parts and pins on the boards. Nothing, when it no longer is.
+    Probe { events: Vec<ProbeEvent> },
 }
 
 /// The files with changes not saved yet, wherever they are open. The window around the view knows.
@@ -240,6 +245,10 @@ pub struct MultiBoardView {
     conflict: bool,
     files: Vec<Option<SystemTime>>,
     unsaved: Option<Unsaved>,
+    /// What is chosen here and what another view points at, on the boards, and what of the system that is.
+    own: Vec<ProbeEvent>,
+    heard: Option<(EntityId, Vec<ProbeEvent>)>,
+    lit: lit::Lit,
 }
 
 /// All views of the program. One may stand for a file that is not written yet, which no look at the disk finds.
@@ -382,6 +391,9 @@ impl MultiBoardView {
             conflict: false,
             files: vec![],
             unsaved: None,
+            own: vec![],
+            heard: None,
+            lit: Default::default(),
         };
         this.files = this.stamps();
         this.check(cx);
@@ -414,6 +426,46 @@ impl MultiBoardView {
     /// Lets the view ask which files have changes that a write to them would lose.
     pub fn set_unsaved(&mut self, f: Unsaved) {
         self.unsaved = Some(f);
+    }
+
+    // ---- what the views show each other
+
+    /// Points at these parts and pins in the views of their boards.
+    fn point_at(&mut self, events: Vec<ProbeEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() && self.own.is_empty() {
+            return;
+        }
+        self.own = events;
+        self.relight();
+        cx.emit(MultiBoardEvent::Probe { events: self.own.clone() });
+        cx.notify();
+    }
+
+    /// What is chosen here, for a view that comes up later.
+    pub fn pointed_at(&self) -> &[ProbeEvent] {
+        &self.own
+    }
+
+    /// Another view points at something. Only the one that did so last can take it back.
+    pub fn receive_probe(&mut self, source: EntityId, events: &[ProbeEvent], cx: &mut Context<Self>) {
+        let nothing = events.iter().all(|e| e.references.is_empty() && e.pins.is_empty() && e.nets.is_empty());
+        if nothing && self.heard.as_ref().is_none_or(|h| h.0 != source) {
+            return;
+        }
+        self.heard = (!nothing).then(|| (source, events.to_vec()));
+        if self.relight() {
+            cx.notify();
+        }
+    }
+
+    fn relight(&mut self) -> bool {
+        let new = lit::lit(&self.s, self.own.iter().chain(self.heard.iter().flat_map(|h| &h.1)));
+        std::mem::replace(&mut self.lit, new) != self.lit
+    }
+
+    fn point_at_link(&mut self, id: &str, row: Option<usize>, cx: &mut Context<Self>) {
+        let events = self.s.connection_index(id).map_or(vec![], |i| lit::of_link(&self.s, i, row));
+        self.point_at(events, cx);
     }
 
     // ---- the document
@@ -459,7 +511,9 @@ impl MultiBoardView {
         };
         if !there {
             self.picked = Picked::None;
+            self.point_at(vec![], cx);
         }
+        self.relight();
         let links = &self.s.connections;
         for p in &mut self.panels {
             if let Panel::Pins(p) = p {
@@ -901,7 +955,7 @@ impl MultiBoardView {
         let Some(v) = self.checks.as_ref().and_then(|c| c.erc.violations.get(index)).cloned() else { return };
         if v.connection.is_empty() {
             self.picked = Picked::Module(v.from_module);
-            return cx.notify();
+            return self.point_at(vec![], cx);
         }
         self.picked = Picked::Link(v.connection.clone());
         let pin = self.s.connection_index(&v.connection).and_then(|i| {
@@ -909,6 +963,7 @@ impl MultiBoardView {
             let k = self.s.connections[i].pins.iter().position(|p| same(&v.from_pin, &p.from_pin) && same(&v.to_pin, &p.to_pin))?;
             Some((i, k))
         });
+        self.point_at_link(&v.connection, pin.map(|p| p.1), cx);
         if let (Some(p), Some(pin)) = (self.pins(), pin) {
             p.filter = 0;
             p.chosen = [pin].into();
@@ -1114,6 +1169,12 @@ impl MultiBoardView {
             Some(Under::Link(i)) => Picked::Link(self.s.connections[i].id.clone()),
             None => Picked::None,
         };
+        let events = match on {
+            Some(Under::Entry(i, k) | Under::Port(i, k)) => lit::of_entry(&self.s, i, k),
+            Some(Under::Link(i)) => lit::of_link(&self.s, i, None),
+            _ => vec![],
+        };
+        self.point_at(events, cx);
         self.drag = match on {
             Some(Under::Port(i, k)) => Some(Drag::Link { from: (i, k), to: p }),
             Some(Under::Module(i) | Under::Entry(i, _)) => {
@@ -1268,6 +1329,7 @@ impl MultiBoardView {
                 self.stop_drag();
                 self.picked = Picked::None;
                 self.message = None;
+                self.point_at(vec![], cx);
             }
             _ if panel => return,
             (false, "delete" | "backspace") => self.delete(cx),

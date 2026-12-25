@@ -4,7 +4,7 @@ use super::assembly_view::{AssemblyEvent, AssemblyView};
 use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
 use super::multiboard_view::{MultiBoardEvent, MultiBoardView, same_place};
-use super::pane::KicadBloodPane;
+use super::pane::{KicadBloodPane, live_probe::ProbeEvent};
 use super::pcb_calculator::PcbCalculatorView;
 use super::wks_editor::{WksEditorEvent, WksEditorView};
 use crate::theme::Theme;
@@ -25,6 +25,12 @@ pub trait Guest {
     fn focus(&self, window: &mut Window, cx: &mut App);
     /// It leaves the screen: a native 3D surface would stay there.
     fn hide(&self, cx: &mut App);
+    /// Another view points at something in these designs. Without any it no longer does.
+    fn probe(&self, _source: EntityId, _events: &[ProbeEvent], _cx: &mut App) {}
+    /// What it points at itself, for a design that has just come up.
+    fn pointed_at(&self, _cx: &App) -> Vec<ProbeEvent> {
+        vec![]
+    }
 }
 impl Guest for Entity<AssemblyView> {
     fn id(&self) -> EntityId {
@@ -51,6 +57,12 @@ impl Guest for Entity<AssemblyView> {
     fn hide(&self, cx: &mut App) {
         self.update(cx, |v, cx| v.hide(cx));
     }
+    fn probe(&self, source: EntityId, events: &[ProbeEvent], cx: &mut App) {
+        self.update(cx, |v, cx| v.receive_probe(source, events, cx));
+    }
+    fn pointed_at(&self, cx: &App) -> Vec<ProbeEvent> {
+        self.read(cx).pointed_at().to_vec()
+    }
 }
 impl Guest for Entity<MultiBoardView> {
     fn id(&self) -> EntityId {
@@ -75,6 +87,12 @@ impl Guest for Entity<MultiBoardView> {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+    fn probe(&self, source: EntityId, events: &[ProbeEvent], cx: &mut App) {
+        self.update(cx, |v, cx| v.receive_probe(source, events, cx));
+    }
+    fn pointed_at(&self, cx: &App) -> Vec<ProbeEvent> {
+        self.read(cx).pointed_at().to_vec()
+    }
 }
 impl Guest for Entity<GerbView> {
     fn id(&self) -> EntityId {
@@ -257,6 +275,7 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         cx.subscribe(&view, move |this, _, event: &MultiBoardEvent, cx| match event {
             MultiBoardEvent::Open { path, beside } => this.open_from(id, path.clone(), *beside, cx),
             MultiBoardEvent::Changed => this.files_written(cx),
+            MultiBoardEvent::Probe { events } => this.guest_probe(id, events.clone(), cx),
         })
         .detach();
         return Some(Ok(Rc::new(view)));
@@ -268,8 +287,9 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
     let view = cx.new(|cx| AssemblyView::of(editor, cx));
     view.update(cx, |v, cx| v.set_theme(theme, cx));
     let id = view.entity_id();
-    cx.subscribe(&view, move |this, _, AssemblyEvent::Open { path, beside }: &AssemblyEvent, cx| {
-        this.open_from(id, path.clone(), *beside, cx);
+    cx.subscribe(&view, move |this, _, event: &AssemblyEvent, cx| match event {
+        AssemblyEvent::Open { path, beside } => this.open_from(id, path.clone(), *beside, cx),
+        AssemblyEvent::Probe { events } => this.guest_probe(id, events.clone(), cx),
     })
     .detach();
     cx.observe(&view, |_, _, cx| cx.notify()).detach();
