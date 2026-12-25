@@ -219,6 +219,8 @@ pub struct Scene {
     pub highlighted: HashSet<u64>,
     /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
     pub lit_nets: HashSet<u64>,
+    // A probe comes from another view. It never changes the local selection or routing highlight.
+    probe: Option<Arc<Probe>>,
     pub markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
@@ -227,6 +229,40 @@ pub struct Scene {
     /// The routing plan, over the board and under what is selected.
     pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
+}
+#[derive(Clone, Debug, Default)]
+struct Probe {
+    ids: HashSet<u64>,
+    nets: HashSet<u64>,
+    // In painter order. Resolve piece IDs once per change, never on every pan frame.
+    indices: Vec<usize>,
+}
+
+impl Probe {
+    fn resolve(&mut self, scene: &Scene) {
+        self.indices.clear();
+        let held = scene.held(&self.ids);
+        if held.whole.is_empty() && self.nets.is_empty() {
+            self.indices.extend(held.places.into_iter().map(|i| i as usize));
+            self.indices.sort_unstable();
+            return;
+        }
+        // Hover usually names one component or one net. Avoid hashing every primitive
+        // on a large board for those two cases.
+        if self.ids.is_empty() && self.nets.len() == 1 {
+            let key = *self.nets.iter().next().unwrap();
+            self.indices.extend(scene.nets.iter().enumerate().filter_map(|(i, &n)| (n == key).then_some(i)));
+        } else if self.nets.is_empty() && self.ids.len() == 1 {
+            let id = *self.ids.iter().next().unwrap();
+            self.indices.extend(scene.items.iter().enumerate().filter_map(|(i, item)| (item.id == id).then_some(i)));
+        } else {
+            for (i, item) in scene.items.iter().enumerate() {
+                if held.has(i, item) || scene.nets.get(i).is_some_and(|n| self.nets.contains(n)) {
+                    self.indices.push(i);
+                }
+            }
+        }
+    }
 }
 /// How a scene tells nets apart.
 pub fn net_key(name: &str) -> u64 {
@@ -334,6 +370,9 @@ impl Scene {
         };
         self.nets = next.nets.clone();
         self.pieces = next.pieces.clone();
+        if let Some(probe) = &mut self.probe {
+            Arc::make_mut(probe).resolve(&next);
+        }
         let last = std::mem::replace(&mut self.state, next.state);
         if next.base != 0 && next.base == last {
             let mut revisions = self.revisions.to_vec();
@@ -504,6 +543,27 @@ impl Scene {
             (content, page) => content.or(page).unwrap_or([-50., -50., 50., 50.]),
         }
     }
+    /// Highlight a probe from a sibling view. Two empty slices clear it.
+    /// Returns whether the targets changed, so repeated pointer events need no repaint.
+    pub fn set_probe(&mut self, ids: &[u64], nets: &[String]) -> bool {
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        let nets: HashSet<_> = nets.iter().filter(|n| !n.is_empty()).map(|n| net_key(n)).collect();
+        if ids.is_empty() && nets.is_empty() {
+            return self.probe.take().is_some();
+        }
+        if self.probe.as_ref().is_some_and(|p| p.ids == ids && p.nets == nets) {
+            return false;
+        }
+        let mut probe = Probe { ids, nets, indices: Vec::new() };
+        probe.resolve(self);
+        self.probe = Some(Arc::new(probe));
+        true
+    }
+    /// Fit the visible probe alone, even while another net is highlighted locally.
+    pub fn probe_bounds(&self) -> Option<Rect> {
+        self.probe.as_ref()?.indices.iter().copied().filter(|&i| self.shows(i))
+            .filter_map(|i| self.boxes.get(i).copied()).reduce(union)
+    }
     /// Around all that stands out: of a part that is only its lit pads.
     pub fn lit_bounds(&self) -> Option<Rect> {
         (0..self.items.len()).filter(|&i| self.stands_out(i)).filter_map(|i| self.boxes.get(i).copied()).reduce(union)
@@ -540,6 +600,38 @@ mod tests {
         assert_eq!(scene.lit_bounds(), Some([5., -1., 7., 1.]));
         scene.highlighted.insert(1);
         assert_eq!(scene.lit_bounds(), Some([0., -1., 7., 1.]));
+    }
+    #[test]
+    fn probing_a_piece_survives_reordering_without_touching_local_state() {
+        let item = |id, x| Item { id, layer: 0, color: 0xffffffff, shape: Shape::Circle([x, 0.], 1., 0.) };
+        let pin = (1 << 51) | 3;
+        let mut scene = Scene::new(vec![item(1, 0.), item(1, 5.), item(1, 7.), item(2, 30.)]);
+        scene.pieces = [(1, pin), (2, pin)].into();
+        scene.selected.insert(2);
+        scene.highlighted.insert(1);
+        let original = scene.clone();
+        assert!(scene.set_probe(&[pin], &[]));
+        assert!(!scene.set_probe(&[pin, pin], &[]));
+        assert_eq!(scene.probe_bounds(), Some([4., -1., 8., 1.]));
+        assert_eq!(original.probe_bounds(), None);
+        let mut next = Scene::new(vec![item(1, 9.), item(2, 30.), item(1, 40.)]);
+        next.pieces = [(0, pin)].into();
+        next.nets = [0, net_key("A"), net_key("B")].into();
+        scene.refresh_from(next);
+        assert_eq!(scene.probe_bounds(), Some([8., -1., 10., 1.]));
+        assert!(scene.set_probe(&[], &["A".into()]));
+        assert_eq!(scene.probe_bounds(), Some([29., -1., 31., 1.]));
+        assert!(scene.set_probe(&[pin], &["A".into()]));
+        assert_eq!(scene.probe_bounds(), Some([8., -1., 31., 1.]));
+        scene.hidden.insert(0);
+        assert_eq!(scene.probe_bounds(), None);
+        scene.hidden.clear();
+        assert!(scene.set_probe(&[1], &[]));
+        assert_eq!(scene.probe_bounds(), Some([8., -1., 41., 1.]));
+        assert!(scene.set_probe(&[], &[]));
+        assert!(!scene.set_probe(&[], &[]));
+        assert_eq!(scene.selected, original.selected);
+        assert_eq!(scene.highlighted, original.highlighted);
     }
     #[test]
     fn selection_includes_every_piece_of_a_pad() {
