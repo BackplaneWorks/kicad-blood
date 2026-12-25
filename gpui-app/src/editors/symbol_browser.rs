@@ -159,6 +159,35 @@ fn push_versioned_subdirs(out: &mut Vec<PathBuf>, root: &Path, rel: &str) {
     }
 }
 
+/// The KiCads that Backplane installed, wherever its home is: the newest first across all of its folders, as
+/// Backplane itself picks them, and those without a `kicad-cli`, which are not whole, at the end.
+pub(crate) fn managed_runtimes(platform: HostPlatform, env_get: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let var = |k: &str| env_get(k).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let home = var("HOME").or_else(|| var("USERPROFILE"));
+    let mut roots: Vec<PathBuf> = vec![];
+    roots.extend(var("BACKPLANE_HOME").map(|h| h.join("kicad")));
+    roots.extend(home.as_ref().map(|h| h.join(".backplane-gpui-fresh/home/kicad")));
+    match platform {
+        HostPlatform::Linux => roots.extend(var("XDG_DATA_HOME").or_else(|| Some(home?.join(".local/share"))).map(|d| d.join("backplane/kicad"))),
+        HostPlatform::MacOs => roots.extend(home.map(|h| h.join("Library/Application Support/Backplane/kicad"))),
+        HostPlatform::Windows => roots.extend(var("LOCALAPPDATA").map(|d| d.join("Backplane/kicad"))),
+    }
+    let mut found: Vec<PathBuf> = vec![];
+    for dir in roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flat_map(|d| d.flatten()).map(|e| e.path()).filter(|p| p.is_dir()) {
+        push_unique_dir(&mut found, dir);
+    }
+    found.sort_by_cached_key(|p| (runtime_cli(p).is_some(), version_sort_key(p)));
+    found.reverse();
+    found
+}
+fn runtime_cli(runtime: &Path) -> Option<PathBuf> {
+    ["kicad-cli", "kicad-cli.exe"].map(|n| runtime.join("bin").join(n)).into_iter().find(|p| p.is_file())
+}
+/// The `kicad-cli` of the newest KiCad that Backplane installed.
+pub(crate) fn managed_cli() -> Option<PathBuf> {
+    managed_runtimes(HostPlatform::current(), &|k| std::env::var(k).ok()).iter().find_map(|r| runtime_cli(r))
+}
+
 /// Collect `root/<ver>/<file>` files sorted newest version first.
 fn collect_versioned_files(root: &Path, file: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -307,7 +336,13 @@ pub(crate) fn library_folders_for(
         }
     }
 
-    // 4. User home & Backplane runtime directories.
+    // 4. Backplane's own runtimes, then what is in the person's home.
+    for runtime in managed_runtimes(platform, env_get) {
+        let dir = runtime.join(&share_rel);
+        if dir.is_dir() {
+            push_unique_dir(&mut dirs, dir);
+        }
+    }
     let home = env_get("HOME")
         .or_else(|| env_get("USERPROFILE"))
         .filter(|s| !s.trim().is_empty())
@@ -318,25 +353,9 @@ pub(crate) fn library_folders_for(
             home_path.join(format!("Documents/KiCad/kicad-{name}")),
         );
         push_versioned_subdirs(&mut dirs, &home_path.join("Documents/KiCad"), &name);
-        push_versioned_subdirs(
-            &mut dirs,
-            &home_path.join(".backplane-gpui-fresh/home/kicad"),
-            &share_rel,
-        );
         match platform {
-            HostPlatform::Linux => {
-                push_versioned_subdirs(
-                    &mut dirs,
-                    &home_path.join(".local/share/backplane/kicad"),
-                    &share_rel,
-                );
-            }
+            HostPlatform::Linux => {}
             HostPlatform::MacOs => {
-                push_versioned_subdirs(
-                    &mut dirs,
-                    &home_path.join("Library/Application Support/Backplane/kicad"),
-                    &share_rel,
-                );
                 push_unique_dir(
                     &mut dirs,
                     home_path.join(format!("Library/Application Support/kicad/{name}")),
@@ -388,7 +407,6 @@ pub(crate) fn library_folders_for(
             }
             if let Some(local) = env_get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
                 let local_path = PathBuf::from(local);
-                push_versioned_subdirs(&mut dirs, &local_path.join("Backplane/kicad"), &share_rel);
                 push_unique_dir(&mut roots, local_path.join("Programs/KiCad"));
             }
             push_unique_dir(&mut roots, PathBuf::from("C:/Program Files/KiCad"));
@@ -778,7 +796,7 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
             let base = out[from].clone();
             let s = &mut out[i];
             (s.pin_count, s.unit_count, s.is_power) = (base.pin_count, base.unit_count, s.is_power || base.is_power);
-            for (own, its) in [(&mut s.footprint, base.footprint), (&mut s.datasheet, base.datasheet), (&mut s.description, base.description), (&mut s.keywords, base.keywords)] {
+            for (own, its) in [(&mut s.reference, base.reference), (&mut s.value, base.value), (&mut s.footprint, base.footprint), (&mut s.datasheet, base.datasheet), (&mut s.description, base.description), (&mut s.keywords, base.keywords)] {
                 if own.is_empty() {
                     *own = its;
                 }
@@ -1831,6 +1849,32 @@ mod tests {
             win_fp[0],
             PathBuf::from("D:/Tools/KiCad/share/kicad/footprints")
         );
+    }
+
+    #[test]
+    fn the_newest_whole_runtime_of_backplane_is_taken_wherever_it_is() {
+        let root = std::env::temp_dir().join(format!("kb-managed-{}", std::process::id()));
+        let install = |at: &str, whole: bool| {
+            let dir = root.join(at);
+            std::fs::create_dir_all(dir.join("share/kicad/symbols")).unwrap();
+            if whole {
+                std::fs::create_dir_all(dir.join("bin")).unwrap();
+                std::fs::write(dir.join("bin/kicad-cli"), "").unwrap();
+            }
+            dir
+        };
+        let old = install("custom/kicad/10.99.0-bp.9", true);
+        let new = install("local/Backplane/kicad/10.99.0-bp.17.4", true);
+        let partial = install("custom/kicad/10.99.0-bp.18", false);
+        let env = |k: &str| match k {
+            "BACKPLANE_HOME" => Some(root.join("custom").to_string_lossy().into_owned()),
+            "LOCALAPPDATA" => Some(root.join("local").to_string_lossy().into_owned()),
+            _ => None,
+        };
+        assert_eq!(managed_runtimes(HostPlatform::Windows, &env), [new.clone(), old.clone(), partial.clone()]);
+        assert_eq!(managed_runtimes(HostPlatform::Linux, &env), [old, partial]);
+        assert_eq!(library_folders_for("SYMBOL", HostPlatform::Windows, &env, None)[0], new.join("share/kicad/symbols"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// As the libraries that come with KiCad 10.99 are.

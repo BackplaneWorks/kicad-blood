@@ -1,6 +1,7 @@
 //! Rule checks on the live document. Blood runs the ERC; KiCad 10's CLI runs the DRC, and the ERC
 //! whenever Blood could not apply every rule, on a snapshot.
 use super::*;
+use crate::editors::symbol_browser::{HostPlatform, managed_cli, managed_runtimes};
 use crate::editors::{library::uuid, sexpr::parse};
 use serde_json::json;
 use std::{collections::HashSet, path::Component, process::Command};
@@ -486,6 +487,13 @@ fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBu
             data_candidates.push(base.join("share/kicad"));
         }
     }
+    let platform = match os {
+        HostOs::Linux => HostPlatform::Linux,
+        HostOs::MacOs => HostPlatform::MacOs,
+        HostOs::Windows => HostPlatform::Windows,
+    };
+    let own = managed_runtimes(platform, &|k| Some(var(k)?.to_string_lossy().into_owned()));
+    data_candidates.extend(own.into_iter().map(|r| r.join("share/kicad")));
     match os {
         HostOs::Linux => {
             data_candidates.push(PathBuf::from("/usr/share/kicad"));
@@ -641,6 +649,7 @@ fn run(check: Check) -> Result<Report, String> {
     let cli = std::env::var_os("KICAD_CLI")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("BACKPLANE_KICAD_CLI").filter(|v| !v.is_empty()))
+        .or_else(|| managed_cli().map(Into::into))
         .unwrap_or_else(|| "kicad-cli".into());
     let mut cmd = Command::new(cli);
     #[cfg(windows)]
