@@ -1,0 +1,448 @@
+/// UpdateItems of a footprint: its attributes, the look and place of its fields, and its pads.
+/// What a client sends and this server cannot store is refused by name, so no edit is lost in silence.
+namespace kicad_ipc
+
+/// The words of a list in the order KiCad writes them; a new one goes before the first that comes later.
+priv const FIELD_WORDS: [str; 9] = ["locked", "at", "unlocked", "layer", "hide", "uuid", "tstamp", "effects", "custom_property"]
+priv const PAD_WORDS: [str; 36] = ["at", "locked", "size", "rect_delta", "drill", "backdrill", "tertiary_drill", "front_post_machining", "back_post_machining", "property",
+    "sim_electrical_type", "layers", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer",
+    "net", "pinfunction", "pintype", "die_length", "die_delay", "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance",
+    "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "options", "primitives", "teardrops", "tenting", "uuid"]
+priv const FOOTPRINT_WORDS: [str; 24] = ["locked", "placed", "layer", "uuid", "tstamp", "at", "transform", "descr", "tags", "property", "component_classes", "path", "sheetname", "sheetfile", "units",
+    "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance", "zone_connect", "attr", "stackup", "private_layers", "net_tie_pad_groups"]
+
+priv fn place_in(order: [str], word: str) -> u64 {
+    for i in 0..order.len() { if order[i] == word { return i } }
+    order.len()
+}
+
+/// Puts `value` where the list has a `name`, or where KiCad writes one; without a value the word goes.
+priv fn put_word(mut items: Vec<kicad_sexpr.Tree>, order: [str], name: str, value: Option<kicad_sexpr.Tree>) {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let done = value.is_none()
+    let rank = place_in(order, name)
+    for i in 0..items.len() {
+        let word = items[i].head()
+        if !word.is_empty() && word == name {
+            if !done { if value is .Some(v) { out.push(v.clone()) }; done = true }
+            continue
+        }
+        if !done && !word.is_empty() && place_in(order, word) > rank {
+            if value is .Some(v) { out.push(v.clone()) }
+            done = true
+        }
+        out.push(items[i].clone())
+    }
+    if !done { if value is .Some(v) { out.push(v.clone()) } }
+    items = move out
+}
+
+priv fn long_text(v: i64) -> str { kicad_sexpr.unfixed(v, 6) }
+/// A plain number with up to ten decimals.
+priv fn ratio_text(v: f64) -> str { kicad_sexpr.unfixed(std.f64.round(v * 10000000000.0).to_i64(), 10) }
+priv fn angle_text(v: f64) -> str { kicad_sexpr.unfixed(std.f64.round(v * 1000000.0).to_i64(), 6) }
+priv fn yes_no(name: str, on: bool) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [if on { "yes" } else { "no" }]) }
+priv fn if_yes(name: str, on: bool) -> Option<kicad_sexpr.Tree> { if on { .Some(yes_no(name, true)) } else { .None } }
+/// A place on the board as the footprint at `s` has it.
+priv fn inside(s: Standing, p: Pos) -> Pos {
+    let q = pcbnew.geom.rotate(pcbnew.geom.pt(p.x - s.x, p.y - s.y), -s.deg)
+    Pos { x: q.x, y: q.y }
+}
+priv fn near(a: i64, b: i64) -> bool { a - b <= 1 && b - a <= 1 }
+
+// ---- what was sent against what is there ----
+
+priv fn close_enough(wire: u64, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if wire == 1 {
+        let d = std.f64.from_bits(a) - std.f64.from_bits(b)
+        let turns = std.f64.round(d / 360.0) * 360.0
+        return std.f64.abs(d) < 0.000001 || (turns != 0.0 && std.f64.abs(d - turns) < 0.000001)
+    }
+    let (x, y) = (signed(a), signed(b))
+    // A place turns with its footprint and back, which rounds.
+    (x > 1000 || x < -1000) && x / 2 - y / 2 <= 1 && y / 2 - x / 2 <= 1 && near(x, y)
+}
+
+/// The path of the first field of `sent` that is neither in `now` nor as it was in `old`, or "". `known` takes the fields not to look at.
+priv fn not_stored(sent: [u8], now: [u8], old: [u8], known: [u64] = NO_FIELDS) -> str {
+    let all = fields(sent) ?? []
+    let counts: Map<u64, u64> = Map.new()
+    for f in all {
+        if known.any({ n => n == f.num }) { continue }
+        let k = counts.lookup(f.num) ?? 0
+        counts.insert(f.num, k + 1)
+        let (a, b) = (every(now, f.num), every(old, f.num))
+        if f.wire != 2 {
+            let x = if k < a.len() { a[k].n } else { 0 }
+            let y = if k < b.len() { b[k].n } else { 0 }
+            if !close_enough(f.wire, f.n, x) && !close_enough(f.wire, f.n, y) { return "${f.num}" }
+            continue
+        }
+        let s = sent[f.from..f.to]
+        let x = if k < a.len() { now[a[k].from..a[k].to] } else { now[0..0] }
+        let y = if k < b.len() { old[b[k].from..b[k].to] } else { old[0..0] }
+        if s == x || s == y { continue }
+        if fields(s).is_none() { return "${f.num}" }
+        let deeper = not_stored(s, x, y)
+        if !deeper.is_empty() { return "${f.num}.$deeper" }
+    }
+    ""
+}
+
+priv const NO_FIELDS: [u64; 0] = []
+
+/// Whether two messages say the same, zeros and rounding aside.
+priv fn same_message(a: [u8], b: [u8]) -> bool { a == b || not_stored(a, b, b).is_empty() && not_stored(b, a, a).is_empty() }
+
+// ---- attributes ----
+
+priv fn attr_of(m: [u8]) -> Option<kicad_sexpr.Tree> {
+    let words: Vec<str> = []
+    if uint(m, 8) == 2 { words.push("smd") }
+    if uint(m, 8) == 1 { words.push("through_hole") }
+    for w in [(3u64, "board_only"), (4u64, "exclude_from_pos_files"), (5u64, "exclude_from_bom"), (10u64, "exclude_from_sim"),
+        (6u64, "allow_missing_courtyard"), (7u64, "dnp"), (9u64, "allow_soldermask_bridges")] {
+        if uint(m, w.0) != 0 { words.push(w.1.clone()) }
+    }
+    if words.is_empty() { .None } else { .Some(kicad_sexpr.atoms("attr", words)) }
+}
+
+// ---- fields ----
+
+/// `now` with what the client changed: what it sent that is not as it read it, in `old`.
+priv fn restyled(sent: [u8], now: Lettering, old: Lettering) -> Lettering {
+    let l = now.clone()
+    let board = part(sent, 3)
+    let words = part(board, 2)
+    let whole = uint(board, 3) != 0 || has(words, 2) || has(words, 3)
+    let shown = uint(sent, 4) != 0
+    if !whole {
+        // Only its text, which is there already. It can be shown this way, not hidden.
+        if shown { l.seen = true }
+        return l
+    }
+    if shown != old.seen { l.seen = shown }
+    if uint(board, 3) != 0 && uint(board, 3) != old.layer { l.layer = uint(board, 3) }
+    if (uint(board, 4) != 0) != old.knockout { l.knockout = uint(board, 4) != 0 }
+    if uint(board, 5) != 0 && (uint(board, 5) == 2) != old.locked { l.locked = uint(board, 5) == 2 }
+    if has(words, 2) {
+        let p = Pos { x: int(part(words, 2), 1), y: int(part(words, 2), 2) }
+        if p.x != old.at.x || p.y != old.at.y { l.at = p }
+    }
+    if !has(words, 3) { return l }
+    let look = part(words, 3)
+    if text(look, 1) != old.face { l.face = text(look, 1) }
+    if uint(look, 2) != 0 && uint(look, 2) != old.across { l.across = uint(look, 2) }
+    if uint(look, 3) != 0 && uint(look, 3) != old.down { l.down = uint(look, 3) }
+    if has(look, 4) && norm360(double(part(look, 4), 1)) != old.angle { l.angle = norm360(double(part(look, 4), 1)) }
+    if double(look, 5) != 0.0 && double(look, 5) != old.spacing { l.spacing = double(look, 5) }
+    if has(look, 6) && int(part(look, 6), 1) != old.pen { l.pen = int(part(look, 6), 1) }
+    if (uint(look, 7) != 0) != old.italic { l.italic = uint(look, 7) != 0 }
+    if (uint(look, 8) != 0) != old.bold { l.bold = uint(look, 8) != 0 }
+    if (uint(look, 11) != 0) != old.mirrored { l.mirrored = uint(look, 11) != 0 }
+    if (uint(look, 13) != 0) != old.upright { l.upright = uint(look, 13) != 0 }
+    if has(look, 14) {
+        let (w, h) = (int(part(look, 14), 1), int(part(look, 14), 2))
+        if w > 0 && w != old.wide { l.wide = text_length(w) }
+        if h > 0 && h != old.high { l.high = text_length(h) }
+    }
+    l
+}
+
+priv fn effects_of(l: Lettering, a: Around) -> kicad_sexpr.Tree {
+    let font: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font")]
+    if !l.face.is_empty() { font.push(kicad_sexpr.strings("face", [l.face.clone()])) }
+    font.push(kicad_sexpr.atoms("size", [long_text(l.high), long_text(l.wide)]))
+    if l.spacing != 1.0 { font.push(kicad_sexpr.atoms("line_spacing", [ratio_text(l.spacing)])) }
+    if l.pen != 0 {
+        // The reader takes the pen of bold text in an older file for the drawn one.
+        let drawn = a.version < 20260826 && l.bold && l.pen > 1 && (l.face.is_empty() || l.face == "KiCad Font")
+        font.push(kicad_sexpr.atoms("thickness", [long_text(if drawn { pcbnew.geom.round(l.pen.to_f64() * 1.6) } else { l.pen })]))
+    }
+    if l.bold { font.push(yes_no("bold", true)) }
+    if l.italic { font.push(yes_no("italic", true)) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(font)]
+    let sides: Vec<str> = []
+    if l.across == 1 { sides.push("left") } else if l.across == 3 { sides.push("right") }
+    if l.down == 1 { sides.push("top") } else if l.down == 3 { sides.push("bottom") }
+    if l.mirrored { sides.push("mirror") }
+    if !sides.is_empty() { out.push(kicad_sexpr.atoms("justify", sides)) }
+    .List(out)
+}
+
+/// The `(property ...)` `t` with the look and place `l` on a footprint that stands at `home`.
+priv fn dressed(t: kicad_sexpr.Tree, l: Lettering, now: Lettering, home: Standing, a: Around) -> kicad_sexpr.Tree {
+    let items = t.items()
+    let spot = pair_at(t.find("at") ?? kicad_sexpr.atoms("at", ["0", "0"]))
+    if !near(l.at.x, now.at.x) || !near(l.at.y, now.at.y) { spot = inside(home, l.at) }
+    put_word(mut items, FIELD_WORDS, "at", .Some(kicad_sexpr.atoms("at", [long_text(spot.x), long_text(spot.y), angle_text(l.angle)])))
+    put_word(mut items, FIELD_WORDS, "locked", if_yes("locked", l.locked))
+    put_word(mut items, FIELD_WORDS, "unlocked", if_yes("unlocked", !l.upright))
+    let layer: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layer"), kicad_sexpr.quoted(layer_text(l.layer))]
+    if l.knockout { layer.push(kicad_sexpr.atom("knockout")) }
+    put_word(mut items, FIELD_WORDS, "layer", .Some(.List(layer)))
+    put_word(mut items, FIELD_WORDS, "hide", if_yes("hide", !l.seen))
+    put_word(mut items, FIELD_WORDS, "effects", .Some(effects_of(l, a)))
+    put_word(mut items, FIELD_WORDS, "render_cache", .None)
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { if x.raw() != "hide" && x.raw() != "unlocked" { out.push(x.clone()) } }
+    .List(out)
+}
+
+priv fn same_look(a: Lettering, b: Lettering) -> bool {
+    a.layer == b.layer && a.knockout == b.knockout && a.locked == b.locked && a.seen == b.seen && near(a.at.x, b.at.x) && near(a.at.y, b.at.y) && a.angle == b.angle && a.face == b.face
+        && a.wide == b.wide && a.high == b.high && a.pen == b.pen && a.spacing == b.spacing && a.bold == b.bold && a.italic == b.italic && a.mirrored == b.mirrored
+        && a.upright == b.upright && a.across == b.across && a.down == b.down
+}
+
+// ---- pads ----
+
+priv fn teardrops_of(m: [u8]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("teardrops"),
+        kicad_sexpr.atoms("best_length_ratio", [ratio_text(double(m, 7))]), kicad_sexpr.atoms("max_length", [long_text(int(part(m, 5), 1))]),
+        kicad_sexpr.atoms("best_width_ratio", [ratio_text(double(m, 8))]), kicad_sexpr.atoms("max_width", [long_text(int(part(m, 6), 1))]),
+        yes_no("curved_edges", uint(m, 2) != 0), kicad_sexpr.atoms("filter_ratio", [ratio_text(double(m, 9))]),
+        yes_no("enabled", uint(m, 1) == 2), yes_no("allow_two_segments", uint(m, 3) != 0), yes_no("prefer_zone_connections", uint(m, 4) != 0)]
+    .List(out)
+}
+
+/// The length at `path` of `sent` when it is not the one of `old`: a margin is on both sides of a pad, and a client may change one.
+priv fn new_side(sent: [u8], old: [u8], inner: [u64]) -> Option<[u8]> from sent {
+    for side in [7u64, 8u64] {
+        let (x, y) = (part(sent, side), part(old, side))
+        for n in inner { x = part(x, n); y = part(y, n) }
+        if !x.is_empty() && !same_message(x, y) { return .Some(x) }
+    }
+    .None
+}
+
+/// The `(pad ...)` `t`, which a client read as `old`, as it was sent back.
+priv fn pad_updated(t: kicad_sexpr.Tree, sent: [u8], old: [u8], home: Standing) -> kicad_sexpr.Tree {
+    let items = t.items()
+    if !text(sent, 3).is_empty() && text(sent, 3) != text(old, 3) && items.len() > 1 { items[1] = kicad_sexpr.quoted(text(sent, 3)) }
+    if has(sent, 4) && text(part(sent, 4), 2) != text(part(old, 4), 2) {
+        let net = text(part(sent, 4), 2)
+        put_word(mut items, PAD_WORDS, "net", if net.is_empty() { .None } else { .Some(kicad_sexpr.strings("net", [net])) })
+    }
+    let (stack, before) = (part(sent, 6), part(old, 6))
+    let spot = t.find("at") ?? kicad_sexpr.atoms("at", ["0", "0"])
+    let (place, turn) = (pair_at(spot), norm360(number_at(spot, 2)))
+    let moved_to = Pos { x: int(part(sent, 7), 1), y: int(part(sent, 7), 2) }
+    let was = Pos { x: int(part(old, 7), 1), y: int(part(old, 7), 2) }
+    let stirred = false
+    if has(sent, 7) && (!near(moved_to.x, was.x) || !near(moved_to.y, was.y)) { place = inside(home, moved_to); stirred = true }
+    if has(stack, 6) && !same_message(part(stack, 6), part(before, 6)) { turn = norm360(double(part(stack, 6), 1)); stirred = true }
+    if stirred {
+        let words: Vec<str> = [long_text(place.x), long_text(place.y)]
+        if turn != 0.0 { words.push(angle_text(turn)) }
+        put_word(mut items, PAD_WORDS, "at", .Some(kicad_sexpr.atoms("at", words)))
+    }
+    // One shape on all copper. A pad with a shape per layer is left, and then refused.
+    let shapes = every(stack, 5)
+    if uint(before, 1) == 1 && shapes.len() == 1 && every(before, 5).len() == 1 {
+        let (s, b) = (stack[shapes[0].from..shapes[0].to], part(before, 5))
+        let kind = if uint(s, 2) == 0 { uint(b, 2) } else { uint(s, 2) }
+        let changed = kind != uint(b, 2)
+        if changed && items.len() > 3 {
+            let word = match kind { 1 => "circle", 2 => "rect", 3 => "oval", 5 => "roundrect", 6 => "roundrect", _ => "" }
+            if !word.is_empty() { items[3] = kicad_sexpr.atom(word) }
+            // The spokes stay as they are turned, which another shape does not do by itself.
+            let spokes = double(part(part(part(stack, 9), 2), 2), 1)
+            put_word(mut items, PAD_WORDS, "thermal_bridge_angle", if spokes == 0.0 || spokes == (if kind == 1 { 45.0 } else { 90.0 }) { .None } else { .Some(kicad_sexpr.atoms("thermal_bridge_angle", [angle_text(spokes)])) })
+        }
+        if has(s, 3) && !same_message(part(s, 3), part(b, 3)) { put_word(mut items, PAD_WORDS, "size", .Some(kicad_sexpr.atoms("size", [long_text(int(part(s, 3), 1)), long_text(int(part(s, 3), 2))]))) }
+        if changed || double(s, 4) != double(b, 4) {
+            put_word(mut items, PAD_WORDS, "roundrect_rratio", if kind == 5 || kind == 6 { .Some(kicad_sexpr.atoms("roundrect_rratio", [ratio_text(double(s, 4))])) } else { .None })
+        }
+        if changed || double(s, 5) != double(b, 5) || !same_message(part(s, 6), part(b, 6)) {
+            let corners: Vec<str> = []
+            for k in [(1u64, "top_left"), (2u64, "top_right"), (3u64, "bottom_left"), (4u64, "bottom_right")] { if uint(part(s, 6), k.0) != 0 { corners.push(k.1.clone()) } }
+            put_word(mut items, PAD_WORDS, "chamfer_ratio", if kind == 6 { .Some(kicad_sexpr.atoms("chamfer_ratio", [ratio_text(double(s, 5))])) } else { .None })
+            put_word(mut items, PAD_WORDS, "chamfer", if kind == 6 { .Some(kicad_sexpr.atoms("chamfer", corners)) } else { .None })
+        }
+    }
+    let (hole, hole_was) = (part(part(stack, 3), 3), part(part(before, 3), 3))
+    if !hole.is_empty() && !same_message(hole, hole_was) {
+        let (x, y) = (int(hole, 1), int(hole, 2))
+        let drill: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("drill")]
+        if uint(part(stack, 3), 4) == 2 { drill.push(kicad_sexpr.atom("oval")) }
+        drill.push(kicad_sexpr.atom(long_text(x)))
+        if x != y { drill.push(kicad_sexpr.atom(long_text(y))) }
+        if t.find("drill") is .Some(d) { if d.find("offset") is .Some(o) { drill.push(o) } }
+        put_word(mut items, PAD_WORDS, "drill", .Some(.List(drill)))
+    }
+    if new_side(stack, before, [3, 1]) is .Some(v) { put_word(mut items, PAD_WORDS, "solder_mask_margin", .Some(kicad_sexpr.atoms("solder_mask_margin", [long_text(int(v, 1))]))) }
+    else if margin_zeroed(stack, before, 3, 1) { put_word(mut items, PAD_WORDS, "solder_mask_margin", .Some(kicad_sexpr.atoms("solder_mask_margin", ["0"]))) }
+    if new_side(stack, before, [4, 1]) is .Some(v) { put_word(mut items, PAD_WORDS, "solder_paste_margin", .Some(kicad_sexpr.atoms("solder_paste_margin", [long_text(int(v, 1))]))) }
+    else if margin_zeroed(stack, before, 4, 1) { put_word(mut items, PAD_WORDS, "solder_paste_margin", .Some(kicad_sexpr.atoms("solder_paste_margin", ["0"]))) }
+    if new_side(stack, before, [4, 2]) is .Some(v) { put_word(mut items, PAD_WORDS, "solder_paste_margin_ratio", .Some(kicad_sexpr.atoms("solder_paste_margin_ratio", [ratio_text(double(v, 1))]))) }
+    if has(sent, 8) && (!has(old, 8) || int(part(sent, 8), 1) != int(part(old, 8), 1)) {
+        put_word(mut items, PAD_WORDS, "clearance", .Some(kicad_sexpr.atoms("clearance", [long_text(int(part(sent, 8), 1))])))
+    }
+    if has(sent, 14) && !same_message(part(sent, 14), part(old, 14)) { put_word(mut items, PAD_WORDS, "teardrops", .Some(teardrops_of(part(sent, 14)))) }
+    .List(items)
+}
+
+/// Whether a side has a margin of nothing where there was none, or another. A zero is an empty message.
+priv fn margin_zeroed(stack: [u8], before: [u8], group: u64, num: u64) -> bool {
+    for side in [7u64, 8u64] {
+        let (x, y) = (part(part(stack, side), group), part(part(before, side), group))
+        if has(x, num) && int(part(x, num), 1) == 0 && (!has(y, num) || int(part(y, num), 1) != 0) { return true }
+    }
+    false
+}
+
+// ---- the footprint ----
+
+/// What an item of a definition is found by: a field by its name, anything else by its id.
+priv fn item_key(any: [u8]) -> str {
+    let url = cut_slash(text(any, 1))
+    let m = part(any, 2)
+    if url.ends_with(".Field") { return "$url ${text(m, 2)}" }
+    let id = text(part(m, if url == BOARD_SHAPE_TYPE { 4 } else { 1 }), 1).lower()
+    if kicad_doc.valid_uuid(id) { "$url $id" } else { url }
+}
+
+/// The items of a definition: their keys and where in the message each is.
+priv struct Keyed { key: str, from: u64, to: u64 }
+
+priv fn keyed_items(message: [u8]) -> Vec<Keyed> {
+    let out: Vec<Keyed> = []
+    let nameless: Map<str, u64> = Map.new()
+    if find(message, 6) is .Some(d) {
+        for f in every(message[d.from..d.to], 11) {
+            let (from, to) = (d.from + f.from, d.from + f.to)
+            let key = item_key(message[from..to])
+            // What has no id, as a 3D model, is known by its place among its kind.
+            if !key.contains(" ") {
+                let n = (nameless.lookup(key) ?? 0) + 1
+                nameless.insert(key.clone(), n)
+                key.push(" number $n")
+            }
+            out.push(Keyed { key, from, to })
+        }
+    }
+    out
+}
+
+priv fn by_key(all: [Keyed]) -> Map<str, (u64, u64)> {
+    let out: Map<str, (u64, u64)> = Map.new()
+    for q in all { out.insert(q.key.clone(), (q.from, q.to)) }
+    out
+}
+
+priv fn part_named(num: u64) -> str {
+    match num { 6 => "definition", 7 => "reference_field", 8 => "value_field", 9 => "datasheet_field", 10 => "description_field", 11 => "attributes", 12 => "overrides", 13 => "symbol_path",
+        14 => "symbol_sheet_name", 15 => "symbol_sheet_filename", 16 => "symbol_footprint_filters", 18 => "embedded_files", 19 => "custom_properties", 20 => "variants", 21 => "symbol_units", _ => "field $num" }
+}
+
+/// The footprint `old` as the FootprintInstance `sent` has it, or what of it cannot be stored.
+priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Result<str, str> {
+    let .Some(placed) = fp_apply_proto(old, sent) else { return .Err("it cannot be read") }
+    let .Some(was) = fp_to_proto(old, parent, a) else { return .Ok(placed) }
+    let before = was.view_of()
+    let old_tree = kicad_sexpr.tree(old) catch { _ => return .Err("it cannot be read") }
+    let tree = kicad_sexpr.tree(placed) catch { _ => return .Err("it cannot be read") }
+    let old_home = standing_of(old_tree) catch { Unsupported { what } => return .Err(what) }
+    let home = standing_of(tree) catch { Unsupported { what } => return .Err(what) }
+    let none: Vec<(u64, Lettering)> = []
+    let old_rows = field_rows(old_tree, old_home, old_tree.value("layer", 0) == "B.Cu", a, mut none)
+    let rows = field_rows(tree, home, tree.value("layer", 0) == "B.Cu", a, mut none)
+
+    // Fields by name, the four own ones and those of the definition.
+    let looks: Map<str, Vec<u8>> = Map.new()
+    for k in [(7u64, "Reference"), (8u64, "Value"), (9u64, "Datasheet"), (10u64, "Description")] { if has(sent, k.0) { looks.insert(k.1.clone(), part(sent, k.0).to_vec()) } }
+    let pads: Map<str, (u64, u64)> = Map.new()
+    let there = by_key(keyed_items(before))
+    for q in keyed_items(sent) {
+        let (key, at) = (q.key.clone(), (q.from, q.to))
+        let any = sent[at.0..at.1]
+        if key.starts_with("$PAD_TYPE ") { pads.insert(text(part(part(any, 2), 1), 1).lower(), at) }
+        else if key.starts_with("kiapi.board.types.Field ") { looks.insert(text(part(any, 2), 2), part(any, 2).to_vec()) }
+    }
+
+    let items = tree.items()
+    let touched: Set<u64> = Set.new()
+    for i in 0..items.len() {
+        let x = items[i].clone()
+        if x.is("property") {
+            let name = x.arg(0)
+            let .Some(said) = looks.lookup(name) else { continue }
+            let .Some(k) = rows.find_index({ r => r.name == name }) else { continue }
+            let first = if old_rows.find_index({ r => r.name == name }) is .Some(q) { old_rows[q].text.clone() } else { rows[k].text.clone() }
+            let l = restyled(said.view_of(), rows[k].text, first)
+            if same_look(l, rows[k].text) { continue }
+            items[i] = dressed(x, l, rows[k].text, home, a)
+            let _ = touched.insert(i)
+        } else if x.is("pad") && !pads.is_empty() {
+            let id = own_id(x, own_id(tree))
+            let .Some(at) = pads.lookup(id) else { continue }
+            let .Some(from) = there.lookup("$PAD_TYPE $id") else { continue }
+            let (new_pad, old_pad) = (part(sent[at.0..at.1], 2), part(before[from.0..from.1], 2))
+            if new_pad == old_pad { continue }
+            let made = pad_updated(x, new_pad, old_pad, home)
+            if made.pretty() != x.pretty() {
+                items[i] = move made
+                let _ = touched.insert(i)
+            }
+        }
+    }
+    let attributes = has(sent, 11) && !same_message(part(sent, 11), part(before, 11))
+    let out = placed.clone()
+    if !touched.is_empty() || attributes {
+        // Only what changed is written anew; everything else keeps its bytes.
+        let nodes = kicad_sexpr.parse(placed) catch { _ => return .Err("it cannot be read") }
+        let b = std.bytes.Bytes.with_capacity(placed.len() + 256)
+        let from: u64 = 0
+        let j: u64 = 1
+        let i: u64 = 0
+        let attr = attr_of(part(sent, 11))
+        let settled = !attributes
+        while j < nodes[0].after {
+            let word = if nodes[j].list { head(placed, nodes, j) } else { "" }
+            if !settled && (word == "attr" || !word.is_empty() && place_in(FOOTPRINT_WORDS, word) > place_in(FOOTPRINT_WORDS, "attr")) {
+                b.push_str(placed[from..nodes[j].start])
+                if attr is .Some(t) {
+                    b.push_str(t.pretty_at(2).trim())
+                    if word != "attr" { b.push_str("\n\t\t") }
+                }
+                from = if word == "attr" { nodes[j].end } else { nodes[j].start }
+                settled = true
+            }
+            if touched.contains(i) {
+                b.push_str(placed[from..nodes[j].start])
+                b.push_str(items[i].pretty_at(2).trim())
+                from = nodes[j].end
+            }
+            i += 1
+            j = nodes[j].after
+        }
+        if !settled { if attr is .Some(t) {
+            b.push_str(placed[from..nodes[0].end - 1].trim_end())
+            b.push_str("\n\t\t${t.pretty_at(2).trim()}\n\t")
+            from = nodes[0].end - 1
+        } }
+        b.push_str(placed[from..placed.len()])
+        out = b.to_str() ?? ""
+    }
+
+    let .Some(made) = fp_to_proto(out, parent, a) else { return .Err("the result cannot be read back") }
+    let now = made.view_of()
+    let path = not_stored(sent, now, before, [1, 2, 3, 4, 5, 6, 17])
+    if !path.is_empty() { return .Err("${part_named(std.num.parse_u64(path.split(".")[0]) ?? 0)} ($path)") }
+    let kept = by_key(keyed_items(now))
+    for q in keyed_items(sent) {
+        let (key, at) = (q.key.clone(), (q.from, q.to))
+        let any = sent[at.0..at.1]
+        if there.lookup(key) is .Some(o) { if any == before[o.0..o.1] { continue } }
+        let .Some(n) = kept.lookup(key) else { return .Err("a new ${key.replace("kiapi.board.types.", "")}") }
+        let o = there.lookup(key) ?? n
+        let (x, y) = (part(now[n.0..n.1], 2), if there.contains(key) { part(before[o.0..o.1], 2) } else { now[0..0] })
+        // The number of a field and the parent of an item are not a client's to set.
+        let hidden = if key.contains(".Field ") { [1u64] } else { [13u64] }
+        let what = not_stored(part(any, 2), x, y, hidden)
+        if !what.is_empty() { return .Err("${key.replace("kiapi.board.types.", "")}: field $what") }
+    }
+    .Ok(out.clone())
+}
