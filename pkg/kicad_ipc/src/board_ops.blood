@@ -13,7 +13,22 @@ pub const BOARD_OPS_COMMANDS: [(str, str, bool); 4] = [
 ]
 
 priv fn replace_board_text(mut d: Open, move updated: str) -> Option<Reply> {
-    let next_src = kicad_doc.open_owned(move updated) catch {
+    // reach_of needs a layer frame even before anyone requests a scene.
+    // Build it before swapping sources so a failure leaves the open board intact.
+    let nodes = kicad_sexpr.parse(updated) catch {
+        _ => return .Some(refuse(INTERNAL, "failed to re-parse updated board"))
+    }
+    let frame = "(kicad_pcb"
+    for name in ["version", "layers"] {
+        if kicad_sexpr.child(updated, nodes, 0, name) is .Some(i) {
+            frame.push(updated[nodes[i].start..nodes[i].end])
+        }
+    }
+    frame.push(")")
+    let measure = kicad_scene.build(move frame) catch {
+        _ => return .Some(refuse(INTERNAL, "failed to read updated board layers"))
+    }
+    let next_src = kicad_doc.open_parsed(move updated, nodes) catch {
         _ => return .Some(refuse(INTERNAL, "failed to re-parse updated board"))
     }
     d.src = move next_src
@@ -28,10 +43,13 @@ priv fn replace_board_text(mut d: Open, move updated: str) -> Option<Reply> {
     d.order = move kept
     d.known = move kept_set
     d.scene = []
-    d.frame = []
-    if kicad_doc.sequence(d.src.doc) == d.saved {
-        d.saved = 18446744073709551615
-    }
+    d.frame = [move measure]
+    // The replacement starts a new sequence. Old sequence numbers can recur.
+    d.measured = []
+    d.settled_seq = 18446744073709551615
+    d.settled_nets = Map.new()
+    d.synced = 0
+    d.saved = 18446744073709551615
     .None
 }
 
@@ -708,32 +726,6 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     done()
 }
 
-priv fn resolve_pretty_dir(d: Open, nick: str) -> Option<str> needs { std.sys.Fs } {
-    if nick.ends_with(".pretty") { return .Some(nick.clone()) }
-    let table = std.sys.Fs.read_text("${d.dir}fp-lib-table") ?? ""
-    if table.is_empty() { return .None }
-    let nodes = kicad_sexpr.parse(table) catch { _ => return .None }
-    for i in 0..nodes.len() {
-        if head(table, nodes, i) != "lib" { continue }
-        let name = ""
-        let uri = ""
-        let j = i + 2
-        while j < nodes[i].after {
-            let h = head(table, nodes, j)
-            if h == "name" && j + 2 < nodes[j].after { name = kicad_scene.unquote(table[nodes[j + 2].start..nodes[j + 2].end].clone()) }
-            else if h == "uri" && j + 2 < nodes[j].after { uri = kicad_scene.unquote(table[nodes[j + 2].start..nodes[j + 2].end].clone()) }
-            j = nodes[j].after
-        }
-        if name == nick && !uri.is_empty() {
-            let proj_dir = if d.dir.ends_with("/") { d.dir[0..d.dir.len() - 1].clone() } else { d.dir.clone() }
-            let resolved = uri.replace("$${KIPRJMOD}", proj_dir)
-            if resolved.ends_with("/") { resolved = resolved[0..resolved.len() - 1].clone() }
-            return .Some(resolved)
-        }
-    }
-    .None
-}
-
 priv fn rotate_fp_children_angles(sexpr: str, delta_deg: f64) -> str {
     if delta_deg == 0.0 { return sexpr.clone() }
     let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
@@ -829,7 +821,7 @@ priv fn prepare_placed_footprint(mod_text: str, lib_full: str, new_id: str, px: 
 }
 
 /// Place a footprint from a `.pretty` library onto the open board at `(position, orientation, layer)`.
-pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let lb = part(body, 2)
     let nick = text(lb, 1)
     let entry = text(lb, 2)
@@ -842,12 +834,9 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply n
         return refuse(BAD, "layer must be F_Cu or B_Cu")
     }
     let want_layer = layer_text(layer_id)
-    let .Some(pretty_dir) = resolve_pretty_dir(d, nick) else {
-        return refuse(BAD, "footprint '$nick:$entry' not found")
-    }
-    let mod_path = "$pretty_dir/$entry.kicad_mod"
+    let mod_path = match footprint_file(libraries_of(home, d.dir, LIB_FOOTPRINTS), nick, entry) { .Ok(path) => path, .Err(why) => return refuse(BAD, why) }
     let mod_text = std.sys.Fs.read_text(mod_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return refuse(BAD, "footprint '$nick:$entry' not found at $mod_path")
+        std.sys.IoError { .. } | std.Malformed { .. } => return refuse(BAD, "footprint '$nick:$entry' cannot be read at '$mod_path'")
     }
     let pb = part(body, 3)
     let px = int(pb, 1)
@@ -886,13 +875,13 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply n
 }
 
 /// Unified dispatcher for `UpdateBoardStackup`, `SetBoardEnabledLayers`, `RefillZones`, and `PlaceFootprintFromLibrary`.
-pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8], home: Option<eeschema.erc.LibraryHome> = .None) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     if d.kind != DOC_PCB { return .None }
     match c.kind {
         "kiapi.board.commands.UpdateBoardStackup" => .Some(update_board_stackup(mut d, body)),
         "kiapi.board.commands.SetBoardEnabledLayers" => .Some(set_board_enabled_layers(mut d, body)),
         "kiapi.board.commands.RefillZones" => .Some(refill_zones(mut d, c, body)),
-        "kiapi.board.commands.PlaceFootprintFromLibrary" => .Some(place_footprint_from_library(mut d, c, body)),
+        "kiapi.board.commands.PlaceFootprintFromLibrary" => .Some(place_footprint_from_library(mut d, c, body, api_library_home(home))),
         _ => .None,
     }
 }

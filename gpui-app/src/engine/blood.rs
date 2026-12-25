@@ -516,7 +516,7 @@ fn open_doc(path: &Path) -> R<Doc> {
     };
     let mut doc = shown(h)?;
     // An item is edited by its id. Files out of scripts have items without.
-    let nameless = |t: &Raw| (t.uuid_hi, t.uuid_lo) == (0, 0) && !matches!(t.kind, KB_ITEM_ZONE | KB_ITEM_PIN | KB_ITEM_FIELD);
+    let nameless = |t: &Raw| (t.uuid_hi, t.uuid_lo) == (0, 0) && !matches!(t.kind, KB_ITEM_PIN | KB_ITEM_FIELD);
     if doc.items.iter().any(nameless)
         && let Some(text) = fs::read_to_string(path).ok().as_deref().and_then(new_ids::filled)
         && Stamp::of(path) == stamp
@@ -1089,7 +1089,8 @@ impl Doc {
 
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
-        let mut found = read(16, |p, n, r| unsafe {
+        // Over the pours of a large board a hit test takes milliseconds, and one with too little room is made twice.
+        let mut found = read(1024, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
         })?;
         if self.kind == KB_DOC_BOARD {

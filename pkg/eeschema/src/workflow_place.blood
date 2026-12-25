@@ -373,15 +373,17 @@ fn placed_by(r: PlaceRequest) -> PlaceReply needs { std.sys.Fs } fails { Refused
     let units = unit_count(part)
     if r.unit < 1 || r.unit > units { fail no("unit ${r.unit} is out of range for symbol '${r.lib_id}' ($units units)") }
     if r.angle < 0 || r.angle > 270 || r.angle % 90 != 0 { fail no("the angle must be 0, 90, 180 or 270") }
-    if book.settings.reused_sheet_suffixes { fail no("placing with reused sheet suffixes is not supported yet") }
 
     let here = book.places[at].clone()
     let own = prefix_of(eeschema.symbol_format.field(part, "Reference"))
+    // By sheet path, without suffixes. A sheet left out takes what the symbol has here.
+    let given: Map<str, str> = Map.new()
     let reference = r.reference.clone()
     if reference.is_empty() {
         let pseudo = part.find("power").is_some() || own.starts_with("#")
-        reference = if pseudo || r.annotate { book.next_reference(own, pseudo) } else { "$own?" }
-    }
+        if pseudo || r.annotate { given = book.new_references(part, plain(r.lib_id), own, pseudo, at, snap(r.x), snap(r.y), r.unit)? }
+        reference = given.lookup(here.path) ?? "$own?"
+    } else { reference = book.base_of(at, reference)? }
     let id = r.id.clone()
     if id.is_empty() {
         let turn = book.symbols.len()
@@ -418,21 +420,129 @@ fn placed_by(r: PlaceRequest) -> PlaceReply needs { std.sys.Fs } fails { Refused
         n += 1
     }
     let paths = kicad_sexpr.strings("project", [book.project.clone()]).items()
-    for p in book.places { if p.file == here.file { paths.push(instance(p.path, reference, r.unit)) } }
+    for p in book.places {
+        if p.file != here.file { continue }
+        let on = given.lookup(p.path) ?? reference.clone()
+        paths.push(instance(p.path, if on.ends_with("?") { on } else { "$on${book.suffix(p.path)}" }, r.unit))
+    }
     items.push(.List([kicad_sexpr.atom("instances"), .List(move paths)]))
 
     let end = book.files[here.file].end_before(["sheet", "sheet_instances", "symbol_instances", "embedded_fonts", "embedded_files", "group"])
     for s in book.symbols { if s.file == here.file { end = book.files[here.file].nodes[s.node].end } }
     book.files[here.file].insert(end, .List(move items), 1)
     book.put_shelf(shelf, Set.new())
-    PlaceReply { id, reference, files: book.changed() }
+    let files = book.changed()
+    if book.settings.reused_sheet_suffixes {
+        // A unit goes by the suffix of the part it joins, which can be another sheet's.
+        let texts = r.texts.clone()
+        for f in files { texts.insert(f.path.clone(), f.text.clone()) }
+        let after = open(r.path, texts)?
+        for s in after.symbols { if s.id == id { reference = after.part_on(s, here.path) } }
+    }
+    PlaceReply { id, reference, files }
+}
+
+/// The reference somebody typed for a symbol, without the suffix of its sheet (SCH_SYMBOL::BaseRefFromUser).
+fn Book.base_of(b: Book, place: u64, text: str) -> str fails { Refused } {
+    let longest: u64 = 0
+    let sibling = ""
+    for turn in 0..2 {
+        for i in 0..b.places.len() {
+            let suffix = b.suffix(b.places[i].path)
+            if (i == place) != (turn == 0) || b.places[i].file != b.places[place].file { continue }
+            if suffix.len() <= longest || text.len() <= suffix.len() || !text.ends_with(suffix) { continue }
+            longest = suffix.len()
+            if turn == 1 { sibling = b.places[i].human.clone() }
+        }
+    }
+    if !sibling.is_empty() { fail no("$text ends with the reference suffix of sheet $sibling/.") }
+    text[0..text.len() - longest].clone()
+}
+
+/// Numbers for a new symbol by sheet path, by the project's annotation settings (AnnotateNewSymbol). With reference
+/// suffixes all instances of its sheet get one: the same, unless two of them have the same suffix.
+fn Book.new_references(b: Book, part: kicad_sexpr.Tree, lib_id: str, prefix: str, pseudo: bool, place: u64, x: i64, y: i64, unit: i64) -> Map<str, str> fails { Refused } {
+    let out: Map<str, str> = Map.new()
+    let paths: Vec<u64> = [place]
+    let suffixes: Vec<str> = [b.suffix(b.places[place].path)]
+    let share = b.settings.reused_sheet_suffixes && !pseudo
+    if b.settings.reused_sheet_suffixes {
+        paths = []
+        suffixes = []
+        for i in 0..b.places.len() {
+            if b.places[i].file != b.places[place].file { continue }
+            let own = b.suffix(b.places[i].path)
+            if suffixes.contains(own) { share = false }
+            paths.push(i)
+            suffixes.push(own)
+        }
+    }
+    let rules = b.new_rules()?
+    if pseudo {
+        let taken = b.power_numbers(prefix)
+        for p in paths {
+            let n = if rules.1 > 0 { b.places[p].number * rules.1 + 1 } else { rules.0 + 1 }
+            while !taken.insert(n) { n += 1 }
+            out.insert(b.places[p].path.clone(), if part.find("power").is_some() { "${prefix}0$n" } else { "$prefix$n" })
+        }
+        return out
+    }
+    let tracker = b.tracker()?
+    let value = eeschema.erc.unescape(eeschema.symbol_format.field(part, "Value"))
+    let refs: Vec<Ref> = []
+    for p in 0..b.places.len() {
+        for r in b.refs_on(p) {
+            let other = r.clone()
+            other.split()
+            if other.fresh { other.number = -1 }
+            other.fresh = false
+            refs.push(other)
+        }
+    }
+    for p in paths {
+        let new = Ref {
+            symbol: b.symbols.len(), place: p, id: "", lib_id: lib_id.clone(), value: if value.is_empty() { "~" } else { value.clone() }, x, y, unit,
+            page: b.places[p].number, prefix: prefix.clone(), fresh: true, units: unit_count(part), power: false, suffix: b.suffix(b.places[p].path),
+        }
+        let all: Vec<Ref> = [new.clone()]
+        for r in refs { all.push(r.clone()) }
+        let shared = Shared {}
+        if share {
+            shared = Shared { on: true }
+            for r in refs { shared.goals.insert("${r.symbol}/${r.place}", [r.suffix.clone()]) }
+            shared.goals.insert("${new.symbol}/${new.place}", suffixes.clone())
+        }
+        number(mut all, 1, [], rules.0, rules.1, mut tracker, mut shared)
+        out.insert(b.places[p].path.clone(), all[0].name())
+        if share {
+            for q in paths { out.insert(b.places[q].path.clone(), all[0].name()) }
+            break
+        }
+        refs.push(all[0].clone())
+    }
+    out
+}
+
+/// The number the project's annotation starts after, and how many numbers each page has if they go by page.
+fn Book.new_rules(b: Book) -> (i64, i64) fails { Refused } {
+    let out: (i64, i64) = (0, 0)
+    if b.pro_text.is_empty() { return out }
+    try {
+        if std.json.Cursor.new(b.pro_text).opt_field("schematic")? is .Some(s) {
+            out.0 = (s.opt_u64("annotate_start_num")? ?? 0).to_i64()
+            if s.opt_field("annotation")? is .Some(a) {
+                out.1 = match a.opt_u64("method")? ?? 0 { 1 => 100, 2 => 1000, _ => 0 }
+            }
+        }
+    } catch { std.json.Bad { .. } => { fail no("'${b.pro}' is not valid JSON") } }
+    out
 }
 
 /// To KiCad's own unit, 100 nm.
 fn snap(v: i64) -> i64 { if v < 0 { -((-v + 50) / 100 * 100) } else { (v + 50) / 100 * 100 } }
 
-/// The lowest number no symbol of the project has. Power symbols count from `#PWR01`.
-fn Book.next_reference(b: Book, prefix: str, pseudo: bool) -> str {
+/// KiCad doesn't look at the power symbols there are, and hands out their numbers again.
+fn Book.power_numbers(b: Book, prefix: str) -> Set<i64> {
     let taken: Set<i64> = Set.new()
     for p in b.places {
         for s in b.symbols {
@@ -441,9 +551,7 @@ fn Book.next_reference(b: Book, prefix: str, pseudo: bool) -> str {
             if prefix_of(r) == prefix && whole(r[prefix.len()..r.len()]) is .Some(n) { taken.insert(n) }
         }
     }
-    let n: i64 = 1
-    while taken.contains(n) { n += 1 }
-    if pseudo { "${prefix}0$n" } else { "$prefix$n" }
+    taken
 }
 
 // ---- Updating ----
@@ -467,7 +575,7 @@ fn updated_by(r: UpdateRequest) -> UpdateReply needs { std.sys.Fs } fails { Refu
         for i in 0..book.symbols.len() {
             let s = book.symbols[i]
             if s.file != book.places[p].file || !seen.insert(i) { continue }
-            if every || r.symbol_ids.contains(s.id) || r.references.contains(s.on(book.places[p].path).0) || wanted.contains(s.lib_id) {
+            if every || r.symbol_ids.contains(s.id) || r.references.contains(book.part_on(s, book.places[p].path)) || wanted.contains(s.lib_id) {
                 targets.push(Target { symbol: i, place: p })
             }
         }
@@ -484,7 +592,7 @@ fn updated_by(r: UpdateRequest) -> UpdateReply needs { std.sys.Fs } fails { Refu
             if !out.error.is_empty() { return UpdateReply { error: out.error.clone() } }
             parts.insert(lib_id.clone(), found)
         }
-        let row = Updated { symbol_id: s.id.clone(), sheet_path: book.places[t.place].human.clone(), reference: s.on(book.places[t.place].path).0, lib_id: plain(lib_id) }
+        let row = Updated { symbol_id: s.id.clone(), sheet_path: book.places[t.place].human.clone(), reference: book.part_on(s, book.places[t.place].path), lib_id: plain(lib_id) }
         if (parts.lookup(lib_id) ?? .None) is .None {
             row.reason = reason
             out.skipped.push(row)

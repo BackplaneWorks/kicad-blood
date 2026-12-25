@@ -285,7 +285,8 @@ pub(super) fn draw(batch: &mut Batch, view: &View, t: Transform, frame: Rect) {
     for s in view.plan.splits.iter().filter(|s| on(&s.layer)) {
         let path: Vec<XY> = s.path.iter().map(|&p| t.project(p)).collect();
         outline(batch, 0x131717ff, &path, false, 3.5, Some(6.), frame);
-        outline(batch, INK, &path, false, 1.5, Some(6.), frame);
+        let chosen = view.selected.contains(&s.id);
+        outline(batch, INK, &path, false, if chosen { 2.5 } else { 1.5 }, (!chosen).then_some(6.), frame);
     }
     let mut corridors: Vec<&Corridor> = view.plan.corridors.iter().filter(|c| on(&c.layer) && c.path.len() > 1).collect();
     corridors.sort_by_key(|c| c.order);

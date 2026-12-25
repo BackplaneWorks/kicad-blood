@@ -242,6 +242,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                 return JOBS_FAILED
             }
             .Ready { jobs } => {
+                // These stay KiCad's to do for as long as ours are held back.
+                if (std.sys.Env.var("BLOOD_KICAD_UNVERIFIED") ?? "") != "1" { for j in jobs { if j.kind == "pcb_export_odb" { return bridge(args) } } }
                 let failed = false
                 let i: u64 = 0
                 while i < jobs.len() {
@@ -266,6 +268,10 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                         }
                         let rc = if jobs[i].kind == "special_copyfiles" {
                             kicad_cli.job_copyfiles.run(argv.view_of())
+                        } else if jobs[i].kind == "special_archive" {
+                            kicad_cli.job_special_archive.run(argv.view_of())
+                        } else if jobs[i].kind == "special_execute" {
+                            kicad_cli.job_special_execute.run(argv.view_of(), dir)
                         } else {
                             run_cli(argv.view_of())
                         }
@@ -484,8 +490,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     // The other options of an IPC-2581 file, as given.
     let ipc_words: Map<str, str> = Map.new()
     let ipc_precision: u64 = 6
-    let odb_mode = ""
-    let odb_product = ""
+    // The options of an ODB++ job, as given.
+    let odb_words: Map<str, str> = Map.new()
     let input_path = ""
 
     let i: u64 = 3
@@ -526,12 +532,12 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         } else if fmt == "ipc2581" && a == "--drawing-sheet" && i+1 < args.len() {
             // The sheet has no part in this file.
             i += 2
-        } else if fmt == "odb" && a == "--compression" && i+1 < args.len() {
-            odb_mode = args[i+1].clone()
-            if odb_mode != "none" && odb_mode != "zip" { return bridge_reason(args, "--compression value") }
+        } else if fmt == "odb" && a == "--drawing-sheet" && i+1 < args.len() {
+            // Nor in this one.
             i += 2
-        } else if fmt == "odb" && a == "--product-name" && i+1 < args.len() {
-            odb_product = args[i+1].clone()
+        } else if fmt == "odb" && i+1 < args.len() && kicad_cli.odb.odb_choice(a, args[i+1]) is .Some(fine) {
+            if !fine { return 1 }
+            odb_words.insert(a.clone(), args[i+1].clone())
             i += 2
         } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
             layers_arg = args[i + 1].clone()
@@ -554,13 +560,13 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         } else if fmt == "gerbers" && (a == "--ibt" || a == "--include-border-title") {
             gerber_frame = true
             i += 1
-        } else if (fmt == "gerbers" || fmt == "ipc2581") && (a == "--define-var" || a == "-D") && i + 1 < args.len() {
+        } else if (fmt == "gerbers" || fmt == "ipc2581" || fmt == "odb") && (a == "--define-var" || a == "-D") && i + 1 < args.len() {
             let parts = args[i + 1].split("=")
             if parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = try parts.pop() }
             if parts.len() != 2 { return 1 }
             defined.insert(parts[0].clone(), parts[1].clone())
             i += 2
-        } else if (fmt == "pos" || fmt == "gerbers" || fmt == "ipc2581") && a == "--variant" && i+1 < args.len() {
+        } else if (fmt == "pos" || fmt == "gerbers" || fmt == "ipc2581" || fmt == "odb") && a == "--variant" && i+1 < args.len() {
             pos_variants.push(args[i+1].clone())
             i += 2
         } else if fmt == "pos" && a == "--gerber-board-edge" {
@@ -572,7 +578,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         } else if fmt == "gerbers" && (a == "--common-layers" || a == "--cl") && i+1 < args.len() {
             common_arg = args[i+1].clone()
             i += 2
-        } else if (fmt == "gerbers" || fmt == "ipc2581") && a == "--check-zones" {
+        } else if (fmt == "gerbers" || fmt == "ipc2581" || fmt == "odb") && a == "--check-zones" {
             check_zones = true
             i += 1
         } else if fmt == "gerbers" && a == "--board-plot-params" {
@@ -718,6 +724,33 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     let inches = units_arg == "in" || units_arg == "inch" || units_arg == "inches"
     let pro_text = ""
     let normalized_pcb = false
+    let odb_product = ""
+    let odb_holds: Option<str> = .None
+    // The board without the changes of a variant.
+    let odb_plain = ""
+    if fmt == "odb" {
+        if units_arg != "mm" && units_arg != "in" { return 1 }
+        match kicad_cli.odb.odb_sections(odb_words.lookup("--data-set") ?? "userdef", odb_words.lookup("--sections") ?? "") {
+            .Ok(has) => { odb_holds = has }
+            .Err(why) => { std.sys.Stdio.eprintln(why); return 2 }
+        }
+        let packing = odb_words.lookup("--compression") ?? "zip"
+        if out_path.is_empty() { out_path = if packing == "none" { "odb" } else { "$stem-odb.$packing" } }
+        let parts = match kicad_cli.odb.odb_packages(src, stem, pos_variants, (odb_words.lookup("--variant-packaging") ?? "") == "combined", out_path, odb_words.lookup("--product-name") ?? "") {
+            .Ok(all) => move all
+            .Err(why) => { std.sys.Stdio.eprintln(why); return 2 }
+        }
+        if parts.len() > 1 {
+            for one in parts {
+                let code = run_cli(kicad_cli.odb.odb_arguments(args, one))
+                if code != 0 { return code }
+            }
+            return 0
+        }
+        out_path = parts[0].path.clone()
+        odb_product = parts[0].product.clone()
+        pos_variants = if parts[0].variant.is_empty() { [] } else { [parts[0].variant.clone()] }
+    }
     if check_zones {
         src = match kicad_cli.board_zones.refilled(input_path, src, if pos_variants.is_empty() { "" } else { pos_variants[0] }) {
             .Ok(s) => move s
@@ -739,7 +772,13 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         src = v.text.clone()
         varied = move v
     }
-    if fmt == "ipc2581" { for k in defined.keys() { out_path = out_path.replace("$${$k}", defined.lookup(k.clone()) ?? "") } }
+    if fmt == "odb" && !pos_variants.is_empty() {
+        let .Some(v) = kicad_cli.board_variant.applied(src, pos_variants[0]) else { return bridge_reason(args, "this variant") }
+        odb_plain = src
+        src = v.text.clone()
+        varied = move v
+    }
+    if fmt == "ipc2581" || fmt == "odb" { for k in defined.keys() { out_path = out_path.replace("$${$k}", defined.lookup(k.clone()) ?? "") } }
     if fmt == "gerbers" {
         if pos_variants.len() > 1 && !out_path.is_empty() && !out_path.contains(r#"${VARIANT}"#) {
             std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
@@ -989,8 +1028,6 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         }
 
         if fmt == "odb" {
-            let dest = if out_path.is_empty() { if odb_mode == "none" { stem.clone() } else { "$stem.zip" } } else { out_path.clone() }
-            let product = if odb_product.is_empty() { stem.clone() } else { odb_product.clone() }
             board.created = kicad_cli.drill.creation_date()
             let hidden = kicad_cli.odb.hidden_layers(input_path, board)
             let error = kicad_cli.odb.mask_error(input_path)
@@ -999,15 +1036,19 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             if !trouble.is_empty() { return bridge_reason(args, "text box: $trouble") }
             kicad_cli.odb.resolve_fonts(mut board)
             let heights = kicad_cli.models3d_glb.odb_heights(src, dir_of(input_path))
-            let ok = if odb_mode == "none" || (odb_mode.is_empty() && !dest.lower().ends_with(".zip")) {
-                kicad_cli.odb.export_odb_dir(board, dest, heights, hidden, error, src, input_path)
-            } else {
-                kicad_cli.odb.export_odb_zip(board, dest, product, heights, hidden, error, src, input_path)
+            if !odb_plain.is_empty() { kicad_cli.odb.keep_fitted(mut board, kicad_cli.model.parse_board(odb_plain, stem)) }
+            let want = kicad_cli.odb.OdbOptions {
+                inches: inches, sections: odb_holds, model: odb_product.clone(), variant: varied.name.clone(),
+                precision: std.num.parse_i64(odb_words.lookup("--precision") ?? "6") ?? 6
+                origin: odb_words.lookup("--origin") ?? "", anonymous: (odb_words.lookup("--net-names") ?? "") == "anonymize"
+                metadata: (odb_words.lookup("--board-metadata") ?? "") != "no", layers: kicad_cli.odb.layer_wishes(odb_words.lookup("--layer-overrides") ?? "")
+                part_field: odb_words.lookup("--bom-col-mfg-pn") ?? "",
             }
-            if !ok {
-                std.sys.Stdio.eprintln("error: failed to export ODB++ to ${dest}")
-                return 1
-            }
+            let given = kicad_cli.odb.OdbSource { board: move board, heights: move heights, hidden: move hidden, error, text: src, path: input_path.clone() }
+            let told: Vec<str> = []
+            let done = kicad_cli.odb.export_odb(given, out_path, odb_words.lookup("--compression") ?? "zip", if odb_product.is_empty() { stem } else { odb_product }, want, mut told)
+            for line in told { let _ = try std.sys.Stdio.write_out("$line\n") }
+            if done is .Err(why) { std.sys.Stdio.eprintln(why); return 2 }
             return 0
         }
     }

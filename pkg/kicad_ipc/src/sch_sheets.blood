@@ -66,7 +66,7 @@ priv fn collect_sheets(
     if defs.lookup(norm_file) is .Some(subs) {
         for sub in subs {
             let name = if sub.name.is_empty() { stem(cut(sub.file).1) } else { sub.name.clone() }
-            let next_file = normalize_path(std.path.join(dir, sub.file))
+            let next_file = file_from(dir, sub.file)
             let next_uuid = "$uuid_path/${sub.uuid}"
             let next_human = "$human_path$name/"
             collect_sheets(mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1, skip_missing)?
@@ -106,8 +106,11 @@ priv fn hierarchy_entries(d: Open, docs: [Open]) -> Vec<SheetEntry> needs { std.
 }
 
 priv fn resolve_sheet_entry(root: Open, doc_spec: [u8]) -> SheetEntry needs { std.sys.Fs } fails { Failed } {
+    entry_in(root, doc_spec, list_hierarchy_sheets(root)?)?
+}
+
+priv fn entry_in(root: Open, doc_spec: [u8], sheets: Vec<SheetEntry>) -> SheetEntry fails { Failed } {
     let norm_root = normalize_path(root.path)
-    let sheets = list_hierarchy_sheets(root)?
     if root.kind != DOC_SCH || !has(doc_spec, 3) {
         if !sheets.is_empty() { return sheets[0].clone() }
         return SheetEntry { uuid_path: "/${sch_doc_uuid(root)}", human_path: "/", file_path: norm_root, rel_file: root.file.clone() }
@@ -173,11 +176,17 @@ pub fn resolved_sheet_path(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs
     "${entry.uuid_path}|${entry.human_path}"
 }
 
+priv fn live_sheet_path(root: Open, spec: [u8], docs: [Open]) -> str needs { std.sys.Fs } {
+    let sheets = hierarchy_entries(root, docs) catch { _ => return sch_doc_uuid(root) }
+    let entry = entry_in(root, spec, sheets) catch { _ => return sch_doc_uuid(root) }
+    "${entry.uuid_path}|${entry.human_path}"
+}
+
 /// The UUID path of every use of a sheet file in the hierarchy.
-priv fn sheet_uses(root: Open, file: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn sheet_uses(root: Open, file: str, docs: [Open]) -> Vec<str> needs { std.sys.Fs } {
     let path = normalize_path(file)
     let out: Vec<str> = []
-    for e in list_hierarchy_sheets(root) catch { _ => return [] } { if e.file_path == path { out.push(e.uuid_path.clone()) } }
+    for e in hierarchy_entries(root, docs) catch { _ => return [] } { if e.file_path == path { out.push(e.uuid_path.clone()) } }
     out
 }
 
@@ -187,8 +196,39 @@ priv fn sheet_uses(root: Open, file: str) -> Vec<str> needs { std.sys.Fs } {
 /// lazy-opens the sub-sheet file into `s.docs`.
 pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
     if s.docs[root_idx].kind != DOC_SCH || !has(doc_spec, 3) { return root_idx }
-    let target_path = resolve_sheet_file(s.docs[root_idx], doc_spec)?
+    let target_path = entry_in(s.docs[root_idx], doc_spec, hierarchy_entries(s.docs[root_idx], s.docs.view_of())?)?.file_path
     sheet_document(mut s, root_idx, target_path)?
+}
+
+/// Prepare empty screens only for explicit sheet creations. A dropped or
+/// rejected transaction never publishes these documents or writes a file.
+priv fn prepare_children(d: Open, edits: [kicad_doc.Edit], mut pending: Vec<Open>) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    for e in edits {
+        let .Some(item) = e.value else { continue }
+        let .Some(raw) = item.fields.lookup("sexpr") else { continue }
+        if sch_kind_of(raw) != KOT_SCH_SHEET || sexpr(d, e.id).is_some() { continue }
+        let nodes = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "invalid SheetSymbol" } }
+        let file = property_value(raw, nodes, "Sheetfile")
+        let target = file_from(d.dir, file)
+        if target == normalize_path(d.path) { fail Failed { why: "recursive Sheetfile $file" } }
+        if std.sys.Fs.exists(target) ?? true { continue }
+        let folder = normalize_path(d.dir)
+        if !target.ends_with(".kicad_sch") || !target.starts_with("$folder/") {
+            fail Failed { why: "new Sheetfile must be a .kicad_sch below $folder" }
+        }
+        let body = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"${fresh_id()}\") (paper \"A4\") (lib_symbols))\n"
+        let child = open_text(DOC_SCH, target, (0, 0), move body)?
+        child.saved = 18446744073709551615
+        pending.push(move child)
+    }
+}
+
+priv fn attach_children(mut s: Server, move pending: Vec<Open>) {
+    for child in move pending {
+        if s.docs.find_index({ d => d.kind == DOC_SCH && normalize_path(d.path) == child.path }).is_none() {
+            s.docs.push(move child)
+        }
+    }
 }
 
 priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
@@ -304,7 +344,7 @@ priv fn encode_sheet_path(entry: SheetEntry) -> std.bytes.Bytes {
 pub fn hierarchy_doc_indices(s: Server, root_idx: u64) -> Vec<u64> needs { std.sys.Fs } {
     let out: Vec<u64> = [root_idx]
     if s.docs[root_idx].kind != DOC_SCH { return out }
-    let sheets = list_hierarchy_sheets(s.docs[root_idx]) catch { _ => return out }
+    let sheets = hierarchy_entries(s.docs[root_idx], s.docs.view_of()) catch { _ => return out }
     let paths: Set<str> = Set.new()
     for e in sheets { let _ = paths.insert(e.file_path.clone()) }
     for k in 0..s.docs.len() {
@@ -353,13 +393,14 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8]) -> 
         if i != target_idx && s.docs[i].kind == DOC_SCH && modified(s.docs[i]) { pending.push(i) }
     }
     if pending.is_empty() { return save_document(mut s.docs[target_idx]) }
-    let sheets = list_hierarchy_sheets(s.docs[target_idx]) catch { Failed { why } => return refuse(BAD, why) }
+    let sheets = hierarchy_entries(s.docs[target_idx], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
     let paths: Set<str> = Set.new()
     for entry in sheets { let _ = paths.insert(entry.file_path.clone()) }
-    let targets: Vec<u64> = [target_idx]
+    let targets: Vec<u64> = []
     for i in pending {
         if paths.contains(normalize_path(s.docs[i].path)) { targets.push(i) }
     }
+    targets.push(target_idx)
     // Reject known external edits before writing the first file.
     for i in targets {
         if modified(s.docs[i]) && stamp(s.docs[i].path) != s.docs[i].stamp {

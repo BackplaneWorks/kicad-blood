@@ -2,7 +2,7 @@ namespace kicad_ipc
 
 /// The workflow computes new file text. Only submit the symbol and its
 /// definition, so other actors' items, claims and undo records survive.
-priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if s.docs[root].kind != DOC_SCH { return unhandled(c.kind) }
     let lib = part(body, 2)
     let nick = text(lib, 1)
@@ -37,11 +37,16 @@ priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, b
         let source = kicad_doc.render(doc.src) catch { _ => return refuse(INTERNAL, "cannot render live schematic") }
         texts.insert(normalize_path(doc.path), move source)
     }
+    let missing = "symbol '$nick:$name' not found"
+    let found = match library_among(libraries_of(home, kicad_cli.paths.parent(s.docs[root].path), LIB_SYMBOLS), LIB_SYMBOLS, nick) {
+        .Ok(x) => x, .Err(why) => return refuse(BAD, "$missing: $why")
+    }
     let id = fresh_id()
     let result = eeschema.workflow.place(eeschema.workflow.PlaceRequest {
-        path: s.docs[root].path.clone(), texts: move texts, env: Map.new(), lib_id: "$nick:$name",
+        path: s.docs[root].path.clone(), texts: move texts, global_table: found.table.clone(), env: home.vars.clone(), lib_id: "$nick:$name",
         x: int(pos, 1), y: int(pos, 2), angle, unit, sheet: sheet.clone(), id: id.clone(), reference: text(body, 6)
     })
+    if result.error == missing { return refuse(BAD, "$missing: the library '$nick' at '${found.path}' has no such symbol") }
     if !result.error.is_empty() { return refuse(BAD, result.error) }
     if result.files.len() != 1 || normalize_path(result.files[0].path) != path {
         return refuse(INTERNAL, "symbol placement changed an unexpected sheet")
@@ -50,17 +55,10 @@ priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, b
     let .Some(item) = kicad_doc.item(updated.doc, id) else { return refuse(INTERNAL, "missing placed symbol") }
     let symbol = item.fields.lookup("sexpr") ?? ""
     let .Some((kind, pb)) = sch_to_proto(symbol, id, "$sheet|$human_path") else { return refuse(INTERNAL, "cannot encode placed symbol") }
-    let nodes = kicad_sexpr.parse(symbol) catch { _ => return refuse(INTERNAL, "invalid symbol") }
-    let definition = ""
-    for key in ["lib_name", "lib_id"] {
-        if kicad_sexpr.child(symbol, nodes, 0, key) is .Some(j) && j + 2 < nodes[j].after {
-            definition = atom(symbol, nodes, j + 2)
-            break
-        }
-    }
-    let key = kicad_doc.definition_id(definition)
+    let key = kicad_doc.definition_id(drawn_definition(symbol))
     let .Some(part_item) = kicad_doc.item(updated.doc, key) else { return refuse(INTERNAL, "missing symbol definition") }
     let value = part_item.fields.lookup("sexpr") ?? ""
+    put_part(mut pb, 6, definition_body(value))
     let edits: Vec<kicad_doc.Edit> = []
     if seen_by(s.docs[target], c.actor, key) != .Some(value.clone()) {
         edits.push(edit(s.docs[target], key, .Some(value)))

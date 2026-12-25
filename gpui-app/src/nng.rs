@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod plan;
+
 const MAX_FRAME: u64 = 1 << 30;
 
 fn broken(why: &str) -> io::Error {
@@ -79,37 +81,51 @@ pub fn converse(
             .filter(|k| *k == review::RENDER && wants_pane_png(&request));
         // Validate the original client/token through the engine before invoking
         // the pane. Leave all engine turns before waiting for the GPUI thread.
-        let probe = review_cmd.map(|_| {
-            let any = [
-                field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
-                field(2, &field(1, b"{}")),
-            ]
-            .concat();
-            [
-                field(1, part(&request, 1).unwrap_or_default()),
-                field(2, &any),
-            ]
-            .concat()
-        });
+        let select = kind(&request) == Some(plan::SELECT);
+        let probe =
+            (review_cmd.is_some() || select || kind(&request) == Some(plan::GET)).then(|| {
+                let any = [
+                    field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
+                    field(2, &field(1, b"{}")),
+                ]
+                .concat();
+                [
+                    field(1, part(&request, 1).unwrap_or_default()),
+                    field(2, &any),
+                ]
+                .concat()
+            });
         let came = Instant::now();
-        let reply = loop {
-            let seen = agents::bell();
-            match agents::answer_from(probe.as_ref().unwrap_or(&request), came.elapsed(), || {
-                peer.active_pid()
-            })
-            .map_err(io::Error::other)?
-            {
-                Answer::Reply(bytes) => break bytes,
-                Answer::Later(limit) => agents::wait(seen, limit),
+        let dispatch = |input: &[u8]| -> io::Result<Option<Vec<u8>>> {
+            loop {
+                let seen = agents::bell();
+                match agents::answer_from(input, came.elapsed(), || peer.active_pid())
+                    .map_err(io::Error::other)?
+                {
+                    Answer::Reply(bytes) => return Ok(Some(bytes)),
+                    Answer::Later(limit) => agents::wait(seen, limit),
+                }
+                if !going() {
+                    return Ok(None);
+                }
             }
-            if !going() {
-                return Ok(());
-            }
+        };
+        let Some(reply) = dispatch(probe.as_ref().unwrap_or(&request))? else {
+            return Ok(());
         };
         let reply = if let Some(cmd) = review_cmd {
             review_answer(cmd, &request, reply, &client)
         } else {
-            reply
+            if kind(&request) == Some(plan::GET) && plan::documents(&reply).is_some() {
+                let Some(real) = dispatch(&request)? else {
+                    return Ok(());
+                };
+                plan::get(&request, &reply, real, &client)
+            } else if select {
+                plan::select(&request, reply, &client)
+            } else {
+                plan::capabilities(&request, reply)
+            }
         };
         changed();
         let mut head = vec![1];

@@ -23,20 +23,7 @@ priv fn lib_table_head(typ: u64) -> str {
     if typ == 1 { "sym_lib_table" } else if typ == 2 { "fp_lib_table" } else { "design_block_lib_table" }
 }
 
-priv fn lib_manage_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
-    let home = kicad_cli.erc.user_library_home()
-    let bundled = kicad_cli.paths.join(home.stock, "backplane-library")
-    if std.sys.Fs.exists(bundled) ?? false {
-        home.vars.insert("BACKPLANE_KICAD_LIBRARY", bundled)
-    }
-    let settings = kicad_cli.paths.join(home.config, "kicad_common.json")
-    let own = kicad_plot.own_vars(std.sys.Fs.read_text(settings) ?? "")
-    for key in own.keys() { home.vars.insert(key.clone(), own.lookup(key.clone()) ?? "") }
-    if std.sys.Env.var("BACKPLANE_KICAD_LIBRARY") is .Some(path) {
-        home.vars.insert("BACKPLANE_KICAD_LIBRARY", path.clone())
-    }
-    home
-}
+priv fn lib_manage_home(known: Option<eeschema.erc.LibraryHome> = .None) -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } { api_library_home(known) }
 
 priv fn lib_quote(s: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -336,18 +323,11 @@ priv fn lib_search_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> R
     let typ = uint(body, 1)
     if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
     let query = text(body, 2)
-    let fname = lib_table_filename(typ)
-    let rows: Vec<RpcLibRow> = []
-    let index: Map<str, u64> = Map.new()
-    let global = kicad_cli.erc.global_table(home, fname)
-    let _ = rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0)
-    if !dir.is_empty() {
-        let _ = rpc_lib_rows(mut rows, mut index, home, dir, kicad_cli.paths.join(dir, fname), 2, false, 0)
-    }
     let out = std.bytes.Bytes.new()
-    for r in rows {
+    for spot in libraries_of(home, dir, typ) {
+        let r = spot.row
         if r.disabled { continue }
-        let expanded = home.path(r.uri, dir)
+        let expanded = spot.path.clone()
         if typ == 2 {
             let entries = std.sys.Fs.list(expanded) catch { _ => [] }
             let names: Vec<str> = []
@@ -401,19 +381,12 @@ priv fn lib_get_items_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -
         let nick = std.bytes.to_str(body[sp.from..sp.to]) ?? ""
         if !nick.is_empty() { wanted.insert(nick) }
     }
-    let fname = lib_table_filename(typ)
-    let rows: Vec<RpcLibRow> = []
-    let index: Map<str, u64> = Map.new()
-    let global = kicad_cli.erc.global_table(home, fname)
-    let _ = rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0)
-    if !dir.is_empty() {
-        let _ = rpc_lib_rows(mut rows, mut index, home, dir, kicad_cli.paths.join(dir, fname), 2, false, 0)
-    }
     let out = std.bytes.Bytes.new()
-    for r in rows {
+    for spot in libraries_of(home, dir, typ) {
+        let r = spot.row
         if r.disabled { continue }
         if !wanted.is_empty() && !wanted.contains(r.name) { continue }
-        let expanded = home.path(r.uri, dir)
+        let expanded = spot.path.clone()
         if typ == 2 {
             let entries = std.sys.Fs.list(expanded) catch { _ => [] }
             let names: Vec<str> = []
@@ -462,14 +435,14 @@ priv fn lib_get_items_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -
 priv fn dispatch_lib_manage(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let dir = libops_project_dir(s)
     match c.kind {
-        "kiapi.common.commands.AddLibraryTableEntry" => .Some(lib_add_entry_in(lib_manage_home(), dir, body)),
-        "kiapi.common.commands.UpdateLibraryTableEntry" => .Some(lib_update_entry_in(lib_manage_home(), dir, body)),
-        "kiapi.common.commands.DeleteLibraryTableEntry" => .Some(lib_delete_entry_in(lib_manage_home(), dir, body)),
-        "kiapi.common.commands.ReloadLibrary" => .Some(lib_reload_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.AddLibraryTableEntry" => .Some(lib_add_entry_in(lib_manage_home(s.libraries), dir, body)),
+        "kiapi.common.commands.UpdateLibraryTableEntry" => .Some(lib_update_entry_in(lib_manage_home(s.libraries), dir, body)),
+        "kiapi.common.commands.DeleteLibraryTableEntry" => .Some(lib_delete_entry_in(lib_manage_home(s.libraries), dir, body)),
+        "kiapi.common.commands.ReloadLibrary" => .Some(lib_reload_in(lib_manage_home(s.libraries), dir, body)),
         "kiapi.common.commands.LoadAllLibraries" => .Some(lib_load_all_in(body)),
-        "kiapi.common.commands.SearchLibraries" => .Some(lib_search_in(lib_manage_home(), dir, body)),
-        "kiapi.common.commands.GetLibraryItems" => .Some(lib_get_items_in(lib_manage_home(), dir, body)),
-        "kiapi.common.commands.GetItemsFromLibrary" => .Some(lib_get_items_from_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.SearchLibraries" => .Some(lib_search_in(lib_manage_home(s.libraries), dir, body)),
+        "kiapi.common.commands.GetLibraryItems" => .Some(lib_get_items_in(lib_manage_home(s.libraries), dir, body)),
+        "kiapi.common.commands.GetItemsFromLibrary" => .Some(lib_get_items_from_in(lib_manage_home(s.libraries), dir, body)),
         "kiapi.common.commands.FocusOnItems" => .Some(refuse(UNIMPLEMENTED, "FocusOnItems is not available in headless mode")),
         _ => .None,
     }

@@ -1,6 +1,7 @@
 //! Panes beside each other. The pane a host made holds the others: further editors, each with
 //! documents, tabs and a view of its own, and views of other kinds of files.
 use super::assembly_view::{AssemblyEvent, AssemblyView};
+use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
 use super::multiboard_view::{MultiBoardEvent, MultiBoardView};
 use super::pane::KicadBloodPane;
@@ -73,15 +74,54 @@ impl Guest for Entity<MultiBoardView> {
     }
     fn hide(&self, _: &mut App) {}
 }
+impl Guest for Entity<GerbView> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, cx: &App) -> PathBuf {
+        self.read(cx).path().to_owned()
+    }
+    fn unsaved(&self, cx: &App) -> bool {
+        self.read(cx).is_unsaved()
+    }
+    fn save(&self, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |v, cx| v.save(cx))
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    fn hide(&self, _: &mut App) {}
+}
 
 /// Whether a file is shown by a guest and not by an editor of ours.
 pub fn for_guest(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "kicad_mbasm" || e == "kicad_mbsch")
+        || is_gerber_file(path)
 }
 /// `None` for a file that no guest shows.
 pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>) -> Option<Result<Rc<dyn Guest>, String>> {
     if !for_guest(path) {
         return None;
+    }
+    if is_gerber_file(path) {
+        let view = match GerbView::open_entity(path.to_owned(), cx) {
+            Ok(view) => view,
+            Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
+        };
+        view.update(cx, |v, cx| v.set_theme(theme, cx));
+        let id = view.entity_id();
+        cx.subscribe(&view, move |this, _, GerbViewEvent::Open { path, beside }: &GerbViewEvent, cx| {
+            this.open_from(id, path.clone(), *beside, cx);
+        })
+        .detach();
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        return Some(Ok(Rc::new(view)));
     }
     if path.extension().is_some_and(|e| e == "kicad_mbsch") {
         let view = match MultiBoardView::open(path, cx) {
@@ -424,5 +464,24 @@ pub(super) struct Own(pub WeakEntity<KicadBloodPane>);
 impl Render for Own {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.0.update(cx, |pane, cx| pane.alone(window, cx).into_any_element()).unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn for_guest_routes_multiboard_and_gerber_files() {
+        assert!(for_guest(Path::new("sys.kicad_mbsch")));
+        assert!(for_guest(Path::new("sys.kicad_mbasm")));
+        assert!(for_guest(Path::new("board-F_Cu.gbr")));
+        assert!(for_guest(Path::new("board.gbrjob")));
+        assert!(for_guest(Path::new("board.drl")));
+        assert!(for_guest(Path::new("board.G8")));
+        assert!(!for_guest(Path::new("board.kicad_pcb")));
+        assert!(!for_guest(Path::new("sheet.kicad_sch")));
+        assert!(!for_guest(Path::new("image.gif")));
     }
 }

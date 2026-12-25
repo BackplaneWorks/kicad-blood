@@ -10,6 +10,7 @@ pub mod keymap;
 pub mod library;
 pub mod multiboard;
 pub mod multiboard_view;
+pub mod older_version;
 pub mod pad_shapes;
 pub mod page_settings;
 pub mod pair;

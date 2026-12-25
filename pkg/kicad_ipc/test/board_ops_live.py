@@ -18,6 +18,8 @@ def run(server, source):
     with tempfile.TemporaryDirectory() as root:
         path = Path(root) / source.name
         shutil.copy(source, path)
+        (path.parent / "fp-lib-table").write_text(
+            f'(fp_lib_table (version 7) (lib (name "fcc")(type "KiCad")(uri "{library}")(options "")(descr "")))')
         sock = str(path.parent / "board.sock")
         proc = subprocess.Popen([server, "--socket", sock, "--parent-pid", str(os.getpid()), str(path)])
         try:
@@ -41,7 +43,7 @@ def run(server, source):
             call(BOARD + "RefillZones", doc)
             filled = snapshot()
             assert filled != before
-            lib = ld(1, str(library)) + ld(2, part.stem)
+            lib = ld(1, "fcc") + ld(2, part.stem)
             pos = b"\x08" + varint(125000000) + b"\x10" + varint(100000000)
             placed = call(BOARD + "PlaceFootprintFromLibrary", ld(1, doc) + ld(2, lib) + ld(3, pos))
             assert placed and snapshot().count(b"(footprint ") == filled.count(b"(footprint ") + 1

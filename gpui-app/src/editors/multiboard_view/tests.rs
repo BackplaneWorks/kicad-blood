@@ -114,6 +114,13 @@ fn sample() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn a_changed_board_is_refused_with_what_to_do() {
+    let said = refused("Stale child board 'io': file changed on disk since ECO preview");
+    assert!(said.starts_with("'io' was changed") && said.contains("Import changes from boards first"));
+    assert_eq!(refused("Invalid ECO target: J1"), "Invalid ECO target: J1");
+}
+
+#[test]
 #[ignore = "needs KICAD_BLOOD_LIB with multi-board commands"]
 fn blood_checks_edits_and_compares_what_is_not_saved() {
     let (dir, path) = sample();
@@ -145,6 +152,11 @@ fn blood_checks_edits_and_compares_what_is_not_saved() {
     let ids: Vec<_> = report.actions.iter().map(|a| a.id.clone()).collect();
     let got = ask("push", &input(&named, json!({ "expected_diff_json": found["push_diff_json"], "action_ids": ids }))).unwrap();
     let mut boards = got["boards"].clone();
+    let mut stale = named.clone();
+    stale.modules.iter_mut().for_each(|m| m.source_hash = "0".into());
+    let found_stale = ask("validate", &input(&stale, json!({}))).unwrap();
+    let why = ask("push", &input(&stale, json!({ "expected_diff_json": found_stale["push_diff_json"], "action_ids": ids }))).unwrap_err();
+    assert!(why.contains("Import changes from boards first"), "{why}");
     let near = dir.path().join("carrier/carrier.kicad_pcb");
     let text = std::fs::read_to_string(&near).unwrap();
     boards.as_array_mut().unwrap().push(json!({ "path": near, "original": text, "text": text.replacen("+3V3", "MAIN_RAIL", 1) }));
@@ -182,4 +194,44 @@ fn blood_checks_edits_and_compares_what_is_not_saved() {
     let more = edit(&s, json!({ "kind": "module", "action": "discover", "id": "", "record": dir.path().join("daughter/daughter.kicad_pcb") }));
     let m = more.modules.iter().find(|m| m.id == "daughter").unwrap();
     assert_eq!((m.pcb.as_str(), m.entries.len()), ("daughter/daughter.kicad_pcb", 1));
+}
+
+#[test]
+fn a_copy_elsewhere_names_the_same_files() {
+    let d = std::env::temp_dir().join(format!("kb-mb-saveas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    // The new folder has a board of the same name, which is not the one meant.
+    for f in ["one/a/a.kicad_pcb", "two/deep/a/a.kicad_pcb", "one/sys.kicad_mbasm", "one/b.kicad_pcb"] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), f).unwrap();
+    }
+    let (old, new) = (d.join("one/sys.kicad_mbsch"), d.join("two/deep/new.kicad_mbsch"));
+    let whole = d.join("one/b.kicad_pcb").to_string_lossy().into_owned();
+    let mut s = MbSchematic { base: d.join("one"), modules: vec![module("a", [0., 0.], &[]), module("b", [0., 0.], &[])], ..MbSchematic::default() };
+    s.modules[0].pcb = "a/a.kicad_pcb".into();
+    s.modules[0].schematic = "gone/a.kicad_sch".into();
+    s.modules[1].pcb = whole.clone();
+    let to = moved_to(&s, &old, &new);
+    assert_eq!(to.base, d.join("two/deep"));
+    assert_eq!(to.modules[0].pcb, "../../one/a/a.kicad_pcb");
+    assert_eq!(std::fs::read_to_string(mb::resolve_rel(&to.base, &to.modules[0].pcb)).unwrap(), "one/a/a.kicad_pcb");
+    // One that is not there is still looked for where it was.
+    assert_eq!(mb::resolve_rel(&to.base, &to.modules[0].schematic), d.join("one/gone/a.kicad_sch"));
+    assert_eq!((to.modules[1].pcb.as_str(), to.modules[0].project.as_str()), (whole.as_str(), ""));
+    // The assembly was found by the name the schematic no longer has.
+    assert_eq!(to.assembly, "../../one/sys.kicad_mbasm");
+    // Beside the old one, every path stays as it was written.
+    let beside = moved_to(&s, &old, &d.join("one/new.kicad_mbsch"));
+    assert_eq!((beside.modules.clone(), beside.assembly.as_str()), (s.modules.clone(), "sys.kicad_mbasm"));
+
+    assert_eq!(new_file("new", &d.join("two")).unwrap(), d.join("two/new.kicad_mbsch"));
+    assert_eq!(new_file("v1.2", &d).unwrap(), d.join("v1.2.kicad_mbsch"));
+    // Two names of one file that is not there yet.
+    assert!(same_place(&d.join("one/new.kicad_mbsch"), &d.join("two/../one/new.kicad_mbsch")));
+    assert!(!same_place(&d.join("one/new.kicad_mbsch"), &d.join("two/new.kicad_mbsch")));
+    std::fs::write(&new, "").unwrap();
+    for no in ["", "two/", "nowhere/new", "two/deep/new.kicad_mbsch", "two/deep/new"] {
+        assert!(new_file(no, &d).is_err(), "{no}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

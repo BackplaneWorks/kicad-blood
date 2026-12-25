@@ -22,6 +22,7 @@ impl MultiBoardView {
         let (title, wide, body) = match p {
             Panel::Join(j) => ("Add connection".to_owned(), false, self.render_join(j, cx)),
             Panel::Pins(p) => ("Connection manager".to_owned(), true, self.render_pins(p, cx)),
+            Panel::SaveAs(_) => ("Save as".to_owned(), false, self.render_save_as(cx)),
             Panel::Changes(c) => {
                 let what = if c.push { "Update boards" } else { "Import changes from boards" };
                 (format!("{what} ({} change{})", c.actions.len(), if c.actions.len() == 1 { "" } else { "s" }), true, self.render_changes(c, cx))
@@ -39,7 +40,7 @@ impl MultiBoardView {
             .bg(t.panel())
             .border_1()
             .border_color(t.rule())
-            .map(|d| if wide { d.size_full() } else { d.w(px(460.)).max_h_full() })
+            .map(|d| if wide { d.size_full() } else { d.w(px(if matches!(p, Panel::SaveAs(_)) { 720. } else { 460. })).max_w_full().max_h_full() })
             .child(
                 div().h(px(34.)).flex_none().pl_3().pr_1().flex().items_center().border_b_1().border_color(t.line())
                     .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::BOLD).child(title))
@@ -94,6 +95,21 @@ impl MultiBoardView {
                 div().pt_2().flex().justify_end().gap_2()
                     .child(self.button("mb-j-cancel", Icon::Close, "Cancel", false, true).on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))))
                     .child(self.button("mb-j-add", Icon::Check, "Add", true, true).on_click(cx.listener(|this, _, _, cx| this.join(cx)))),
+            )
+    }
+
+    fn render_save_as(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .p_3()
+            .gap_2()
+            .flex()
+            .flex_col()
+            .child(self.line("File", self.field("mb-sa-path", Field::SavePath, "", cx)))
+            .child(div().text_color(self.theme.dim()).child("The boards stay where they are; the new file names the same ones."))
+            .child(
+                div().pt_2().flex().justify_end().gap_2()
+                    .child(self.button("mb-sa-cancel", Icon::Close, "Cancel", false, true).on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))))
+                    .child(self.button("mb-sa-save", Icon::SaveAs, "Save", true, true).on_click(cx.listener(|this, _, _, cx| this.save_as_typed(cx)))),
             )
     }
 

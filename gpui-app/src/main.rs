@@ -2,7 +2,7 @@ use gpui::{App, Application, Bounds, PromptLevel, TitlebarOptions, WindowBounds,
 use kicad_blood_gpui::editors::pane::{KicadBloodPane, Options, Preload};
 use std::{path::PathBuf, time::Instant};
 
-const USAGE: &str = "kicad-blood [--ipc SOCKET] [--timings] [--exit-after SECONDS] [FILE.kicad_pro|.kicad_sch|.kicad_pcb|.kicad_mbsch|.kicad_mbasm]";
+const USAGE: &str = "kicad-blood [--ipc SOCKET] [--timings] [--exit-after SECONDS] [FILE.kicad_pro|.kicad_sch|.kicad_pcb|.kicad_mbsch|.kicad_mbasm|.gbr|.gbrjob|.drl]";
 
 fn main() {
     let started = Instant::now();

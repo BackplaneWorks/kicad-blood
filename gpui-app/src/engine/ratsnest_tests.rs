@@ -123,3 +123,38 @@ fn vias_are_picked_before_their_tracks() {
     assert!(covered > 0 && tracks > 0);
     eprintln!("fill: picks: {vias} vias, {covered} with tracks on them, {tracks} tracks picked beside theirs");
 }
+
+/// What is drawn over a point is told as the engine tells it, without its look at the pours.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn tracks_and_vias_cover_what_the_engine_says() {
+    let mut doc = super::super::open_doc(Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    doc.refresh().unwrap();
+    let scene = doc.scene.clone().unwrap();
+    let copper: Vec<usize> = (0..doc.items.len()).filter(|&i| matches!(doc.items[i].kind, KB_ITEM_TRACK | KB_ITEM_VIA)).collect();
+    let (mut over, mut beside, mut slowest) = (0, 0, std::time::Duration::ZERO);
+    for (n, &i) in copper.iter().step_by((copper.len() / 300).max(1)).enumerate() {
+        let t = doc.items[i];
+        let (turn, off) = (n as f64 * 2.4, [0.05, 0.1, 0.2, 0.4][n % 4]);
+        let drawn = scene.items().iter().zip(&doc.owners).find(|(_, o)| **o == i as u32).map(|(s, _)| &s.shape);
+        let at = match drawn {
+            // On its very edge, a nanometre in and out of it, and between two of them.
+            Some(Shape::Circle(c, r, w)) if n % 2 == 1 => [c[0] + r + w / 2. + [0., -1e-6, 1e-6, 4e-7][n / 2 % 4], c[1]],
+            Some(Shape::Line(a, b, w)) if n % 2 == 1 && a[1] == b[1] => [(a[0] + b[0]) / 2., a[1] + w / 2. + [0., -1e-6, 1e-6, 4e-7][n / 2 % 4]],
+            _ => [mm(t.at_x) + off * turn.cos(), mm(t.at_y) + off * turn.sin()].map(|v| (v * 1e6).round() / 1e6),
+        };
+        let began = std::time::Instant::now();
+        let near = doc.hits(at, 0.5).unwrap();
+        slowest = slowest.max(began.elapsed());
+        let under = doc.hits(at, 0.).unwrap();
+        let near: Vec<u32> = near.into_iter().filter(|k| copper.binary_search(&(*k as usize)).is_ok()).collect();
+        let covering = doc.covering(&near, at, &scene).unwrap();
+        for k in near {
+            let ours = covering.contains(&k);
+            assert_eq!(ours, under.contains(&k), "{at:?} {:?}", doc.items[k as usize]);
+            if ours { over += 1 } else { beside += 1 }
+        }
+    }
+    assert!(over > 20 && beside > 20);
+    eprintln!("fill: {over} over the point, {beside} beside it, slowest hit test {slowest:?}");
+}

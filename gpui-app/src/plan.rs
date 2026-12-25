@@ -260,7 +260,9 @@ impl Plan {
     pub fn layer_of(&self, id: &str) -> Option<&str> {
         let corridors = self.corridors.iter().map(|c| (&c.id, &c.layer));
         let planes = self.planes.iter().map(|p| (&p.id, &p.layer));
-        corridors.chain(planes).find(|i| i.0 == id).map(|i| i.1.as_str())
+        let splits = self.splits.iter().map(|s| (&s.id, &s.layer));
+        let notes = self.notes.iter().filter(|n| !matches!(n.layer.as_str(), "" | "*")).map(|n| (&n.id, &n.layer));
+        corridors.chain(planes).chain(splits).chain(notes).find(|i| i.0 == id).map(|i| i.1.as_str())
     }
     pub fn has(&self, id: &str) -> bool {
         self.layer_of(id).is_some() || self.notes.iter().any(|n| n.id == id)
@@ -314,7 +316,12 @@ impl Plan {
     pub fn bounds(&self, id: &str) -> Option<Rect> {
         let corridor = self.corridors.iter().find(|c| c.id == id).map(|c| (c.path.iter(), c.width * 0.5));
         let plane = || self.planes.iter().find(|p| p.id == id).and_then(|p| p.outline.first()).map(|o| (o.iter(), 0.));
-        let (path, around) = corridor.or_else(plane)?;
+        if let Some(n) = self.notes.iter().find(|n| n.id == id) {
+            let [x, y] = n.at;
+            return Some([x, y, x, y]);
+        }
+        let split = || self.splits.iter().find(|s| s.id == id).map(|s| (s.path.iter(), 0.));
+        let (path, around) = corridor.or_else(plane).or_else(split)?;
         let area = path.fold(None, |a: Option<Rect>, &[x, y]| {
             let [l, t, r, b] = a.unwrap_or([x, y, x, y]);
             Some([l.min(x), t.min(y), r.max(x), b.max(y)])

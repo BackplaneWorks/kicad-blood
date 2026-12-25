@@ -536,3 +536,54 @@ test "sheet suffixes distinguish reused parts and combine units across sheets" {
                (names.contains("U1_B.1") && names.contains("U2_B.2"))
     }
 }
+
+test "live rule areas on a reused child share field geometry but keep each parent exclusion" {
+    let root = """
+(kicad_sch (version 20250114) (uuid "root")
+  (sheet (at 10 10) (size 10 10) (uuid "a") (on_board no)
+    (property "Sheetname" "A") (property "Sheetfile" "sub.kicad_sch"))
+  (sheet (at 40 10) (size 10 10) (uuid "b") (on_board yes)
+    (property "Sheetname" "B") (property "Sheetfile" "sub.kicad_sch")))
+"""
+    let sub = """
+(kicad_sch (version 20250114) (uuid "child")
+  (lib_symbols (symbol "Device:R" (in_bom yes) (on_board yes)
+    (symbol "R_0_1" (rectangle (start -1 -1) (end 1 1)))
+    (symbol "R_1_1" (pin passive line (at 0 2 270) (length 1) (name "~") (number "1")))))
+  (rule_area (in_bom no) (on_board yes) (dnp yes)
+    (polyline (pts (xy 34 19) (xy 36 19) (xy 36 21) (xy 34 21) (xy 34 19)) (uuid "area")))
+  (symbol (lib_id "Device:R") (at 20 20 0) (unit 1) (uuid "part") (in_bom yes) (on_board yes)
+    (property "Reference" "R1" (at 20 18 0))
+    (property "Value" "10k" (at 35 20 0) (effects (font (size 1.27 1.27))))
+    (pin "1" (uuid "pin"))
+    (instances (project "root" (path "/root/a" (reference "R1") (unit 1))
+                               (path "/root/b" (reference "R2") (unit 1))))))
+"""
+    let texts: Map<str, str> = Map.new()
+    texts.insert("root.kicad_sch", root.clone())
+    texts.insert("root.kicad_pro", "{}")
+    for inside in [false, true, false] {
+        let child = if inside { sub.clone() } else { sub.replace("35 20 0", "22 20 0") }
+        texts.insert("sub.kicad_sch", child.clone())
+        let files: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+        files.insert("root.kicad_sch", eeschema.schematic.parse_schematic_str(root, "root.kicad_sch")?)
+        files.insert("sub.kicad_sch", eeschema.schematic.parse_schematic_str(child, "sub.kicad_sch")?)
+        let proj = eeschema.schematic.SchematicProject {
+            root_path: "root.kicad_sch", project_name: "root", root_uuid: "root",
+            sheets_by_file: move files, erc_settings: eeschema.schematic.default_erc_settings(),
+        }
+        provide { std.sys.Host } { proj.settle_rule_areas(texts) }
+        let all = eeschema.netlist.extract_project_components(proj)
+        assert all.components.len() == 2
+        assert (all.components[0].ref_des == "R1" && all.components[1].ref_des == "R2") ||
+               (all.components[0].ref_des == "R2" && all.components[1].ref_des == "R1")
+        for c in all.components {
+            assert c.dnp == inside && c.in_bom != inside
+            assert c.on_board == (c.ref_des == "R2")
+        }
+        let board = eeschema.netlist.extract_project_netlist(proj, true)
+        assert board.components.len() == 1 && board.components[0].ref_des == "R2"
+        assert board.nets.len() == 1 && board.nets[0].nodes.len() == 1
+        assert board.nets[0].nodes[0].ref_des == "R2"
+    }
+}

@@ -269,7 +269,7 @@ impl Doc {
     /// What was hit: its place among the items, and its number or that of the part it is in.
     fn places_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<(u32, u64)>> {
         let mut hits = self.hits(at, t)?;
-        self.vias_first(at, &mut hits)?;
+        self.vias_first(at, &mut hits, scene)?;
         hits.retain(|&i| self.ids.get(i as usize).is_some_and(|&id| accept(id)));
         if self.owners.len() != scene.items().len() || hits.is_empty() {
             return Ok(hits.iter().map(|&i| (i, self.ids[i as usize])).collect());
@@ -294,17 +294,45 @@ impl Doc {
         // What has no shape of its own cannot be hidden.
         Ok((0..hits.len()).filter(|&k| seen[k] || !drawn[k]).map(|k| (hits[k], ids[k])).collect())
     }
+    /// Which of these tracks and vias are drawn over `at`. Asking the engine would look at all pours there again.
+    fn covering(&self, items: &[u32], at: XY, scene: &Scene) -> R<Vec<u32>> {
+        if self.owners.len() != scene.items().len() {
+            return self.hits(at, 0.);
+        }
+        // In whole nanometres, as the engine has them: on a rim a rounding error in millimetres would decide.
+        let nm = |v: f64| (v * 1e6).round();
+        let at_nm = at.map(nm);
+        let away = |q: XY| ((at_nm[0] - q[0]).powi(2) + (at_nm[1] - q[1]).powi(2)).sqrt();
+        let mut under = vec![];
+        for (shape, owner) in scene.items().iter().zip(&self.owners).filter(|(_, o)| items.contains(o)) {
+            let within = match &shape.shape {
+                Shape::Line(a, b, w) => {
+                    let (a, b) = (a.map(nm), b.map(nm));
+                    let d = [b[0] - a[0], b[1] - a[1]];
+                    let long = d[0] * d[0] + d[1] * d[1];
+                    let along = if long > 0. { (((at_nm[0] - a[0]) * d[0] + (at_nm[1] - a[1]) * d[1]) / long).clamp(0., 1.) } else { 0. };
+                    away([a[0] + d[0] * along, a[1] + d[1] * along]) <= nm(*w) / 2.
+                }
+                Shape::Circle(c, r, w) => away(c.map(nm)) <= nm(*r) + nm(*w) / 2.,
+                _ => return self.hits(at, 0.),
+            };
+            if within {
+                under.push(*owner);
+            }
+        }
+        Ok(under)
+    }
     /// Orders the vias and tracks among `hits` as KiCad does: what is under `at` itself before what
     /// is only near, and a via before the tracks that end on it, which can be had anywhere along
     /// them. Everything else keeps its place.
-    fn vias_first(&self, at: XY, hits: &mut [u32]) -> R<()> {
+    fn vias_first(&self, at: XY, hits: &mut [u32], scene: &Scene) -> R<()> {
         let kind = |i: u32| self.items.get(i as usize).map(|t| t.kind);
         let places: Vec<usize> = (0..hits.len()).filter(|&k| matches!(kind(hits[k]), Some(KB_ITEM_TRACK | KB_ITEM_VIA))).collect();
         if !places.iter().any(|&k| kind(hits[k]) == Some(KB_ITEM_VIA)) || places.len() < 2 {
             return Ok(());
         }
-        let under = self.hits(at, 0.)?;
         let mut lines: Vec<u32> = places.iter().map(|&k| hits[k]).collect();
+        let under = self.covering(&lines, at, scene)?;
         lines.sort_by_key(|i| match under.contains(i) {
             true if kind(*i) == Some(KB_ITEM_VIA) => 0,
             true => 1,

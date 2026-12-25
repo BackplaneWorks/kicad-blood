@@ -32,11 +32,11 @@ priv fn import_units(units: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
-priv fn imported_part(d: Open, lib: str, id: str, old: str, offset: i64) -> Option<str> needs { std.sys.Fs } {
+priv fn imported_part(d: Open, libs: [LibrarySpot], lib: str, id: str, old: str, offset: i64) -> Option<str> needs { std.sys.Fs } {
     let parts = lib.split(":")
     if parts.len() != 2 || lib.contains("/") || lib.contains("\\") || lib.contains("\"") { return .None }
-    let .Some(dir) = resolve_pretty_dir(d, parts[0]) else { return .None }
-    let raw = std.sys.Fs.read_text("$dir/${parts[1]}.kicad_mod") catch { _ => return .None }
+    let .Ok(file) = footprint_file(libs, parts[0], parts[1]) else { return .None }
+    let raw = std.sys.Fs.read_text(file) catch { _ => return .None }
     let x = offset
     let y: i64 = 0
     let angle: f64 = 0.0
@@ -54,15 +54,15 @@ priv fn imported_part(d: Open, lib: str, id: str, old: str, offset: i64) -> Opti
     .Some(pair.0.clone())
 }
 
-priv fn import_netlist(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+priv fn import_netlist(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if d.kind != DOC_PCB { return unhandled(c.kind) }
     let file = text(body, 2)
     let path = file_from(d.dir, file)
     let raw = std.sys.Fs.read_text(path) catch { _ => return refuse(BAD, "netlist file '$path' could not be opened") }
-    import_netlist_text(mut d, c, body, raw, "unable to handle netlist file '$path'")
+    import_netlist_text(mut d, c, body, home, raw, "unable to handle netlist file '$path'")
 }
 
-priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], raw: str, bad: str) -> Reply needs { std.sys.Fs, std.sys.Random } {
+priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], home: eeschema.erc.LibraryHome, raw: str, bad: str) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if raw.trim().is_empty() { return refuse(BAD, bad) }
     let source = kicad_sexpr.tree(raw) catch { _ => return refuse(BAD, bad) }
     if source.head() != "export" { return refuse(BAD, bad) }
@@ -106,6 +106,7 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], raw: str, bad: str
     let reconnect = if dry { "Reconnect" } else { "Reconnected" }
     let edits: Vec<kicad_doc.Edit> = []
     let used: Set<str> = Set.new()
+    let libs = libraries_of(home, d.dir, LIB_FOOTPRINTS)
     let refs: Set<str> = Set.new()
     let report = ""
     let warnings: u64 = 0
@@ -129,7 +130,7 @@ priv fn import_netlist_text(mut d: Open, c: Call, body: [u8], raw: str, bad: str
         let src = old.clone()
         if src.is_empty() || (uint(body, 6) != 0 && !lib.is_empty() && !src.starts_with("(footprint \"$lib\"")) {
             if !override && src.contains("(locked yes)") { warnings += 1; report.push("Locked $reference.\n"); continue }
-            let .Some(new) = imported_part(d, lib, id, old, added.to_i64() * 10000000) else {
+            let .Some(new) = imported_part(d, libs, lib, id, old, added.to_i64() * 10000000) else {
                 errors += 1; report.push("Cannot load footprint '$lib' for $reference.\n"); continue
             }
             src = new.clone()

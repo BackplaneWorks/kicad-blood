@@ -16,7 +16,9 @@ priv struct Row {
     more: str = ""
     /// The copper it lies on.
     beside: str = ""
-    attrs: str = "UNITS=MM\n"
+    attrs: str = ""
+    /// The copper right above and below a core.
+    beds: Vec<str> = []
     side: str = ""
     /// Whether the stackup says what it is made of.
     spec: bool = false
@@ -67,7 +69,7 @@ priv fn drill_rows(board: kicad_cli.model.BoardModel, spans: [DrillLayer]) -> Ve
         let (a, b) = (copper_number(d.first, count), copper_number(d.last, count))
         out.push((in_order([a, b, 1, 1, if up { b } else { a }, if up { a } else { b }]), Row {
             kind: "DRILL", name: d.name.clone(), more: span_lines(d), what: .Holes, drill: d.clone(), plated: true,
-            attrs: if up { "UNITS=MM\n.drill_layer_direction=bottom2top\n" } else { "UNITS=MM\n" } }))
+            attrs: if up { ".drill_layer_direction=bottom2top\n" } else { "" } }))
     }
     let passes: Vec<Redrill> = []
     for i in 0..board.vias.len() { let v = board.vias[i]; add_passes(mut passes, count, v.redrills, v.x, v.y, drilled_ring(v), 0, i) }
@@ -84,7 +86,7 @@ priv fn drill_rows(board: kicad_cli.model.BoardModel, spans: [DrillLayer]) -> Ve
         }
         if known { continue }
         let (lo, hi) = (std.num.min(d.entry, d.stop), std.num.max(d.entry, d.stop))
-        let attrs = if d.entry > d.stop { "UNITS=MM\n.drill_layer_direction=bottom2top\n" } else { "UNITS=MM\n" }
+        let attrs = if d.entry > d.stop { ".drill_layer_direction=bottom2top\n" } else { "" }
         let next = if d.entry == count { d.stop - 1 } else { d.stop + 1 }
         if (d.entry == 1 || d.entry == count) && next >= 1 && next <= count { attrs = "${attrs}.backdrill_penetrate_stop_layer=${drill_layer(board, next, next).top}\n" }
         let layer = drill_layer(board, lo, hi)
@@ -103,8 +105,8 @@ priv fn drill_rows(board: kicad_cli.model.BoardModel, spans: [DrillLayer]) -> Ve
 }
 
 /// A thing on the board's edge: its outlines as cut, then its slots.
-priv fn rout_sheet(board: kicad_cli.model.BoardModel, profile: kicad_plot.PolySet, chains: [Vec<RoutElem>], open_chain: bool, merged: bool) -> Sheet {
-    let s = sheet_new()
+priv fn rout_sheet(f: Form, board: kicad_cli.model.BoardModel, profile: kicad_plot.PolySet, chains: [Vec<RoutElem>], open_chain: bool, merged: bool) -> Sheet {
+    let s = sheet_new(f)
     let chain: u64 = 1
     // Without a closed outline only the slots are cut.
     if !open_chain && !merged {
@@ -181,22 +183,19 @@ priv fn rout_mark(chain: u64, plated: bool) -> Mark {
 }
 
 /// The matrix, layer by layer.
-priv fn job_rows(board: kicad_cli.model.BoardModel, structure: pcbnew.structure.Structure, docs: [str], top: bool, bottom: bool) -> Vec<Row> {
+priv fn job_rows(f: Form, board: kicad_cli.model.BoardModel, structure: pcbnew.structure.Structure, docs: [str], top: bool, bottom: bool) -> Vec<Row> {
     let rows: Vec<Row> = []
     if top { rows.push(Row { kind: "COMPONENT", name: "comp_+_top", what: .Parts, lay: "F.Cu" }) }
     let front: Vec<(str, str)> = [("F.Silkscreen", "SILK_SCREEN"), ("F.Paste", "SOLDER_PASTE"), ("F.Mask", "SOLDER_MASK")]
-    for x in front { push_face(mut rows, board, x.0, x.1, "F.Cu") }
+    for x in front { push_face(mut rows, f, board, x.0, x.1, "F.Cu") }
     for r in flex_plies(structure, true) { rows.push(r.clone()) }
     let copper: Vec<str> = []
     for l in board.layers { if l.name.ends_with(".Cu") { copper.push(l.name.clone()) } }
     for i in 0..copper.len() {
         rows.push(Row { kind: copper_kind(board, copper[i]), name: copper_name(board, copper[i]), lay: copper[i].clone(), what: .Drawn, spec: true,
-            side: if i == 0 { "TOP" } else if i + 1 == copper.len() { "BOTTOM" } else { "INNER" }, attrs: build_layer_attrlist(board, copper[i], true, false, false, false) })
+            side: if i == 0 { "TOP" } else if i + 1 == copper.len() { "BOTTOM" } else { "INNER" }, attrs: build_layer_attrlist(f, board, copper[i], true, false, false, false) })
         if i + 1 == copper.len() { break }
         let sheets = dielectric_names(board, i + 1)
-        // Every sheet of a core lies between the same two coppers.
-        let above = rows.len() + 1
-        let below = above + sheets.len() + 1
         for name in sheets {
             let kind = if i % 2 == 0 { "CORE" } else { "PREPREG" }
             let stuff = "FR4"
@@ -207,13 +206,14 @@ priv fn job_rows(board: kicad_cli.model.BoardModel, structure: pcbnew.structure.
                 stuff = sm.material.clone()
             }
             let more = if stuff.is_empty() { "    DIELECTRIC_TYPE=$kind\n" } else { "    DIELECTRIC_TYPE=$kind\n    DIELECTRIC_NAME=$stuff\n" }
-            if kind == "CORE" { more = "${more}    CU_TOP=$above\n    CU_BOTTOM=$below\n" }
-            rows.push(Row { kind: "DIELECTRIC", name: name.clone(), more: move more, side: "INNER", spec: thick > 0, attrs: build_layer_attrlist(board, name, false, false, false, true) })
+            // Every sheet of a core lies between the same two coppers.
+            let beds: Vec<str> = if kind == "CORE" { [copper[i].clone(), copper[i + 1].clone()] } else { [] }
+            rows.push(Row { kind: "DIELECTRIC", name: name.clone(), more: move more, beds: move beds, side: "INNER", spec: thick > 0, attrs: build_layer_attrlist(f, board, name, false, false, false, true) })
         }
     }
     let back: Vec<(str, str)> = [("B.Mask", "SOLDER_MASK"), ("B.Paste", "SOLDER_PASTE"), ("B.Silkscreen", "SILK_SCREEN")]
     for r in flex_plies(structure, false) { rows.push(r.clone()) }
-    for x in back { push_face(mut rows, board, x.0, x.1, "B.Cu") }
+    for x in back { push_face(mut rows, f, board, x.0, x.1, "B.Cu") }
     for r in flex_zones(structure) { rows.push(r.clone()) }
     if has_structure(structure) { mark_flex(mut rows, structure, board.copper_layers) }
     let spans = plated_layers(board)
@@ -227,7 +227,7 @@ priv fn job_rows(board: kicad_cli.model.BoardModel, structure: pcbnew.structure.
             for v in board.vias { if protected_side(v, kind, front) && touches(v, board.copper_layers, if front { "F.Cu" } else { "B.Cu" }) { any = true; break } }
             if !any { continue }
             rows.push(Row { kind: "DOCUMENT", name: if front { "${kind}_front" } else { "${kind}_back" }, side: if front { "TOP" } else { "BOTTOM" }, spec: true, what: .Guard, lay: kind.clone(), plated: front,
-                attrs: build_layer_attrlist(board, if front { "f.cu" } else { "b.cu" }, true, false, false, false) })
+                attrs: build_layer_attrlist(f, board, if front { "f.cu" } else { "b.cu" }, true, false, false, false) })
         }
     }
     for d in spans { if !d.treatment.is_empty() { rows.push(Row { kind: "DOCUMENT", name: d.name.clone(), more: span_lines(d), what: .Treated, drill: d.clone() }) } }
@@ -256,7 +256,7 @@ priv fn unlike_names(mut board: kicad_cli.model.BoardModel, mut rows: Vec<Row>) 
         for k in 0..board.layers.len() { if canon_layer(board.layers[k].name) == canon_layer(rows[i].lay) { board.layers[k].label = name.clone() } }
     }
     for i in 0..rows.len() {
-        if !rows[i].more.contains("START_NAME=") { continue }
+        if !rows[i].more.contains("START_NAME=") || rows[i].drill.top.is_empty() { continue }
         let d = drill_layer(board, rows[i].drill.first, rows[i].drill.last)
         rows[i].drill.top = d.top.clone()
         rows[i].drill.bottom = d.bottom.clone()
@@ -270,12 +270,12 @@ priv fn guarded(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, kind:
 }
 
 /// Silkscreen, paste and mask.
-priv fn push_face(mut rows: Vec<Row>, board: kicad_cli.model.BoardModel, lay: str, kind: str, copper: str) {
+priv fn push_face(mut rows: Vec<Row>, f: Form, board: kicad_cli.model.BoardModel, lay: str, kind: str, copper: str) {
     if !enabled_layer(board, lay) { return }
     let mask = lay.ends_with(".Mask")
     rows.push(Row { kind: kind.clone(), name: layer_export_name(board, lay), beside: copper.clone(), lay: lay.clone(), what: .Drawn,
         side: if copper == "F.Cu" { "TOP" } else { "BOTTOM" }, spec: mask && mask_thickness(board, lay) > 0,
-        attrs: build_layer_attrlist(board, lay, false, mask, lay.ends_with(".Silkscreen"), false) })
+        attrs: build_layer_attrlist(f, board, lay, false, mask, lay.ends_with(".Silkscreen"), false) })
 }
 
 priv fn mask_thickness(board: kicad_cli.model.BoardModel, lay: str) -> i64 {
@@ -294,6 +294,9 @@ priv fn matrix_text(rows: [Row]) -> str {
         b.push_str("    NAME=${r.name}\n    OLD_NAME=\n    POLARITY=POSITIVE\n")
         if !r.beside.is_empty() { for j in 0..rows.len() { if rows[j].what is .Drawn && rows[j].lay == r.beside { b.push_str("    REF=${j + 2}\n") } } }
         b.push_str(r.more)
+        for k in 0..r.beds.len() {
+            for j in 0..rows.len() { if rows[j].what is .Drawn && rows[j].lay == r.beds[k] { b.push_str(if k == 0 { "    CU_TOP=${j + 2}\n" } else { "    CU_BOTTOM=${j + 2}\n" }) } }
+        }
         b.push_str("    COLOR=0\n}\n\n")
     }
     b.to_str() ?? ""
@@ -305,7 +308,7 @@ priv fn push_stack_rows(mut b: std.bytes.Bytes, rows: [Row]) {
         if r.context != "BOARD" { continue }
         b.push_str("        <Layer LayerName=\"${r.name}\" LayerType=\"${r.kind}\"")
         if !r.side.is_empty() { b.push_str(" Side=\"${r.side}\"") }
-        if r.kind == "DRILL" || r.kind == "ROUT" { b.push_str(" MechStartLayerName=\"${r.drill.top}\" MechEndLayerName=\"${r.drill.bottom}\"") }
+        if (r.kind == "DRILL" || r.kind == "ROUT") && !r.drill.top.is_empty() { b.push_str(" MechStartLayerName=\"${r.drill.top}\" MechEndLayerName=\"${r.drill.bottom}\"") }
         if r.spec { b.push_str(">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"${r.name}\"/>\n          </SpecRef>\n        </Layer>\n") }
         else { b.push_str("/>\n") }
     }
@@ -313,9 +316,11 @@ priv fn push_stack_rows(mut b: std.bytes.Bytes, rows: [Row]) {
 
 /// Everything but the profile and what describes the job.
 priv fn write_job(board_in: kicad_cli.model.BoardModel, out_dir: str, layers_dir: str, docs: [str], routing: Sheet, top: bool, bottom: bool,
-                  heights: Map<str, i64>, hidden: Set<str>, error: i64, structure: pcbnew.structure.Structure) -> bool needs { std.sys.Fs } {
+                  heights: Map<str, i64>, hidden: Set<str>, error: i64, structure: pcbnew.structure.Structure, want: OdbOptions, form: Form, mut told: Vec<str>) -> bool needs { std.sys.Fs } {
     let board = board_in.clone()
-    let rows = job_rows(board, structure, docs, top, bottom)
+    let rows = shown_rows(mut board, want, job_rows(form, board, structure, docs, top, bottom), mut told)
+    let named = shows(want, "A") || shows(want, "G")
+    if !named && shows(want, "Y") && has_shorts(board) { named = true; told.push("ODB++ fabrication data includes EDA nets for intentional shorts.") }
     unlike_names(mut board, mut rows)
     let o = order_of(board)
     let l = links_of(board, o)
@@ -329,49 +334,54 @@ priv fn write_job(board_in: kicad_cli.model.BoardModel, out_dir: str, layers_dir
         let dir = std.path.join(layers_dir, r.name)
         mkdir_p(dir)
         let tools = ""
-        let made = sheet_new()
+        let made = sheet_new(form)
         match r.what {
-            .Drawn => { made = layer_sheet(board, o, mut l, mut ties, r.lay, r.name, error) }
-            .Guard => { made = guard_sheet(board, o, mut l, r.lay, r.plated, r.name) }
-            .Treated => { made = treatment_sheet(board, o, mut l, r.drill) }
-            .Holes => { let both = drill_sheet(board, o, mut l, r.drill, r.plated); made = both.0.clone(); tools = both.1.clone() }
-            .Again => { let both = redrill_sheet(board, o, mut l, r.passes, r.name); made = both.0.clone(); tools = both.1.clone() }
+            .Drawn => { made = layer_sheet(form, board, o, mut l, mut ties, r.lay, r.name, error) }
+            .Guard => { made = guard_sheet(form, board, o, mut l, r.lay, r.plated, r.name) }
+            .Treated => { made = treatment_sheet(form, board, o, mut l, r.drill) }
+            .Holes => { let both = drill_sheet(form, board, o, mut l, r.drill, r.plated); made = both.0.clone(); tools = both.1.clone() }
+            .Again => { let both = redrill_sheet(form, board, o, mut l, r.passes, r.name); made = both.0.clone(); tools = both.1.clone() }
             .Rout => { made = routing.clone() }
-            .Flex => { made = flex_sheet(structure, r.lay) }
+            .Flex => { made = flex_sheet(form, structure, r.lay) }
             .Parts => {
-                let parts = build_components_file(board, o, l, r.lay, heights)
+                let parts = build_components_file(form, want, board, o, l, r.lay, heights, mut told)
                 if !parts.is_empty() && !write_file(std.path.join(dir, "components"), parts) { return false }
             }
             .Blank => {}
         }
-        if !write_file(std.path.join(dir, "features"), sheet_text(made)) || !write_file(std.path.join(dir, "attrlist"), r.attrs) { return false }
+        if !write_file(std.path.join(dir, "features"), sheet_text(made)) || !write_file(std.path.join(dir, "attrlist"), "UNITS=${unit_word(form)}\n${r.attrs}") { return false }
         if !tools.is_empty() && !write_file(std.path.join(dir, "tools"), tools) { return false }
     }
     let step = std.path.join(std.path.join(out_dir, "steps"), "pcb")
-    let names = net_labels(board)
-    if !write_file(std.path.join(std.path.join(std.path.join(step, "netlists"), "cadnet"), "netlist"), build_cadnet_netlist(board, names)) { return false }
+    let names = net_labels(board, want.anonymous)
+    if shows(want, "Y") {
+        let points = std.path.join(std.path.join(step, "netlists"), "cadnet")
+        mkdir_p(points)
+        if !write_file(std.path.join(points, "netlist"), build_cadnet_netlist(form, board, names)) { return false }
+    }
+    if !named { ties = [] }
     let now = if board.created.len() >= 19 { board.created[0..19].clone() } else { "1970-01-01T00:00:00" }
     let eda = std.path.join(step, "eda")
     mkdir_p(eda)
     let uid = rows.len() + 1
     let data = std.bytes.Bytes.with_capacity(65536)
-    data.push_str("# $now\nHDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
+    data.push_str("# $now\nHDR KiCad EDA 10.99.0-bp.17.4\nUNITS=${unit_word(form)}\nLYR")
     for name in l.layers { data.push_byte(32); data.push_str(name) }
     data.push_byte(10)
     push_attributes(mut data, sym_new(), sym_new())
-    for i in 0..o.names.len() {
+    for i in 0..(if named { o.names.len() } else { 0 }) {
         data.push_str("#NET $i\nNET "); data.push_str(names.lookup(o.names[i]) ?? NO_NET)
         data.push_str(if ties.is_empty() { " ;;\n" } else { " ;;;;ID=${uid + i + 1}\n" })
-        for row in l.nets[i] { data.push_bytes(l.rows[row].view_of()) }
+        for row in l.nets[i] { if shows(want, "A") || !(l.rows[row].to_str() ?? "").starts_with("SNT TOP") { data.push_bytes(l.rows[row].view_of()) } }
     }
-    emit_eda_packages(mut data, board, hidden, error)
+    if shows(want, "C") { emit_eda_packages(mut data, form, board, hidden, error) }
     if !write_file(std.path.join(eda, "data"), data.to_str() ?? "") { return false }
     if !ties.is_empty() {
         let first = uid
         uid += o.names.len()
         ties.sort_by_key(|x: Tie| (x.layer.clone(), x.index))
         let b = std.bytes.Bytes.new()
-        b.push_str("UNITS=MM\nLYR")
+        b.push_str("UNITS=${unit_word(form)}\nLYR")
         for name in l.layers { b.push_byte(32); b.push_str(name) }
         b.push_byte(10)
         for x in ties {
@@ -386,16 +396,16 @@ priv fn write_job(board_in: kicad_cli.model.BoardModel, out_dir: str, layers_dir
         if !write_file(std.path.join(eda, "shortf"), b.to_str() ?? "") { return false }
     }
     if has_structure(structure) && !structure.regions.is_empty() {
-        if !write_file(std.path.join(step, "zones"), zones_text(structure, rows, mut uid)) { return false }
+        if !write_file(std.path.join(step, "zones"), zones_text(form, structure, rows, mut uid)) { return false }
     }
     let fonts = std.path.join(out_dir, "fonts")
     mkdir_p(fonts)
     if !write_file(std.path.join(fonts, "standard"), build_standard_font()) { return false }
     let table = std.path.join(out_dir, "matrix")
-    if !write_file(std.path.join(table, "stackup.xml"), build_stackup_xml(board, rows)) || !write_file(std.path.join(table, "matrix"), matrix_text(rows)) { return false }
+    if shows(want, "S") && !write_file(std.path.join(table, "stackup.xml"), build_stackup_xml(form, board, rows)) || !write_file(std.path.join(table, "matrix"), matrix_text(rows)) { return false }
     let day = now.replace("-", "").replace(":", "").replace("T", ".")
     write_file(std.path.join(std.path.join(out_dir, "misc"), "info"),
-        "JOB_NAME=job\nUNITS=MM\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\nCREATION_DATE=$day\nSAVE_DATE=$day\nSAVE_APP=KiCad EDA 10.99.0-bp.17.4\nMAX_UID=$uid\n")
+        "JOB_NAME=job\nUNITS=${unit_word(form)}\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\nCREATION_DATE=$day\nSAVE_DATE=$day\nSAVE_APP=KiCad EDA 10.99.0-bp.17.4\n${if want.model.is_empty() { "" } else { "PRODUCT_MODEL_NAME=${want.model}\n" }}MAX_UID=$uid\n")
 }
 
 priv const NO_NET: str = r#"$NONE$"#
@@ -440,13 +450,14 @@ priv fn note_code(mut out: Vec<str>, mut seen: Map<str, bool>, net: str) {
 }
 
 /// What each net is called in the job. Those that would be called the same get a number.
-priv fn net_labels(board: kicad_cli.model.BoardModel) -> Map<str, str> {
+priv fn net_labels(board: kicad_cli.model.BoardModel, anonymous: bool) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     let used: Set<str> = Set.new()
     let bases: Set<str> = Set.new()
     let codes = net_codes(board)
     used.insert(NO_NET.clone())
     out.insert("", NO_NET.clone())
+    if anonymous { for i in 1..codes.len() { out.insert(codes[i].clone(), "NET_$i") }; return out }
     for i in 1..codes.len() { bases.insert(legal_net_name(codes[i])) }
     for i in 1..codes.len() {
         let base = legal_net_name(codes[i])
@@ -462,7 +473,7 @@ priv fn net_labels(board: kicad_cli.model.BoardModel) -> Map<str, str> {
 priv fn openings(front: bool, back: bool) -> str { if front && back { "e" } else if front { "s" } else if back { "p" } else { "c" } }
 
 /// Test points, net by net in KiCad's numbering.
-priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel, names: Map<str, str>) -> str {
+priv fn build_cadnet_netlist(f: Form, board: kicad_cli.model.BoardModel, names: Map<str, str>) -> str {
     let codes = net_codes(board)
     let ids: Map<str, u64> = Map.new()
     let points: Vec<std.bytes.Bytes> = []
@@ -480,7 +491,7 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel, names: Map<str, 
         let met: u64 = 0
         for n in ends.lookup((v.x, v.y)) ?? [] { if n == net { met += 1 } }
         let b = std.bytes.Bytes.new()
-        b.push_u64(net); b.push_byte(32); push_num(mut b, v.drill_nm / 2); b.push_byte(32); push_at(mut b, v.x, v.y)
+        b.push_u64(net); b.push_byte(32); push_num(mut b, f, v.drill_nm / 2); b.push_byte(32); push_at(mut b, f, v.x, v.y)
         b.push_str(if lo != 1 { " D " } else if hi != count { " T " } else { " B " })
         b.push_str(if met >= 2 { "m " } else { "e " })
         b.push_str(openings(lo == 1 && !v.tent_front, hi == count && !v.tent_back)); b.push_str(" staggered 0 0 0 v\n")
@@ -494,12 +505,12 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel, names: Map<str, 
             let net = if pad.kind == "np_thru_hole" { 0 } else { ids.lookup(pad.net) ?? 0 }
             let b = std.bytes.Bytes.new()
             b.push_u64(net); b.push_byte(32)
-            if pad.drill_nm > 0 { push_num(mut b, drill_size(pad) / 2) } else { b.push_str("0.002") }
-            b.push_byte(32); push_at(mut b, pad.x, pad.y)
+            if pad.drill_nm > 0 { push_num(mut b, f, drill_size(pad) / 2) } else { b.push_str("0.002") }
+            b.push_byte(32); push_at(mut b, f, pad.x, pad.y)
             b.push_str(if front && back { " B " } else if front { " T " } else { " D " })
             if pad.drill_nm <= 0 {
                 let land = kicad_cli.model.pad_on(pad, if front { "F.Cu" } else { "B.Cu" })
-                push_num(mut b, land.sx); b.push_byte(32); push_num(mut b, if land.shape == "circle" { land.sx } else { land.sy }); b.push_byte(32)
+                push_num(mut b, f, land.sx); b.push_byte(32); push_num(mut b, f, if land.shape == "circle" { land.sx } else { land.sy }); b.push_byte(32)
             }
             b.push_str("e "); b.push_str(openings(pad_on_layer(pad, "F.Mask"), pad_on_layer(pad, "B.Mask")))
             if pad.drill_nm > 0 { b.push_str(" staggered 0 0 0") }
@@ -509,7 +520,7 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel, names: Map<str, 
         }
     }
     let out = std.bytes.Bytes.with_capacity(16384)
-    out.push_str("H optimize n staggered n\nUNITS=MM\n")
+    out.push_str("H optimize n staggered n\nUNITS=${unit_word(f)}\n")
     for i in 0..codes.len() { if !points[i].is_empty() { out.push_byte('$'); out.push_u64(i); out.push_byte(32); out.push_str(names.lookup(codes[i]) ?? NO_NET); out.push_byte(10) } }
     out.push_str("#\n#Netlist points\n#\n")
     for x in points { out.push_bytes(x.view_of()) }
@@ -525,8 +536,8 @@ priv fn note_end(mut ends: Map<(i64, i64), Vec<u64>>, x1: i64, y1: i64, x2: i64,
 }
 
 /// The parts of one side with their fields and pins.
-priv fn build_components_file(board: kicad_cli.model.BoardModel, o: Order, l: Links, side: str, heights: Map<str, i64>) -> str {
-    let s = sheet_new()
+priv fn build_components_file(form: Form, want: OdbOptions, board: kicad_cli.model.BoardModel, o: Order, l: Links, side: str, heights: Map<str, i64>, mut told: Vec<str>) -> str {
+    let s = sheet_new(form)
     let variants = legal_variant_pairs(board.variants)
     let listed = join_variants(variants).len() <= 1000
     let packages = sym_new()
@@ -545,12 +556,14 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, o: Order, l: Li
         let base = if fp.refdes.is_empty() { "UNNAMED${count + 1}" } else { legal_net_name(fp.refdes) }
         let name = base.clone()
         let n: u64 = 1
+        if name != fp.refdes { told.push("Component '${fp.refdes}' has non-ASCII characters in its designator; converted to '$name' for ODB++ export.") }
         while used.contains(name) { name = "${base}_$n"; n += 1 }
+        if name != base { told.push("Component '${fp.refdes}' has an ambiguous designator after conversion; renamed to '$name' for ODB++ export.") }
         used.insert(name.clone())
         let attrs: Vec<(str, str, bool)> = []
         let height = heights.lookup(pcbnew.models3d.footprint_key(fp.uuid, f)) ?? 0
         if height == 0 { for p in fp.props { if p.key == "Height" { height = height_field_nm(p.val) } } }
-        if height > 0 { attrs.push((".comp_height", fmt_mm_fixed(height, 6), false)) }
+        if height > 0 { attrs.push((".comp_height", if form.inches { kicad_plot.fixed_text(height.to_f64() / 1000000.0 / 25.4, 6) } else { fmt_mm_fixed(height, 6) }, false)) }
         if fp.dnp { attrs.push((".no_pop", "", false)) }
         if !variants.is_empty() && listed {
             let fitted: Vec<(str, str)> = []
@@ -561,14 +574,14 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, o: Order, l: Li
         for pad in fp.pads { if pad.fabrication == "pad_prop_pressfit" { pressed = true } }
         attrs.push((".comp_mount_type", if pressed { "3" } else if fp.smd { "1" } else if fp.through_hole { "2" } else { "0" }, false))
         let m = Mark { attrs: move attrs }
-        b.push_str("# CMP $count\nCMP $package "); push_at(mut b, fp.x, fp.y); b.push_byte(32)
-        if fp.angle_mdeg == 0 { b.push_byte('0') } else { push_num(mut b, norm_mdeg(-fp.angle_mdeg) * 1000) }
-        b.push_str(" $mirror $name "); b.push_str(legal_net_name(odb_part_name(fp.lib_id))); b.push_str(tag(mut s, mut m)); b.push_byte(10)
+        b.push_str("# CMP $count\nCMP $package "); push_at(mut b, form, fp.x, fp.y); b.push_byte(32)
+        if fp.angle_mdeg == 0 { b.push_byte('0') } else { push_turn(mut b, form, norm_mdeg(-fp.angle_mdeg)) }
+        b.push_str(" $mirror $name "); b.push_str(part_number(want, fp)); b.push_str(tag(mut s, mut m)); b.push_byte(10)
         for x in part_fields(fp) { b.push_str("PRP "); b.push_str(x.0); b.push_str(" '"); b.push_str(x.1); b.push_str("'\n") }
         let pins = board.footprints[firsts[package]].pads.view_of()
         for i in 0..fp.pads.len() {
             let pad = fp.pads[i]
-            b.push_str("TOP $i "); push_at(mut b, pad.x, pad.y); b.push_byte(32); push_num(mut b, norm_mdeg(-pad.angle_mdeg) * 1000)
+            b.push_str("TOP $i "); push_at(mut b, form, pad.x, pad.y); b.push_byte(32); push_turn(mut b, form, norm_mdeg(-pad.angle_mdeg))
             b.push_str(" $mirror ${pad_net(o, pad)} ${l.turns[f][i]} "); b.push_str(pin_label(if i < pins.len() { pins[i] } else { pad }, i)); b.push_byte(10)
         }
         b.push_str("#\n")
@@ -576,7 +589,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, o: Order, l: Li
     }
     if count == 0 { return "" }
     let out = std.bytes.Bytes.with_capacity(b.len() + 256)
-    out.push_str("UNITS=MM\n")
+    out.push_str("UNITS=${unit_word(form)}\n")
     push_attributes(mut out, s.names, s.texts)
     out.push_bytes(b.view_of())
     out.to_str() ?? ""

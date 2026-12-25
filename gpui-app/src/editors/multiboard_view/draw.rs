@@ -39,7 +39,7 @@ fn dot([x, y]: XY, r: f64, color: Rgba, edge: Rgba) -> Div {
 }
 
 /// The text with its caret, or all of it lit when it is selected.
-pub(super) fn typed(text: &TextBox, t: &Theme) -> Div {
+pub(in crate::editors) fn typed(text: &TextBox, t: &Theme) -> Div {
     let whole = !text.selected().is_empty();
     let shown = if whole { text.text.clone() } else {
         let (a, b) = text.text.split_at(text.caret);
@@ -151,6 +151,10 @@ impl MultiBoardView {
             .border_b_1()
             .border_color(t.line())
             .child(icon_button("mb-save", Icon::Save, "Save", "Ctrl+S", false, &t).on_click(cx.listener(|this, _, _, cx| drop(this.save(cx)))))
+            .child(icon_button("mb-save-as", Icon::SaveAs, "Save as", "Ctrl+Shift+S", false, &t).on_click(cx.listener(|this, _, w, cx| {
+                this.focus.focus(w);
+                this.ask_save_as(cx);
+            })))
             .child(icon_button("mb-reload", Icon::Refresh, "Reload from disk", "", false, &t).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
             .child(icon_button("mb-undo", Icon::Undo, "Undo", "Ctrl+Z", false, &t).on_click(cx.listener(|this, _, _, cx| this.undo(cx))))
             .child(icon_button("mb-redo", Icon::Redo, "Redo", "Ctrl+Y", false, &t).on_click(cx.listener(|this, _, _, cx| this.redo(cx))))
@@ -337,9 +341,9 @@ impl MultiBoardView {
             }
         });
         let empty = self.s.modules.is_empty().then(|| {
-            div().absolute().inset_0().flex().flex_col().gap_2().items_center().justify_center().text_color(t.dim())
+            div().absolute().inset_0().px_3().flex().flex_col().gap_2().items_center().justify_center().text_center().text_color(t.dim())
                 .child("No boards yet")
-                .child("Press A to add a board or project")
+                .child(div().max_w_full().child("Press A to add a board or project"))
         });
         let message = self.message.clone().map(|(wrong, text)| {
             div().absolute().left_2().right_2().bottom_2().px_2().py_1().flex().items_center().gap_2().bg(t.raise()).border_1()

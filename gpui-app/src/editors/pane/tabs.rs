@@ -506,6 +506,11 @@ impl KicadBloodPane {
     }
     /// What is under the pointer or chosen here lights up in the others.
     fn show_probe(&mut self, cx: &mut Context<Self>) {
+        // A mouse tells of more places than there are pictures.
+        let pointed = self.hover_at.take();
+        if let Some(raw) = pointed {
+            self.hover = self.under_pointer(raw);
+        }
         let copy = self.hierarchy.active_path.clone();
         let others = self.other_panes();
         let now = match self.sheet() {
@@ -514,6 +519,10 @@ impl KicadBloodPane {
         };
         // Moving over a sheet shows what is there until something is chosen, by hand, key or agent.
         if self.probed.0.chosen != now.chosen || self.probed.0.copy != now.copy || self.probed.0.file != now.file {
+            self.hover = None;
+        }
+        // An edit may have taken the item from under a pointer that stands still.
+        if pointed.is_none() && self.probed.0.revision != now.revision {
             self.hover = None;
         }
         let chosen = self.probed.0 != now;
@@ -527,23 +536,23 @@ impl KicadBloodPane {
         self.probed = (now, self.hover);
         if self.hover.is_some() {
             // The pointer is here, so it is no longer over any of them.
-            cx.defer(move |cx| others.iter().for_each(|p| p.update(cx, |p, _| (p.hover, p.probed.1) = (None, None))));
+            cx.defer(move |cx| others.iter().for_each(|p| p.update(cx, |p, _| (p.hover, p.hover_at, p.probed.1) = (None, None, None))));
         }
         self.live_probe(self.hover, moved, cx);
     }
     /// The item under the pointer, while nothing is being done and another pane could show it.
     pub(super) fn see_hover(&mut self, raw: XY, idle: bool) {
-        self.hover = None;
-        if !idle || !self.group.is_split() {
-            return;
+        self.hover_at = (idle && self.group.is_split()).then_some(raw);
+        if self.hover_at.is_none() {
+            self.hover = None;
         }
-        let Ok((sheet, filter)) = self.picked() else { return };
+    }
+    fn under_pointer(&mut self, raw: XY) -> Option<u64> {
+        let (sheet, filter) = self.picked().ok()?;
         if sheet.tools.mode() != &Mode::Select || sheet.tools.busy() {
-            return;
+            return None;
         }
-        let (_, mut pick) = sheet.picking(filter);
-        let id = pick.hit(raw);
-        self.hover = id;
+        sheet.picking(filter).1.hit(raw)
     }
 
     pub(super) fn draw_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

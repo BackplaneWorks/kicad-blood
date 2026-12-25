@@ -101,12 +101,13 @@ priv fn sync_ready(name: str) -> bool {
 }
 
 priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card } {
+    let home = s.libraries.clone()
     for row in BOARD_OPS_COMMANDS {
         if row.0 != c.kind { continue }
         let doc = if c.kind.ends_with("PlaceFootprintFromLibrary") { part(part(body,1),1) } else { part(body,1) }
         if uint(doc,1) != DOC_PCB { return unhandled(c.kind) }
         let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
-        if dispatch_board_ops(mut s.docs[index], c, body) is .Some(reply) { return reply }
+        if dispatch_board_ops(mut s.docs[index], c, body, home) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
     for row in BOARD_FACTS {
@@ -146,7 +147,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         let doc = part(body, 1)
         if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
         let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
-        return dispatch_pcb_sync(mut s.docs[index], c, body) ?? unhandled(c.kind)
+        return dispatch_pcb_sync(mut s.docs[index], c, body, home) ?? unhandled(c.kind)
     }
     for row in OPENEMS_SIM_COMMANDS {
         if row.0 != c.kind { continue }
@@ -164,7 +165,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         let spec = part(body, 1)
         if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
         let .Some(i) = find_doc_spec(s, spec) else { return unhandled(c.kind) }
-        let fp_home: Option<eeschema.erc.LibraryHome> = if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { .Some(libops_home(s)) } else { .None }
+        let fp_home: Option<eeschema.erc.LibraryHome> = if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { .Some(api_library_home(home)) } else { .None }
         if dispatch_replicate_lib(mut s.docs[i], c, body, fp_home) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
@@ -191,8 +192,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         return unhandled(c.kind)
     }
     match c.kind {
-        "kiapi.common.commands.GetLibraryTable" => return rpc_libraries(s, body, false),
-        "kiapi.common.commands.GetLibraryStatuses" => return rpc_libraries(s, body, true),
+        "kiapi.common.commands.GetLibraryTable" => return rpc_libraries(s, body),
+        "kiapi.common.commands.GetLibraryStatuses" => return library_statuses(api_library_home(home), libops_project_dir(s), body),
         "kiapi.common.commands.GetTextExtents" => return rpc_text_extents(body),
         "kiapi.common.commands.GetTextAsShapes" => return rpc_text_shapes(body),
         // This server runs jobs synchronously. No cancellable progress id
@@ -222,7 +223,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let doc = part(body, 1)
             if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
             let .Some(index) = spec_root(mut s, doc) else { return unhandled(c.kind) }
-            return hierarchy_reply(s.docs[index], doc)
+            return live_hierarchy_reply(s.docs[index], doc, s.docs.view_of())
         }
         "kiapi.common.commands.GetOpenDocuments" => return open_documents(s, c, uint(body, 1)),
         "kiapi.backplane.coedit.GetChanges" => return changes_since(s, uint(body, 1), text(body, 2)),
@@ -265,7 +266,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
-        "kiapi.schematic.commands.PlaceSymbolFromLibrary" => place_schematic_symbol(mut s, root, i, c, body),
+        "kiapi.schematic.commands.PlaceSymbolFromLibrary" => place_schematic_symbol(mut s, root, i, c, body, api_library_home(home)),
         "kiapi.common.commands.CloseDocument" => {
             if s.docs[i].kind == DOC_SCH && part(spec, 3).is_empty() {
                 let drop_paths: Set<str> = Set.new()
@@ -310,26 +311,30 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             get_items(mut s.docs[i], c, kinds)
         }
         "kiapi.common.commands.GetItemsById" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             get_by_id(mut s.docs[i], c, body, sp)
         }
         "kiapi.common.commands.CreateItems" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
-            let uses = if s.docs[i].kind == DOC_SCH { sheet_uses(s.docs[root], s.docs[i].path) } else { [] }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
+            let uses = if s.docs[i].kind == DOC_SCH { sheet_uses(s.docs[root], s.docs[i].path, s.docs.view_of()) } else { [] }
             let project = s.docs[root].project.clone()
-            write_items(mut s.docs[i], c, body, true, sp, project, uses)
+            let pending: Vec<Open> = []
+            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending)
+            if reply.code == OK { attach_children(mut s, move pending) }
+            move reply
         }
         "kiapi.common.commands.UpdateItems" => {
-            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             let project = s.docs[root].project.clone()
-            write_items(mut s.docs[i], c, body, false, sp, project, [])
+            let pending: Vec<Open> = []
+            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending)
         }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
         "kiapi.backplane.coedit.EditCustomRules" => custom_rules(mut s.docs[i], c, body),
         "kiapi.board.commands.FlipItems" => flip_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetNets" => if s.docs[i].kind == DOC_PCB { nets_reply(s.docs[i], body) } else { unhandled(c.kind) },
-        "kiapi.board.commands.ImportNetlist" => import_netlist(mut s.docs[i], c, body),
+        "kiapi.board.commands.ImportNetlist" => import_netlist(mut s.docs[i], c, body, api_library_home(home)),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
             let o = std.bytes.Bytes.new()
@@ -660,7 +665,7 @@ priv fn begin_commit(mut s: Server, root: u64, i: u64, c: Call) -> Reply needs {
     good("kiapi.common.commands.BeginCommitResponse", move o)
 }
 
-priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if s.docs[i].kind != DOC_SCH { return end(mut s.docs[i], c, body) }
     let anchor = if tx_of(s.docs[root], c.actor).is_some() { root } else { i }
     let .Some(t0) = tx_of(s.docs[anchor], c.actor) else {
@@ -690,6 +695,10 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
         let label = text(body, 3)
         if label.is_empty() { label = "API commit" }
         let full_label = if edited_count > 1 { "$label [commit:$id]" } else { label.clone() }
+        let pending: Vec<Open> = []
+        for entry in staged {
+            prepare_children(s.docs[entry.0], entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        }
         let committed: Vec<u64> = []
         for entry in staged {
             let k = entry.0
@@ -704,6 +713,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
+        attach_children(mut s, move pending)
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }
@@ -858,7 +868,7 @@ priv fn schematic_items(mut s: Server, root: u64, target: u64, spec: [u8], c: Ca
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
     if has(spec, 3) {
-        let sp = resolved_sheet_path(s.docs[root], spec)
+        let sp = live_sheet_path(s.docs[root], spec, s.docs.view_of())
         append_sheet_items(mut o, s.docs[target], c, kinds, sp)
     } else {
         // KiCad treats an absent filter differently from an explicit
@@ -874,6 +884,7 @@ priv fn schematic_items(mut s: Server, root: u64, target: u64, spec: [u8], c: Ca
 
 priv fn append_sheet_items(mut o: std.bytes.Bytes, d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) {
     let ids = visible(d, c.actor)
+    let known: Map<str, Vec<u8>> = Map.new()
     let all = kinds.is_empty()
     for id in ids {
         let .Some(item) = seen_by(d, c.actor, id) else { continue }
@@ -883,6 +894,8 @@ priv fn append_sheet_items(mut o: std.bytes.Bytes, d: Open, c: Call, kinds: Vec<
         if sk == 0 || (sk == KOT_SCH_SYMBOL && kicad_doc.definition_name(item).is_some()) { continue }
         if !all && !kinds.contains(sk) { continue }
         if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
+            let shape = definition_for(d, c.actor, item, mut known)
+            if !shape.is_empty() { put_part(mut pb, 6, shape) }
             put_any(mut o, 3, tname, pb.view_of())
         }
     }
@@ -992,6 +1005,7 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
     let a = around(d)
     let o = std.bytes.Bytes.new()
     put_uint(mut o, 2, 1)
+    let known: Map<str, Vec<u8>> = Map.new()
     let n: u64 = 0
     for f in every(body, 2) {
         let id = text(body[f.from..f.to], 1).lower()
@@ -1012,6 +1026,8 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
         n += 1
         if d.kind == DOC_SCH {
             if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
+                let shape = definition_for(d, c.actor, item, mut known)
+                if !shape.is_empty() { put_part(mut pb, 6, shape) }
                 put_any(mut o, 3, tname, pb.view_of())
                 continue
             }
@@ -1059,11 +1075,12 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>) -> Reply needs { std.sys.Random, std.sys.Fs } {
+priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>) -> Reply needs { std.sys.Random, std.sys.Fs } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
     let late: Vec<kicad_doc.Edit> = []
+    let known: Map<str, Vec<u8>> = Map.new()
     let batch: Set<str> = Set.new()
     if d.kind == DOC_SCH {
         for f in every(body, 2) {
@@ -1100,7 +1117,11 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
                             row.code = 100
                             late.push(move e)
                         } else { edits.push(move e) }
-                        if sch_to_proto(updated, id, sheet_path) is .Some((_, pb)) { row.body = pb.into_vec() }
+                        if sch_to_proto(updated, id, sheet_path) is .Some((_, pb)) {
+                            let shape = definition_for(d, c.actor, updated, mut known)
+                            if !shape.is_empty() { put_part(mut pb, 6, shape) }
+                            row.body = pb.into_vec()
+                        }
                     },
                     .Err(why_err) => {
                         row.code = 7
@@ -1111,6 +1132,9 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
             rows.push(move row)
         }
         if claimed(d, c, late) is .Some(r) { return move r }
+        if creating && tx_of(d, c.actor).is_none() {
+            prepare_children(d, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        }
         if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
         for e in late {
             if !defer_edit(mut d, c, label, e) { return refuse(BUSY, "${e.id} is claimed by someone else") }

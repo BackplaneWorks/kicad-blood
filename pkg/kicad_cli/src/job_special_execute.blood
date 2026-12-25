@@ -1,0 +1,85 @@
+/// Native execution for KiCad `special_execute` jobset jobs (`JOB_SPECIAL_EXECUTE`).
+namespace kicad_cli.job_special_execute
+
+priv fn on_windows() -> bool { std.path.host_flavor() is .Windows }
+
+/// Expand `${JOBSET_OUTPUT_WORK_PATH}` / `$(JOBSET_OUTPUT_WORK_PATH)` in the command string.
+pub fn expand_tmp(command: str, stage_dir: str) -> str {
+    command.replace(r#"${JOBSET_OUTPUT_WORK_PATH}"#, stage_dir).replace(r#"$(JOBSET_OUTPUT_WORK_PATH)"#, stage_dir)
+}
+
+/// Execute a planned `special_execute` job:
+/// `special_execute --command <cmd> [--cwd <dir>] [-o <log_path>] [--ignore-exit-code]`
+pub fn run(args: [str], stage_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let command = ""
+    let cwd = ""
+    let log_path = ""
+    let ignore_exit = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--command" && i + 1 < args.len() {
+            command = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--cwd" && i + 1 < args.len() {
+            cwd = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "-o" && i + 1 < args.len() {
+            log_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--ignore-exit-code" {
+            ignore_exit = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if command.is_empty() { return 1 }
+    let expanded = expand_tmp(command, stage_dir)
+    let cmd = if on_windows() {
+        let c = std.sys.command("cmd.exe")
+        c.args = ["/d", "/s", "/c", expanded.clone()]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", expanded.clone()]
+        c
+    }
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    let env = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        if key == "JOBSET_OUTPUT_WORK_PATH" { continue }
+        env.push("${key}=${value}")
+    }
+    if !stage_dir.is_empty() { env.push("JOBSET_OUTPUT_WORK_PATH=$stage_dir") }
+    cmd.env = .Some(move env)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            if !log_path.is_empty() {
+                if !kicad_cli.paths.ensure_parent(log_path) { return 4 }
+                kicad_cli.paths.put_bytes(log_path, []) catch { _ => return 4 }
+            }
+            return if ignore_exit { 0 } else { 1 }
+        }
+    }
+    if !log_path.is_empty() {
+        if !kicad_cli.paths.ensure_parent(log_path) { return 4 }
+        let combined = std.bytes.Bytes.with_capacity(res.stdout.len() + res.stderr.len())
+        combined.push_str(res.stdout)
+        combined.push_str(res.stderr)
+        kicad_cli.paths.put_bytes(log_path, combined.view_of()) catch { _ => return 4 }
+    }
+    if ignore_exit { return 0 }
+    match res.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+test "special_execute expand_tmp substitutes both variable syntaxes" {
+    assert expand_tmp(r#"echo ${JOBSET_OUTPUT_WORK_PATH} $(JOBSET_OUTPUT_WORK_PATH)"#, "/stage/1") == "echo /stage/1 /stage/1"
+}

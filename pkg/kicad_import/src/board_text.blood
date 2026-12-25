@@ -85,9 +85,9 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
         .Arc => s.put("(${kind}_arc (start ${mm2(a)}) (mid ${mm2(m)}) (end ${mm2(e)})"),
         .Poly => { s.put("(${kind}_poly"); if !d.rings.is_empty() { s.points(d.rings[0], f) } }
     }
-    let filled = if d.form == Form.Line || d.form == Form.Arc { "" } else { "(fill ${yes_no(d.filled)})" }
+    let filled = if d.form == Form.Line || d.form == Form.Arc { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
-    s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", _ => "dash" }}))$filled(layer ${quoted(layer_text(d.layer))})")
+    s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", 3 => "dot", 4 => "dash_dot", 5 => "dash_dot_dot", _ => "dash" }}))$filled${if d.locked { "(locked yes)" } else { "" }}(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
     s.put_id(id, d.stamp)
     s.put(")")
@@ -125,7 +125,7 @@ fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
         for i in g.tracks { out.insert((1, i), track_id(b, i)) }
         for i in g.vias { out.insert((2, i), id_of("via $i ${mm2(b.vias[i].at)} ${b.nets[b.vias[i].net]}")) }
     }
-    for c in b.clusters { for m in c.members { out.insert(m, if m.0 == 3 && b.drawn[m.1].stamp != 0 { stamp_id(b.drawn[m.1].stamp) } else if m.0 == 4 && b.words[m.1].stamp != 0 { stamp_id(b.words[m.1].stamp) } else { id_of("${match m.0 { 0 => "part", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}") }) } }
+    for c in b.clusters { for m in c.members { out.insert(m, if m.0 == 3 && b.drawn[m.1].stamp != 0 { stamp_id(b.drawn[m.1].stamp) } else if m.0 == 4 && b.words[m.1].stamp != 0 { stamp_id(b.words[m.1].stamp) } else { id_of("${match m.0 { 0 => "part", 1 => "track", 2 => "via", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}") }) } }
     out
 }
 
@@ -148,6 +148,7 @@ fn Sheet.clusters(mut s: Sheet, all: [Cluster], held: Map<(u64, u64), str>) {
         if all[i].members.is_empty() { continue }
         s.put("(group ${quoted(all[i].name)}")
         s.put_id(held.lookup((6, i)) ?? "", all[i].stamp)
+        if all[i].locked { s.put("(locked yes)") }
         s.put("(members")
         let ids: Vec<str> = []
         for m in all[i].members { ids.push(held.lookup(m) ?? "") }
@@ -200,7 +201,7 @@ fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
         s.put("(layer ${quoted(layer_text(w.layer))})${effects(w)}(border no)(stroke (width 0.1) (type default))(knockout no))")
         return
     }
-    s.put("(${kind}_text ${if f.is_some() { "user " } else { "" }}${quoted(w.text)}")
+    s.put("(${kind}_text ${if f.is_some() { "user " } else { "" }}${quoted(w.text)}${if w.locked { "(locked yes)" } else { "" }}")
     s.words(w, f, false, id)
     s.put(")")
 }
@@ -212,7 +213,7 @@ fn look_text(l: Look) -> str { match l { .Circle => "circle", .Box => "rect", .O
 
 fn corners_text(l: Land) -> str {
     if l.look == Look.Soft { return "(roundrect_rratio ${real_text(l.ratio)})" }
-    if l.look == Look.Cut { return "(roundrect_rratio ${real_text(l.ratio)})(chamfer_ratio ${real_text(l.chamfer)})(chamfer top_left top_right bottom_left bottom_right)" }
+    if l.look == Look.Cut { return "(roundrect_rratio ${real_text(l.ratio)})(chamfer_ratio ${real_text(l.chamfer)})(chamfer${if l.cuts & 1 != 0 { " top_left" } else { "" }}${if l.cuts & 2 != 0 { " top_right" } else { "" }}${if l.cuts & 4 != 0 { " bottom_left" } else { "" }}${if l.cuts & 8 != 0 { " bottom_right" } else { "" }})" }
     ""
 }
 
@@ -267,6 +268,7 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
     if p.die_delay != 0 { s.put("(die_delay ${kicad_sexpr.unfixed(p.die_delay, 6)})") }
     if p.mask is .Some(v) { s.put("(solder_mask_margin ${mm(v)})") }
     if p.paste is .Some(v) { s.put("(solder_paste_margin ${mm(v)})") }
+    if p.share is .Some(v) { s.put("(solder_paste_margin_ratio ${real_text(v)})") }
     if p.clear is .Some(v) { s.put("(clearance ${mm(v)})") }
     if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { if v >= 0 { s.put("(zone_connect $v)") } }
     if l.bridge is .Some(v) { s.put("(thermal_bridge_width ${mm(v)})") }
@@ -285,7 +287,8 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
     }
     if p.mode == 2 {
         s.put("(padstack (mode custom)")
-        for k in copper_of(copper) { if k != F_CU { s.put("(layer ${quoted(layer_text(k))}"); s.layer_land(p.lands[p.land_on(k)]); s.put(")") } }
+        // A library lists only the layers the pad itself has.
+        for k in copper_of(copper) { if k != F_CU && (home || p.lands.any({ l => l.layer == k })) { s.put("(layer ${quoted(layer_text(k))}"); s.layer_land(p.lands[p.land_on(k)]); s.put(")") } }
         s.put(")")
     }
     s.put(")")
@@ -311,7 +314,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
     }
     s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
-    s.put("(hatch ${if z.edge { "edge" } else { "none" }} 0.5)")
+    s.put("(hatch ${if z.all_lines { "full" } else if z.edge { "edge" } else { "none" }} 0.5)")
     if z.priority > 0 { s.put("(priority ${z.priority})") }
     if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
     s.put("(connect_pads ${match z.join { 1 => "yes", 2 => "no", _ => "" }} (clearance ${mm(z.clear)}))(min_thickness ${mm(z.thin)})")
@@ -321,7 +324,8 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
     s.put("(fill${if z.filled { " yes" } else { "" }}${if z.hatched { "(mode hatch)" } else { "" }}")
     if !z.tear { s.put("(thermal_gap ${mm(z.gap)}) (thermal_bridge_width ${mm(z.spoke)})") }
     s.put("(island_removal_mode ${z.islands})")
-    if z.hatched { s.put("(hatch_thickness ${mm(z.hatch)}) (hatch_gap ${mm(z.hatch_gap)}) (hatch_orientation ${z.hatch_turn})(hatch_border_algorithm hatch_thickness) (hatch_min_hole_area ${real_text(z.hatch_least)})") }
+    if z.islands == 2 { s.put("(island_area_min ${mm(z.least)})") }
+    if z.hatched { s.put("(hatch_thickness ${mm(z.hatch)}) (hatch_gap ${mm(z.hatch_gap)}) (hatch_orientation ${real_text(z.hatch_turn)})(hatch_border_algorithm hatch_thickness) (hatch_min_hole_area ${real_text(z.hatch_least)})") }
     s.put(")")
     for r in z.rings {
         s.put("(polygon")
@@ -401,15 +405,16 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
 
 fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     let layer = "(layer ${quoted(layer_text(d.layer))})"
-    s.put("(dimension (type ${match d.kind { 0 => "aligned", 1 => "radial", 3 => "leader", _ => "center" }})$layer(pts (xy ${mm2(d.a)}) (xy ${mm2(d.b)}))")
-    if d.kind == 0 { s.put("(height ${mm(d.height)})") }
+    s.put("(dimension (type ${match d.kind { 0 => "aligned", 1 => "radial", 3 => "leader", 4 => "orthogonal", _ => "center" }})$layer(pts (xy ${mm2(d.a)}) (xy ${mm2(d.b)}))")
+    if d.kind == 0 || d.kind == 4 { s.put("(height ${mm(d.height)})") }
+    if d.kind == 4 { s.put(if d.upright { "(orientation 1)" } else { "(orientation 0)" }) }
     if d.kind == 1 { s.put("(leader_length ${mm(d.leader)})") }
     if d.kind != 2 { s.put("(format (prefix ${quoted(d.prefix)}) (suffix ${quoted(d.suffix)}) (units ${d.unit}) (units_format ${d.unit_text}) (precision ${d.precision})${if d.kind == 3 { "(override_value ${quoted(d.words.text)})" } else if d.says is .Some(t) { "(override_value ${quoted(t)})" } else { "" }})") }
     s.put("(style (thickness ${mm(d.line)}) (arrow_length 1.27) (text_position_mode 0)")
-    if d.kind == 0 { s.put("(arrow_direction ${if d.inward { "inward" } else { "outward" }})(extension_height 0.58642)") }
+    if d.kind == 0 || d.kind == 4 { s.put("(arrow_direction ${if d.inward { "inward" } else { "outward" }})(extension_height ${mm(d.beyond)})") }
     if d.kind == 3 { s.put("(text_frame 0)") }
-    s.put("(extension_offset 0)")
-    if d.kind < 2 && d.along { s.put("(keep_text_aligned yes)") }
+    s.put("(extension_offset ${mm(d.away)})")
+    if (d.kind < 2 || d.kind == 4) && d.along { s.put("(keep_text_aligned yes)") }
     s.put(")")
     if d.kind != 2 { s.text(d.words, .None) }
     s.put(")")
@@ -434,7 +439,7 @@ fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str) {
 
 fn Sheet.track(mut s: Sheet, t: Track, nets: [str], id: str) {
     if t.round { s.put("(arc (start ${mm2(t.a)}) (mid ${mm2(t.m)}) (end ${mm2(t.b)})") } else { s.put("(segment (start ${mm2(t.a)}) (end ${mm2(t.b)})") }
-    s.put("(width ${mm(t.width)})(layer ${quoted(layer_text(t.layer))})(net ${quoted(nets[t.net])})")
+    s.put("(width ${mm(t.width)})${if t.locked { "(locked yes)" } else { "" }}(layer ${quoted(layer_text(t.layer))})(net ${quoted(nets[t.net])})")
     s.put_id(id, t.stamp)
     s.put(")")
 }
@@ -467,6 +472,32 @@ fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put(")")
 }
 
+/// The layers of the stack that lie above or below the copper.
+fn Sheet.outer(mut s: Sheet, front: bool, silk: str, mask: str) {
+    let (side, k) = if front { ("Top", "F") } else { ("Bottom", "B") }
+    let all: [str] = ["(layer \"$k.SilkS\" (type \"$side Silk Screen\")$silk)", "(layer \"$k.Paste\" (type \"$side Solder Paste\"))", "(layer \"$k.Mask\" (type \"$side Solder Mask\")$mask (thickness 0.01))"]
+    for i in 0..3u64 { s.put(all[if front { i } else { 2 - i }]) }
+}
+
+fn Sheet.plies(mut s: Sheet, b: Board) {
+    s.put("(stackup ")
+    s.outer(true, " (color \"White\")", " (color \"Green\")")
+    let copper = copper_of(b.copper)
+    for i in 0..b.plies.len() {
+        s.put("(layer ${quoted(layer_text(copper[i]))} (type \"copper\") (thickness ${mm(b.plies[i].copper)}))")
+        if i + 1 == b.plies.len() { continue }
+        s.put("(layer \"dielectric ${i + 1}\" (type ${if b.plies[i].core { "\"core\"" } else { "\"prepreg\"" }})")
+        for n in 0..b.plies[i].under.len() {
+            let u = b.plies[i].under[n].clone()
+            s.put("${if n > 0 { " addsublayer " } else { "" }}(thickness ${mm(u.0)})")
+            if !u.1.is_empty() { s.put("(material ${quoted(u.1)}) (epsilon_r ${real_text(u.2)}) (loss_tangent ${real_text(u.3)}) (spec_frequency 1000000000) (dielectric_model constant)") }
+        }
+        s.put(")")
+    }
+    s.outer(false, " (color \"White\")", " (color \"Green\")")
+    s.put("(copper_finish \"None\")(dielectric_constraints no))")
+}
+
 fn Sheet.stack(mut s: Sheet, b: Board) {
     let (silk, mask) = if b.tinted { (" (color \"White\")", " (color \"Green\")") } else { ("", "") }
     s.put("(stackup (layer \"F.SilkS\" (type \"Top Silk Screen\")$silk)(layer \"F.Paste\" (type \"Top Solder Paste\"))(layer \"F.Mask\" (type \"Top Solder Mask\")$mask (thickness 0.01))")
@@ -490,7 +521,7 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     s.put("(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (general (thickness ${mm(b.thick)}) (legacy_teardrops no)) (paper ${if b.page is .Some(p) { "\"User\" ${real_text(p.0)} ${real_text(p.1)}" } else { "\"A4\"" }})")
     s.layers(b)
     s.put("(setup")
-    if !b.stack.is_empty() { s.stack(b) }
+    if !b.plies.is_empty() { s.plies(b) } else if !b.stack.is_empty() { s.stack(b) }
     s.put("(pad_to_mask_clearance ${mm(b.mask)})")
     if b.paste != 0 { s.put("(pad_to_paste_clearance ${mm(b.paste)})") }
     s.put("(allow_soldermask_bridges_in_footprints no)(tenting (front yes) (back yes))(covering (front no) (back no))(plugging (front no) (back no))(capping no)(filling no)")
