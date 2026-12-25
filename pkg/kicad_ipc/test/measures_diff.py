@@ -17,7 +17,7 @@ def items_of(path):
     for m in re.finditer(r'"(?:[^"\\]|\\.)*"|\(([a-z_0-9]*)|\)', open(path).read()):
         if m[0][0] == "(":
             stack.append(m[1])
-            if m[1] == "uuid":
+            if m[1] in ("uuid", "tstamp"):
                 at = m.end()
                 u = re.match(r'\s*"?([0-9a-fA-F-]{36})', m.string[at:at + 60])
                 if u and len(stack) > 1:

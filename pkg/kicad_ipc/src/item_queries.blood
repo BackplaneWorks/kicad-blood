@@ -13,10 +13,52 @@ pub const ITEM_QUERIES: [(str, str, bool); 4] = [
 /// The document a query names: some have it in a header.
 priv fn query_document(kind: str, body: [u8]) -> [u8] { if kind.ends_with("OnLayers") { part(body, 1) } else { part(part(body, 1), 1) } }
 
-priv fn item_query(d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    let b = { pcbnew.board.parse(kicad_doc.render(d.src)?)? } catch { _ => return refuse(INTERNAL, "the board cannot be read") }
+/// A board with its connections, worked out once for as long as it stays as it is.
+priv struct Linked {
+    b: pcbnew.board.Board
+    /// None until a question is about more than nets.
+    s: Option<pcbnew.drc.State> = .None
+    /// The items by id: more than one when a file uses an id again.
+    ids: Map<str, Vec<u64>> = Map.new()
+    nets: Map<u64, Vec<u64>> = Map.new()
+    /// The pads of each footprint.
+    padded: Map<u64, Vec<u64>> = Map.new()
+    ends: Vec<Vec<u64>> = []
+    /// The items of each cluster.
+    joined: Map<u64, Vec<u64>> = Map.new()
+    /// The messages of the items given so far: none for what KiCad says nothing about.
+    given: Map<u64, (str, std.bytes.Bytes)> = Map.new()
+}
+
+/// Reads the board of `d` unless that has been done since its last change, with its connections when `joins`. False when it cannot be read.
+priv fn relink(mut d: Open, joins: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    remeasure(mut d)
+    if d.measured[0].linked.is_empty() {
+        let k = Linked { b: { pcbnew.board.parse(kicad_doc.render(d.src)?)? } catch { _ => return false } }
+        for i in 0..k.b.items.len() { push_under(mut k.ids, full_id(k.b.items[i].uuid), i) }
+        for i in 0..k.b.items.len() {
+            if joins_nets(k.b, i) { push_net(mut k.nets, k.b.items[i].net, i) }
+            if k.b.items[i].kind == .Pad && k.b.items[i].fp != pcbnew.board.NONE { push_net(mut k.padded, k.b.items[i].fp, i) }
+        }
+        d.measured[0].linked.push(move k)
+    }
+    if !joins || d.measured[0].linked[0].s.is_some() { return true }
+    let k = d.measured[0].linked.pop() catch { _ => return false }
+    let s = pcbnew.drc.prepare(mut k.b, "", "")
+    k.ends = clusters_of(s, k.b)
+    for i in 0..k.ends.len() { for e in k.ends[i] { push_net(mut k.joined, e, i) } }
+    k.s = .Some(move s)
+    d.measured[0].linked.push(move k)
+    true
+}
+
+priv fn push_under(mut m: Map<str, Vec<u64>>, key: str, i: u64) { m.push_entry(key.clone(), i) }
+priv fn push_net(mut m: Map<u64, Vec<u64>>, key: u64, i: u64) { m.push_entry(key, i) }
+
+priv fn item_query(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     let word = cut_dots(c.kind)
-    if word == "CheckPadstackPresenceOnLayers" { return presence_reply(mut b, body) }
+    if !relink(mut d, word == "GetConnectedItems" || word == "CheckPadstackPresenceOnLayers") { return refuse(INTERNAL, "the board cannot be read") }
+    if word == "CheckPadstackPresenceOnLayers" { return presence_reply(d.measured[0].linked[0], body) }
     let kinds = uints(body, if word == "GetConnectedItems" { 3 } else { 2 })
     if !kinds.is_empty() {
         let some = false
@@ -26,23 +68,28 @@ priv fn item_query(d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, st
     let wanted: Vec<u64> = []
     if word == "GetConnectedItems" {
         let sources: Vec<u64> = []
+        let b = d.measured[0].linked[0].b
         for f in every(body, 2) {
-            let id = text(body[f.from..f.to], 1).lower()
-            for i in 0..b.items.len() { if b.items[i].uuid == id && carries_net(b.items[i].kind) && !(b.items[i].kind == .Shape && b.items[i].fp != pcbnew.board.NONE) { sources.push(i) } }
+            if text(body[f.from..f.to], 1) == NO_ID { continue }
+            // Of several items with one id KiCad knows the last.
+            if d.measured[0].linked[0].ids.lookup(text(body[f.from..f.to], 1).lower()) is .Some(all) {
+                let i = all[all.len() - 1]
+                if carries_net(b.items[i].kind) && !(b.items[i].kind == .Shape && b.items[i].fp != pcbnew.board.NONE) && !(b.items[i].kind == .Zone && b.zones[b.items[i].sub].outline.is_empty()) { sources.push(i) }
+            }
         }
         if sources.is_empty() { return refuse(BAD, "none of the requested IDs were found or valid connected items") }
-        let s = pcbnew.drc.prepare(mut b, "", "")
         let seen: Set<u64> = Set.new()
-        let ends = clusters_of(s, b)
         for i in sources {
             // Copper of no net has no connections in KiCad.
             if b.items[i].net == 0 || !joins_nets(b, i) { continue }
-            for j in 0..b.items.len() {
-                if b.items[j].net == b.items[i].net && asked_for(b, j, kinds) && ends[i].any({ x => ends[j].any({ y => x == y }) }) && seen.insert(j) { wanted.push(j) }
-            }
+            let near: Vec<u64> = []
+            for e in d.measured[0].linked[0].ends[i] { for j in d.measured[0].linked[0].joined.lookup(e) ?? [] { near.push(j) } }
+            near.sort()
+            for j in near { if b.items[j].net == b.items[i].net && asked_for(b, j, kinds) && seen.insert(j) { wanted.push(j) } }
         }
     } else {
         let nets: Set<u64> = Set.new()
+        let b = d.measured[0].linked[0].b
         if word == "GetItemsByNet" {
             for f in every(body, 4) { if b.net_ids.lookup(text(body[f.from..f.to], 2)) is .Some(n) { nets.insert(n) } }
         } else {
@@ -55,9 +102,13 @@ priv fn item_query(d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, st
                 if fits { nets.insert(n) }
             }
         }
-        for i in 0..b.items.len() { if nets.contains(b.items[i].net) && asked_for(b, i, kinds) { wanted.push(i) } }
+        for n in 0..b.nets.len() { if !nets.contains(n) { continue }; for i in d.measured[0].linked[0].nets.lookup(n) ?? [] { if asked_for(b, i, kinds) { wanted.push(i) } } }
+        wanted.sort()
     }
-    given(d, c, b, wanted)
+    let k = d.measured[0].linked.pop() catch { _ => return refuse(INTERNAL, "the board cannot be read") }
+    let r = given(d, c, mut k, wanted)
+    d.measured[0].linked.push(move k)
+    r
 }
 
 priv fn carries_net(k: pcbnew.board.Kind) -> bool { k is .Track | .Arc | .Via | .Pad | .Shape | .Zone }
@@ -101,51 +152,73 @@ priv fn asked_for(b: pcbnew.board.Board, i: u64, kinds: Vec<u64>) -> bool {
 }
 
 /// The messages of items of `b`, which is what `d` holds.
-priv fn given(d: Open, c: Call, b: pcbnew.board.Board, wanted: Vec<u64>) -> Reply needs { std.sys.Fs } {
+priv fn given(d: Open, c: Call, mut linked: Linked, wanted: Vec<u64>) -> Reply needs { std.sys.Fs } {
+    let b = linked.b
+    // What one person is still changing is not kept.
+    let keep = tx_of(d, c.actor).is_none()
     let a = around(d)
     let o = std.bytes.Bytes.with_capacity(4096)
     put_uint(mut o, 2, 1)
-    let pads: Map<str, std.bytes.Bytes> = Map.new()
+    let pads: Map<u64, std.bytes.Bytes> = Map.new()
+    // An id is given once, however many items have it.
+    let said: Set<str> = Set.new()
     let opened: Set<u64> = Set.new()
     // Teardrops have no id in the file.
     let drops: Map<u64, u64> = Map.new()
-    for i in 0..b.items.len() { if b.items[i].kind == .Zone && b.zones[b.items[i].sub].teardrop && sexpr(d, b.items[i].uuid) == .None { drops.insert(i, drops.len()) } }
+    for i in 0..b.items.len() { if b.items[i].kind == .Zone && b.zones[b.items[i].sub].teardrop && sexpr(d, full_id(b.items[i].uuid)) == .None { drops.insert(i, drops.len()) } }
     let made_up = if drops.is_empty() { [] } else { nameless_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") } }
     for i in wanted {
+        if !b.items[i].uuid.is_empty() && !said.insert(b.items[i].uuid.clone()) { continue }
+        if keep && linked.given.get_view(i) is .Some(m) {
+            if !m.0.is_empty() { put_any(mut o, 3, m.0, m.1.view_of()) }
+            continue
+        }
         if drops.lookup(i) is .Some(k) {
             if k < made_up.len() { put_any(mut o, 3, ZONE_TYPE, made_up[k].1.view_of()) }
             continue
         }
         let it = b.items[i]
+        let own = full_id(it.uuid)
         if it.kind == .Pad {
             if opened.insert(it.fp) {
-                let .Some(text) = seen_by(d, c.actor, b.items[b.fps[it.fp].item].uuid) else { continue }
-                let found = footprint_pads(text, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint ${b.items[b.fps[it.fp].item].uuid} has $what, which this server cannot represent yet") }
-                for q in found { pads.insert(q.0.clone(), q.1.clone()) }
+                let .Some(text) = seen_by(d, c.actor, full_id(b.items[b.fps[it.fp].item].uuid)) else { continue }
+                let found = footprint_pads(usual_names(d, text) ?? text, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint ${b.items[b.fps[it.fp].item].uuid} has $what, which this server cannot represent yet") }
+                // In the file's order on both sides, as some have no id and some share one.
+                let mine = linked.padded.lookup(it.fp) ?? []
+                if mine.len() != found.len() { return refuse(INTERNAL, "the pads of footprint ${b.items[b.fps[it.fp].item].uuid} cannot be told apart") }
+                for n in 0..mine.len() { pads.insert(mine[n], found[n].1.clone()) }
             }
-            if pads.lookup(it.uuid) is .Some(m) { put_any(mut o, 3, PAD_TYPE, m.view_of()) }
+            if pads.lookup(i) is .Some(m) {
+                put_any(mut o, 3, PAD_TYPE, m.view_of())
+                if keep { linked.given.insert(i, (PAD_TYPE, move m)) }
+            }
             continue
         }
-        let .Some(item) = seen_by(d, c.actor, it.uuid) else { continue }
+        let .Some(now) = seen_by(d, c.actor, own) else { continue }
+        let item = usual_names(d, now) ?? now
+        let one: (str, std.bytes.Bytes) = ("", std.bytes.Bytes.new())
         if it.kind == .Zone {
-            let m = zone_to_proto(item, it.uuid, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone ${it.uuid} has something this server cannot represent yet: $what") }
-            if !m.is_empty() { put_any(mut o, 3, ZONE_TYPE, m.view_of()) }
+            let m = zone_to_proto(item, own, d.id, d.layers, d.numbered, d.version) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone ${own} has something this server cannot represent yet: $what") }
+            if !m.is_empty() { one = (ZONE_TYPE, move m) }
         } else if it.kind == .Shape {
-            let made = graphic_message(item, it.uuid, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item ${it.uuid} has $what, which this server cannot represent yet") }
-            if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
+            let made = graphic_message(item, own, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item ${own} has $what, which this server cannot represent yet") }
+            if made is .Some(m) { one = m }
         } else {
-            match copper_of(d, it.uuid, item) {
-                .Ok(m) => put_any(mut o, 3, type_name(kind_of(item)), to_proto(m, d.id, d.sheet).view_of()),
+            match copper_of(d, own, item) {
+                .Ok(m) => one = (type_name(kind_of(item)), to_proto(m, d.id, d.sheet)),
                 .Err(e) => return refuse(UNIMPLEMENTED, e),
             }
         }
+        if !one.0.is_empty() { put_any(mut o, 3, one.0, one.1.view_of()) }
+        if keep { linked.given.insert(i, move one) }
     }
     good(GIVEN_ITEMS, move o)
 }
 
 /// Which of the asked layers a pad or a via has copper, mask or paste on.
-priv fn presence_reply(mut b: pcbnew.board.Board, body: [u8]) -> Reply needs { std.tasks.Tasks } {
-    let s = pcbnew.drc.prepare(mut b, "", "")
+priv fn presence_reply(k: Linked, body: [u8]) -> Reply {
+    let b = k.b
+    let .Some(s) = k.s else { return refuse(INTERNAL, "the board cannot be read") }
     // KiCad goes through its layers in its own order, once each.
     let layers: Vec<(u64, u64)> = []
     for n in uints(body, 3) {
@@ -157,8 +230,9 @@ priv fn presence_reply(mut b: pcbnew.board.Board, body: [u8]) -> Reply needs { s
     let o = std.bytes.Bytes.new()
     for f in every(body, 2) {
         let id = text(body[f.from..f.to], 1).lower()
-        for i in 0..b.items.len() {
-            if b.items[i].uuid != id || !(b.items[i].kind is .Pad | .Via) { continue }
+        if k.ids.lookup(id) is .Some(all) {
+            let i = all[all.len() - 1]
+            if !(b.items[i].kind is .Pad | .Via) { continue }
             for l in layers {
                 let on = s.flash[i] & pcbnew.board.bit(l.0) != 0
                 // What goes through the whole board is on inner layers the board does not have as well, unless it leaves out unused ones.
@@ -180,7 +254,6 @@ priv fn presence_reply(mut b: pcbnew.board.Board, body: [u8]) -> Reply needs { s
                 put_uint(mut m, 3, if on { 1 } else { 2 })
                 put_message(mut o, 1, m)
             }
-            break
         }
     }
     good("kiapi.board.commands.PadstackPresenceResponse", move o)

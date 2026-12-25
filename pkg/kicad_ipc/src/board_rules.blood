@@ -186,10 +186,17 @@ priv fn board_setup(d: Open) -> kicad_sexpr.Tree fails { kicad_sexpr.Bad } {
 
 priv fn setup_nm(setup: kicad_sexpr.Tree, name: str) -> i64 { kicad_sexpr.fixed(setup.value(name, 0), 6) ?? 0 }
 
+/// A length of the board's setup, which an `old` project keeps as `name` in its rules.
+priv fn kept_nm(all: std.json.Value, old: bool, setup: kicad_sexpr.Tree, name: str, now: str) -> i64 {
+    if old { if design_setting(all, "rules.$name").as_f64() is .Some(v) { return (v * 1000000.0).to_i64() } }
+    setup_nm(setup, now)
+}
+
 /// Whether KiCad can read a file of custom rules.
 priv fn rules_fit(d: Open, dru: str) -> bool {
     let b = { pcbnew.board.parse(kicad_doc.render(d.src)?)? } catch { _ => return false }
-    pcbnew.rules.prepare(mut b, "", dru).fault.is_none()
+    // A condition that cannot be worked out is found only when the rules are used, and has no place in the file.
+    if pcbnew.rules.prepare(mut b, "", dru).fault is .Some(f) { f.line == 0 && f.offset == 0 } else { true }
 }
 
 priv fn layer_of_name(name: str) -> u64 { let n = layer_number(name); if n == 0 { F_CU } else { n } }
@@ -264,11 +271,14 @@ priv fn rules_reply(d: Open) -> Reply needs { std.sys.Fs } {
     put_message(mut o, 2, sizes(all))
 
     let mask = std.bytes.Bytes.new()
-    put_distance(mut mask, 1, setup_nm(setup, "pad_to_mask_clearance"))
-    put_distance(mut mask, 2, setup_nm(setup, "solder_mask_min_width"))
+    // Projects of KiCad 6 and before kept four of these, and win over the board's.
+    let old = (design_setting(all, "meta.version").as_i64() ?? 2) < 2
+    put_distance(mut mask, 1, kept_nm(all, old, setup, "solder_mask_clearance", "pad_to_mask_clearance"))
+    put_distance(mut mask, 2, kept_nm(all, old, setup, "solder_mask_min_width", "solder_mask_min_width"))
     put_distance(mut mask, 3, setting_nm(all, "rules.solder_mask_to_copper_clearance", 0, 0, 25000000))
-    put_distance(mut mask, 4, setup_nm(setup, "pad_to_paste_clearance"))
-    put_double(mut mask, 5, std.num.parse_f64(setup.value("pad_to_paste_clearance_ratio", 0)) ?? 0.0)
+    put_distance(mut mask, 4, kept_nm(all, old, setup, "solder_paste_clearance", "pad_to_paste_clearance"))
+    let ratio = design_setting(all, "rules.solder_paste_margin_ratio").as_f64()
+    put_double(mut mask, 5, if old && ratio.is_some() { ratio ?? 0.0 } else { std.num.parse_f64(setup.value("pad_to_paste_clearance_ratio", 0)) ?? 0.0 })
     put_bool(mut mask, 6, setup.value("allow_soldermask_bridges_in_footprints", 0) == "yes")
     put_message(mut o, 3, mask)
     put_message(mut o, 4, drops(all))
@@ -277,6 +287,12 @@ priv fn rules_reply(d: Open) -> Reply needs { std.sys.Fs } {
     let num: u64 = 1
     for k in [("tenting", true), ("covering", false), ("plugging", false)] {
         let (front, back) = both_sides(setup, k.0, k.1)
+        // Before KiCad 9 the plot settings said it for all vias.
+        if num == 1 {
+            if setup.find("pcbplotparams") is .Some(plot) {
+                if plot.find("viasonmask") is .Some(x) { let tent = !tree_yes(x); front = tent; back = tent }
+            }
+        }
         put_bool(mut vias, num, front)
         put_bool(mut vias, num + 1, back)
         num += 2
