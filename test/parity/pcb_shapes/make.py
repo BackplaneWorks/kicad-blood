@@ -11,8 +11,8 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("sheets", HERE.parent / "sch_shapes/make.py")
 sheets = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sheets)
-from_sheets = "text shape rect circle arc bezier poly ends spot"
-text, shape, rect, circle, arc, bezier, poly, ends, spot = (getattr(sheets, n) for n in from_sheets.split())
+from_sheets = "ellipse text shape rect circle arc bezier poly ends spot"
+ellipse, text, shape, rect, circle, arc, bezier, poly, ends, spot = (getattr(sheets, n) for n in from_sheets.split())
 
 
 def on(layer, what, mask=None):
@@ -25,15 +25,19 @@ def written(layer, said, x, y):
     return "kiapi.board.types.BoardText", "%s layer: BL_%s" % (what, layer)
 
 
-def part(name, value, x, y, nets, more):
+def part(name, value, x, y, nets, more, angle=0, items=""):
     field = lambda what, said, dy: '%s_field { name: "%s" text { %s layer: BL_F_SilkS } visible: true }' % (
         what.lower(), what, text(said, x, y + dy)[1])
     pads = " ".join("""items { [type.googleapis.com/kiapi.board.types.Pad] { number: "%d" net { name: "%s" } type: PT_SMD %s symbol_pin { name: "%s" }
         pad_stack { type: PST_NORMAL layers: [BL_F_Cu, BL_F_Mask] copper_layers { layer: BL_F_Cu shape: PSS_RECTANGLE size { x_nm: 1000000 y_nm: 1000000 } } } } }""" % (
             i + 1, net, spot("position", x + 3 * i, y), pin) for i, (net, pin) in enumerate(nets))
-    return "kiapi.board.types.FootprintInstance", """%s layer: BL_F_Cu %s %s attributes { %s }
-        definition { id { library_nickname: "Some" entry_name: "Part" } %s }""" % (
-        spot("position", x, y), field("Reference", name, -3), field("Value", value, 2), more, pads)
+    return "kiapi.board.types.FootprintInstance", """%s layer: BL_F_Cu orientation { value_degrees: %s } %s %s attributes { %s }
+        definition { id { library_nickname: "Some" entry_name: "Part" } %s %s }""" % (
+        spot("position", x, y), angle, field("Reference", name, -3), field("Value", value, 2), more, pads, items)
+
+
+def held(item):
+    return "items { [type.googleapis.com/%s] { %s } }" % item
 
 
 def line(a, b):
@@ -65,6 +69,22 @@ BOARDS = {
         on("F_Cu", shape(line((116, 90), (126, 94)), 0.5, more=ends("ARROW", "CIRCLE", 3, 2)), 0.1),
     ],
     "escapes": [written("F_Fab", r"Only \\@{2+3}", 25, 25), written("F_Cu", r"\\${TITLE} ${TITLE}", 25, 30)],
+    # Whole and in part, turned, higher than wide, filled, hatched, dashed, with arrows, on every kind of layer, and in turned parts.
+    "ellipses": [
+        *[on(layer, shape(ellipse(28 + 15 * i, 28 + 12 * j, a, b, turn, span), pen, style, fill=fill, more=ends(*tips) if tips else ""))
+          for j, (layer, pen, style, fill) in enumerate([
+              ("F_SilkS", 0.2, "SOLID", "UNFILLED"), ("F_Cu", 0.25, "SOLID", "FILLED"), ("F_Fab", 0.15, "DASHDOT", "UNFILLED"),
+              ("F_SilkS", 0.3, "DOT", "UNFILLED"), ("F_Cu", 0.3, "SOLID", "HATCH"), ("Edge_Cuts", 0.1, "SOLID", "UNFILLED")])
+          for i, (a, b, turn, span, tips) in enumerate([
+              (6, 3, 0, None, None), (6, 3, 30, None, None), (2, 5, 20, None, None), (6, 4, -25, (20, 200), None),
+              (3, 5, 40, (300, 100), ("ARROW", "CIRCLE", 1.5, 1)), (5, 2, 90, (-30, 170), (None, "ARROW_OPEN", 2)), (4, 4, 0, (0, 360), None)])],
+        *[part("E%d" % (i + 1), "", 40 + 30 * i, 110, [], "exempt_from_courtyard_requirement: true", angle, " ".join(held(on(*s)) for s in [
+            ("F_SilkS", shape(ellipse(40 + 30 * i, 110, 8, 4, 10), 0.2)),
+            ("F_Fab", shape(ellipse(40 + 30 * i, 110, 6, 3, 0, (10, 220)), 0.2, more=ends("ARROW", "SQUARE", 2, 1))),
+            ("F_SilkS", shape(line((34 + 30 * i, 116), (46 + 30 * i, 118)), 0.2, more=ends("ARROW", "ARROW_OPEN", 2, 1))),
+            ("F_Fab", shape(arc((34 + 30 * i, 104), (40 + 30 * i, 101), (46 + 30 * i, 103)), 0.2, more=ends("CIRCLE", "ARROW", 2, 1)))]))
+          for i, angle in enumerate([0, 30, 90])],
+    ],
     # What parts say of themselves and of their pads.
     "parts": [
         part("R1", "10k ${DNP}", 90, 30, [("/power/VCC", "A"), ("GND", "B")], "do_not_populate: true exclude_from_bill_of_materials: true"),

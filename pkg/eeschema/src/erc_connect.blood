@@ -255,7 +255,7 @@ pub fn path_cmp(a: str, b: str) -> Ordering {
 pub fn Claim.full(c: Claim) -> str { "${c.path}${c.name}" }
 
 /// The stronger claim is the greater one.
-priv fn claim_cmp(m: Model, a: Claim, b: Claim) -> Ordering {
+fn claim_cmp(m: Model, a: Claim, b: Claim) -> Ordering {
     let o = num_cmp(a.priority, b.priority)
     if o != Ordering.Equal { return o }
     o = num_cmp(b.depth, a.depth)
@@ -658,20 +658,44 @@ fn World.symbol_drafts(
     }
 }
 
-fn World.label_draft(w: World, l: RawLabel, owner: str, sheet: u64, scope_sheet: u64) -> Draft {
-    let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet: scope_sheet, id: l.id.clone() }
-    let name = escape_net(w.shown(l.text, scope))
-    // A directive has no text of its own; its first field describes it.
-    let raw = w.shown(l.text, scope)
-    if l.kind == Kind.Directive && l.fields.len() > 0 {
-        let first = l.fields[0]
-                let shown = if first.name == "Netclass" { "Net Class" } else { first.name.clone() }
-        let text = w.shown(first.text, scope)
-        raw = if text.is_empty() { "[$shown (empty)]" } else { "[$shown $text]" }
+/// What a label reads. A directive has no text of its own; its first field describes it.
+fn World.label_text(w: World, l: RawLabel, scope: Scope) -> str {
+    if l.kind != Kind.Directive || l.fields.is_empty() { return w.shown(l.text, scope) }
+    let first = l.fields[0]
+    let shown = if first.name == "Netclass" { "Net Class" } else { first.name.clone() }
+    let text = w.shown(first.text, scope)
+    if text.is_empty() { "[$shown (empty)]" } else { "[$shown $text]" }
+}
+
+/// Fills in the labels that name a net or speak of one, once the nets have their names.
+fn World.finish_labels(w: World, mut m: Model, children: Map<str, u64>) {
+    let late: Map<str, str> = Map.new()
+    for sheet in 0..w.sheets.len() {
+        let s = w.screens[w.sheets[sheet].screen]
+        for l in s.labels { if variable(l) { late.insert("$sheet ${l.id}", w.label_text(l, label_scope(l, sheet, sheet))) } }
+        for c in s.sheets {
+            let inner = children.lookup("${w.sheets[sheet].uuid_path}/${c.id}") ?? sheet
+            for p in c.pins { if variable(p) { late.insert("$sheet ${p.id}", w.label_text(p, label_scope(p, inner, sheet))) } }
+        }
     }
+    if late.is_empty() { return }
+    for i in 0..m.facts.len() {
+        if !label_like(m.facts[i].kind) { continue }
+        if late.lookup("${m.facts[i].sheet} ${m.facts[i].id}") is .Some(t) { m.facts[i].shown = t }
+    }
+}
+
+priv fn variable(l: RawLabel) -> bool {
+    let t = if l.kind == Kind.Directive && !l.fields.is_empty() { l.fields[0].text.clone() } else { l.text.clone() }
+    t.contains(r"${") || t.contains("@{")
+}
+
+fn World.label_draft(w: World, l: RawLabel, owner: str, sheet: u64, scope_sheet: u64) -> Draft {
+    let scope = label_scope(l, scope_sheet, sheet)
+    let name = escape_net(w.shown(l.text, scope))
     Draft { fact: Fact {
         id: l.id.clone(), kind: l.kind, sheet, owner: owner.clone(), group: l.id.clone(),
-        ports: [Port { at: l.at, kind: .Anchor }], raw_text: l.text.clone(), shown: raw, nc_name: name.clone(), name,
+        ports: [Port { at: l.at, kind: .Anchor }], raw_text: l.text.clone(), shown: w.label_text(l, scope), nc_name: name.clone(), name,
         output: l.shape == "output", neighbors: [],
     }, jump: [] }
 }
@@ -745,7 +769,7 @@ priv fn joins(a: Touch, b: Touch) -> bool {
     }
 }
 
-priv fn label_like(k: Kind) -> bool { k.is_label() || k is .Directive | .SheetPin }
+fn label_like(k: Kind) -> bool { k.is_label() || k is .Directive | .SheetPin }
 
 /// Whether touching `b` ends the dangling state of `a`.
 priv fn closes(a: Fact, b: Fact) -> bool {
@@ -783,11 +807,24 @@ priv fn passes(a: Point, b: Point, p: Point) -> bool {
     rx * rx + ry * ry <= 3.0
 }
 
-priv fn near_edge(area: Vec<Point>, p: Point) -> bool {
+/// How far a point is from the stretch between `a` and `b`, in nm.
+priv fn off_line(a: Point, b: Point, p: Point) -> f64 {
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let ex = (p.x - a.x).to_f64()
+    let ey = (p.y - a.y).to_f64()
+    let len = dx * dx + dy * dy
+    let t = if len == 0.0 { 0.0 } else { (ex * dx + ey * dy) / len }
+    if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+    std.f64.sqrt((ex - t * dx) * (ex - t * dx) + (ey - t * dy) * (ey - t * dy))
+}
+
+/// Whether a directive label at `p` belongs to a rule area: it stands on its outline.
+fn near_edge(area: Vec<Point>, p: Point) -> bool {
     for i in 0..area.len() {
         let a = area[i]
         let b = area[(i + 1) % area.len()]
-        if p == a || p == b || passes(a, b, p) { return true }
+        if off_line(a, b, p) <= 500.0 { return true }
     }
     false
 }
@@ -1266,6 +1303,7 @@ fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<str, u6
         let x = all[head].clone()
         m.components[c].priority = x.priority
         m.components[c].path = x.path.clone()
+        m.components[c].local = x.name.clone()
         let bucket = x.full()
         if x.schema is .Some(s) { if !s.group { bucket = "${x.path}${s.prefix}[]" } }
         bus_names.push(Naming { node: c, base: x.full(), bucket, claim: x })
@@ -1357,6 +1395,8 @@ fn World.join_nets(w: World, mut m: Model, nets: Vec<Net>, children: Map<str, u6
         }
         m.components[c].priority = x.priority
         m.components[c].path = x.path.clone()
+        m.components[c].base = base.clone()
+        m.components[c].local = if naming == NONE { x.name.clone() } else { slots[naming].local.clone() }
         list.push(Naming { node: c, base: base.clone(), bucket: base, claim: x })
     }
     assign_names(mut m, in_name_order(m, list), mut taken)
@@ -1455,7 +1495,7 @@ fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>
         m.symbols.push(move info)
     }
     for l in s.labels {
-        let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet, id: l.id.clone() }
+        let scope = label_scope(l, sheet, sheet)
         let fields = w.shown_fields(l.fields, scope)
         w.add_field_checks(scope, mut m, sheet, l.id, l.at, fields)
     }
@@ -1584,6 +1624,7 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     for k in 0..m.islands.len() { nets.push(w.record(mut m, k, aliases, children)) }
     w.join_nets(mut m, nets, children)
     w.name_nets(m)
+    w.finish_labels(mut m, children)
     for i in 0..w.sheets.len() { w.add_details(mut m, i, children, old) }
     m
 }

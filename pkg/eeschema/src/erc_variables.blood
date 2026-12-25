@@ -12,6 +12,9 @@ struct Scope {
     who: Placed = Placed { reference: "", with_unit: "", unit: 0, found: false }
     /// The uuid of the symbol or label.
     id: str = ""
+    /// The label, and the sheet it is drawn on: for a pin of a sheet symbol that is the one above.
+    label: Option<RawLabel> = .None
+    drawn_on: u64 = NONE
 }
 
 @derive(Copy, Eq)
@@ -59,6 +62,10 @@ priv fn standard_first(fields: Vec<Field>) -> Vec<Field> {
 fn World.symbol_scope(w: World, y: RawSymbol, n: u64, who: Placed, sheet: u64) -> Scope {
     let _ = w
     Scope { kind: .Symbol, fields: standard_first(y.fields), sheet, symbol: n, who: who.clone(), id: y.id.clone() }
+}
+
+fn label_scope(l: RawLabel, sheet: u64, drawn_on: u64) -> Scope {
+    Scope { kind: .Label, fields: l.fields.clone(), sheet, id: l.id.clone(), label: .Some(l.clone()), drawn_on }
 }
 
 priv fn sheet_scope(sheet: u64) -> Scope { Scope { kind: .Sheet, fields: [], sheet } }
@@ -262,14 +269,31 @@ fn World.of_pin(w: World, scope: Scope, y: RawSymbol, part: Option<view LibPart>
 
 /// SCH_LABEL_BASE::ResolveTextVar.
 fn World.of_label(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
-    if token is "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" {
+    let kind = if scope.label is .Some(l) { l.kind } else { Kind.Label }
+    let of_area = kind == Kind.Directive && token is "EXCLUDE_FROM_BOM" | "EXCLUDE_FROM_BOARD" | "EXCLUDE_FROM_SIM" | "DNP"
+    let point = operating_point(token, false).is_some()
+    if point || of_area || token is "NET_NAME" | "SHORT_NET_NAME" | "NET_CLASS" {
         if !w.named { return .Some("") }
-        let said = w.nets.lookup("${scope.sheet} ${scope.id} ") ?? NetSaid { full: "", local: "" }
-        return .Some(if token == "NET_NAME" { said.full.clone() } else if token == "NET_CLASS" { said.class.clone() } else { said.local.clone() })
+        if of_area { return .Some(w.of_areas(scope, token)) }
+        let said = w.nets.lookup("${scope.drawn_on} ${scope.id} ") ?? NetSaid { full: "", local: "" }
+        if point {
+            // There are no simulation results to show, but ground needs none.
+            return .Some(if lower(eeschema.sim.node_name(said.full)) is "gnd" | "0" { "" } else { "--" })
+        }
+        if token == "NET_CLASS" { return .Some(if said.class.is_empty() { w.settings.default_netclass.clone() } else { said.class.clone() }) }
+        return .Some(if token == "NET_NAME" { said.full.clone() } else { said.local.clone() })
     }
-    if operating_point(token, false).is_some() { return .Some(if w.named { "?" } else { "" }) }
     if token.contains(":") { return .Some(w.reference(token, level + 1)) }
-    if token == "CONNECTION_TYPE" { return .Some("") }
+    if token == "CONNECTION_TYPE" && kind is .GlobalLabel | .HierLabel | .SheetPin {
+        return .Some(match if scope.label is .Some(l) { l.shape.clone() } else { "" } {
+            "input" => "Input"
+            "output" => "Output"
+            "bidirectional" => "Bidirectional"
+            "tri_state" => "Tri-State"
+            "passive" => "Passive"
+            _ => "???"
+        })
+    }
     if token == "INTERSHEET_REFS" {
         let page = w.sheets[scope.sheet].page.clone()
         let inner = if w.settings.intersheets_ref_own_page && !page.is_empty() { page } else { "" }
@@ -277,6 +301,19 @@ fn World.of_label(w: World, scope: Scope, token: str, level: u64) -> Option<str>
     }
     for f in scope.fields { if f.name == token { return .Some(w.kept(f.text, scope, level + 1)) } }
     w.of_sheet(scope.sheet, token, level + 1)
+}
+
+/// What the rule areas a directive label stands on leave out.
+fn World.of_areas(w: World, scope: Scope, token: str) -> str {
+    let .Some(l) = scope.label else { return "" }
+    for a in w.screens[w.sheets[scope.sheet].screen].rule_area_items {
+        if !near_edge(a.points, l.at) { continue }
+        if token == "EXCLUDE_FROM_BOM" && !a.in_bom { return "Excluded from BOM" }
+        if token == "EXCLUDE_FROM_BOARD" && !a.on_board { return "Excluded from board" }
+        if token == "EXCLUDE_FROM_SIM" && a.no_sim { return "Excluded from simulation" }
+        if token == "DNP" && a.dnp { return "DNP" }
+    }
+    ""
 }
 
 /// SCH_SHEET::ResolveTextVar, up to the schematic itself.
@@ -407,16 +444,64 @@ fn World.find_symbols(mut w: World, old: Map<str, u64>) {
     w.spots = spots
 }
 
+/// For every island that shares a name with others on its sheet, the island whose claim names them all.
+priv fn sheet_groups(m: Model) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for c in m.components {
+        if c.bundle || c.islands.len() < 2 { continue }
+        let up: Vec<u64> = []
+        for i in 0..c.islands.len() { up.push(i) }
+        let first: Map<str, u64> = Map.new()
+        for i in 0..c.islands.len() {
+            let x = m.islands[c.islands[i]]
+            for k in x.claims {
+                if k.priority < PRIORITY_HIER_LABEL { continue }
+                let key = "${x.sheet} ${k.name}"
+                if first.lookup(key) is .Some(o) {
+                    let a = up[o]
+                    let b = up[i]
+                    if a != b { for j in 0..up.len() { if up[j] == b { up[j] = a } } }
+                } else { first.insert(key, i) }
+            }
+        }
+        for i in 0..up.len() {
+            let best = NONE
+            let count: u64 = 0
+            for j in 0..up.len() {
+                if up[j] != up[i] || m.islands[c.islands[j]].claims.is_empty() { continue }
+                count += 1
+                if best == NONE || claim_cmp(m, m.islands[best].claims[0], m.islands[c.islands[j]].claims[0]) == Ordering.Less { best = c.islands[j] }
+            }
+            if count > 1 { out.insert(c.islands[i], best) }
+        }
+    }
+    out
+}
+
+/// What a net is called where the item stands: by the best name on its own sheet.
+priv fn local_name(m: Model, f: Fact, group: Map<u64, u64>) -> str {
+    let c = m.components[f.component]
+    let x = m.islands[f.island]
+    if x.claims.is_empty() { return c.local.clone() }
+    let own = x.claims[0]
+    if own.priority == PRIORITY_PIN && c.priority == PRIORITY_PIN { return c.base.clone() }
+    // The label that names its island keeps its own name.
+    if m.facts[own.fact].id == f.id { return own.name.clone() }
+    if group.lookup(f.island) is .Some(k) { return m.islands[k].claims[0].name.clone() }
+    own.name.clone()
+}
+
 /// Remembers the names of the nets, and their classes where a text asks for one.
 fn World.name_nets(mut w: World, m: Model) {
     let titles = if w.asks_class() { w.class_titles(m) } else { Vec.new() }
+    let group = sheet_groups(m)
     for f in m.facts {
         if f.component == NONE { continue }
         let c = m.components[f.component]
-        let said = NetSaid { full: c.name.clone(), local: c.name.clone(), class: if titles.is_empty() { "" } else { titles[f.component].clone() } }
-        if !c.path.is_empty() && c.name.starts_with(c.path) { said.local = c.name[c.path.len()..c.name.len()].clone() }
+        if f.pin.is_none() && !label_like(f.kind) { continue }
+        let said = NetSaid { full: c.name.clone(), local: local_name(m, f, group), class: if titles.is_empty() { "" } else { titles[f.component].clone() } }
         if f.pin is .Some(p) { w.nets.insert("${f.sheet} ${f.owner} ${p.number}", said) }
-        else if label_like(f.kind) { w.nets.insert("${f.sheet} ${f.id} ", said) }
+        else { w.nets.insert("${f.sheet} ${f.id} ", said) }
     }
     w.named = true
 }
@@ -431,22 +516,57 @@ fn World.asks_class(w: World) -> bool {
     false
 }
 
-/// The class of every net, from the project's patterns and from directive labels on the net or on a bus it is in.
-/// Classes that come from a rule area or a net chain are not among them.
+/// The classes that directive labels ask for.
+fn World.classes_of(w: World, l: RawLabel, sheet: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let scope = label_scope(l, sheet, sheet)
+    for x in l.fields {
+        if x.name != "Netclass" { continue }
+        let name = w.shown(x.text, scope)
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+/// Whether a wire, bus, label or pin lies in a rule area, if only in part.
+priv fn in_area(area: Vec<eeschema.schematic.Pt>, f: Fact) -> bool {
+    if !(f.kind is .Wire | .Bus | .Label | .GlobalLabel | .HierLabel | .Pin) || f.ports.is_empty() { return false }
+    let a = eeschema.schematic.Pt { x: f.ports[0].at.x, y: f.ports[0].at.y }
+    if eeschema.schematic.pt_in_poly(a, area) { return true }
+    if !(f.kind is .Wire | .Bus) || f.ports.len() < 2 { return false }
+    let b = eeschema.schematic.Pt { x: f.ports[1].at.x, y: f.ports[1].at.y }
+    if eeschema.schematic.pt_in_poly(b, area) { return true }
+    for i in 0..area.len() { if eeschema.schematic.segs_hit(a, b, area[i], area[(i + 1) % area.len()]) { return true } }
+    false
+}
+
+/// The class of every net, from the project's patterns and from directive labels on the net, on a bus it is in or on
+/// a rule area around a part of it. Classes that come from a net chain are not among them.
 fn World.class_titles(w: World, m: Model) -> Vec<str> {
     let extra: Vec<Vec<str>> = Vec.filled(m.components.len(), [])
+    // The rule areas with a class, by sheet.
+    let areas: Vec<Vec<(Vec<eeschema.schematic.Pt>, Vec<str>)>> = Vec.filled(w.sheets.len(), [])
+    for i in 0..w.sheets.len() {
+        let sc = w.screens[w.sheets[i].screen]
+        for a in sc.rule_area_items {
+            let names: Vec<str> = []
+            for l in sc.labels { if l.kind == Kind.Directive && near_edge(a.points, l.at) { for x in w.classes_of(l, i) { names.push(x.clone()) } } }
+            if names.is_empty() { continue }
+            let outline: Vec<eeschema.schematic.Pt> = []
+            for p in a.points { outline.push(eeschema.schematic.Pt { x: p.x, y: p.y }) }
+            areas[i].push((move outline, move names))
+        }
+    }
     for f in m.facts {
-        if f.kind != Kind.Directive || f.component == NONE { continue }
-        for l in w.screens[w.sheets[f.sheet].screen].labels {
-            if l.id != f.id { continue }
-            let scope = Scope { kind: .Label, fields: l.fields.clone(), sheet: f.sheet, id: l.id.clone() }
-            for x in l.fields {
-                if x.name != "Netclass" { continue }
-                let name = w.shown(x.text, scope)
-                if name.is_empty() { continue }
-                extra[f.component].push(name.clone())
-                for k in m.components[f.component].members { if k != NONE { extra[k].push(name.clone()) } }
-            }
+        if f.component == NONE { continue }
+        let names: Vec<str> = []
+        if f.kind == Kind.Directive {
+            for l in w.screens[w.sheets[f.sheet].screen].labels { if l.id == f.id { names = w.classes_of(l, f.sheet) } }
+        }
+        for a in areas[f.sheet] { if in_area(a.0, f) { for x in a.1 { names.push(x.clone()) } } }
+        for x in names {
+            extra[f.component].push(x.clone())
+            for k in m.components[f.component].members { if k != NONE { extra[k].push(x.clone()) } }
         }
     }
     let root = std.json.Value.parse(w.settings.project_text) ?? std.json.Value.Null

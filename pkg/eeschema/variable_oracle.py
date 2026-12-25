@@ -4,7 +4,7 @@
 usage: variable_oracle.py KICAD_CLI OURS [SCHEMATICS] [SEED]      env: DUMP=folder keeps the files, SHOW=lines shown,
      SLASH=1 lets an {slash} pass that the netlist writer should have written as /
 A root sheet and a sub-sheet used once or twice hold parts of one or three units, some power symbols, wires, labels and
-net class directives. Each part's fields X0, X1, ... are one variable or a random mix."""
+net class directives, rule areas and nets that cross into the sub-sheet. Each part's fields X0, X1, ... are one variable or a random mix."""
 import collections, os, random, re, resource, subprocess, sys, tempfile, uuid, json
 from concurrent.futures import ThreadPoolExecutor
 K, O = sys.argv[1:3]
@@ -68,7 +68,7 @@ def symbols(r):
     return "(lib_symbols " + out + ")"
 
 
-def sheet(r, ident, places, count, texts):
+def sheet(r, ident, places, count, texts, hier=False):
     """The items of a file; `places` are (path) of its uses."""
     out, x = [], 25.4
     ids = []
@@ -100,8 +100,16 @@ def sheet(r, ident, places, count, texts):
                 lab = '(uuid "%s")' % uuid.UUID(int=r.getrandbits(128), version=4)
                 if k < .4: out.append('(label %s (at %s %s 0) %s %s)' % (q(r.choice(["N1", "a{slash}b", "HV_1", "N2", "${TV}"])), a + dx, b + dy, FONT, lab))
                 elif k < .6: out.append('(global_label %s (shape input) (at %s %s 0) %s %s)' % (q(r.choice(["GL", "HV_2", "N1"])), a + dx, b + dy, FONT, lab))
+                elif k < .7 and hier: out.append('(hierarchical_label %s (shape input) (at %s %s 0) %s %s)' % (q(r.choice(["H1", "H2"])), a + dx, b + dy, FONT, lab))
                 elif k < .8: out.append('(netclass_flag "" (length 2.54) (shape round) (at %s %s 0) %s %s %s)' % (a + dx, b + dy, FONT, lab, prop("Netclass", r.choice(["Fast", "HV", "Other", "${TV}"]))))
         x += 25.4
+    # rule areas around parts of the row, each with a class of its own
+    for _ in range(r.randint(0, 2)):
+        a, b = 25.4 * r.randint(1, 5) - 2.54, 50.8 + r.choice([-12.7, -7.62, 0, 3.81])
+        c, d = a + r.choice([5.08, 30.48, 60.96]), b + r.choice([5.08, 12.7])
+        new = lambda: '(uuid "%s")' % uuid.UUID(int=r.getrandbits(128), version=4)
+        out.append('(rule_area (polyline (pts (xy %s %s) (xy %s %s) (xy %s %s) (xy %s %s) (xy %s %s)) (stroke (width 0) (type dash)) (fill (type none)) %s))' % (a, b, c, b, c, d, a, d, a, b, new()))
+        out.append('(netclass_flag "" (length 2.54) (shape round) (at %s %s 0) %s %s %s)' % (a + 2.54, b, FONT, new(), prop("Netclass", r.choice(["Area", "HV", "${TV}"]))))
     return out
 
 
@@ -116,10 +124,14 @@ def make(k):
     items = sheet(r, root, ["/" + root], count, 8)
     for n, s in enumerate(subs):
         items.append('(sheet (at 25.4 %s) (size 20 10) (exclude_from_sim no) (in_bom %s) (on_board yes) (dnp %s) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "%s") %s %s %s (instances (project "a" (path "/%s" (page "%d")))))' % (
-            100 + 20 * n, r.choice(["yes", "no"]), r.choice(["yes", "no"]), s, prop("Sheetname", "Sub{slash}%d" % n), prop("Sheetfile", "b.kicad_sch"), prop("SHEETFIELD", "sf ${SHEETNAME} ${#}"), root, n + 2))
+            100 + 20 * n, r.choice(["yes", "no"]), r.choice(["yes", "no"]), s, prop("Sheetname", "Sub{slash}%d" % n), prop("Sheetfile", "b.kicad_sch"), prop("SHEETFIELD", "sf ${SHEETNAME} ${#}") + "".join('(pin "H%d" input (at 25.4 %s 180) %s (uuid "%s"))' % (h, 100 + 20 * n + 2.54 * h, FONT, uuid.UUID(int=r.getrandbits(128), version=4)) for h in (1, 2)), root, n + 2))
+        for h in (1, 2):
+            if r.random() < .5: continue
+            items.append('(wire (pts (xy 25.4 %s) (xy 12.7 %s)) (stroke (width 0) (type default)) (uuid "%s"))' % (100 + 20 * n + 2.54 * h, 100 + 20 * n + 2.54 * h, uuid.UUID(int=r.getrandbits(128), version=4)))
+            items.append('(label "%s" (at 12.7 %s 0) %s (uuid "%s"))' % (r.choice(["N1", "N2", "UP"]), 100 + 20 * n + 2.54 * h, FONT, uuid.UUID(int=r.getrandbits(128), version=4)))
     open(d + "/a.kicad_sch", "w").write(head(root, "Main ${TV}") + "\n".join(items) + '(sheet_instances (path "/" (page "1"))))')
     child = str(uuid.UUID(int=r.getrandbits(128), version=4))
-    open(d + "/b.kicad_sch", "w").write(head(child, r.choice(["Child", "${TITLE}"])) + "\n".join(sheet(r, child, ["/%s/%s" % (root, s) for s in subs], count, 8)) + ")")
+    open(d + "/b.kicad_sch", "w").write(head(child, r.choice(["Child", "${TITLE}"])) + "\n".join(sheet(r, child, ["/%s/%s" % (root, s) for s in subs], count, 8, True)) + ")")
     cls = lambda n, p: {"name": n, "priority": p, "clearance": .2, "track_width": .2, "via_diameter": .6, "via_drill": .3}
     json.dump({"meta": {"filename": "a.kicad_pro", "version": 3}, "text_variables": {"TV": r.choice(["2", "Fast", "tv"]), "TV2": "VALUE", "SELF": "${SELF}", "LOOP": "x${LOOP}", "COMMENT0": "zero"},
                "schematic": {"drawing": {"field_names": [{"name": "Tolerance", "url": False, "visible": False}, {"name": "Rating", "url": False, "visible": True}]}},
