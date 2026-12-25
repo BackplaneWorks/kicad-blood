@@ -153,7 +153,9 @@ fn finish_check_state(
 impl AssemblyView {
     /// Opens a `.kicad_mbasm` file as a standalone or embedded GPUI view.
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
-        let mut editor = MbAssemblyEditor::open(path)?;
+        Ok(Self::of(MbAssemblyEditor::open(path)?, cx))
+    }
+    pub fn of(mut editor: MbAssemblyEditor, cx: &mut Context<Self>) -> Self {
         if let Some(first) = editor.assembly.instances.first() {
             editor.selected_instance = Some(first.id.clone());
         }
@@ -162,7 +164,7 @@ impl AssemblyView {
         }
         let summary = summary_for_assembly(&editor);
         let viewer3d = cx.new(|_| Viewer3dView::new(summary));
-        Ok(Self {
+        Self {
             editor,
             viewer3d,
             theme: Theme::default(),
@@ -173,7 +175,7 @@ impl AssemblyView {
             checking: false,
             check_seq: 0,
             message: None,
-        })
+        }
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {

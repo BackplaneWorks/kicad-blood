@@ -729,6 +729,11 @@ pub enum HierarchyAction {
         instance_path: String,
         file: PathBuf,
     },
+    /// In a new pane.
+    OpenBeside {
+        instance_path: String,
+        file: PathBuf,
+    },
     /// Ask for the page of a sheet.
     EditPage {
         instance_path: String,
@@ -831,15 +836,9 @@ pub(crate) fn breadcrumb_bar(
                         theme.dim()
                     })
                     .hover(|s| s.bg(theme.hover()))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cb(
-                            HierarchyAction::NavigateTo {
-                                instance_path: instance_path.clone(),
-                                file: file.clone(),
-                            },
-                            window,
-                            cx,
-                        );
+                    .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                        let (instance_path, file) = (instance_path.clone(), file.clone());
+                        cb(if e.modifiers.secondary() { HierarchyAction::OpenBeside { instance_path, file } } else { HierarchyAction::NavigateTo { instance_path, file } }, window, cx);
                     })
                     .child(SharedString::from(label)),
             );
@@ -1056,15 +1055,9 @@ pub fn render_hierarchy_sidebar(
                     .border_l_2()
                     .border_color(if active { theme.accent() } else { theme.panel() })
                     .hover(|s| s.bg(theme.hover()))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cb(
-                            HierarchyAction::NavigateTo {
-                                instance_path: instance_path.clone(),
-                                file: file.clone(),
-                            },
-                            window,
-                            cx,
-                        );
+                    .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                        let (instance_path, file) = (instance_path.clone(), file.clone());
+                        cb(if e.modifiers.secondary() { HierarchyAction::OpenBeside { instance_path, file } } else { HierarchyAction::NavigateTo { instance_path, file } }, window, cx);
                     })
                     .child(
                         div()
