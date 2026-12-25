@@ -13,13 +13,29 @@ pub(crate) struct Template {
 
 impl Template {
     pub fn new(root: Sexpr) -> Arc<Self> {
+        Self::for_preview(root, None)
+    }
+
+    pub(crate) fn for_preview(root: Sexpr, prior: Option<&Scene>) -> Arc<Self> {
+        let old = prior.and_then(|s| s.page_source.as_ref()?.layout.template.as_ref());
         // Repeated symbols and page-only edits share one atlas entry for each logo.
         let images = root
             .items()
             .iter()
             .enumerate()
             .filter(|(_, n)| n.key() == "bitmap")
-            .filter_map(|(i, n)| Some((i, Arc::new(logo(n)?))))
+            .filter_map(|(i, n)| {
+                // Moving a logo or editing text does not change its decoded pixels.
+                if let Some(old) = old
+                    && let Some(prev) = old.root.items().get(i)
+                    && let Some(image) = old.images.get(&i)
+                    && prev.get("data") == n.get("data")
+                    && prev.get("scale") == n.get("scale")
+                {
+                    return Some((i, image.clone()));
+                }
+                Some((i, Arc::new(logo(n)?)))
+            })
             .collect();
         Arc::new(Self { root, images })
     }
@@ -251,6 +267,24 @@ impl Drawing {
     }
 }
 
+pub(crate) fn margins(root: &Sexpr, settings: &PageSettings) -> [f64; 4] {
+    let (w, h) = settings.dimensions_mm();
+    let margin = |key| {
+        root.get("setup").and_then(|n| n.get(key)).and_then(|p| p.num(0)).unwrap_or(10.)
+    };
+    [margin("left_margin"), w - margin("right_margin"),
+     margin("top_margin"), h - margin("bottom_margin")]
+}
+
+pub(crate) fn anchored([l, r, t, b]: [f64; 4], corner: &str, [x, y]: XY) -> XY {
+    match corner {
+        "ltcorner" => [l + x, t + y],
+        "rtcorner" => [r - x, t + y],
+        "lbcorner" => [l + x, b - y],
+        _ => [r - x, b - y],
+    }
+}
+
 impl Layout {
     fn expand(&self, text: &str, s: &PageSettings) -> String {
         let mut out = text.to_owned();
@@ -290,16 +324,10 @@ impl Layout {
 
     fn custom(&self, template: &Template, s: &PageSettings, d: &mut Drawing) {
         let root = &template.root;
-        let (w, h) = s.dimensions_mm();
         let setup = root.get("setup");
         let val = |n: &Sexpr, k: &str| n.get(k).and_then(|p| p.num(0)).filter(|v| v.is_finite());
-        let margin = |key| setup.and_then(|n| val(n, key)).unwrap_or(10.);
-        let (l, r, t, b) = (
-            margin("left_margin"),
-            w - margin("right_margin"),
-            margin("top_margin"),
-            h - margin("bottom_margin"),
-        );
+        let frame = margins(root, s);
+        let [l, r, t, b] = frame;
         let stroke = setup.and_then(|n| val(n, "linewidth")).unwrap_or(0.15);
         let size = setup.and_then(|n| val(n, "textsize")).unwrap_or(1.5);
         for (index, n) in root.items().iter().enumerate() {
@@ -314,12 +342,7 @@ impl Layout {
                     let p = n.get(key)?;
                     let x = p.num(0)? + i as f64 * val(n, "incrx").unwrap_or_default();
                     let y = p.num(1)? + i as f64 * val(n, "incry").unwrap_or_default();
-                    let at = match p.arg(2).as_str() {
-                        "ltcorner" => [l + x, t + y],
-                        "rtcorner" => [r - x, t + y],
-                        "lbcorner" => [l + x, b - y],
-                        _ => [r - x, b - y],
-                    };
+                    let at = anchored(frame, &p.arg(2), [x, y]);
                     (at.iter().all(|x| x.is_finite())
                         && (i == 0 || (l..=r).contains(&at[0]) && (t..=b).contains(&at[1])))
                     .then_some(at)
@@ -391,7 +414,7 @@ impl Layout {
                                 2. * left.min(right)
                             }
                         } else {
-                            w
+                            s.dimensions_mm().0
                         }
                     });
                     d.label(at, &label, h, align, angle, limit);

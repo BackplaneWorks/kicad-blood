@@ -2,7 +2,7 @@
 //!
 //! Parses and edits KiCad drawing sheet templates (`kicad_wks` / `page_layout`), renders live
 //! previews on the GPU 2D canvas via [`crate::canvas::worksheet`], and supports add/edit/duplicate/
-//! delete of `line`, `rect`, and `tbtext` items, undo/redo, paper-size preview switching, and
+//! delete of `line`, `rect`, `tbtext`, `polygon`, and `bitmap` items, undo/redo, paper-size preview switching, and
 //! checked saves via [`crate::engine::replace_unchanged`].
 
 use std::collections::HashMap;
@@ -16,12 +16,13 @@ use gpui::{
     px,
 };
 
-use crate::canvas::worksheet::{Layout, Template};
+use crate::canvas::worksheet::{Layout, Template, anchored, margins};
 use crate::canvas::{self, Scene, Viewport};
 use crate::editors::page_settings::PageSettings;
 use crate::editors::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::theme::Theme;
 use crate::ui::{Icon, icon, tooltip};
+use base64::Engine;
 
 pub const WKS_CORNERS: [&str; 4] = ["rbcorner", "lbcorner", "rtcorner", "ltcorner"];
 
@@ -62,8 +63,8 @@ pub struct WksDocument {
 impl WksDocument {
     /// Opens an existing `.kicad_wks` file from disk.
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let text = String::from_utf8(bytes.clone())
             .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
         let root = sexpr::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -197,18 +198,14 @@ impl WksDocument {
                 if !matches!(kind, "rect" | "line" | "tbtext" | "polygon" | "bitmap") {
                     return None;
                 }
-                let name = node
-                    .get("name")
-                    .map(|n| n.arg(0))
-                    .unwrap_or_default();
+                let name = node.get("name").map(|n| n.arg(0)).unwrap_or_default();
                 let text = if kind == "tbtext" {
                     Some(node.arg(0))
                 } else {
                     None
                 };
-                let (pos_x, pos_y, pos_corner) = parse_xy_corner(
-                    node.get("pos").or_else(|| node.get("start")),
-                );
+                let (pos_x, pos_y, pos_corner) =
+                    parse_xy_corner(node.get("pos").or_else(|| node.get("start")));
                 let (end_x, end_y, end_corner) = parse_xy_corner(node.get("end"));
                 let linewidth = node.get("linewidth").and_then(|n| n.num(0));
                 Some(WksItemSummary {
@@ -228,7 +225,7 @@ impl WksDocument {
             .collect()
     }
 
-    /// Appends a new `line`, `rect`, or `tbtext` item and returns its `root_idx`.
+    /// Appends a new `line`, `rect`, `polygon`, or `tbtext` item and returns its `root_idx`.
     pub fn add_item(&mut self, kind: &str) -> Result<usize, String> {
         let count = self.items().len() + 1;
         let node = match kind {
@@ -258,8 +255,50 @@ impl WksDocument {
                     list("pos", vec![num(50.0), num(10.0), atom("rbcorner")]),
                 ],
             ),
+            "polygon" => list(
+                "polygon",
+                vec![
+                    list("name", vec![quote(&format!("Polygon{count}"))]),
+                    list("pos", vec![num(40.), num(40.), atom("ltcorner")]),
+                    list(
+                        "pts",
+                        [[-8., -4.], [8., -4.], [0., 8.]]
+                            .map(|[x, y]| list("xy", vec![num(x), num(y)])),
+                    ),
+                ],
+            ),
             other => return Err(format!("Unsupported drawing sheet item kind: {other}")),
         };
+        self.append(node)
+    }
+
+    fn add_bitmap(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let data = canvas::pictures::fileable(&bytes).ok_or("Choose a valid PNG or JPEG image")?;
+        let [w, h] = canvas::pictures::size(&data).ok_or("Invalid image dimensions")?;
+        let scale = (40. / w.max(h)).min(1.);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        self.append(list(
+            "bitmap",
+            vec![
+                list(
+                    "name",
+                    vec![quote(&format!("Bitmap{}", self.items().len() + 1))],
+                ),
+                list("pos", vec![num(40.), num(40.), atom("ltcorner")]),
+                list("scale", vec![num(scale)]),
+                list(
+                    "data",
+                    encoded
+                        .as_bytes()
+                        .chunks(76)
+                        .map(|line| quote(std::str::from_utf8(line).unwrap())),
+                ),
+            ],
+        ))
+    }
+
+    fn append(&mut self, node: Sexpr) -> Result<usize, String> {
         self.checkpoint();
         let Sexpr::List(children) = &mut self.root else {
             return Err("Invalid root S-expression".into());
@@ -270,7 +309,10 @@ impl WksDocument {
 
     pub fn duplicate_item(&mut self, root_idx: usize) -> Option<usize> {
         let cloned = self.root.items().get(root_idx)?.clone();
-        if !matches!(cloned.key(), "rect" | "line" | "tbtext" | "polygon" | "bitmap") {
+        if !matches!(
+            cloned.key(),
+            "rect" | "line" | "tbtext" | "polygon" | "bitmap"
+        ) {
             return None;
         }
         self.checkpoint();
@@ -282,11 +324,10 @@ impl WksDocument {
     }
 
     pub fn delete_item(&mut self, root_idx: usize) -> bool {
-        let valid = self
-            .root
-            .items()
-            .get(root_idx)
-            .is_some_and(|n| matches!(n.key(), "rect" | "line" | "tbtext" | "polygon" | "bitmap"));
+        let valid =
+            self.root.items().get(root_idx).is_some_and(|n| {
+                matches!(n.key(), "rect" | "line" | "tbtext" | "polygon" | "bitmap")
+            });
         if !valid {
             return false;
         }
@@ -393,14 +434,37 @@ impl WksDocument {
 
     /// Builds a GPU 2D `canvas::Scene` preview of this drawing sheet on `paper` (e.g. `"A4"`).
     pub fn preview_scene(&self, paper: &str) -> (Scene, [f64; 4]) {
+        self.preview(paper, "", self.root.clone(), None)
+    }
+
+    fn preview(
+        &self,
+        paper: &str,
+        vars: &str,
+        root: Sexpr,
+        prior: Option<&Scene>,
+    ) -> (Scene, [f64; 4]) {
+        let mut variables: HashMap<String, String> = vars
+            .split(';')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (!k.trim().is_empty()).then(|| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect();
         let mut settings = PageSettings::default();
         settings.paper = paper.to_owned();
-        settings.title = "Sample Drawing Title".into();
-        settings.rev = "1.0".into();
-        settings.date = "2026-12-25".into();
-        settings.company = "Backplane".into();
+        settings.title = variables
+            .remove("TITLE")
+            .unwrap_or_else(|| "Sample Drawing Title".into());
+        settings.rev = variables.remove("REVISION").unwrap_or_else(|| "1.0".into());
+        settings.date = variables
+            .remove("ISSUE_DATE")
+            .unwrap_or_else(|| "2026-12-25".into());
+        settings.company = variables
+            .remove("COMPANY")
+            .unwrap_or_else(|| "Backplane".into());
         let layout = Arc::new(Layout {
-            template: Some(Template::new(self.root.clone())),
+            template: Some(Template::for_preview(root, prior)),
             project: "SampleProject".into(),
             file: self
                 .path
@@ -410,7 +474,7 @@ impl WksDocument {
             path: "/".into(),
             page: "1".into(),
             count: "1".into(),
-            variables: HashMap::new(),
+            variables,
         });
         let mut scene = Scene::new(Vec::new());
         scene.draw_page(&layout, &settings, true);
@@ -425,11 +489,7 @@ fn parse_xy_corner(node: Option<&Sexpr>) -> (Option<f64>, Option<f64>, Option<St
     };
     let x = n.num(0);
     let y = n.num(1);
-    let corner = n
-        .items()
-        .get(3)
-        .map(Sexpr::text)
-        .filter(|s| !s.is_empty());
+    let corner = n.items().get(3).map(Sexpr::text).filter(|s| !s.is_empty());
     (x, y, corner)
 }
 
@@ -443,6 +503,115 @@ enum PropField {
     EndX,
     EndY,
     LineWidth,
+    Scale,
+    Rotation,
+    Variables,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Grip {
+    Anchor(usize),
+    Vertex(usize, usize),
+    Corner(usize, usize),
+}
+
+type Point = [f64; 2];
+
+fn rotate([x, y]: Point, angle: f64) -> Point {
+    let (s, c) = angle.to_radians().sin_cos();
+    [c * x - s * y, s * x + c * y]
+}
+
+fn handles(item: &Sexpr, frame: [f64; 4]) -> Vec<(Grip, Point)> {
+    let mut out = vec![];
+    let mut origin = None;
+    for (i, p) in item.items().iter().enumerate() {
+        if !matches!(p.key(), "pos" | "start" | "end") {
+            continue;
+        }
+        let (Some(x), Some(y)) = (p.num(0), p.num(1)) else {
+            continue;
+        };
+        let at = anchored(frame, &p.arg(2), [x, y]);
+        if p.key() == "pos" {
+            origin = Some(at);
+        }
+        out.push((Grip::Anchor(i), at));
+    }
+    if item.key() == "rect"
+        && let [(Grip::Anchor(a), p), (Grip::Anchor(b), q)] = out[..]
+    {
+        out.extend([
+            (Grip::Corner(a, b), [p[0], q[1]]),
+            (Grip::Corner(b, a), [q[0], p[1]]),
+        ]);
+    }
+    if item.key() == "polygon"
+        && let Some([x, y]) = origin
+    {
+        let angle = item
+            .get("rotate")
+            .and_then(|p| p.num(0))
+            .unwrap_or_default();
+        for (i, pts) in item
+            .items()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.key() == "pts")
+        {
+            for (j, p) in pts
+                .items()
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.key() == "xy")
+            {
+                if let (Some(u), Some(v)) = (p.num(0), p.num(1)) {
+                    let [dx, dy] = rotate([u, v], -angle);
+                    out.push((Grip::Vertex(i, j), [x + dx, y + dy]));
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Grip {
+    // Deltas preserve independent corner anchors and the original click offset.
+    fn moved(self, item: &Sexpr, [dx, dy]: Point) -> Sexpr {
+        let mut next = item.clone();
+        let mut shift = |idx: usize, axis: usize, amount: f64| {
+            let p = &mut next.items_mut()[idx];
+            let sign = match (axis, p.arg(2).as_str()) {
+                (0, "ltcorner" | "lbcorner") | (1, "ltcorner" | "rtcorner") => 1.,
+                _ => -1.,
+            };
+            if amount != 0. {
+                p.items_mut()[axis + 1] = num(p.num(axis).unwrap() + sign * amount);
+            }
+        };
+        match self {
+            Self::Anchor(i) | Self::Corner(i, _) => {
+                shift(i, 0, dx);
+                shift(if let Self::Corner(_, j) = self { j } else { i }, 1, dy);
+            }
+            Self::Vertex(i, j) => {
+                let angle = item
+                    .get("rotate")
+                    .and_then(|p| p.num(0))
+                    .unwrap_or_default();
+                let [u, v] = rotate([dx, dy], angle);
+                let point = &mut next.items_mut()[i].items_mut()[j];
+                *point = list(
+                    "xy",
+                    vec![
+                        num(point.num(0).unwrap() + u),
+                        num(point.num(1).unwrap() + v),
+                    ],
+                );
+            }
+        }
+        next
+    }
 }
 
 const PREVIEW_PAPERS: [&str; 4] = ["A4", "A3", "USLetter", "A5"];
@@ -455,9 +624,11 @@ pub struct WksEditorView {
     viewport: Viewport,
     theme: Theme,
     focus: FocusHandle,
-    selected: Option<usize>, // root_idx
+    selected: Option<usize>,                      // root_idx
     editing: Option<(PropField, String, String)>, // (field, original, current)
     dragging: Option<[f64; 2]>,
+    pulling: Option<(Grip, Point, Sexpr)>,
+    variables: String,
     message: Option<String>,
 }
 
@@ -501,6 +672,8 @@ impl WksEditorView {
             selected,
             editing: None,
             dragging: None,
+            pulling: None,
+            variables: String::new(),
             message: None,
         }
     }
@@ -528,11 +701,13 @@ impl WksEditorView {
             || self
                 .editing
                 .as_ref()
-                .is_some_and(|(_, orig, cur)| orig != cur)
+                .is_some_and(|(field, orig, cur)| *field != PropField::Variables && orig != cur)
+            || self.pulling.is_some()
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.commit_edit();
+        self.end_drag();
         self.doc.save()?;
         self.message = Some("Saved".into());
         cx.emit(WksEditorEvent::Saved(self.doc.path.clone()));
@@ -546,9 +721,98 @@ impl WksEditorView {
     }
 
     fn refresh_scene(&mut self) {
-        let (scene, bounds) = self.doc.preview_scene(self.paper);
+        let vars = match &self.editing {
+            Some((PropField::Variables, _, draft)) => draft,
+            _ => &self.variables,
+        };
+        let mut root = self.doc.root.clone();
+        if let Some(i) = self.selected
+            && let Some(item) = root.items_mut().get_mut(i)
+        {
+            if let Some((_, _, preview)) = &self.pulling {
+                *item = preview.clone();
+            } else if let Some((PropField::Text, _, text)) = &self.editing
+                && item.key() == "tbtext"
+                && item.items().len() > 1
+            {
+                item.items_mut()[1] = quote(text);
+            }
+        }
+        let (scene, bounds) = self.doc.preview(self.paper, vars, root, Some(&self.scene));
         self.scene = scene;
         self.bounds = bounds;
+    }
+
+    fn closest_grip(&self, at: Point) -> Option<Grip> {
+        let radius = 8. / self.viewport.px_per_mm();
+        self.grips()
+            .into_iter()
+            .rev()
+            .map(|(grip, p)| (grip, (p[0] - at[0]).hypot(p[1] - at[1])))
+            .filter(|(_, d)| *d <= radius)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(grip, _)| grip)
+    }
+
+    fn grips(&self) -> Vec<(Grip, Point)> {
+        let Some(item) = self.selected.and_then(|i| self.doc.root.items().get(i)) else {
+            return vec![];
+        };
+        let mut settings = PageSettings::default();
+        settings.paper = self.paper.into();
+        handles(
+            self.pulling.as_ref().map_or(item, |(_, _, n)| n),
+            margins(&self.doc.root, &settings),
+        )
+    }
+
+    fn end_drag(&mut self) {
+        self.dragging = None;
+        if let Some((_, _, item)) = self.pulling.take()
+            && let Some(i) = self.selected
+            && self.doc.root.items().get(i).is_some_and(|n| n != &item)
+        {
+            self.doc.checkpoint();
+            self.doc.root.items_mut()[i] = item;
+            self.refresh_scene();
+        }
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_drag();
+        cx.notify();
+    }
+
+    fn import_bitmap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit();
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Add bitmap".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match answer.await {
+                Ok(Ok(Some(paths))) => paths
+                    .into_iter()
+                    .next()
+                    .ok_or("No image selected".to_string()),
+                Ok(Ok(None)) => return,
+                _ => Err("Image picker unavailable".into()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result.and_then(|p| this.doc.add_bitmap(&p)) {
+                    Ok(i) => {
+                        this.selected = Some(i);
+                        this.refresh_scene();
+                        this.message = None;
+                    }
+                    Err(e) => this.message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn fit(&mut self, cx: &mut Context<Self>) {
@@ -560,6 +824,11 @@ impl WksEditorView {
         let Some((field, orig, raw)) = self.editing.take() else {
             return;
         };
+        if field == PropField::Variables {
+            self.variables = raw;
+            self.refresh_scene();
+            return;
+        }
         if orig == raw {
             return;
         }
@@ -570,27 +839,62 @@ impl WksEditorView {
             return;
         };
         let changed = match field {
+            PropField::Variables => unreachable!(),
+            PropField::Scale | PropField::Rotation => {
+                let scale = field == PropField::Scale;
+                if let Ok(value) = raw.trim().parse::<f64>()
+                    && value.is_finite()
+                    && (!scale || (0.000001..=1000.).contains(&value))
+                {
+                    self.doc.checkpoint();
+                    self.doc.root.items_mut()[idx].set(list(
+                        if scale { "scale" } else { "rotate" },
+                        vec![num(value)],
+                    ));
+                    true
+                } else {
+                    self.message =
+                        Some("Enter a valid angle or a scale between 0.000001 and 1000".into());
+                    false
+                }
+            }
             PropField::Text => self.doc.set_item_text(idx, &raw),
-            PropField::PosX => raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|x| self.doc.set_item_xy(idx, false, x, item.pos_y.unwrap_or(0.0), item.pos_corner.as_deref())),
-            PropField::PosY => raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|y| self.doc.set_item_xy(idx, false, item.pos_x.unwrap_or(0.0), y, item.pos_corner.as_deref())),
-            PropField::EndX => raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|x| self.doc.set_item_xy(idx, true, x, item.end_y.unwrap_or(0.0), item.end_corner.as_deref())),
-            PropField::EndY => raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|y| self.doc.set_item_xy(idx, true, item.end_x.unwrap_or(0.0), y, item.end_corner.as_deref())),
+            PropField::PosX => raw.trim().parse::<f64>().ok().is_some_and(|x| {
+                self.doc.set_item_xy(
+                    idx,
+                    false,
+                    x,
+                    item.pos_y.unwrap_or(0.0),
+                    item.pos_corner.as_deref(),
+                )
+            }),
+            PropField::PosY => raw.trim().parse::<f64>().ok().is_some_and(|y| {
+                self.doc.set_item_xy(
+                    idx,
+                    false,
+                    item.pos_x.unwrap_or(0.0),
+                    y,
+                    item.pos_corner.as_deref(),
+                )
+            }),
+            PropField::EndX => raw.trim().parse::<f64>().ok().is_some_and(|x| {
+                self.doc.set_item_xy(
+                    idx,
+                    true,
+                    x,
+                    item.end_y.unwrap_or(0.0),
+                    item.end_corner.as_deref(),
+                )
+            }),
+            PropField::EndY => raw.trim().parse::<f64>().ok().is_some_and(|y| {
+                self.doc.set_item_xy(
+                    idx,
+                    true,
+                    item.end_x.unwrap_or(0.0),
+                    y,
+                    item.end_corner.as_deref(),
+                )
+            }),
             PropField::LineWidth => raw
                 .trim()
                 .parse::<f64>()
@@ -605,6 +909,15 @@ impl WksEditorView {
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         let ctrl = m.secondary();
+        if self.pulling.is_some() {
+            if e.keystroke.key == "escape" {
+                self.pulling = None;
+                self.refresh_scene();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some((_, _, text)) = &mut self.editing {
             match e.keystroke.key.as_str() {
                 "escape" => self.editing = None,
@@ -629,6 +942,7 @@ impl WksEditorView {
                 }
                 _ => return,
             }
+            self.refresh_scene();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -681,6 +995,29 @@ impl WksEditorView {
 impl Render for WksEditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let radius = 5. / self.viewport.px_per_mm();
+        self.scene.overlay = self
+            .grips()
+            .into_iter()
+            .map(|(g, p)| canvas::Item {
+                id: 0,
+                layer: 0,
+                color: if matches!(g, Grip::Vertex(..)) {
+                    0xffa333ff
+                } else {
+                    0x159cffff
+                },
+                shape: canvas::Shape::Circle(
+                    p,
+                    if matches!(g, Grip::Vertex(..)) {
+                        radius * 0.75
+                    } else {
+                        radius
+                    },
+                    0.,
+                ),
+            })
+            .collect();
         let items = self.doc.items();
         let selected_item = self
             .selected
@@ -713,10 +1050,7 @@ impl Render for WksEditorView {
             .map(|it| {
                 let idx = it.root_idx;
                 let active = self.selected == Some(idx);
-                let subtitle = it
-                    .text
-                    .clone()
-                    .unwrap_or_else(|| it.name.clone());
+                let subtitle = it.text.clone().unwrap_or_else(|| it.name.clone());
                 div()
                     .id(("wks-item", idx))
                     .w_full()
@@ -758,7 +1092,10 @@ impl Render for WksEditorView {
                         cx: &mut Context<Self>| {
             let active = editing.as_ref().is_some_and(|(f, _, _)| *f == field);
             let shown = if active {
-                format!("{}|", editing.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or(""))
+                format!(
+                    "{}|",
+                    editing.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or("")
+                )
             } else {
                 val.clone()
             };
@@ -809,6 +1146,7 @@ impl Render for WksEditorView {
                     .bg(t.panel())
                     .border_b_1()
                     .border_color(t.line())
+                    .flex_wrap()
                     .child(icon(Icon::Sheet).size(px(14.)).text_color(t.accent()))
                     .child(SharedString::from(self.title()))
                     .child(div().flex_1())
@@ -832,26 +1170,36 @@ impl Render for WksEditorView {
                             }))
                     }))
                     .child(
-                        tool_btn("wks-add-line", Icon::Line, "+Line", "Add drawing sheet line")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_edit();
-                                if let Ok(idx) = this.doc.add_item("line") {
-                                    this.selected = Some(idx);
-                                    this.refresh_scene();
-                                    cx.notify();
-                                }
-                            })),
+                        tool_btn(
+                            "wks-add-line",
+                            Icon::Line,
+                            "+Line",
+                            "Add drawing sheet line",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_edit();
+                            if let Ok(idx) = this.doc.add_item("line") {
+                                this.selected = Some(idx);
+                                this.refresh_scene();
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
-                        tool_btn("wks-add-rect", Icon::Rectangle, "+Rect", "Add drawing sheet rectangle")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_edit();
-                                if let Ok(idx) = this.doc.add_item("rect") {
-                                    this.selected = Some(idx);
-                                    this.refresh_scene();
-                                    cx.notify();
-                                }
-                            })),
+                        tool_btn(
+                            "wks-add-rect",
+                            Icon::Rectangle,
+                            "+Rect",
+                            "Add drawing sheet rectangle",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_edit();
+                            if let Ok(idx) = this.doc.add_item("rect") {
+                                this.selected = Some(idx);
+                                this.refresh_scene();
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
                         tool_btn("wks-add-text", Icon::Text, "+Text", "Add title block text")
@@ -865,17 +1213,44 @@ impl Render for WksEditorView {
                             })),
                     )
                     .child(
+                        tool_btn(
+                            "wks-poly",
+                            Icon::Line,
+                            "+Polygon",
+                            "Drag orange points to shape the polygon",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_edit();
+                            if let Ok(i) = this.doc.add_item("polygon") {
+                                this.selected = Some(i);
+                                this.refresh_scene();
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        tool_btn("wks-bitmap", Icon::Image, "+Bitmap", "Embed PNG or JPEG")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.import_bitmap(window, cx)),
+                            ),
+                    )
+                    .child(
                         tool_btn("wks-fit", Icon::Refresh, "Fit", "Fit sheet to view (F)")
                             .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
                     )
                     .child(
-                        tool_btn("wks-save", Icon::Save, "Save", "Save drawing sheet (Ctrl+S)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(err) = this.save(cx) {
-                                    this.message = Some(err);
-                                    cx.notify();
-                                }
-                            })),
+                        tool_btn(
+                            "wks-save",
+                            Icon::Save,
+                            "Save",
+                            "Save drawing sheet (Ctrl+S)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.save(cx) {
+                                this.message = Some(err);
+                                cx.notify();
+                            }
+                        })),
                     ),
             )
             .child(
@@ -890,22 +1265,31 @@ impl Render for WksEditorView {
                             .flex_1()
                             .min_w_0()
                             .size_full()
-                            .on_scroll_wheel(cx.listener(
-                                |this, e: &ScrollWheelEvent, _, cx| {
-                                    let dy = match e.delta {
-                                        ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
-                                        ScrollDelta::Lines(l) => (l.y as f64) * 24.0,
-                                    };
-                                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                                    this.viewport.zoom(e.position, factor);
-                                    cx.notify();
-                                },
-                            ))
+                            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                                if this.pulling.is_some() {
+                                    return;
+                                }
+                                let dy = match e.delta {
+                                    ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                                    ScrollDelta::Lines(l) => (l.y as f64) * 24.0,
+                                };
+                                let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                                this.viewport.zoom(e.position, factor);
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                                     this.focus.focus(window);
                                     this.commit_edit();
+                                    let at = this.viewport.pointer(e.position);
+                                    if let Some(i) = this.selected
+                                        && let Some(grip) = this.closest_grip(at)
+                                    {
+                                        this.pulling =
+                                            Some((grip, at, this.doc.root.items()[i].clone()));
+                                        return cx.notify();
+                                    }
                                     this.dragging = Some([
                                         f32::from(e.position.x) as f64,
                                         f32::from(e.position.y) as f64,
@@ -918,20 +1302,29 @@ impl Render for WksEditorView {
                                     f32::from(e.position.x) as f64,
                                     f32::from(e.position.y) as f64,
                                 ];
-                                this.viewport.pointer(e.position);
+                                let at = this.viewport.pointer(e.position);
+                                if let Some((grip, start, item)) = &mut this.pulling
+                                    && let Some(i) = this.selected
+                                {
+                                    *item = grip.moved(
+                                        &this.doc.root.items()[i],
+                                        [at[0] - start[0], at[1] - start[1]],
+                                    );
+                                    this.refresh_scene();
+                                }
                                 if let Some(prev) = this.dragging {
                                     this.viewport.pan([cur[0] - prev[0], cur[1] - prev[1]]);
                                     this.dragging = Some(cur);
                                 }
                                 cx.notify();
                             }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                                    this.dragging = None;
-                                }),
-                            )
-                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme)),
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+                            .child(canvas::render_themed(
+                                &self.viewport,
+                                &self.scene,
+                                &self.theme,
+                            )),
                     )
                     .child(
                         div()
@@ -965,6 +1358,24 @@ impl Render for WksEditorView {
                                     .flex()
                                     .flex_col()
                                     .children(item_rows),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .bg(t.panel())
+                                    .child(prop_row(
+                                        "wks-vars",
+                                        PropField::Variables,
+                                        "Preview variables",
+                                        self.variables.clone(),
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(t.dim())
+                                            .child("KEY=value; TITLE=Example  •  Preview only"),
+                                    ),
                             )
                             .when_some(selected_item, |d, it| {
                                 let idx = it.root_idx;
@@ -1000,14 +1411,19 @@ impl Render for WksEditorView {
                                                             .text_size(px(10.))
                                                             .text_color(t.accent())
                                                             .child("Dup")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.commit_edit();
-                                                                if let Some(new_idx) = this.doc.duplicate_item(idx) {
-                                                                    this.selected = Some(new_idx);
-                                                                    this.refresh_scene();
-                                                                    cx.notify();
-                                                                }
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.commit_edit();
+                                                                    if let Some(new_idx) =
+                                                                        this.doc.duplicate_item(idx)
+                                                                    {
+                                                                        this.selected =
+                                                                            Some(new_idx);
+                                                                        this.refresh_scene();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -1017,34 +1433,94 @@ impl Render for WksEditorView {
                                                             .text_size(px(10.))
                                                             .text_color(t.warn())
                                                             .child("Del")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.editing = None;
-                                                                if this.doc.delete_item(idx) {
-                                                                    this.selected = this.doc.items().first().map(|x| x.root_idx);
-                                                                    this.refresh_scene();
-                                                                    cx.notify();
-                                                                }
-                                                            })),
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.editing = None;
+                                                                    if this.doc.delete_item(idx) {
+                                                                        this.selected = this
+                                                                            .doc
+                                                                            .items()
+                                                                            .first()
+                                                                            .map(|x| x.root_idx);
+                                                                        this.refresh_scene();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
                                                     ),
                                             ),
                                     );
+                                if it.kind == "bitmap" || it.kind == "polygon" {
+                                    let scale = it.kind == "bitmap";
+                                    let value = self.doc.root.items()[idx]
+                                        .get(if scale { "scale" } else { "rotate" })
+                                        .and_then(|n| n.num(0))
+                                        .unwrap_or(if scale { 1. } else { 0. });
+                                    props = props.child(prop_row(
+                                        "wks-art",
+                                        if scale {
+                                            PropField::Scale
+                                        } else {
+                                            PropField::Rotation
+                                        },
+                                        if scale { "Scale" } else { "Rotation °" },
+                                        value.to_string(),
+                                        cx,
+                                    ));
+                                }
                                 if let Some(txt) = it.text {
-                                    props = props.child(prop_row("wks-p-txt", PropField::Text, "Text", txt, cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-txt",
+                                        PropField::Text,
+                                        "Text",
+                                        txt,
+                                        cx,
+                                    ));
                                 }
                                 if let Some(x) = it.pos_x {
-                                    props = props.child(prop_row("wks-p-px", PropField::PosX, "Start/Pos X", format!("{x:.2}"), cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-px",
+                                        PropField::PosX,
+                                        "Start/Pos X",
+                                        format!("{x:.2}"),
+                                        cx,
+                                    ));
                                 }
                                 if let Some(y) = it.pos_y {
-                                    props = props.child(prop_row("wks-p-py", PropField::PosY, "Start/Pos Y", format!("{y:.2}"), cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-py",
+                                        PropField::PosY,
+                                        "Start/Pos Y",
+                                        format!("{y:.2}"),
+                                        cx,
+                                    ));
                                 }
                                 if let Some(x) = it.end_x {
-                                    props = props.child(prop_row("wks-p-ex", PropField::EndX, "End X", format!("{x:.2}"), cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-ex",
+                                        PropField::EndX,
+                                        "End X",
+                                        format!("{x:.2}"),
+                                        cx,
+                                    ));
                                 }
                                 if let Some(y) = it.end_y {
-                                    props = props.child(prop_row("wks-p-ey", PropField::EndY, "End Y", format!("{y:.2}"), cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-ey",
+                                        PropField::EndY,
+                                        "End Y",
+                                        format!("{y:.2}"),
+                                        cx,
+                                    ));
                                 }
                                 if let Some(w) = it.linewidth {
-                                    props = props.child(prop_row("wks-p-lw", PropField::LineWidth, "Line width", format!("{w:.3}"), cx));
+                                    props = props.child(prop_row(
+                                        "wks-p-lw",
+                                        PropField::LineWidth,
+                                        "Line width",
+                                        format!("{w:.3}"),
+                                        cx,
+                                    ));
                                 }
                                 d.child(props)
                             }),
@@ -1069,6 +1545,60 @@ impl Render for WksEditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corner_and_rotated_polygon_handles_keep_local_coordinates() {
+        let frame = [10., 287., 10., 200.];
+        let border =
+            sexpr::parse("(rect (start 2 3 ltcorner) (end 4 5) (repeat 2) (incrx 2))").unwrap();
+        let (g, pos) = handles(&border, frame)[2];
+        assert_eq!(pos, [12., 195.]);
+        let shifted = g.moved(&border, [1., 2.]);
+        assert_eq!(
+            shifted,
+            sexpr::parse("(rect (start 3 3 ltcorner) (end 4 3) (repeat 2) (incrx 2))").unwrap()
+        );
+        let poly = sexpr::parse(
+            "(polygon (pos 5 8 rtcorner) (rotate 90) (pts (xy 1 2) (xy 2 3) (xy 4 5)))",
+        )
+        .unwrap();
+        let grips = handles(&poly, frame);
+        assert_eq!(grips[1].1, [284., 17.]);
+        let moved = grips[1].0.moved(&poly, [3., 2.]);
+        assert_eq!(moved.get("pts").unwrap().xy("xy"), Some([-1., 5.]));
+        assert_eq!(handles(&moved, frame)[1].1, [287., 19.]);
+        assert_eq!(grips[0].0.moved(&poly, [1., 2.]).xy("pos"), Some([4., 10.]));
+    }
+
+    #[test]
+    fn artwork_round_trip_and_preview_only_variables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("art.kicad_wks");
+        let png = tmp.path().join("logo.png");
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 40, 60, 255]))
+            .save(&png)
+            .unwrap();
+        let mut doc = WksDocument::new_blank(file.clone());
+        let poly = doc.add_item("polygon").unwrap();
+        let logo = doc.add_bitmap(&png).unwrap();
+        assert!(doc.undo());
+        assert_eq!(doc.root.items().len(), logo);
+        assert!(doc.redo());
+        let before = doc.to_file_string();
+        doc.preview("A4", "TITLE=${TEST};TEST=Example", doc.root.clone(), None);
+        assert_eq!(doc.to_file_string(), before);
+        doc.save().unwrap();
+        let reopened = WksDocument::open(file).unwrap();
+        assert_eq!(reopened.root.items()[poly], doc.root.items()[poly]);
+        let data = reopened.root.items()[logo].get("data").unwrap();
+        let encoded: String = data.items().iter().skip(1).map(Sexpr::text).collect();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            std::fs::read(png).unwrap()
+        );
+    }
 
     #[test]
     fn wks_document_roundtrip_edit_undo_redo_and_checked_save() {
@@ -1100,7 +1630,11 @@ mod tests {
         // External disk edit causes checked save to refuse clobbering.
         std::fs::write(&file, "(kicad_wks (version 20220228))\n").unwrap();
         let err = reopened.save().unwrap_err();
-        assert!(err.to_ascii_lowercase().contains("changed") || err.to_ascii_lowercase().contains("disk"), "got: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("changed")
+                || err.to_ascii_lowercase().contains("disk"),
+            "got: {err}"
+        );
 
         // Independent end anchor (omitted => rbcorner) and repeat/incrx/incry metadata survive
         // start X edit, duplicate, save, and reopen.
