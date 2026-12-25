@@ -1,0 +1,157 @@
+namespace pcbnew.router;
+
+const OPEN_TRACK: str = r#"(layers "F.Cu" "F.Mask") (solder_mask_margin 0.05)"#
+
+priv fn exposed_all(text: str) -> str { text.replace(r#"(layer "F.Cu")"#,OPEN_TRACK) }
+
+priv fn fresh_ids(n: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..n { ids.push("20000000-0000-4000-8000-0000000000${10+i}") }
+    move ids
+}
+
+test "replacements of an exposed track keep its mask layer and margin" {
+    let text = exposed_all(chain_board())
+    let b = pcbnew.board.parse(text)?
+    let idx = board_index(b,clearance())
+    let .Some(plan) = drag_segment(mut b,idx,1,pt(9000000,4400000)) else { assert false; return }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(d) = selection_delta(b,plan,"agent",0,fresh_ids(3),reg) else { assert false; return }
+    let doc = kicad_doc.open(text)?
+    assert commit_route(mut doc.doc,[],d,0) == "OK"
+    let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    assert after.items.len() == 3
+    for it in after.items { assert it.layers == b.items[0].layers && it.layers == 3 && it.mask_margin == .Some(50000) }
+    assert kicad_doc.undo(mut doc.doc,"agent")
+    assert kicad_doc.render(doc)? == text
+    // Inner copper has no mask, and a margin is nothing without one.
+    let t = Trace { net:1,width:200000,layers:1,exposed:true,mask_margin:.Some(-20000) }
+    assert track_layers(t,"F.Cu") == r#" (layers "F.Cu" "F.Mask") (solder_mask_margin -0.020000)"#
+    t.layers = 4
+    assert track_layers(t,"B.Cu") == r#" (layers "B.Cu" "B.Mask") (solder_mask_margin -0.020000)"#
+    t.layers = 16
+    assert track_layers(t,"In1.Cu") == r#" (layer "In1.Cu")"#
+    t.layers = 1
+    t.exposed = false
+    assert track_layers(t,"F.Cu") == r#" (layer "F.Cu")"#
+}
+
+test "a line ends where the mask changes or a track is locked" {
+    let id = "10000000-0000-4000-8000-000000000002"
+    let first = r#"(end 2 3) (width 0.25) (layer "F.Cu")"#
+    for c in [("alike",first.clone(),3u64),("layer",first.replace(r#"(layer "F.Cu")"#,r#"(layers "F.Cu" "F.Mask")"#),2u64),
+              ("margin","$first (solder_mask_margin 0.1)",2u64),("locked","(locked yes) $first",2u64)] {
+        let b = pcbnew.board.parse(chain_board().replace(first,c.1))?
+        let idx = board_index(b,clearance())
+        let seen: Set<u64> = Set.new()
+        let _ = seen.insert(1)
+        let n = follow_line(b,idx,1,true,mut seen).len()+follow_line(b,idx,1,false,mut seen).len()+1
+        assert "${c.0} $n" == "${c.0} ${c.2}"
+    }
+    // The rest of the line is still optimized, and the locked track stays.
+    let text = chain_board().replace("(end 2 3)","(end 2 3) (locked yes)").replace("(start 6 3)","(start 5 7)").replace("(layers",
+        r#"(segment (start 5 7) (end 9 7) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000004")) (layers"#)
+    let plan = optimize_selection(pcbnew.board.parse(text)?,[id],false,"","") ?? LineChanges {}
+    assert plan.optimized == 1 && plan.skipped_locked == 0 && plan.removed.len() == 3
+    assert !plan.removed.contains("10000000-0000-4000-8000-000000000001")
+}
+
+test "a detour that folds back on itself is straightened" {
+    // From a generated board: KiCad's answer is the pair of tracks below.
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 110 140) (end 106.8 143.2) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
+        (segment (start 106.8 143.2) (end 109 145.4) (width 0.2) (layer "F.Cu") (net "A") (uuid "b"))
+        (segment (start 111.2 143.2) (end 109 145.4) (width 0.2) (layer "F.Cu") (net "A") (uuid "c")))"#)?
+    let plan = optimize_selection(b,["b"],false,"","") ?? LineChanges {}
+    assert plan.optimized == 1 && plan.changed.len() == 2
+    assert plan.changed[0].b == pt(110000000,144400000)
+}
+
+test "a new track is not laid on one of its net that stays" {
+    // The first four tracks have no mask and become one line, whose first
+    // new track is where a masked one already runs.
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 83 17) (end 83 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
+        (segment (start 83 17) (end 80.6 17) (width 0.2) (layer "F.Cu") (net "A") (uuid "b"))
+        (segment (start 80.6 17) (end 80.6 15.6) (width 0.2) (layer "F.Cu") (net "A") (uuid "c"))
+        (segment (start 80.6 15.6) (end 81.6 15.6) (width 0.2) (layers "F.Cu" "F.Mask") (net "A") (uuid "d")))"#)?
+    let plan = optimize_selection(b,["b"],false,"","") ?? LineChanges {}
+    assert plan.removed.len() == 3 && plan.changed.len() == 2
+    for s in plan.changed { assert !(s.a == pt(80600000,15600000) && s.b == pt(81600000,15600000)) && !(s.b == pt(80600000,15600000) && s.a == pt(81600000,15600000)) }
+}
+
+test "a short corner between a locked track and a change of mask becomes one track" {
+    let text = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 27 32) (end 30 35) (width 0.2) (locked yes) (layer "F.Cu") (net "A") (uuid "a"))
+        (segment (start 30 35) (end 30.8 35) (width 0.2) (layer "F.Cu") (net "A") (uuid "b"))
+        (segment (start 30.8 35.8) (end 30.8 35) (width 0.2) (layer "F.Cu") (net "A") (uuid "c"))
+        (segment (start 31.8 36.8) (end 30.8 35.8) (width 0.2) (layers "F.Cu" "F.Mask") (net "A") (uuid "d")))"#
+    let plan = optimize_selection(pcbnew.board.parse(text)?,["b"],false,"","") ?? LineChanges {}
+    assert plan.removed.len() == 2 && plan.changed.len() == 1
+    let loose = pcbnew.board.parse(text.replace(r#"(layers "F.Cu" "F.Mask")"#,r#"(layer "F.Cu")"#).replace("(start 31.8 36.8) (end 30.8 35.8)","(start 91.8 36.8) (end 90.8 35.8)"))?
+    let kept = optimize_selection(loose,["b"],false,"","") ?? LineChanges {}
+    assert kept.considered == 1 && kept.optimized == 0
+}
+
+test "lines optimized together clear each other's new tracks and not the old ones" {
+    // B's detour gives way to the straight track that A cannot use before.
+    let text = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end 3 3) (width 0.2) (layer "F.Cu") (net "A") (uuid "a1"))
+        (segment (start 3 3) (end 7 3) (width 0.2) (layer "F.Cu") (net "A") (uuid "a2"))
+        (segment (start 7 3) (end 10 0) (width 0.2) (layer "F.Cu") (net "A") (uuid "a3"))
+        (segment (start 3 -5) (end 3 0.5) (width 0.2) (layer "F.Cu") (net "B") (uuid "b1"))
+        (segment (start 3 0.5) (end 7 0.5) (width 0.2) (layer "F.Cu") (net "B") (uuid "b2"))
+        (segment (start 7 0.5) (end 7 -5) (width 0.2) (layer "F.Cu") (net "B") (uuid "b3")))"#
+    let gap = "(version 1) (rule gap (constraint clearance (min 0.2mm)))"
+    for order in ["a2 b2","b2 a2"] {
+        let ids: Vec<str> = order.split(" ")
+        let plan = optimize_selection(pcbnew.board.parse(text)?,ids,false,"",gap) ?? LineChanges {}
+        for s in plan.changed {
+            for o in plan.changed { assert s.trace.net == o.trace.net || !segment_hit(s,o,199500) }
+        }
+        assert plan.considered == 2 && plan.optimized >= 1
+    }
+}
+
+test "via drags and shoves carry an exposed track's opening" {
+    let src = via_fixture(exposed_all(via_spoke_fixture()))
+    let snap = snapshot(pcbnew.board.parse(src)?)
+    let .Some(plan) = preview_via_drag(mut snap,0,pt(2000000,2000000),"","",true) else { assert false; return }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,fresh_ids(plan.tracks.changed.len()),reg) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    for it in pcbnew.board.parse(kicad_doc.render(doc)?)?.items {
+        if it.kind == .Track { assert if pcbnew.board.has(it.layers,pcbnew.board.F_CU) { it.layers == 3 && it.mask_margin == .Some(50000) } else { it.layers == 4 } }
+    }
+    let blocked = crossing_fixture().replace(r#"(end 5 8) (width 0.25) (layer "F.Cu")"#,"(end 5 8) (width 0.25) $OPEN_TRACK")
+    let shoved = snapshot(pcbnew.board.parse(blocked)?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    let moved = std.json.decode<BoardShove>(snapshot_preview(mut shoved,false,std.json.encode(q))? ?? "")?
+    assert moved.displaced.len() > 1
+    for s in moved.displaced { assert s.trace.exposed && s.trace.mask_margin == .Some(50000) }
+    for s in moved.path { assert !s.trace.exposed }
+    q.ids = fresh_ids(moved.ids_required)
+    let .Some(push) = plan_board_shove(mut shoved,"bot",0,std.json.encode(q),reg) else { assert false; return }
+    let page = kicad_doc.open(blocked)?
+    assert commit_route(mut page.doc,[],push,1) == "OK"
+    for it in pcbnew.board.parse(kicad_doc.render(page)?)?.items { assert (it.layers == 3) == (it.width == 250000 && it.mask_margin.is_some()) }
+}
+
+test "rules see the opening of a proposed track" {
+    let q = std.json.decode<BoardQuery>(rule_input(""))?
+    // Condition, whether the track is exposed, and whether the rule then applies.
+    for c in [("A.Soldermask",true,true),("A.Soldermask_Margin_Override == 0.05mm",true,true),
+              ("A.Soldermask_Margin_Override == 0.06mm",true,false),("A.Soldermask",false,false)] {
+        q.rules = "(version 1) (rule gap (condition \"${c.0}\") (constraint clearance (min 0.5mm)))"
+        q.path[0].trace.exposed = c.1
+        q.path[0].trace.mask_margin = if c.1 { Option.Some(50000i64) } else { Option.None }
+        let snap = snapshot(pcbnew.board.parse(rule_fixture())?)
+        let hits = snapshot_preview(mut snap,false,std.json.encode(q))? ?? ""
+        assert "${c.0} ${hits.contains("blocker")}" == "${c.0} ${c.2}"
+    }
+}

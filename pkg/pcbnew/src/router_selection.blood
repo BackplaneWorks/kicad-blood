@@ -15,6 +15,33 @@ pub struct LineChanges {
 @derive(Copy)
 priv struct Link { item: u64, reverse: bool }
 
+// What a replacement of this track or arc keeps of it.
+fn track_trace(it: pcbnew.board.Item) -> Trace {
+    let exposed = (it.layers & (pcbnew.board.bit(pcbnew.board.F_MASK) | pcbnew.board.bit(pcbnew.board.B_MASK))) != 0
+    Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU,exposed,mask_margin:it.mask_margin }
+}
+
+// The mask layer an exposed track is also on, zero without one.
+fn opening(trace: Trace) -> u64 {
+    if !trace.exposed { return 0 }
+    if trace.layers == pcbnew.board.bit(pcbnew.board.F_CU) { return pcbnew.board.bit(pcbnew.board.F_MASK) }
+    if trace.layers == pcbnew.board.bit(pcbnew.board.B_CU) { pcbnew.board.bit(pcbnew.board.B_MASK) } else { 0 }
+}
+
+// KiCad puts a virtual via where two straight tracks differ in their mask
+// (NODE::FixupVirtualVias), so no line runs past it. Arcs are not looked at.
+fn same_mask(a: pcbnew.board.Item,b: pcbnew.board.Item) -> bool {
+    if a.kind != .Track || b.kind != .Track { return true }
+    let s = track_trace(a)
+    let t = track_trace(b)
+    s.exposed == t.exposed && s.mask_margin == t.mask_margin
+}
+
+// Nor does one run past the end of a locked track (JOINT::IsLineCorner).
+priv fn same_line(a: pcbnew.board.Item,b: pcbnew.board.Item) -> bool {
+    !a.locked && !b.locked && same_mask(a,b)
+}
+
 // Walk one end to a terminal, branch, width change or closed loop. Query
 // the existing board tree to avoid constructing a second endpoint map.
 priv fn follow_line(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,back: bool,mut seen: Set<u64>) -> Vec<Link> {
@@ -36,7 +63,7 @@ priv fn follow_line(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,back: bool,m
             }
             if it.kind != .Track && it.kind != .Arc { continue }
             if it.at != at && it.end != at { continue }
-            if next != pcbnew.board.NONE || it.width != b.items[seed].width { return move links }
+            if next != pcbnew.board.NONE || it.width != b.items[seed].width || !same_line(b.items[current],it) { return move links }
             next = e.item
         }
         if next == pcbnew.board.NONE || !seen.insert(next) { break }
@@ -170,30 +197,230 @@ priv fn reverse_line(path: Vec<Segment>) -> Vec<Segment> {
     move out
 }
 
-// KiCad's Simplify2 compacts straight runs relative to their first
-// vertex. Its integer line distance tolerates nanometre rounding.
-priv fn compact_line(path: Vec<Segment>) -> Vec<Segment> {
-    if path.len() < 3 { return path.clone() }
-    let out: Vec<Segment> = []
-    for s in path {
-        if !out.is_empty() {
-            let i = out.len()-1
-            let prev = out[i]
-            let x = (s.b.x-prev.a.x).to_f64()
-            let y = (s.b.y-prev.a.y).to_f64()
-            let det = x*(s.a.y-prev.a.y).to_f64()-y*(s.a.x-prev.a.x).to_f64()
-            if corner_score(prev,s) == 5 && det*det < 3.5*(x*x+y*y) {
-                out[i].b = s.b
-                continue
-            }
-        }
-        out.push(s)
-    }
+priv fn vertices(path: Vec<Segment>) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for s in path { out.push(s.a) }
+    if !path.is_empty() { out.push(path[path.len()-1].b) }
     move out
 }
 
-priv fn pad_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,occupied: Vec<Segment>,
-                 mut blocked: Set<Leg>,mut checked: Set<Leg>) -> Vec<Segment> {
+priv fn as_line(points: Vec<Point>,t: Trace) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 1..points.len() { append(mut out,points[i-1],points[i],t) }
+    move out
+}
+
+// SHAPE_LINE_CHAIN::Simplify2. A run is measured from its first point, with
+// a nanometre to spare, and a line that doubles back on itself is one too.
+// Three points are only ever tested for a repeated one.
+priv fn simplify_points(line: Vec<Point>) -> Vec<Point> {
+    if line.len() < 3 { return line.clone() }
+    let points: Vec<Point> = []
+    for p in line { if points.is_empty() || points[points.len()-1] != p { points.push(p) } }
+    let n = points.len()
+    if line.len() == 3 || n < 3 { return move points }
+    let out: Vec<Point> = []
+    let first: u64 = 0
+    while first+2 < n {
+        let a = points[first]
+        let last = first
+        while last+2 < n {
+            let z = points[last+2]
+            let p = points[last+1]
+            let x = (z.x-a.x).to_f64()
+            let y = (z.y-a.y).to_f64()
+            let det = x*(p.y-a.y).to_f64()-y*(p.x-a.x).to_f64()
+            if (x != 0.0 || y != 0.0) && det*det >= 3.5*(x*x+y*y) { break }
+            last += 1
+        }
+        out.push(a)
+        first = last+1
+    }
+    if first+2 == n { out.push(points[n-2]) }
+    out.push(points[n-1])
+    move out
+}
+
+priv fn compact_line(path: Vec<Segment>) -> Vec<Segment> {
+    if path.len() < 3 { return path.clone() }
+    as_line(simplify_points(vertices(path)),path[0].trace)
+}
+
+priv fn leg(a: Point,b: Point,t: Trace) -> Segment { Segment { a,b,trace:t } }
+
+// COST_ESTIMATOR::CornerCost. A point without a direction costs 100.
+priv fn line_cost(p: Vec<Point>,t: Trace) -> i64 {
+    let cost: i64 = 0
+    for i in 2..p.len() {
+        cost += if p[i-2] == p[i-1] || p[i-1] == p[i] { 100 } else { corner_score(leg(p[i-2],p[i-1],t),leg(p[i-1],p[i],t)) }
+    }
+    cost
+}
+
+// DIRECTION_45::BuildInitialTrace with mitred corners.
+priv fn initial_trace(a: Point,z: Point,diagonal: bool) -> Vec<Point> {
+    if a == z { return [a] }
+    if aligned(a,z) { return [a,z] }
+    let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
+    let x = if z.x < a.x { -d } else { d }
+    let y = if z.y < a.y { -d } else { d }
+    [a,if diagonal { shift(a,x,y) } else { shift(z,-x,-y) },z]
+}
+
+// Bypasses are checked using exact geometry. Within one
+// line the width, layer and net are constant, so endpoints identify a leg.
+@derive(Copy,Eq,Hash)
+priv struct Leg { a: Point, b: Point }
+
+priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
+    for s in legs { if blocked.contains(Leg { a:s.a,b:s.b }) { return true } }
+    false
+}
+
+// What a search has learned of the copper around the line. `occupied` holds
+// the new tracks of the lines before it and `gone` the tracks they replace.
+priv struct Clearing { occupied: Vec<Segment>, gone: Set<u64>, checked: Set<Leg> = Set.new(), blocked: Set<Leg> = Set.new() }
+
+priv fn points_clear(mut b: pcbnew.board.Board,idx: BoardIndex,p: Vec<Point>,t: Trace,mut around: Clearing) -> bool {
+    clear_path(mut b,idx,as_line(p,t),mut around)
+}
+
+// Both ends of a bypass may only turn by 45 degrees or go straight on.
+priv fn only_obtuse(line: Vec<Point>,n: u64,after: u64,way: Vec<Point>,t: Trace) -> bool {
+    if way.len() < 2 { return true }
+    let legs = as_line(way,t)
+    for i in 1..legs.len() { if corner_score(legs[i-1],legs[i]) > 10 { return false } }
+    if n > 0 && (line[n-1] == line[n] || corner_score(leg(line[n-1],line[n],t),legs[0]) > 10) { return false }
+    if after+1 < line.len() && (line[after] == line[after+1] ||
+        corner_score(legs[legs.len()-1],leg(line[after],line[after+1],t)) > 10) { return false }
+    true
+}
+
+// OPTIMIZER::mergeFull: replace ever shorter windows by one of two elbows
+// while that lowers the corner cost of the whole line. The window is at
+// most all segments but one, and starts from the count before simplifying.
+priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point>,t: Trace,strict: bool,
+                   mut around: Clearing) -> Vec<Point> {
+    let line = simplify_points(original)
+    let step = original.len()-2
+    // Bounds the work on lines of many hundreds of tracks. What was merged
+    // by then is a valid line, as when KiCad runs out of time.
+    let trials: u64 = 0
+    while line.len() > 3 && trials < 65536 {
+        let segments = line.len()-1
+        step = std.num.min(step,segments-2)
+        if step == 0 { break }
+        let cost = line_cost(line,t)
+        let better: Option<Vec<Point>> = .None
+        for n in 0..segments-step {
+            trials += 1
+            let after = n+step+1
+            let costs: [i64; 2] = [std.i64.MAX,std.i64.MAX]
+            let found: Vec<Vec<Point>> = []
+            for k in 0..2 {
+                let way = initial_trace(line[n],line[after],k == 1)
+                let next: Vec<Point> = []
+                if (!strict || only_obtuse(line,n,after,way,t)) && points_clear(mut b,idx,way,t,mut around) {
+                    for i in 0..n { next.push(line[i]) }
+                    for p in way { next.push(p) }
+                    for i in after+1..line.len() { next.push(line[i]) }
+                    next = simplify_points(next)
+                    costs[k] = line_cost(next,t)
+                }
+                found.push(move next)
+            }
+            if costs[0] < cost && costs[0] < costs[1] { better = .Some(found[0].clone()) }
+            else if costs[1] < cost { better = .Some(found[1].clone()) }
+            if better.is_some() { break }
+        }
+        if better is .Some(next) { line = next.clone() } else { step -= 1 }
+    }
+    move line
+}
+
+// SEG::IntersectLines, rounding halves away from zero. Reducing the
+// directions first keeps 45 degree lines exact.
+priv fn lines_cross(a: Point,b: Point,c: Point,d: Point) -> Option<Point> {
+    let u = unit_step(Point { x:b.x-a.x,y:b.y-a.y })
+    let v = unit_step(Point { x:d.x-c.x,y:d.y-c.y })
+    let det = v.x*u.y-v.y*u.x
+    if det == 0 { return .None }
+    let num = u.x.to_f64()*(c.y-a.y).to_f64()-u.y.to_f64()*(c.x-a.x).to_f64()
+    let k = num/det.to_f64()
+    let x = (k*v.x.to_f64()).round()
+    let y = (k*v.y.to_f64()).round()
+    if x.abs() > 4294967296.0 || y.abs() > 4294967296.0 { return .None }
+    let p = shift(c,x.to_i64(),y.to_i64())
+    if !valid_point(p) { return .None }
+    .Some(p)
+}
+
+priv fn unit_step(v: Point) -> Point {
+    let a = abs_nm(v.x)
+    let b = abs_nm(v.y)
+    while b != 0 {
+        let c = a%b
+        a = b
+        b = c
+    }
+    if a == 0 { v } else { Point { x:v.x/a,y:v.y/a } }
+}
+
+priv fn obtuse(a: Point,b: Point,c: Point,d: Point,t: Trace) -> bool {
+    a != b && c != d && corner_score(leg(a,b,t),leg(c,d,t)) == 10
+}
+
+// OPTIMIZER::mergeObtuse: two tracks that would meet at 135 degrees are
+// carried on to where they cross, and what was between them goes.
+priv fn merge_obtuse(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point>,t: Trace,mut around: Clearing) -> Vec<Point> {
+    let line = original.clone()
+    if line.len() < 3 { return move line }
+    let step = line.len()-3
+    let trials: u64 = 0
+    while line.len() > 4 && trials < 65536 {
+        let segments = line.len()-1
+        step = std.num.min(step,segments-2)
+        if step < 2 { break }
+        let merged = false
+        for n in 0..segments-step {
+            trials += 1
+            let m = n+step
+            if !obtuse(line[n],line[n+1],line[m],line[m+1],t) { continue }
+            let .Some(p) = lines_cross(line[n],line[n+1],line[m],line[m+1]) else { continue }
+            if !obtuse(line[n],p,p,line[m+1],t) || !points_clear(mut b,idx,[line[n],p,line[m+1]],t,mut around) { continue }
+            let next: Vec<Point> = []
+            for i in 0..n+1 { next.push(line[i]) }
+            next.push(p)
+            for i in m+1..line.len() { next.push(line[i]) }
+            line = move next
+            merged = true
+            break
+        }
+        if !merged {
+            if step == 2 { break }
+            step -= 1
+        }
+    }
+    move line
+}
+
+// OPTIMIZER::mergeColinear drops the point between two tracks of one line,
+// then looks at the pair after the next.
+priv fn merge_straight(original: Vec<Point>) -> Vec<Point> {
+    let line = original.clone()
+    let i: u64 = 0
+    while i+2 < line.len() {
+        let a = line[i]
+        let p = line[i+1]
+        let z = line[i+2]
+        let turn = (p.x-a.x).to_f64()*(z.y-a.y).to_f64()-(p.y-a.y).to_f64()*(z.x-a.x).to_f64()
+        if a != p && p != z && turn.abs() <= 1.0 { let _ = try line.remove(i+1) }
+        i += 1
+    }
+    move line
+}
+
+priv fn pad_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,mut around: Clearing) -> Vec<Segment> {
     let best = path.clone()
     if path.len() < 2 { return move best }
     let t = path[0].trace
@@ -234,8 +461,7 @@ priv fn pad_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,oc
                     if !valid || cost > score || (cost == score && len <= longest) { continue }
                     let simple = compact_line(legs)
                     let candidate = if back { reverse_line(simple) } else { move simple }
-                    if rejected(candidate,blocked) || !highlight(candidate,occupied).is_empty() { continue }
-                    if !clear_path(mut b,idx,candidate,mut blocked,mut checked) { continue }
+                    if !clear_path(mut b,idx,candidate,mut around) { continue }
                     score = cost
                     longest = std.num.max(longest,len)
                     best = move candidate
@@ -247,21 +473,27 @@ priv fn pad_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,oc
     move best
 }
 
+// A pad, a via, or a place where NODE::FixupVirtualVias puts a virtual one:
+// an end of a locked track, or where straight tracks of the net differ.
 priv fn fanout_terminal(b: pcbnew.board.Board,idx: BoardIndex,a: Point,t: Trace) -> bool {
     let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
+    let first = pcbnew.board.NONE
     for j in live_entries(idx,rect_of(box,0)) {
         let e = idx.entries[j]
         if e.kind != .Clearance || e.net != t.net || (e.layers & t.layers) == 0 { continue }
         let item = b.items[e.item]
         if (item.kind == .Pad || item.kind == .Via) && item.at == plane(a) { return true }
+        if item.kind != .Track || (item.at != plane(a) && item.end != plane(a)) { continue }
+        if item.locked { return true }
+        if first == pcbnew.board.NONE { first = e.item }
+        else if item.width != b.items[first].width || !same_mask(b.items[first],item) { return true }
     }
     false
 }
 
 // PNS fanoutCleanup prefers the axial exit on short terminal-to-terminal
 // lines, even when changing posture does not reduce the corner count.
-priv fn fanout_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
-                    occupied: Vec<Segment>,blocked: Set<Leg>) -> Option<Vec<Segment>> {
+priv fn fanout_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,mut around: Clearing) -> Option<Vec<Segment>> {
     if path.len() < 2 { return .None }
     let t = path[0].trace
     let length: f64 = 0.0
@@ -274,47 +506,50 @@ priv fn fanout_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
     let a = path[0].a
     let z = path[path.len()-1].b
     if !fanout_terminal(b,idx,a,t) || !fanout_terminal(b,idx,z,t) { return .None }
-    let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
-    let x = if z.x < a.x { -d } else { d }
-    let y = if z.y < a.y { -d } else { d }
-    for p in [shift(z,-x,-y),shift(a,x,y)] {
-        let legs: Vec<Segment> = []
-        append(mut legs,a,p,t)
-        append(mut legs,p,z,t)
-        if !rejected(legs,blocked) && highlight(legs,occupied).is_empty() { return .Some(move legs) }
+    for diagonal in [false,true] {
+        let legs = as_line(initial_trace(a,z,diagonal),t)
+        if clear_path(mut b,idx,legs,mut around) { return .Some(move legs) }
     }
     .None
 }
 
-priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
-                   mut blocked: Set<Leg>,mut checked: Set<Leg>) -> bool {
+priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,mut around: Clearing) -> bool {
+    if rejected(path,around.blocked) { return false }
     for s in path {
         let key = Leg { a:s.a,b:s.b }
-        if checked.contains(key) { continue }
-        let allowed = false
-        if blockers(mut b,idx,s) is .Some(hits) {
-            allowed = true
-            for hit in hits {
-                let e = idx.entries[hit.0]
-                if e.net > 0 && e.net == s.trace.net { continue }
-                // PNS subtracts the board DRC epsilon from positive clearances.
-                if hit.1 > 500 {
-                    let n = b.geo.pts.len()
-                    let i = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
-                    let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],hit.1)
-                    let _ = try b.geo.prims.pop()
-                    b.geo.pts.truncate(n)
-                    if gap.d >= (hit.1-500).to_f64() { continue }
-                }
-                allowed = false
-                break
-            }
-        }
-        if !allowed {
-            blocked.insert(key)
+        if around.checked.contains(key) { continue }
+        if !leg_clear(mut b,idx,s,around) {
+            let _ = around.blocked.insert(key)
             return false
         }
-        checked.insert(key)
+        let _ = around.checked.insert(key)
+    }
+    true
+}
+
+priv fn leg_clear(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,around: Clearing) -> bool {
+    let .Some(hits) = blockers(mut b,idx,s) else { return false }
+    for hit in hits {
+        let e = idx.entries[hit.0]
+        if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) { continue }
+        // PNS subtracts the board DRC epsilon from positive clearances.
+        if hit.1 > 500 {
+            let n = b.geo.pts.len()
+            let i = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
+            let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],hit.1)
+            let _ = try b.geo.prims.pop()
+            b.geo.pts.truncate(n)
+            if gap.d >= (hit.1-500).to_f64() { continue }
+        }
+        return false
+    }
+    // The new tracks of other lines are not in the index yet.
+    let near = bounds(s.a,s.b,s.trace.width/2+idx.reach)
+    for o in around.occupied {
+        if o.trace.net == s.trace.net || (o.trace.layers & s.trace.layers) == 0 { continue }
+        let r = bounds(o.a,o.b,o.trace.width/2)
+        if r.left > near.right || r.right < near.left || r.top > near.bottom || r.bottom < near.top { continue }
+        if !lanes_clear(mut b,idx,s,o,0) { return false }
     }
     true
 }
@@ -322,8 +557,7 @@ priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
 // With no preserved interior vertex the PNS drag anchor is the final
 // point. Repair only its preceding right, acute or reversing corner.
 // The two elbows enclose different areas with the old corner.
-priv fn repair_terminal(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
-                        occupied: Vec<Segment>,mut blocked: Set<Leg>,mut checked: Set<Leg>) -> Vec<Segment> {
+priv fn repair_terminal(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,mut around: Clearing) -> Vec<Segment> {
     if path.len() < 2 { return path.clone() }
     let i = path.len()-2
     if corner_score(path[i],path[i+1]) <= 10 { return path.clone() }
@@ -331,58 +565,61 @@ priv fn repair_terminal(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segm
     let joint = path[i].b
     let z = path[i+1].b
     if a == z { return path.clone() }
-    let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
-    let x = if z.x < a.x { -d } else { d }
-    let y = if z.y < a.y { -d } else { d }
-    let best: Vec<Segment> = []
+    let best: Vec<Point> = []
     let area: f64 = 0.0
-    for p in [shift(z,-x,-y),shift(a,x,y)] {
-        let legs: Vec<Segment> = []
-        append(mut legs,a,p,path[i].trace)
-        append(mut legs,p,z,path[i].trace)
+    for diagonal in [false,true] {
+        let way = initial_trace(a,z,diagonal)
+        let p = way[1]
         let delta = ((z.x-a.x).to_f64()*(joint.y-p.y).to_f64() -
                      (z.y-a.y).to_f64()*(joint.x-p.x).to_f64()).abs()
         if !best.is_empty() && delta >= area { continue }
-        if rejected(legs,blocked) || !highlight(legs,occupied).is_empty() { continue }
-        if !clear_path(mut b,idx,legs,mut blocked,mut checked) { continue }
+        if !points_clear(mut b,idx,way,path[i].trace,mut around) { continue }
         area = delta
-        best = move legs
+        best = move way
     }
     if best.is_empty() { return path.clone() }
     let result: Vec<Segment> = []
     for k in 0..i { result.push(path[k]) }
-    for s in best { result.push(s) }
-    move result
+    for s in as_line(best,path[i].trace) { result.push(s) }
+    compact_line(result)
 }
 
-priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
-                 occupied: Vec<Segment>,strict: bool) -> Option<Vec<Segment>> {
-    let checked: Set<Leg> = Set.new()
-    let blocked: Set<Leg> = Set.new()
-    let line = if strict { repair_terminal(mut b,idx,path,occupied,mut blocked,mut checked) } else { path.clone() }
-    let .Some(q) = begin_search(compact_line(line),occupied) else { return .None }
-    q.blocked = move blocked
-    // PNS mergeFull leaves one original segment outside a bypass.
-    if q.span > 0 { q.span -= 1 }
-    while next_merge(mut q,occupied,strict) is .Some(step) {
-        if clear_path(mut b,idx,step.legs,mut q.blocked,mut checked) {
-            accept_merge(mut q,step,occupied)
-            if q.span == q.line.len() { q.span -= 1 }
-        }
+// OPTIMIZER::Optimize as OptimizeTracksOnBoard runs it.
+priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,mut around: Clearing,strict: bool) -> Option<Vec<Segment>> {
+    if !valid_segments(path) { return .None }
+    let t = path[0].trace
+    around.checked.clear()
+    around.blocked.clear()
+    let start = vertices(if strict { repair_terminal(mut b,idx,path,mut around) } else { path.clone() })
+    let line = merge_full(mut b,idx,start,t,strict,mut around)
+    line = merge_straight(merge_obtuse(mut b,idx,line,t,mut around))
+    let merged = as_line(line,t)
+    let exit = compact_line(pad_exit(mut b,idx,merged,mut around))
+    let result = fanout_exit(mut b,idx,exit,mut around) ?? move exit
+    // Tracks nothing touched are checked too: KiCad leaves a line alone
+    // when its result is in the way of anything.
+    if result.is_empty() || !clear_path(mut b,idx,result,mut around) { return .None }
+    .Some(move result)
+}
+
+// NODE::Add leaves out a track that would lie on another of its net, also
+// where a line runs back over itself.
+priv fn already_laid(b: pcbnew.board.Board,idx: BoardIndex,s: Segment,around: Clearing) -> bool {
+    for o in around.occupied {
+        if o.trace.net == s.trace.net && o.trace.layers == s.trace.layers && ((o.a == s.a && o.b == s.b) || (o.a == s.b && o.b == s.a)) { return true }
     }
-    if !highlight(q.line,occupied).is_empty() { return .None }
-    let exit = pad_exit(mut b,idx,compact_line(q.line),occupied,mut q.blocked,mut checked)
-    // Try both fanout postures, the pad exit and the simplified path.
-    for _ in 0..4 {
-        let preferred = if rejected(exit,q.blocked) { q.line.clone() } else { exit.clone() }
-        let proposal = fanout_exit(b,idx,preferred,occupied,q.blocked) ?? move preferred
-        if rejected(proposal,q.blocked) { return .None }
-        if clear_path(mut b,idx,proposal,mut q.blocked,mut checked) { return .Some(move proposal) }
+    let at = pcbnew.geom.Box2 { x0:s.a.x,y0:s.a.y,x1:s.a.x,y1:s.a.y }
+    for j in live_entries(idx,rect_of(at,0)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || e.net != s.trace.net || (e.layers & s.trace.layers) == 0 || around.gone.contains(e.item) { continue }
+        let it = b.items[e.item]
+        if it.kind == .Track && ((it.at == plane(s.a) && it.end == plane(s.b)) || (it.at == plane(s.b) && it.end == plane(s.a))) { return true }
     }
-    .None
+    false
 }
 
 priv fn select_lines(mut b: pcbnew.board.Board,idx: BoardIndex,ids: Vec<str>,strict: bool) -> Option<LineChanges> {
+    let around = Clearing { occupied:[],gone:Set.new() }
     let by_id: Map<str,u64> = Map.new()
     for i in 0..b.items.len() {
         if !b.items[i].uuid.is_empty() { by_id.insert(b.items[i].uuid.lower(),i) }
@@ -407,7 +644,7 @@ priv fn select_lines(mut b: pcbnew.board.Board,idx: BoardIndex,ids: Vec<str>,str
         let locked = false
         let arcs = false
         let path: Vec<Segment> = []
-        let trace = Trace { net:net.to_i64(),layers:b.items[seed].layers & pcbnew.board.ALL_CU,width:b.items[seed].width }
+        let trace = track_trace(b.items[seed])
         for link in chain {
             let item = b.items[link.item]
             if item.locked { locked = true }
@@ -421,12 +658,19 @@ priv fn select_lines(mut b: pcbnew.board.Board,idx: BoardIndex,ids: Vec<str>,str
         if arcs { result.skipped_arcs += 1
             continue }
         if net == 0 || path.len() < 2 || path[0].a == path[path.len()-1].b { continue }
-        let .Some(new_path) = fit_line(mut b,idx,path,result.changed,strict) else { continue }
+        let .Some(new_path) = fit_line(mut b,idx,path,mut around,strict) else { continue }
         if turns(path) == turns(new_path) { continue }
         result.optimized += 1
-        for link in chain { result.removed.push(b.items[link.item].uuid.clone()) }
+        for link in chain {
+            result.removed.push(b.items[link.item].uuid.clone())
+            let _ = around.gone.insert(link.item)
+        }
         for s in path { result.original.push(s) }
-        for s in new_path { result.changed.push(s) }
+        for s in new_path {
+            if already_laid(b,idx,s,around) { continue }
+            result.changed.push(s)
+            around.occupied.push(s)
+        }
     }
     .Some(move result)
 }

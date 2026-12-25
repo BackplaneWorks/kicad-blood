@@ -65,7 +65,13 @@ Set `match_skew` to tune positive length minus negative length to
 The pair probe accepts `rotated` to exercise two diagonal legs with a bend.
 
 For board selections, `optimize_selection` follows UUIDs through same-width
-chains until a branch or terminal. Use `selection_delta` with fresh IDs
+chains until a branch or terminal. As in KiCad, a chain also ends at a locked
+track and where the mask layer or margin of straight tracks changes. The
+passes are those of `PNS::OPTIMIZER` in its order: merge full, merge obtuse,
+merge collinear, pad exits, short fanouts. New tracks keep the mask layer and
+margin (`exposed` and `mask_margin` in `Trace`), keep the clearance to the new
+tracks of lines optimized before them, and are left out where a track of the
+net already lies. Use `selection_delta` with fresh IDs
 and the same board revision. Review the staged result with
 `commit_checked_route`, including its list of unchecked rules. Stateless
 previews alone do not verify the complete board or commit changes.
@@ -724,8 +730,9 @@ for each preview in a drag. Discard a refused preview.
   bends or with one or both ends loose. Each loose end moves perpendicular
   to the seed without a stub, while each connected flank keeps its outer
   endpoint fixed. Pads, vias and branches touching the swept seed block
-  this simple drag. Tracks with explicit mask layers or margins are refused
-  because the replacements carry copper only. The sweep stops at the first
+  this simple drag. The replacements take over the mask layer and margin of
+  the track they replace, as via drags and shoves do. A flank that differs
+  in either counts as another track. The sweep stops at the first
   obstruction and rounds half-grid intersections toward the original line.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
   with one fresh UUID per segment in `changes.changed`.
