@@ -1,0 +1,261 @@
+/// The board's export jobs. Each request becomes the settings of the job as a job file writes them, and those run the
+/// same commands as a job file's: one way to every file.
+namespace kicad_ipc
+
+/// The files on disk, but for one whose text is still in the editor.
+pub layer Lent(move path: str, move text: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(p: str) -> std.Vec<u8> fails { std.sys.IoError } { if p == path { std.bytes.of_str(text) } else { std.sys.Fs.read(p)? } }
+    fn read_into(p: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { if p == path { into.push_str(text) } else { std.sys.Fs.read_into(p, mut into)? } }
+    fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } { if p == path { text.clone() } else { std.sys.Fs.read_text(p)? } }
+    ..
+}
+
+/// The settings of a job, as the rows of a JSON object.
+priv struct Rows { all: Vec<str> = [] }
+
+priv fn row(mut r: Rows, key: str, value: str) { r.all.push("\"$key\":$value") }
+priv fn word_row(mut r: Rows, key: str, value: str) { row(mut r, key, std.json.encode(value)) }
+priv fn flag(mut r: Rows, key: str, on: bool) { row(mut r, key, if on { "true" } else { "false" }) }
+
+/// Rows for fields that are plain switches: one that was not sent is off.
+priv fn flags(mut r: Rows, m: [u8], list: [(u64, str)]) { for f in list { flag(mut r, f.1, uint(m, f.0) != 0) } }
+/// Rows for optional switches: one that was not sent keeps the job's own default.
+priv fn choices(mut r: Rows, m: [u8], list: [(u64, str)]) { for f in list { if has(m, f.0) { flag(mut r, f.1, uint(m, f.0) != 0) } } }
+priv fn words_of(mut r: Rows, m: [u8], list: [(u64, str)]) { for f in list { word_row(mut r, f.1, text(m, f.0)) } }
+
+/// The name of an enum's value, the first for one that is unknown.
+priv fn value_name(m: [u8], field: u64, names: [str]) -> str {
+    let n = uint(m, field)
+    if n < names.len() && !names[n].is_empty() { names[n].clone() } else { names[0].clone() }
+}
+
+priv fn layer_rows(mut r: Rows, key: str, plot: [u8], field: u64) -> bool {
+    let names: Vec<str> = []
+    for n in uints(plot, field) {
+        let name = layer_text(n)
+        if name.is_empty() { return false }
+        names.push(std.json.encode(name))
+    }
+    row(mut r, key, "[${std.text.join(names, ",")}]")
+    true
+}
+
+/// What all plots share. The error is KiCad's.
+priv fn plot_rows(mut r: Rows, plot: [u8]) -> Option<str> {
+    if !layer_rows(mut r, "layers", plot, 1) { return .Some("Board plot settings contain an invalid layer") }
+    if !layer_rows(mut r, "layers_to_include_on_all_layers", plot, 2) { return .Some("Board plot settings contain an invalid common layer") }
+    words_of(mut r, plot, [(3, "color_theme"), (4, "drawing_sheet"), (5, "variant")])
+    flags(mut r, plot, [
+        (6, "mirror"), (7, "black_and_white"), (8, "negative"), (10, "sketch_pads_on_fab_layers"), (11, "hide_dnp_footprints_on_fab_layers")
+        (12, "sketch_dnp_footprints_on_fab_layers"), (13, "crossout_dnp_footprints_on_fab_layers"), (14, "plot_footprint_values"), (15, "plot_ref_des"), (16, "plot_drawing_sheet")
+        (17, "subtract_solder_mask_from_silk"), (18, "plot_pad_numbers"), (20, "use_drill_origin"), (21, "check_zones")
+    ])
+    flag(mut r, "all_copper_layers", false)
+    row(mut r, "scale", "${double(plot, 9)}")
+    word_row(mut r, "drill_shape", value_name(plot, 19, ["none", "none", "small", "full"]))
+    .None
+}
+
+/// One job as asked for: its kind in a job file, its name in KiCad's messages, its settings.
+priv struct BoardJob { kind: str, name: str, rows: Rows }
+
+priv fn units_refused(m: [u8], field: u64, job: str) -> Option<str> {
+    if uint(m, field) > 2 { .Some("RunBoardJobExport$job supports only inch and mm units") } else { .None }
+}
+
+priv fn pages_refused(m: [u8], field: u64, job: str) -> Option<str> {
+    if uint(m, field) == 2 { .Some("RunBoardJobExport$job does not support EACH_LAYER_OWN_PAGE pagination mode") } else { .None }
+}
+
+/// The settings a request stands for, with KiCad's defaults for what it leaves out, or why it is refused.
+priv fn board_job_of(job: str, m: [u8]) -> Result<Option<BoardJob>, str> {
+    let r = Rows {}
+    let (kind, name) = match job {
+        "Svg" => ("pcb_export_svg", "plot"), "Dxf" => ("pcb_export_dxf", "plot"), "Pdf" => ("pcb_export_pdf", "plot"), "Ps" => ("pcb_export_ps", "plot"), "Png" => ("pcb_export_png", "plot")
+        "Gerbers" => ("pcb_export_gerbers", "gerbers"), "Drill" => ("pcb_export_drill", "drill"), "Position" => ("pcb_export_pos", "pos"), "Gencad" => ("pcb_export_gencad", "gencad")
+        "SpecctraDsn" => ("pcb_export_specctra_dsn", "specctra_dsn"), "Ipc2581" => ("pcb_export_ipc2581", "ipc2581"), "IpcD356" => ("pcb_export_ipcd356", "ipcd356")
+        "Stats" => ("pcb_export_stats", "stats"), "Idf" => ("pcb_export_idf", "idf"), _ => return .Ok(.None)
+    }
+    let saved = job == "Gerbers" && uint(m, 3) != 0
+    if (name == "plot" || job == "Gerbers") && !saved {
+        if plot_rows(mut r, part(m, 2)) is .Some(why) { return .Err(why) }
+    }
+    if job == "Svg" {
+        if pages_refused(m, 5, job) is .Some(why) { return .Err(why) }
+        flags(mut r, m, [(3, "fit_page_to_board")])
+        row(mut r, "precision", "${uint(m, 4)}")
+        word_row(mut r, "gen_mode", value_name(m, 5, ["single", "single", "", "multi"]))
+    } else if job == "Dxf" {
+        if units_refused(m, 5, job) is .Some(why) { return .Err(why) }
+        if pages_refused(m, 6, job) is .Some(why) { return .Err(why) }
+        flags(mut r, m, [(3, "plot_graphic_items_using_contours"), (4, "polygon_mode")])
+        word_row(mut r, "units", value_name(m, 5, ["in", "in", "mm"]))
+        word_row(mut r, "gen_mode", value_name(m, 6, ["single", "single", "", "multi"]))
+    } else if job == "Pdf" {
+        flags(mut r, m, [(3, "front_fp_property_popups"), (4, "back_fp_property_popups"), (5, "pdf_metadata"), (6, "single_document")])
+        word_row(mut r, "pdf_gen_mode", value_name(m, 7, ["all-layers-one-file", "all-layers-one-file", "one-page-per-layer-one-file", "all-layers-separate-files"]))
+        word_row(mut r, "background_color", text(m, 8))
+    } else if job == "Ps" {
+        if pages_refused(m, 3, job) is .Some(why) { return .Err(why) }
+        word_row(mut r, "gen_mode", value_name(m, 3, ["single", "single", "", "multi"]))
+        row(mut r, "track_width_correction", "${double(m, 4)}")
+        row(mut r, "x_scale_factor", "${double(m, 5)}")
+        row(mut r, "y_scale_factor", "${double(m, 6)}")
+        flags(mut r, m, [(7, "force_a4")])
+    } else if job == "Png" {
+        if pages_refused(m, 5, job) is .Some(why) { return .Err(why) }
+        word_row(mut r, "gen_mode", value_name(m, 5, ["multi", "single", "", "multi"]))
+        if has(m, 3) {
+            let dpi = int(m, 3)
+            if dpi < 72 || dpi > 2400 { return .Err("dpi must be between 72 and 2400") }
+            row(mut r, "dpi", "$dpi")
+        }
+        flag(mut r, "antialias", uint(m, 4) != 1)
+        flags(mut r, m, [(6, "use_background_color")])
+    } else if job == "Gerbers" {
+        flags(mut r, m, [(3, "use_board_plot_params"), (4, "create_gerber_job_file"), (5, "include_netlist_attributes"), (6, "use_x2_format"), (7, "disable_aperture_macros"), (8, "use_protel_file_extension")])
+        row(mut r, "precision", if uint(m, 9) == 2 { "6" } else { "5" })
+    } else if job == "Drill" {
+        if units_refused(m, 3, job) is .Some(why) { return .Err(why) }
+        word_row(mut r, "format", value_name(m, 2, ["excellon", "excellon", "gerber"]))
+        word_row(mut r, "units", value_name(m, 3, ["in", "in", "mm"]))
+        word_row(mut r, "drill_origin", value_name(m, 4, ["abs", "abs", "plot"]))
+        // Spelled as KiCad's job files have it.
+        word_row(mut r, "zero_format", value_name(m, 5, ["decimal", "decimal", "surpress_leading", "surpress_trailing", "keep_zeros"]))
+        choices(mut r, part(m, 6), [(1, "excellon.mirror_y"), (2, "excellon.minimal_header"), (3, "excellon.combine_pth_npth"), (4, "excellon.oval_drill_route")])
+        flag(mut r, "generate_map", uint(m, 11) != 0)
+        word_row(mut r, "map_format", value_name(m, 11, ["pdf", "postscript", "gerberx2", "dxf", "svg", "pdf"]))
+        row(mut r, "gerber_precision", if uint(m, 12) == 1 { "5" } else { "6" })
+        choices(mut r, m, [(13, "generate_tenting")])
+        flag(mut r, "generate_report", uint(m, 14) != 0)
+        if uint(m, 14) != 0 { word_row(mut r, "report_filename", text(m, 15)) }
+    } else if job == "Position" {
+        if units_refused(m, 11, job) is .Some(why) { return .Err(why) }
+        choices(mut r, m, [(2, "use_drill_place_file_origin"), (13, "gerber_board_edge")])
+        flags(mut r, m, [(3, "smd_only"), (4, "exclude_footprints_with_th"), (5, "exclude_dnp"), (6, "exclude_bom"), (7, "negate_bottom_x"), (8, "single_file"), (9, "naked_filename")])
+        word_row(mut r, "side", value_name(m, 10, ["both", "front", "back", "both"]))
+        word_row(mut r, "units", value_name(m, 11, ["mm", "in", "mm"]))
+        word_row(mut r, "format", value_name(m, 12, ["ascii", "ascii", "csv", "gerber"]))
+        word_row(mut r, "variant", text(m, 14))
+    } else if job == "Gencad" {
+        flags(mut r, m, [(2, "flip_bottom_pads"), (3, "use_individual_shapes"), (4, "store_origin_coords"), (5, "use_drill_origin"), (6, "use_unique_pins")])
+    } else if job == "Ipc2581" {
+        if units_refused(m, 4, job) is .Some(why) { return .Err(why) }
+        words_of(mut r, m, [(2, "drawing_sheet"), (3, "variant"), (8, "field_bom_map.internal_id"), (9, "field_bom_map.mfg_pn"), (10, "field_bom_map.mfg"), (11, "field_bom_map.dist_pn"), (12, "field_bom_map.dist"), (13, "bom_rev")])
+        word_row(mut r, "units", value_name(m, 4, ["mm", "in", "mm"]))
+        word_row(mut r, "version", value_name(m, 5, ["C", "B", "C"]))
+        if has(m, 6) { row(mut r, "precision", "${int(m, 6)}") }
+        flags(mut r, m, [(7, "compress"), (14, "check_zones")])
+        let content = part(m, 15)
+        word_row(mut r, "data_set", value_name(content, 1, ["userdef", "userdef", "bom", "stackup", "fabrication", "assembly", "test", "stencil", "dfx"]))
+        word_row(mut r, "sections", text(content, 2))
+        word_row(mut r, "net_names", value_name(content, 3, ["include", "include", "anonymize"]))
+        word_row(mut r, "ref_des", value_name(m, 16, ["include", "include", "omit"]))
+    } else if job == "Stats" {
+        if units_refused(m, 3, job) is .Some(why) { return .Err(why) }
+        word_row(mut r, "output_format", value_name(m, 2, ["report", "report", "json"]))
+        word_row(mut r, "units", value_name(m, 3, ["mm", "in", "mm"]))
+        flags(mut r, m, [(4, "exclude_footprints_without_pads"), (5, "subtract_holes_from_board"), (6, "subtract_holes_from_copper")])
+    } else if job == "Idf" {
+        let mils = uint(m, 2) == 3
+        word_row(mut r, "units", if mils { "mils" } else { "mm" })
+        word_row(mut r, "origin", value_name(m, 3, ["center", "center", "grid", "drill", "user"]))
+        let at = part(m, 4)
+        let unit = if mils { 25400.0 } else { 1000000.0 }
+        row(mut r, "user_origin.x", "${int(at, 1).to_f64() / unit}")
+        row(mut r, "user_origin.y", "${int(at, 2).to_f64() / unit}")
+        flags(mut r, m, [(5, "include_unspecified"), (6, "include_dnp")])
+        flag(mut r, "calculate_height_from_models", uint(m, 7) == 0)
+        word_row(mut r, "part_number_field", if has(m, 8) { text(m, 8) } else { "Value" })
+    }
+    .Ok(.Some(BoardJob { kind, name, rows: move r }))
+}
+
+/// The files a run says it made.
+priv fn said_files(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in said.split("\n") {
+        for start in ["Plotted to '", "Created file '"] {
+            if !line.starts_with(start) { continue }
+            let end = line.rfind("'") ?? continue
+            if end > start.len() { out.push(line[start.len()..end].clone()) }
+        }
+    }
+    out
+}
+
+/// The board as the editor has it, when that is not what the file says.
+priv fn unsaved_text(d: Open) -> Option<str> needs { std.sys.Fs } {
+    let now = kicad_doc.render(d.src) catch { _ => return .None }
+    let disk = std.sys.Fs.read_text(d.path) ?? ""
+    if now == disk { .None } else { .Some(now) }
+}
+
+/// Runs an export of a board as it stands in the editor. None for a job that is not one of these.
+priv fn run_board_job(d: Open, job: str, m: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let task = match board_job_of(job, m) { .Ok(.Some(t)) => move t, .Ok(.None) => return .None, .Err(why) => return .Some(refuse(BAD, why)) }
+    let out = text(part(m, 1), 2)
+    let settings = std.json.Value.parse("{${std.text.join(task.rows.all, ",")}}") catch { _ => return .Some(job_err("Internal error")) }
+    let runs = match kicad_cli.jobset.board_commands(task.kind, settings, out, d.path) { .Ok(list) => move list, .Err(why) => return .Some(job_failed(task.name, 1, why, [])) }
+    if unsaved_text(d) is .Some(now) {
+        let at = d.path.clone()
+        provide { Lent(move at, move now) } { return .Some(run_commands(task.name, runs, settings)) }
+    }
+    .Some(run_commands(task.name, runs, settings))
+}
+
+priv fn job_failed(name: str, code: u8, why: str, made: [str]) -> Reply {
+    encode_job_response(JS_ERROR, made, "Board export job '$name' failed with exit code $code: $why")
+}
+
+priv fn run_commands(name: str, runs: Vec<Vec<str>>, settings: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let made: Vec<str> = []
+    for argv in runs {
+        let (rc, said, trouble) = provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
+            let code = kicad_cli.main.run_cli(argv)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        if rc != 0 { return job_failed(name, rc, trouble, made) }
+        let files = said_files(said)
+        let at = argv.index_of("-o") ?? argv.len()
+        let target = if at + 1 < argv.len() { argv[at + 1].clone() } else { "" }
+        if files.is_empty() { files.push(target.clone()) }
+        let board = argv[argv.len() - 1]
+        let leaf = kicad_cli.paths.leaf(board)
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+        if name == "gerbers" && !argv.contains("--no-job-file") { files.push(kicad_cli.paths.join(target, "$stem-job.gbrjob")) }
+        if name == "drill" && argv.contains("--generate-report") {
+            let report = argv.index_of("--report-path") ?? argv.len()
+            files.push(if report + 1 < argv.len() { argv[report + 1].clone() } else { kicad_cli.paths.join(target, "$stem-drill.rpt") })
+        }
+        if name == "idf" && target.ends_with(".emn") { files.push("${target[0..target.len() - 4]}.emp") }
+        for f in files { made.push(f.clone()) }
+    }
+    encode_job_response(JS_SUCCESS, made, "")
+}
+
+test "a layer lends the text of an open board in place of its file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/b.kicad_pcb", b"old")?
+        std.sys.Fs.write("/b.kicad_pro", b"{}")?
+        provide { Lent("/b.kicad_pcb".clone(), "new".clone()) } {
+            assert std.sys.Fs.read_text("/b.kicad_pcb")? == "new"
+            assert std.sys.Fs.read_text("/b.kicad_pro")? == "{}"
+            std.sys.Fs.write("/out", b"x")?
+        }
+        assert std.sys.Fs.read_text("/b.kicad_pcb")? == "old" && std.sys.Fs.read_text("/out")? == "x"
+    }
+}
+
+test "a job request takes KiCad's defaults and its refusals" {
+    let drill = std.bytes.Bytes.new()
+    let made = board_job_of("Drill", drill.view_of()).value()?.get()?
+    let rows = std.text.join(made.rows.all, ",")
+    assert made.kind == "pcb_export_drill" && rows.contains("\"units\":\"in\"") && rows.contains("\"generate_map\":false") && !rows.contains("combine")
+    put_uint(mut drill, 3, 3)
+    assert board_job_of("Drill", drill.view_of()) is .Err(units) && units == "RunBoardJobExportDrill supports only inch and mm units"
+    let svg = std.bytes.Bytes.new()
+    put_uint(mut svg, 5, 2)
+    assert board_job_of("Svg", svg.view_of()) is .Err(pages) && pages.contains("EACH_LAYER_OWN_PAGE")
+    assert said_files("Plotted to '/a/b'c.gbr'.\nDone.\nCreated file '/d.drl'\n") == ["/a/b'c.gbr", "/d.drl"]
+}
