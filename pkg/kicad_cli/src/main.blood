@@ -480,6 +480,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     let ipc_anonymous = false
     let ipc_zip = false
     let ipc_rev = ""
+    // The other options of an IPC-2581 file, as given.
+    let ipc_words: Map<str, str> = Map.new()
     let ipc_precision: u64 = 6
     let odb_mode = ""
     let odb_product = ""
@@ -504,13 +506,24 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             ipc_rev = args[i+1].clone()
             i += 2
         } else if fmt == "ipc2581" && a == "--precision" && i+1 < args.len() {
-            let digits = args[i+1]
-            if digits.len() != 1 || digits.byte(0) < 48 || digits.byte(0) > 54 { return bridge(args) }
-            ipc_precision = (digits.byte(0)-48).to_u64()
+            let digits = std.num.parse_i64(args[i+1]) catch { _ => return 1 }
+            if digits < 0 || digits > 15 { return bridge_reason(args, "--precision value") }
+            ipc_precision = digits.to_u64()
             i += 2
-        } else if fmt == "ipc2581" && i+1 < args.len() && (
-            (a == "--version" && args[i+1] == "C") ||
-            ((a == "--data-set" || a == "--mode") && args[i+1] == "userdef")) {
+        } else if fmt == "ipc2581" && a == "--version" && i+1 < args.len() {
+            if args[i+1] != "B" && args[i+1] != "C" { return 1 }
+            ipc_words.insert("--version", args[i+1].clone())
+            i += 2
+        } else if fmt == "ipc2581" && i+1 < args.len() && (a == "--data-set" || a == "--mode" || a == "--sections" || a.starts_with("--bom-col-")) {
+            if a.starts_with("--bom-col-") && a != "--bom-col-mfg-pn" && a != "--bom-col-mfg" && a != "--bom-col-int-id" && a != "--bom-col-dist-pn" && a != "--bom-col-dist" { return 1 }
+            ipc_words.insert(if a == "--mode" { "--data-set" } else { a.clone() }, args[i+1].clone())
+            i += 2
+        } else if fmt == "ipc2581" && a == "--no-optional-sections" {
+            // Only jobs say this.
+            ipc_words.insert("--sections", "-")
+            i += 1
+        } else if fmt == "ipc2581" && a == "--drawing-sheet" && i+1 < args.len() {
+            // The sheet has no part in this file.
             i += 2
         } else if fmt == "odb" && a == "--compression" && i+1 < args.len() {
             odb_mode = args[i+1].clone()
@@ -540,13 +553,13 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         } else if fmt == "gerbers" && (a == "--ibt" || a == "--include-border-title") {
             gerber_frame = true
             i += 1
-        } else if fmt == "gerbers" && (a == "--define-var" || a == "-D") && i + 1 < args.len() {
+        } else if (fmt == "gerbers" || fmt == "ipc2581") && (a == "--define-var" || a == "-D") && i + 1 < args.len() {
             let parts = args[i + 1].split("=")
             if parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = try parts.pop() }
             if parts.len() != 2 { return 1 }
             defined.insert(parts[0].clone(), parts[1].clone())
             i += 2
-        } else if (fmt == "pos" || fmt == "gerbers") && a == "--variant" && i+1 < args.len() {
+        } else if (fmt == "pos" || fmt == "gerbers" || fmt == "ipc2581") && a == "--variant" && i+1 < args.len() {
             pos_variants.push(args[i+1].clone())
             i += 2
         } else if fmt == "pos" && a == "--gerber-board-edge" {
@@ -715,6 +728,17 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         src = kicad_plot.with_via_drills(kicad_plot.with_project_margins(kicad_plot.with_known_layers(src), pro_text), pro_text)
         normalized_pcb = true
     }
+    if fmt == "ipc2581" && !pos_variants.is_empty() {
+        if pos_variants.len() > 1 && !out_path.is_empty() && !out_path.contains(r#"${VARIANT}"#) {
+            std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
+            return 1
+        }
+        let .Some(v) = kicad_cli.board_variant.applied(src, pos_variants[0]) else { return bridge_reason(args, "this variant") }
+        out_path = out_path.replace(r#"${VARIANT}"#, v.name)
+        src = v.text.clone()
+        varied = move v
+    }
+    if fmt == "ipc2581" { for k in defined.keys() { out_path = out_path.replace("$${$k}", defined.lookup(k.clone()) ?? "") } }
     if fmt == "gerbers" {
         if pos_variants.len() > 1 && !out_path.is_empty() && !out_path.contains(r#"${VARIANT}"#) {
             std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
@@ -730,7 +754,9 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     }
     // These say what the texts and fields read, not how they are written.
     if domain == "pcb" && (fmt == "ipc2581" || fmt == "odb") {
-        if kicad_cli.board_vars.filled(src, input_path) is .Some(text) { src = text }
+        let given: Vec<(str, str)> = []
+        for k in defined.keys() { given.push((k.clone(), defined.lookup(k.clone()) ?? "")) }
+        if kicad_cli.board_vars.filled_with(src, input_path, given, (varied.name.clone(), varied.about.clone())) is .Some(text) { src = text }
     }
 
     if domain == "pcb" {
@@ -740,9 +766,9 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         } else { .None }
         let keep_nodes = fmt == "gerbers" || fmt == "ipcd356" || fmt == "pos" && format_arg == "gerber"
         // KiCad reads no further than the end of the board, whatever comes after it.
-        let loaded = (try kicad_cli.model.checked_export_board(src, stem, ipc_anonymous, settle_project, keep_nodes, fmt == "ipc2581")).ok()
+        let loaded = (try kicad_cli.model.checked_export_board(src, stem, ipc_anonymous || fmt == "ipc2581" && !ipc_words.is_empty(), settle_project, keep_nodes, fmt == "ipc2581")).ok()
         if loaded is .None { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
-        let (board, board_nodes) = loaded ?? kicad_cli.model.checked_export_board(src, stem, ipc_anonymous, settle_project, keep_nodes, fmt == "ipc2581") catch {
+        let (board, board_nodes) = loaded ?? kicad_cli.model.checked_export_board(src, stem, ipc_anonymous || fmt == "ipc2581" && !ipc_words.is_empty(), settle_project, keep_nodes, fmt == "ipc2581") catch {
             kicad_sexpr.Bad { at } => {
                 std.sys.Stdio.eprintln("error: invalid board at byte $at in $input_path")
                 return 1
@@ -930,7 +956,14 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
 
         if fmt == "ipc2581" {
             if units_arg != "mm" && units_arg != "in" { return bridge_reason(args, "--units value") }
+            let mode = (ipc_words.lookup("--data-set") ?? "userdef").lower()
+            if !kicad_cli.ipc2581.data_set_known(mode) { std.sys.Stdio.eprintln("Unsupported IPC-2581 data set."); return 2 }
+            let rev_b = ipc_words.lookup("--version") is .Some(word) && word == "B"
             let dest = if !out_path.is_empty() { out_path.clone() } else if ipc_zip { "$stem.zip" } else { "$stem.xml" }
+            let sections = match kicad_cli.ipc2581.contents(mode, ipc_words.lookup("--sections") ?? "", rev_b) {
+                .Ok(letters) => letters
+                .Err(why) => { std.sys.Stdio.eprintln("Error generating IPC-2581 file '$dest'.\n$why"); return 2 }
+            }
             let trouble = kicad_cli.board_vars.add_boxes(mut board, src, input_path)
             if !trouble.is_empty() { return bridge_reason(args, "text box: $trouble") }
             kicad_cli.odb.resolve_fonts(mut board)
@@ -941,6 +974,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                 structure: build
                 precision: ipc_precision, inches: inches, anonymize: ipc_anonymous,
                 include_refdes: ipc_refs,
+                mode: mode.upper(), sections, rev_b,
+                columns: kicad_cli.ipc2581.BomColumns {
+                    part: ipc_words.lookup("--bom-col-int-id") ?? "", mpn: ipc_words.lookup("--bom-col-mfg-pn") ?? "", maker: ipc_words.lookup("--bom-col-mfg") ?? ""
+                    dist_pn: ipc_words.lookup("--bom-col-dist-pn") ?? "", dist: ipc_words.lookup("--bom-col-dist") ?? ""
+                },
                 bom_rev: if ipc_rev.is_empty() { kicad_cli.ipc2581.read_pro_bom_rev(input_path) } else { ipc_rev.clone() },
             }
             let xml = kicad_cli.ipc2581.export_ipc2581_with_config(board, cfg)

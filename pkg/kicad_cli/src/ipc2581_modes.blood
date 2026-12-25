@@ -1,0 +1,162 @@
+/// What an IPC-2581 file is to hold: the standard's table of data sets and sections, as KiCad reads it.
+namespace kicad_cli.ipc2581
+
+/// Every section, in the order a section key has them.
+priv const SECTIONS: str = "KBCASUMPLRDOIEFGYX"
+
+/// Per section and data set (userdef, bom, stackup, fabrication, assembly, test, stencil): needed, optional or never there.
+priv fn table() -> Vec<str> { ["ONNOONN", "OYOOYYN", "ONNNYYO", "ONNNYYN", "ONYYNNN", "ONOYYYY", "ONNYNNO", "ONNNONY", "ONNYYYO", "ONOYYYO", "ONOOOOO", "ONYYYYO",
+    "ONYYNNN", "ONOONNN", "ONOONNN", "ONNOOON", "ONNYOYN", "NNNNNNN"] }
+
+priv fn mode_place(mode: str) -> Option<u64> {
+    let names = ["userdef", "bom", "stackup", "fabrication", "assembly", "test", "stencil"]
+    for i in 0..names.len() { if names[i] == mode { return .Some(i) } }
+    .None
+}
+
+/// Whether there is a data set of this name.
+pub fn data_set_known(mode: str) -> bool { mode_place(mode) is .Some(_) }
+
+/// The optional sections a data set has unless others are asked for.
+priv fn usual(mode: str) -> str {
+    match mode { "userdef" => "KBCASUMPLRDOIEF", "stackup" => "E", "fabrication" => "KEF", "assembly" => "KP", _ => "" }
+}
+
+/// `asked` as "-" is for no optional section. The sections of a file: the needed ones of its data set and those optional ones that are asked for. Or why it cannot be.
+pub fn contents(mode: str, asked: str, rev_b: bool) -> Result<str, str> {
+    let .Some(at) = mode_place(mode) else { return .Err("Cannot produce this IPC-2581 data set.") }
+    for i in 0..(if asked == "-" { 0 } else { asked.len() }) {
+        if !SECTIONS.contains(asked[i..i + 1]) || asked.byte(i) >= 128 { return .Err("Invalid IPC-2581 section key '$asked'.") }
+    }
+    let wanted = if asked.is_empty() { usual(mode) } else { asked.clone() }
+    let out = ""
+    let rules = table()
+    for i in 0..SECTIONS.len() {
+        let letter = SECTIONS[i..i + 1]
+        let rule = rules[i].byte(at)
+        if rule == 'Y' || rule == 'O' && wanted.contains(letter) { out = "$out$letter" }
+    }
+    if out.is_empty() { return .Err("No IPC-2581 content selected.") }
+    if out.contains("A") && !out.contains("O") { return .Err("Cannot export assembly data without outer copper layers.") }
+    if out.contains("Y") && !out.contains("O") { return .Err("Cannot export physical netlist without outer copper layers.") }
+    if rev_b && out.contains("A") && !out.contains("C") {
+        return .Err("Component assembly data cannot be exported without component packages in IPC-2581B.")
+    }
+    .Ok(out)
+}
+
+/// The section a layer of the board belongs to.
+priv fn layer_section(lay: str) -> str {
+    if lay == "F.Cu" || lay == "B.Cu" { return "O" }
+    if lay.ends_with(".Cu") { return "I" }
+    match lay {
+        "F.Adhesive" | "B.Adhesive" => "F"
+        "F.Paste" | "B.Paste" => "P"
+        "F.Silkscreen" | "B.Silkscreen" => "L"
+        "F.Mask" | "B.Mask" => "M"
+        "Edge.Cuts" => "U"
+        "F.Fab" | "B.Fab" => "A"
+        _ => "D"
+    }
+}
+
+priv fn layer_shown(d: Dicts, lay: str) -> bool { d.has.contains(layer_section(lay)) }
+
+/// A name as the file may have it: without colons, and in revision B with few signs but letters and digits.
+priv fn clean_name(rev_b: bool, name: str) -> str {
+    if !rev_b { return name.replace(":", "_") }
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        // A character of several bytes becomes one line.
+        if c >= 128 && c < 192 { continue }
+        let kept = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '\\' || c == '-' || c == '.' || c == '+' || c == '>' || c == '<'
+        if kept { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    out.to_str() ?? ""
+}
+
+/// Names of one kind, which need to differ from each other only.
+priv struct Pool { given: Map<str, str>, used: Map<str, bool> }
+
+priv fn pool_new() -> Pool { Pool { given: Map.new(), used: Map.new() } }
+
+priv fn pool_name(mut p: Pool, rev_b: bool, raw: str) -> str {
+    if p.given.lookup(raw) is .Some(known) { return move known }
+    let base = clean_name(rev_b, raw)
+    let name = base.clone()
+    let n: u64 = 0
+    while p.used.lookup(name) is .Some(_) { n += 1; name = "${base}_$n" }
+    p.used.insert(name.clone(), true)
+    p.given.insert(raw.clone(), name.clone())
+    name
+}
+
+/// A field of a part by its name, the usual ones too.
+priv fn field_of(fp: kicad_cli.model.Footprint, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    if name == "Reference" { return .Some(fp.shown_ref.clone()) }
+    if name == "Value" { return .Some(fp.value.clone()) }
+    for p in fp.props { if p.key == name { return .Some(filled_in(fp, p.val)) } }
+    .None
+}
+
+/// The columns of the bill of materials: which fields they are read from.
+pub struct BomColumns {
+    pub part: str = ""
+    pub mpn: str = ""
+    pub maker: str = ""
+    pub dist_pn: str = ""
+    pub dist: str = ""
+}
+
+/// The vendor list, and the enterprises it names.
+priv fn vendor_list(board: kicad_cli.model.BoardModel, cols: BomColumns, raw: [str], names: [str]) -> (str, str) {
+    let out = std.bytes.Bytes.new()
+    let firms = std.bytes.Bytes.new()
+    let known: Map<str, str> = Map.new()
+    let rows: Vec<u64> = []
+    for i in 0..raw.len() { rows.push(i) }
+    rows.sort_by(|a: u64, b: u64| {
+        let by_name = raw[a].cmp(raw[b])
+        if by_name != std.Ordering.Equal { return by_name }
+        let by_ref = eeschema.erc.natural_cmp(board.footprints[a].shown_ref.upper(), board.footprints[b].shown_ref.upper())
+        if by_ref == std.Ordering.Equal { a.cmp(b) } else { by_ref }
+    })
+    let done: Map<str, bool> = Map.new()
+    for i in rows {
+        if done.lookup(raw[i]) is .Some(_) { continue }
+        done.insert(raw[i].clone(), true)
+        let fp = board.footprints[i]
+        out.push_str("    <AvlItem OEMDesignNumber=\""); push_xml_esc(mut out, names[i]); out.push_str("\">")
+        for k in [0u64, 1u64] {
+            let number = field_of(fp, if k == 0 { cols.mpn } else { cols.dist_pn }) ?? ""
+            if number.is_empty() { continue }
+            let firm = if k == 1 { cols.dist.clone() } else if field_of(fp, cols.maker) is .Some(text) { move text } else { cols.maker.clone() }
+            if firm.is_empty() { firm = "UNKNOWN" }
+            let id = known.lookup(firm) ?? ""
+            if id.is_empty() {
+                id = "VENDOR_${known.len()}"
+                firms.push_str("    <Enterprise id=\"$id\" name=\""); push_xml_esc(mut firms, firm); firms.push_str("\" code=\"NONE\"/>\n")
+                known.insert(firm.clone(), id.clone())
+            }
+            out.push_str("<AvlVmpn qualified=\"false\" chosen=\"false\"><AvlMpn name=\""); push_xml_esc(mut out, number)
+            out.push_str("\"/><AvlVendor enterpriseRef=\"$id\"/></AvlVmpn>")
+        }
+        out.push_str("</AvlItem>\n")
+    }
+    (out.to_str() ?? "", firms.to_str() ?? "")
+}
+
+test "ipc2581 data sets hold the sections the standard gives them" {
+    assert contents("userdef", "", false) is .Ok(a) && a == "KBCASUMPLRDOIEF"
+    assert contents("bom", "", false) is .Ok(b) && b == "B"
+    assert contents("stackup", "", false) is .Ok(c) && c == "SOIE"
+    assert contents("fabrication", "", false) is .Ok(d) && d == "KSUMLROIEFY"
+    assert contents("userdef", "BO", false) is .Ok(e) && e == "BO"
+    assert contents("userdef", "A", false) is .Err(f) && f == "Cannot export assembly data without outer copper layers."
+    assert contents("userdef", "Q", false) is .Err(g) && g == "Invalid IPC-2581 section key 'Q'."
+    assert contents("userdef", "AO", true) is .Err(_)
+    assert contents("userdef", "X", false) is .Err(h) && h == "No IPC-2581 content selected."
+    assert clean_name(true, "R?/µ1") == "R___1"
+}
