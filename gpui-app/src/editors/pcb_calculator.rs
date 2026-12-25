@@ -917,6 +917,157 @@ pub fn solve_fusing_current(
     })
 }
 
+// ---- IPC-2222B Plated Through-Hole (PTH) Size & Wavelength / Dielectric (KiCad pth_hole_size.cpp & panel_wavelength.cpp)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PthLeadShape {
+    Round,
+    Square,
+    Rectangular,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PthDensityLevel {
+    /// Level A (General): min +0.25 mm, max +0.70 mm
+    A,
+    /// Level B (Moderate): min +0.20 mm, max +0.70 mm
+    B,
+    /// Level C (High density): min +0.15 mm, max +0.60 mm
+    C,
+}
+
+impl PthDensityLevel {
+    fn min_hole_add_mm(self) -> f64 {
+        match self {
+            Self::A => 0.25,
+            Self::B => 0.20,
+            Self::C => 0.15,
+        }
+    }
+
+    fn max_hole_add_mm(self) -> f64 {
+        match self {
+            Self::A => 0.70,
+            Self::B => 0.70,
+            Self::C => 0.60,
+        }
+    }
+
+    fn min_pad_add_mm(self) -> f64 {
+        // IPC-2222 minimum land-to-hole allowance (2 × annular ring + fab allowance)
+        match self {
+            Self::A => 0.70,
+            Self::B => 0.60,
+            Self::C => 0.50,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PthRounding {
+    Up,
+    Nearest,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PthHoleResult {
+    pub lead_min_mm: f64,
+    pub lead_max_mm: f64,
+    pub hole_min_mm: f64,
+    pub hole_max_mm: f64,
+    pub recommended_hole_mm: f64,
+    pub recommended_pad_mm: f64,
+}
+
+/// KiCad `common/pth_hole_size.cpp` IPC-2222B PTH hole size calculator (exact integer-nm rounding).
+pub fn solve_pth_hole_size(
+    shape: PthLeadShape,
+    level: PthDensityLevel,
+    min_x_mm: f64,
+    max_x_mm: f64,
+    min_y_mm: f64,
+    max_y_mm: f64,
+    rounding_step_mm: f64,
+    rounding: PthRounding,
+) -> Option<PthHoleResult> {
+    if !(min_x_mm > 0.0 && max_x_mm >= min_x_mm && rounding_step_mm >= 0.0) {
+        return None;
+    }
+    if shape == PthLeadShape::Rectangular && !(min_y_mm > 0.0 && max_y_mm >= min_y_mm) {
+        return None;
+    }
+    const NM_PER_MM: f64 = 1_000_000.0;
+    let to_iu = |mm: f64| -> i64 { (mm * NM_PER_MM).round() as i64 };
+    let (lead_min_iu, lead_max_iu) = match shape {
+        PthLeadShape::Round => (to_iu(min_x_mm), to_iu(max_x_mm)),
+        PthLeadShape::Square => (
+            to_iu(min_x_mm.hypot(min_x_mm)),
+            to_iu(max_x_mm.hypot(max_x_mm)),
+        ),
+        PthLeadShape::Rectangular => (
+            to_iu(min_x_mm.hypot(min_y_mm)),
+            to_iu(max_x_mm.hypot(max_y_mm)),
+        ),
+    };
+    let hole_min_iu = lead_min_iu.max(0) * 0 + lead_max_iu + to_iu(level.min_hole_add_mm());
+    let hole_max_iu = lead_min_iu + to_iu(level.max_hole_add_mm());
+    let mid = (hole_min_iu + hole_max_iu) / 2;
+    let step_iu = to_iu(rounding_step_mm);
+    let rec_iu = if step_iu <= 0 {
+        mid
+    } else {
+        let mut hole = match rounding {
+            PthRounding::Up => (mid + step_iu - 1) / step_iu * step_iu,
+            PthRounding::Nearest => (mid + step_iu / 2) / step_iu * step_iu,
+        };
+        if hole < hole_min_iu {
+            hole = (hole_min_iu + step_iu - 1) / step_iu * step_iu;
+        }
+        hole
+    };
+    let recommended_hole_mm = rec_iu as f64 / NM_PER_MM;
+    let recommended_pad_mm = recommended_hole_mm + level.min_pad_add_mm();
+    Some(PthHoleResult {
+        lead_min_mm: lead_min_iu as f64 / NM_PER_MM,
+        lead_max_mm: lead_max_iu as f64 / NM_PER_MM,
+        hole_min_mm: hole_min_iu as f64 / NM_PER_MM,
+        hole_max_mm: hole_max_iu as f64 / NM_PER_MM,
+        recommended_hole_mm,
+        recommended_pad_mm,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WavelengthResult {
+    pub period_ns: f64,
+    pub lambda_vac_mm: f64,
+    pub lambda_med_mm: f64,
+    pub quarter_wave_mm: f64,
+    pub velocity_m_s: f64,
+    pub velocity_factor: f64,
+}
+
+/// KiCad `panel_wavelength.cpp` wavelength / dielectric velocity calculator (`c = 299,792,458 m/s`).
+pub fn solve_wavelength(freq_mhz: f64, er: f64, ur: f64) -> Option<WavelengthResult> {
+    const SPEED_LIGHT: f64 = 299_792_458.0;
+    if !(freq_mhz > 0.0 && er > 0.0 && ur > 0.0) {
+        return None;
+    }
+    let freq_hz = freq_mhz * 1e6;
+    let vf = 1.0 / (er * ur).sqrt();
+    let velocity_m_s = SPEED_LIGHT * vf;
+    let lambda_vac_mm = (SPEED_LIGHT / freq_hz) * 1e3;
+    let lambda_med_mm = lambda_vac_mm * vf;
+    Some(WavelengthResult {
+        period_ns: 1e3 / freq_mhz,
+        lambda_vac_mm,
+        lambda_med_mm,
+        quarter_wave_mm: lambda_med_mm * 0.25,
+        velocity_m_s,
+        velocity_factor: vf,
+    })
+}
+
 // ---- GPUI Interactive PCB Calculator View
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -928,10 +1079,11 @@ pub enum CalcTab {
     RegulatorAtten,
     ColorCode,
     BoardClass,
+    PthWavelength,
 }
 
 impl CalcTab {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::TrackWidth,
         Self::Transline,
         Self::ViaSize,
@@ -939,6 +1091,7 @@ impl CalcTab {
         Self::RegulatorAtten,
         Self::ColorCode,
         Self::BoardClass,
+        Self::PthWavelength,
     ];
 
     fn label(self) -> &'static str {
@@ -950,6 +1103,7 @@ impl CalcTab {
             Self::RegulatorAtten => "Reg / RF",
             Self::ColorCode => "Color Code",
             Self::BoardClass => "Board Class",
+            Self::PthWavelength => "PTH / λ",
         }
     }
 }
@@ -994,6 +1148,15 @@ enum FieldId {
     FuseThick,
     FuseAmbient,
     FuseTime,
+    // PTH Size & Wavelength
+    PthMinX,
+    PthMaxX,
+    PthMinY,
+    PthMaxY,
+    PthStep,
+    WlFreqMhz,
+    WlEr,
+    WlUr,
 }
 
 pub struct PcbCalculatorView {
@@ -1001,6 +1164,7 @@ pub struct PcbCalculatorView {
     theme: Theme,
     focus: FocusHandle,
     active_field: Option<FieldId>,
+    ime_marked_utf16: usize,
 
     // Track width inputs
     tw_current: String,
@@ -1057,6 +1221,19 @@ pub struct PcbCalculatorView {
     fuse_thick: String,
     fuse_ambient: String,
     fuse_time: String,
+
+    // PTH Size & Wavelength inputs
+    pth_shape: PthLeadShape,
+    pth_level: PthDensityLevel,
+    pth_rounding: PthRounding,
+    pth_min_x: String,
+    pth_max_x: String,
+    pth_min_y: String,
+    pth_max_y: String,
+    pth_step: String,
+    wl_freq_mhz: String,
+    wl_er: String,
+    wl_ur: String,
 }
 
 impl Focusable for PcbCalculatorView {
@@ -1072,6 +1249,7 @@ impl PcbCalculatorView {
             theme: Theme::default(),
             focus: cx.focus_handle(),
             active_field: None,
+            ime_marked_utf16: 0,
 
             tw_current: "1.0".into(),
             tw_delta_t: "10.0".into(),
@@ -1121,6 +1299,18 @@ impl PcbCalculatorView {
             fuse_thick: "0.035".into(),
             fuse_ambient: "25".into(),
             fuse_time: "0.01".into(),
+
+            pth_shape: PthLeadShape::Round,
+            pth_level: PthDensityLevel::B,
+            pth_rounding: PthRounding::Nearest,
+            pth_min_x: "0.55".into(),
+            pth_max_x: "0.65".into(),
+            pth_min_y: "0.55".into(),
+            pth_max_y: "0.65".into(),
+            pth_step: "0.05".into(),
+            wl_freq_mhz: "1000.0".into(),
+            wl_er: "4.5".into(),
+            wl_ur: "1.0".into(),
         }
     }
 
@@ -1162,6 +1352,14 @@ impl PcbCalculatorView {
             FieldId::FuseThick => &mut self.fuse_thick,
             FieldId::FuseAmbient => &mut self.fuse_ambient,
             FieldId::FuseTime => &mut self.fuse_time,
+            FieldId::PthMinX => &mut self.pth_min_x,
+            FieldId::PthMaxX => &mut self.pth_max_x,
+            FieldId::PthMinY => &mut self.pth_min_y,
+            FieldId::PthMaxY => &mut self.pth_max_y,
+            FieldId::PthStep => &mut self.pth_step,
+            FieldId::WlFreqMhz => &mut self.wl_freq_mhz,
+            FieldId::WlEr => &mut self.wl_er,
+            FieldId::WlUr => &mut self.wl_ur,
         }
     }
 
@@ -1184,7 +1382,10 @@ impl PcbCalculatorView {
         let m = &e.keystroke.modifiers;
         let ctrl = m.secondary();
         match e.keystroke.key.as_str() {
-            "escape" | "enter" => self.active_field = None,
+            "escape" | "enter" => {
+                self.active_field = None;
+                self.ime_marked_utf16 = 0;
+            }
             "backspace" => {
                 self.field_mut(field).pop();
             }
@@ -1241,10 +1442,15 @@ impl EntityInputHandler for PcbCalculatorView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
-        None
+        (self.active_field.is_some() && self.ime_marked_utf16 > 0).then(|| 0..self.ime_marked_utf16)
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -1253,7 +1459,9 @@ impl EntityInputHandler for PcbCalculatorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.insert_text(text) {
+        let had_mark = self.ime_marked_utf16 != 0;
+        self.ime_marked_utf16 = 0;
+        if self.insert_text(text) || had_mark {
             cx.notify();
         }
     }
@@ -1261,11 +1469,18 @@ impl EntityInputHandler for PcbCalculatorView {
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<std::ops::Range<usize>>,
-        _: &str,
+        text: &str,
         _: Option<std::ops::Range<usize>>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        if self.active_field.is_some() {
+            self.ime_marked_utf16 = text.encode_utf16().count();
+            cx.notify();
+        } else if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(
@@ -1339,6 +1554,7 @@ impl Render for PcbCalculatorView {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.focus.focus(window);
                                     this.active_field = Some(field);
+                                    this.ime_marked_utf16 = 0;
                                     cx.notify();
                                 })),
                         )
@@ -1657,10 +1873,12 @@ impl Render for PcbCalculatorView {
                                         if kind == AttenuatorKind::Splitter {
                                             if matches!(this.active_field, Some(FieldId::AttDb | FieldId::AttZin)) {
                                                 this.active_field = None;
+                                                this.ime_marked_utf16 = 0;
                                             }
                                         } else if kind == AttenuatorKind::BridgedTee {
                                             if this.active_field == Some(FieldId::AttZin) {
                                                 this.active_field = None;
+                                                this.ime_marked_utf16 = 0;
                                             }
                                         }
                                         cx.notify();
@@ -1910,6 +2128,141 @@ impl Render for PcbCalculatorView {
                             .child("Enter positive width, thickness, fusing time, and ambient < 1084 °C"),
                     })
             }
+            CalcTab::PthWavelength => {
+                let pth = (|| {
+                    solve_pth_hole_size(
+                        self.pth_shape,
+                        self.pth_level,
+                        parse_f64_opt(&self.pth_min_x)?,
+                        parse_f64_opt(&self.pth_max_x)?,
+                        parse_f64_opt(&self.pth_min_y).unwrap_or(0.0),
+                        parse_f64_opt(&self.pth_max_y).unwrap_or(0.0),
+                        parse_f64_opt(&self.pth_step)?,
+                        self.pth_rounding,
+                    )
+                })();
+                let wl = (|| {
+                    solve_wavelength(
+                        parse_f64_opt(&self.wl_freq_mhz)?,
+                        parse_f64_opt(&self.wl_er)?,
+                        parse_f64_opt(&self.wl_ur)?,
+                    )
+                })();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("IPC-2222B PLATED THROUGH-HOLE (PTH) SIZE"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children([
+                                ("Round", PthLeadShape::Round),
+                                ("Square", PthLeadShape::Square),
+                                ("Rect", PthLeadShape::Rectangular),
+                            ].into_iter().map(|(lbl, sh)| {
+                                let sel = self.pth_shape == sh;
+                                div()
+                                    .id(lbl)
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pth_shape = sh;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .children([
+                                ("Level A", PthDensityLevel::A),
+                                ("Level B", PthDensityLevel::B),
+                                ("Level C", PthDensityLevel::C),
+                            ].into_iter().map(|(lbl, lvl)| {
+                                let sel = self.pth_level == lvl;
+                                div()
+                                    .id(lbl)
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pth_level = lvl;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .children([
+                                ("Nearest", PthRounding::Nearest),
+                                ("Round Up", PthRounding::Up),
+                            ].into_iter().map(|(lbl, rnd)| {
+                                let sel = self.pth_rounding == rnd;
+                                div()
+                                    .id(lbl)
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pth_rounding = rnd;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(input_row("pth-minx", FieldId::PthMinX, "Lead min X / dia", &self.pth_min_x, "mm", cx))
+                    .child(input_row("pth-maxx", FieldId::PthMaxX, "Lead max X / dia", &self.pth_max_x, "mm", cx))
+                    .when(self.pth_shape == PthLeadShape::Rectangular, |d| {
+                        d.child(input_row("pth-miny", FieldId::PthMinY, "Lead min Y", &self.pth_min_y, "mm", cx))
+                            .child(input_row("pth-maxy", FieldId::PthMaxY, "Lead max Y", &self.pth_max_y, "mm", cx))
+                    })
+                    .child(input_row("pth-step", FieldId::PthStep, "Drill rounding step", &self.pth_step, "mm", cx))
+                    .child(match pth {
+                        Some(r) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(result_row("Effective lead Ø", format!("{:.3} .. {:.3} mm", r.lead_min_mm, r.lead_max_mm)))
+                            .child(result_row("Allowable hole", format!("{:.3} .. {:.3} mm", r.hole_min_mm, r.hole_max_mm)))
+                            .child(result_row("Recommended hole", format!("{:.3} mm ({:.1} mil)", r.recommended_hole_mm, r.recommended_hole_mm / MIL_IN_MM)))
+                            .child(result_row("Min pad diameter", format!("{:.3} mm ({:.1} mil)", r.recommended_pad_mm, r.recommended_pad_mm / MIL_IN_MM))),
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter positive lead dimensions (max >= min) and non-negative step"),
+                    })
+                    .child(div().h(px(6.)))
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("WAVELENGTH & DIELECTRIC VELOCITY"))
+                    .child(input_row("wl-f", FieldId::WlFreqMhz, "Frequency", &self.wl_freq_mhz, "MHz", cx))
+                    .child(input_row("wl-er", FieldId::WlEr, "Permittivity (εr)", &self.wl_er, "", cx))
+                    .child(input_row("wl-ur", FieldId::WlUr, "Permeability (μr)", &self.wl_ur, "", cx))
+                    .child(match wl {
+                        Some(r) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(result_row("Period (T)", format!("{:.4} ns", r.period_ns)))
+                            .child(result_row("Vacuum λ0", format!("{:.3} mm", r.lambda_vac_mm)))
+                            .child(result_row("Medium λg", format!("{:.3} mm", r.lambda_med_mm)))
+                            .child(result_row("Quarter-wave λg/4", format!("{:.3} mm", r.quarter_wave_mm)))
+                            .child(result_row("Velocity (vp / c)", format!("{:.3e} m/s ({:.3}c)", r.velocity_m_s, r.velocity_factor))),
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter positive frequency, εr, and μr"),
+                    })
+            }
         };
 
         let ime_focus = self.focus.clone();
@@ -1976,6 +2329,7 @@ impl Render for PcbCalculatorView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
                                 this.active_field = None;
+                                this.ime_marked_utf16 = 0;
                                 cx.notify();
                             }))
                     })),
@@ -2193,5 +2547,65 @@ mod tests {
         let slow = solve_fusing_current(0.1, 0.035, 25.0, 10.0).unwrap();
         assert!(slow.long_time_warning);
         assert!(solve_fusing_current(0.1, 0.035, 1100.0, 0.01).is_none());
+    }
+
+    #[test]
+    fn ipc2222b_pth_size_and_wavelength_match_kicad() {
+        // Round lead 0.55..0.65 mm, Level B (+0.20 / +0.70): hole_min=0.85, hole_max=1.25, mid=1.05
+        let b = solve_pth_hole_size(
+            PthLeadShape::Round,
+            PthDensityLevel::B,
+            0.55,
+            0.65,
+            0.0,
+            0.0,
+            0.05,
+            PthRounding::Nearest,
+        )
+        .unwrap();
+        assert!((b.hole_min_mm - 0.85).abs() < 1e-6);
+        assert!((b.hole_max_mm - 1.25).abs() < 1e-6);
+        assert!((b.recommended_hole_mm - 1.05).abs() < 1e-6);
+
+        // Square 0.64 mm pin (0.025" header): effective diagonal = 0.64 * sqrt(2) = 0.905097 mm
+        // Level A (+0.25): hole_min = 1.155097 mm; Level C (+0.15): hole_min = 1.055097 mm
+        let sq_a = solve_pth_hole_size(
+            PthLeadShape::Square,
+            PthDensityLevel::A,
+            0.64,
+            0.64,
+            0.0,
+            0.0,
+            0.05,
+            PthRounding::Up,
+        )
+        .unwrap();
+        assert!((sq_a.lead_max_mm - 0.64_f64.hypot(0.64)).abs() < 1e-5);
+        assert!(sq_a.recommended_hole_mm >= sq_a.hole_min_mm);
+
+        // Rectangular 0.4 x 0.8 mm lead: diagonal = hypot(0.4, 0.8) = 0.894427 mm
+        let rect_c = solve_pth_hole_size(
+            PthLeadShape::Rectangular,
+            PthDensityLevel::C,
+            0.4,
+            0.4,
+            0.8,
+            0.8,
+            0.05,
+            PthRounding::Nearest,
+        )
+        .unwrap();
+        assert!((rect_c.lead_max_mm - 0.4_f64.hypot(0.8)).abs() < 1e-5);
+        assert!((rect_c.hole_min_mm - (rect_c.lead_max_mm + 0.15)).abs() < 1e-5);
+        assert!(solve_pth_hole_size(PthLeadShape::Round, PthDensityLevel::B, 0.7, 0.5, 0.0, 0.0, 0.05, PthRounding::Nearest).is_none());
+
+        // Wavelength at 1000 MHz, er = 4.0, ur = 1.0 -> vf = 0.5, lambda_vac = 299.792458 mm, lambda_med = 149.896229 mm
+        let wl = solve_wavelength(1000.0, 4.0, 1.0).unwrap();
+        assert!((wl.period_ns - 1.0).abs() < 1e-9);
+        assert!((wl.velocity_factor - 0.5).abs() < 1e-9);
+        assert!((wl.lambda_vac_mm - 299.792_458).abs() < 1e-6);
+        assert!((wl.lambda_med_mm - 149.896_229).abs() < 1e-6);
+        assert!((wl.quarter_wave_mm - 37.474_057).abs() < 1e-5);
+        assert!(solve_wavelength(0.0, 4.0, 1.0).is_none());
     }
 }
