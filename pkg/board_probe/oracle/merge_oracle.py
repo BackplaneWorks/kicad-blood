@@ -75,7 +75,7 @@ for n in range(cases):
         req = ('project.merge', {k: json.dumps(v) for k, v in dict(base=b, ours=twist(b), theirs=twist(b)).items()})
     lines.append(req)
 # Real project files: two people change different things.
-for path in glob.glob(os.path.expanduser('~/Documents/i2cjak/**/*.kicad_pro'), recursive=True)[:20]:
+for path in glob.glob(os.path.expanduser('~/Documents/kicad-boards/**/*.kicad_pro'), recursive=True)[:20]:
     text = open(path).read()
     try: b = json.loads(text)
     except ValueError: continue

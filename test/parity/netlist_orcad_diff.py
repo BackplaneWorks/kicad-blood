@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(os.getenv("KICAD_BOARDS", Path.home() / "Documents/i2cjak"))
+ROOT = Path(os.getenv("KICAD_BOARDS", Path.home() / "Documents/kicad-boards"))
 ORACLE = os.getenv("KICAD_CLI", Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
 PROJECTS = (
     "usb-test-board/usb-test-board",

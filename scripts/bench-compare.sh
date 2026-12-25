@@ -21,7 +21,7 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
-KICAD_CLI="${KICAD_CLI:-/home/user/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
 BLOOD_CLI="${BLOOD_CLI:-}"
 BLOOD_IPC="${BLOOD_IPC:-}"
 ROUNDTRIP_BIN="${ROUNDTRIP_BIN:-$ROOT/target/kicad-roundtrip}"
@@ -43,7 +43,7 @@ if [ -z "$BLOOD_IPC" ] || [ ! -f "$BLOOD_IPC" ]; then
     (cd "$ROOT" && blood --db "$OUT/db-ipc" build kicad_ipc_server.main.main --release -o "$BLOOD_IPC" >/dev/null)
 fi
 
-BOARD_BASE="${KICAD_TEST_PROJECTS:-/home/user/Documents/i2cjak}"
+BOARD_BASE="${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}"
 QPP_PCB="$BOARD_BASE/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 QPP_SCH="$BOARD_BASE/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch"
 FCC_PCB="$BOARD_BASE/usb-test-board/usb-test-board.kicad_pcb"

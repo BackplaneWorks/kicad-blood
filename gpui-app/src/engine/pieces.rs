@@ -245,7 +245,7 @@ impl Doc {
     }
     /// Whether this edit knows what to do with pieces.
     pub(super) fn takes_pieces(&self, edit: &Edit) -> R<()> {
-        let fine = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. });
+        let fine = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. } | Edit::Arrange { .. });
         let board = self.kind == KB_DOC_BOARD;
         if !board {
             let ids: Vec<u64> = crate::editors::shared::touches(edit).0.into_iter().filter(|id| is_piece(*id)).collect();

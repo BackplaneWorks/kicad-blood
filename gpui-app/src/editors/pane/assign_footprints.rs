@@ -63,7 +63,7 @@ fn pads_in(text: &str) -> usize {
     }
     seen.len()
 }
-fn print_of((id, file): (String, PathBuf)) -> Print {
+pub(in crate::editors::pane) fn print_of((id, file): (String, PathBuf)) -> Print {
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     let [says, tags] = ["(descr ", "(tags "].map(|k| quoted(&text, k).unwrap_or_default());
     let words = format!("{id} {says} {tags}").to_lowercase();

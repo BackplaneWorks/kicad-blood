@@ -2,8 +2,8 @@ namespace eeschema.netlist_test
 
 priv fn board_root() -> str needs { std.sys.Env } {
     if std.sys.Env.var("BOARD_ROOT") is .Some(v) { if !v.is_empty() { return v } }
-    if std.sys.Env.var("HOME") is .Some(h) { if !h.is_empty() { return "$h/Documents/i2cjak" } }
-    if std.sys.Env.var("USERPROFILE") is .Some(h) { if !h.is_empty() { return "$h/Documents/i2cjak" } }
+    if std.sys.Env.var("HOME") is .Some(h) { if !h.is_empty() { return "$h/Documents/kicad-boards" } }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) { if !h.is_empty() { return "$h/Documents/kicad-boards" } }
     ""
 }
 
@@ -474,7 +474,7 @@ test "netlist and BOM inherit schematic rule_area flags on symbols, partial over
 test "sheet suffixes distinguish reused parts and combine units across sheets" {
     let root = eeschema.schematic.parse_schematic_str(r#"
 (kicad_sch (uuid "root")
-  (sheet (uuid "a") (property "Sheetname" "A") (property "Sheetfile" "sub.kicad_sch")
+  (sheet (uuid "a") (property "Sheetname" "A") (property "Sheetfile" "child/../sub.kicad_sch")
     (property "Channel" "Z") (property "Reference Suffix" "_${Channel}"))
   (sheet (uuid "b") (property "Sheetname" "B") (property "Sheetfile" "sub.kicad_sch")
     (property "Reference Suffix" "_B")))
@@ -500,6 +500,10 @@ test "sheet suffixes distinguish reused parts and combine units across sheets" {
         root_path: "root.kicad_sch", project_name: "p", root_uuid: "root",
         sheets_by_file: move files, erc_settings: eeschema.schematic.default_erc_settings(),
     }
+    let ann = eeschema.annotate.annotate_project(proj, eeschema.annotate.AnnotateOptions { scope: .ResetAll, sheet_multiplier: 100 })
+    assert ann.assignments.len() == 4
+    assert (ann.ref_by_path.lookup("/root/a/first") ?? "") == "U201"
+    assert (ann.ref_by_path.lookup("/root/b/first") ?? "") == "U301"
     let nl = eeschema.netlist.extract_project_netlist(proj, true)
     assert nl.components.len() == 3
     assert nl.components[0].ref_des == "U1_Z"
@@ -512,4 +516,23 @@ test "sheet suffixes distinguish reused parts and combine units across sheets" {
     assert pins.len() == 4
     assert pins.contains("U1_Z.1") && pins.contains("U1_B.1")
     assert pins.contains("U2_B.1") && pins.contains("U2_B.2")
+    // An unsaved wire changes both copies of the shared sheet, while
+    // a reference edit on path A must not leak into path B.
+    assert nl.nets.len() == 4
+    let .Some(edited) = proj.sheets_by_file.lookup("sub.kicad_sch") else { assert false; return }
+    let first = edited.symbols[0].at
+    edited.wires.push(eeschema.schematic.Wire {
+        p1: first, p2: edited.symbols[1].at, uuid: "wire", is_bus: false,
+    })
+    edited.symbols[0].instances[0].reference = "U7"
+    proj.sheets_by_file.insert("sub.kicad_sch", move edited)
+    let live = eeschema.netlist.extract_project_netlist(proj, true)
+    assert live.nets.len() == 2
+    for net in live.nets {
+        assert net.nodes.len() == 2
+        let names: Set<str> = Set.new()
+        for node in net.nodes { let _ = names.insert("${node.ref_des}.${node.pin}") }
+        assert (names.contains("U7_Z.1") && names.contains("U2_B.1")) ||
+               (names.contains("U1_B.1") && names.contains("U2_B.2"))
+    }
 }

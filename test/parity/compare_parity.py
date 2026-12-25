@@ -15,24 +15,25 @@ from pathlib import Path
 
 ORACLE_CLI = os.environ.get(
     "KICAD_ORACLE_CLI",
-    "/home/user/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli",
+    os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"),
 )
 
+WORK = os.environ.get("KICAD_BOARDS") or os.path.expanduser("~/Documents/kicad-boards")
 BOARDS = [
     (
         "quad_power_profiler",
-        "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb",
-        "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch",
+        f"{WORK}/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb",
+        f"{WORK}/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch",
     ),
     (
         "usb-test-board",
-        "/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_pcb",
-        "/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch",
+        f"{WORK}/usb-test-board/usb-test-board.kicad_pcb",
+        f"{WORK}/usb-test-board/usb-test-board.kicad_sch",
     ),
     (
         "fm1_main",
-        "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb",
-        "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch",
+        f"{WORK}/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb",
+        f"{WORK}/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch",
     ),
 ]
 

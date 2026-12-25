@@ -188,3 +188,62 @@ fn settings_of_a_footprints_texts() {
         assert!(doc.text().unwrap() == before);
     }
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn texts_are_moved_exactly_by_themselves() {
+    use crate::editors::tools::Place;
+    let folder = std::env::temp_dir().join(format!("kb-pieces-exact-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("p.kicad_pcb");
+    for place in ["(at 40 50 30)", "(transform (translate 40 50) (rotate 30) (scale 2 2))"] {
+        std::fs::write(&file, board(place)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let before = doc.text().unwrap();
+        let scene = doc.scene().unwrap();
+        let find = |doc: &mut Document, n: u8| doc.find(&format!("11111111-0000-4000-8000-00000000000{n}")).unwrap();
+        let (part, line) = (find(&mut doc, 1), find(&mut doc, 7));
+        // The text beside the part, and its pad.
+        let k = if place.contains("scale") { 2. } else { 1. };
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let there = [40. + 9. * k * c, 50. - 9. * k * s];
+        let word = doc.hits_seen(there, 0.3, &scene).unwrap()[0];
+        assert!(is_piece(word) && !is_pad(word));
+        let pad = doc.hits_seen([40., 50.], 0.1, &scene).unwrap().into_iter().find(|id| is_pad(*id)).unwrap();
+        let spot = |doc: &mut Document, id: u64| doc.spots(&[id], false).unwrap()[0].at;
+        let near = |a: [f64; 2], b: [f64; 2]| assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 3e-6, "{place}: {a:?} {b:?}");
+        near(spot(&mut doc, word), there);
+        near(spot(&mut doc, pad), [40., 50.]);
+
+        // Its own point first, then about a point, with another item in the same step.
+        let by = |degrees, about| Place { delta: [1.5, -2.25], degrees, about };
+        let to = [there[0] + 1.5, there[1] - 2.25];
+        let made = doc.apply(&Edit::Arrange { moves: vec![(word, by(45., None)), (line, by(0., None))], copies: vec![], renumber: false }).unwrap();
+        assert!(made.contains(&word) && made.contains(&line));
+        near(spot(&mut doc, word), to);
+        near(spot(&mut doc, line), [81.5, 77.75]);
+        near(spot(&mut doc, part), [40., 50.]);
+        let angle = |doc: &mut Document| doc.properties(word).unwrap().into_iter().find(|p| p.0 == "Angle").unwrap().1.parse::<f64>().unwrap();
+        assert_eq!(angle(&mut doc), 75.);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before, "one undo takes both back");
+        doc.apply(&Edit::Arrange { moves: vec![(word, by(90., Some([0., 0.])))], copies: vec![], renumber: false }).unwrap();
+        near(spot(&mut doc, word), [to[1], -to[0]]);
+        doc.undo().unwrap();
+
+        // The part is laid out as KiCad does, and written once more it is the same.
+        doc.apply(&Edit::Arrange { moves: vec![(word, by(0., None))], copies: vec![], renumber: false }).unwrap();
+        assert!(doc.text().unwrap().contains("\n\t\t(uuid \"11111111-0000-4000-8000-000000000001\")\n"), "{}", doc.text().unwrap());
+        doc.undo().unwrap();
+
+        // With its part it moves once, and it is not copied.
+        doc.apply(&Edit::Arrange { moves: vec![(word, by(0., None)), (part, by(0., None))], copies: vec![], renumber: false }).unwrap();
+        near(spot(&mut doc, word), to);
+        near(spot(&mut doc, part), [41.5, 47.75]);
+        doc.undo().unwrap();
+        assert!(doc.apply(&Edit::Arrange { moves: vec![], copies: vec![(word, by(0., None))], renumber: false }).is_err());
+        assert!(doc.apply(&Edit::Arrange { moves: vec![(pad, by(0., None))], copies: vec![], renumber: false }).is_err());
+        assert!(doc.text().unwrap() == before);
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}

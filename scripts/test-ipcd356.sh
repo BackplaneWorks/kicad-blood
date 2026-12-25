@@ -11,7 +11,7 @@ work=$(mktemp -d "$scratch/ipcd356.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 blood --db "$work/db" build kicad_cli.main.main --release -o "$work/cli"
 if (($# == 0)); then
-    root=${KICAD_TEST_PROJECTS:-$HOME/Documents/i2cjak}
+    root=${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}
     set -- "$root/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb" \
         "$root/usb-test-board/usb-test-board.kicad_pcb" \
         "$root/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"

@@ -220,7 +220,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.schematic.commands.GetSchematicHierarchy" => {
             let doc = part(body, 1)
             if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-            let .Some(index) = find_doc(s, DOC_SCH, "") else { return unhandled(c.kind) }
+            let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
             return hierarchy_reply(s.docs[index], doc)
         }
         "kiapi.common.commands.GetOpenDocuments" => return open_documents(s, c, uint(body, 1)),
@@ -251,7 +251,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     if c.kind == "kiapi.common.commands.ParseAndCreateItemsFromString" || c.kind == "kiapi.board.commands.InjectDrcError" {
         let board = part(body, 1)
         if uint(board, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, text(board, 4)) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, board) else { return unhandled(c.kind) }
         return board_clipboard_or_marker(mut s.docs[index], c, body)
     }
     // The document sits in the item header for item commands, else in field 1.
@@ -261,17 +261,28 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
     } else if uint(spec, 1) == DOC_SCH {
-        schematic_root_index(mut s, text(spec, 4))
-    } else { find_doc(s, uint(spec, 1), text(spec, 4)) }
+        match find_doc_spec(s, spec) { .Some(idx) => Option.Some(idx), .None => schematic_root_index(mut s, text(spec, 4)) }
+    } else { find_doc_spec(s, spec) }
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
         "kiapi.schematic.commands.PlaceSymbolFromLibrary" => place_schematic_symbol(mut s, root, i, c, body),
         "kiapi.common.commands.CloseDocument" => {
-            // OpenDocument permits one schematic root. Its lazy children
-            // must not become a new implicit root after it closes.
-            if s.docs[i].kind == DOC_SCH && find_doc(s, DOC_SCH, "") == .Some(i) {
-                s.docs.retain { doc => doc.kind != DOC_SCH }
+            if s.docs[i].kind == DOC_SCH && part(spec, 3).is_empty() {
+                let drop_paths: Set<str> = Set.new()
+                for idx in hierarchy_doc_indices(s, i) {
+                    let _ = drop_paths.insert(s.docs[idx].path.clone())
+                }
+                let _ = drop_paths.insert(s.docs[i].path.clone())
+                // Preserve any sheet still referenced by another open schematic root.
+                for other in 0..s.docs.len() {
+                    if other == i || s.docs[other].kind != DOC_SCH { continue }
+                    if drop_paths.contains(s.docs[other].path) { continue }
+                    for idx in hierarchy_doc_indices(s, other) {
+                        let _ = drop_paths.remove(s.docs[idx].path)
+                    }
+                }
+                s.docs.retain { doc => doc.kind != DOC_SCH || !drop_paths.contains(doc.path) }
             } else { let _ = s.docs.try_remove(i) }
             done()
         }
@@ -345,9 +356,34 @@ priv fn cut_dots(kind: str) -> str { if last_at(kind, ".") is .Some(i) { kind[i 
 
 priv fn find_doc(s: Server, kind: u64, file: str) -> Option<u64> {
     for i in 0..s.docs.len() {
-        if s.docs[i].kind == kind && (file.is_empty() || s.docs[i].file == file) { return .Some(i) }
+        if s.docs[i].kind == kind && (file.is_empty() || s.docs[i].file == file || s.docs[i].path == file) { return .Some(i) }
     }
     .None
+}
+
+priv fn dir_matches(doc_dir: str, want_dir: str) -> bool {
+    if want_dir.is_empty() { return true }
+    trim_trailing_slash(doc_dir) == trim_trailing_slash(want_dir)
+}
+
+/// Resolves a DocumentSpecifier across multiple open boards and schematics using
+/// filename/path and optional project specifier before falling back to `find_doc`.
+priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
+    let kind = uint(spec, 1)
+    let file = text(spec, 4)
+    let proj = part(spec, 5)
+    let proj_name = text(proj, 1)
+    let proj_dir = text(proj, 2)
+    if !proj_name.is_empty() || !proj_dir.is_empty() {
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind != kind { continue }
+            if !file.is_empty() && s.docs[i].file != file && s.docs[i].path != file { continue }
+            if !proj_name.is_empty() && s.docs[i].project != proj_name { continue }
+            if !dir_matches(s.docs[i].dir, proj_dir) { continue }
+            return .Some(i)
+        }
+    }
+    find_doc(s, kind, file)
 }
 
 priv fn modified(d: Open) -> bool { d.markers_dirty || kicad_doc.sequence(d.src.doc) != d.saved }
@@ -521,8 +557,28 @@ priv fn open_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, st
         return good("kiapi.common.commands.OpenDocumentResponse", move o)
     }
     if kind != DOC_PCB && kind != DOC_SCH { return refuse(UNIMPLEMENTED, "this server opens boards, schematics and projects") }
+    // If this exact file is already open, return its specifier idempotently.
+    for idx in 0..s.docs.len() {
+        if s.docs[idx].kind == kind && s.docs[idx].path == path {
+            let sp = specifier(s.docs[idx], 2)
+            if kind == DOC_SCH {
+                for r in 0..s.docs.len() {
+                    if r == idx || s.docs[r].kind != DOC_SCH { continue }
+                    if find_sheet_in_hierarchy(s.docs[r], path) is .Some(entry) {
+                        sp = specifier(s.docs[r], 2)
+                        put_message(mut sp, 3, encode_sheet_path(entry))
+                        break
+                    }
+                }
+            }
+            put_message(mut o, 1, sp)
+            report_project_lock(mut o, s.docs[idx].dir, s.docs[idx].project)
+            return good("kiapi.common.commands.OpenDocumentResponse", move o)
+        }
+    }
     if kind == DOC_SCH {
-        if schematic_root_index(mut s, "") is .Some(root) {
+        for root in 0..s.docs.len() {
+            if s.docs[root].kind != DOC_SCH { continue }
             if find_sheet_in_hierarchy(s.docs[root], path) is .Some(entry) {
                 let _ = sheet_document(mut s, root, entry.file_path) catch { Failed { why } => return refuse(BAD, why) }
                 let sp_doc = specifier(s.docs[root], 2)
@@ -531,10 +587,7 @@ priv fn open_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, st
                 report_project_lock(mut o, s.docs[root].dir, s.docs[root].project)
                 return good("kiapi.common.commands.OpenDocumentResponse", move o)
             }
-            return refuse(BAD, "a document of this type is already open")
         }
-    } else if find_doc(s, kind, "") is .Some(_) {
-        return refuse(BAD, "a document of this type is already open")
     }
     let d = open_doc(kind, path) catch { Failed { why } => return refuse(BAD, why) }
     put_message(mut o, 1, specifier(d, 2))
@@ -543,10 +596,26 @@ priv fn open_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, st
     good("kiapi.common.commands.OpenDocumentResponse", move o)
 }
 
-priv fn open_documents(s: Server, c: Call, kind: u64) -> Reply {
-    let .Some(i) = find_doc(s, kind, "") else { return unhandled(c.kind) }
+priv fn open_documents(s: Server, c: Call, kind: u64) -> Reply needs { std.sys.Fs } {
     let o = std.bytes.Bytes.new()
-    put_message(mut o, 1, specifier(s.docs[i], 1))
+    let count: u64 = 0
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind != kind { continue }
+        let sp = specifier(s.docs[i], 1)
+        if kind == DOC_SCH {
+            for r in 0..i {
+                if s.docs[r].kind != DOC_SCH { continue }
+                if find_sheet_in_hierarchy(s.docs[r], s.docs[i].path) is .Some(entry) {
+                    sp = specifier(s.docs[r], 1)
+                    put_message(mut sp, 3, encode_sheet_path(entry))
+                    break
+                }
+            }
+        }
+        put_message(mut o, 1, sp)
+        count += 1
+    }
+    if count == 0 { return unhandled(c.kind) }
     good("kiapi.common.commands.GetOpenDocumentsResponse", move o)
 }
 
@@ -1596,5 +1665,98 @@ test "GetItems and GetItemsById spread touching copper nets as a read overlay pr
             got3.push(text(part(item_pb, 7), 2))
         }
         assert got3.len() == 2 && got3[0] == "A" && got3[1] == "B"
+    }
+}
+
+test "IPC supports multiple open boards, multiple schematic sheets, and side-by-side sch+pcb without clobbering" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let pcb_a = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "NET_A")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "a0000000-0000-4000-8000-000000000001"))
+)"#
+        let pcb_b = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "NET_B")
+  (segment (start 0 0) (end 5 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "b0000000-0000-4000-8000-000000000001"))
+)"#
+        let root_sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "c0000000-0000-4000-8000-000000000001")
+  (paper "A4")
+  (sheet (at 20 20) (size 20 20) (uuid "c0000000-0000-4000-8000-000000000010")
+    (property "Sheetname" "Ch1" (at 20 19 0) (effects (font (size 1.27 1.27))))
+    (property "Sheetfile" "child.kicad_sch" (at 20 41 0) (effects (font (size 1.27 1.27))))
+  )
+)"#
+        let child_sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "c0000000-0000-4000-8000-000000000002")
+  (paper "A4")
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "c0000000-0000-4000-8000-000000000020"))
+)"#
+        let other_sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "d0000000-0000-4000-8000-000000000001")
+  (paper "A4")
+  (wire (pts (xy 0 0) (xy 5 0)) (stroke (width 0) (type default)) (uuid "d0000000-0000-4000-8000-000000000020"))
+)"#
+        std.sys.Fs.write("/board_a.kicad_pcb", std.bytes.of_str(pcb_a))?
+        std.sys.Fs.write("/board_b.kicad_pcb", std.bytes.of_str(pcb_b))?
+        std.sys.Fs.write("/root.kicad_sch", std.bytes.of_str(root_sch))?
+        std.sys.Fs.write("/child.kicad_sch", std.bytes.of_str(child_sch))?
+        std.sys.Fs.write("/other.kicad_sch", std.bytes.of_str(other_sch))?
+        let s = server("")
+        // Open both boards and all three schematic sheets simultaneously.
+        for pair in [
+            (DOC_PCB, "/board_a.kicad_pcb"),
+            (DOC_PCB, "/board_b.kicad_pcb"),
+            (DOC_SCH, "/root.kicad_sch"),
+            (DOC_SCH, "/child.kicad_sch"),
+            (DOC_SCH, "/other.kicad_sch"),
+        ] {
+            let req = std.bytes.Bytes.new()
+            put_uint(mut req, 1, pair.0)
+            put_text(mut req, 2, pair.1)
+            let rep = open_document(mut s, req.view_of())
+            assert rep.code == OK
+        }
+        // Idempotent re-open of board_a does not duplicate it.
+        let reopen = std.bytes.Bytes.new()
+        put_uint(mut reopen, 1, DOC_PCB)
+        put_text(mut reopen, 2, "/board_a.kicad_pcb")
+        assert open_document(mut s, reopen.view_of()).code == OK
+        let call = Call { kind: "kiapi.common.commands.GetOpenDocuments", client: "c", actor: "a", arrived: 0, now: 1 }
+        let pcbs = open_documents(s, call, DOC_PCB)
+        assert pcbs.code == OK && every(pcbs.body.view_of(), 1).len() == 2
+        let schs = open_documents(s, call, DOC_SCH)
+        assert schs.code == OK && every(schs.body.view_of(), 1).len() == 3
+        // Query board_a vs board_b independently via DocumentSpecifier.
+        let spec_a = std.bytes.Bytes.new()
+        put_uint(mut spec_a, 1, DOC_PCB)
+        put_text(mut spec_a, 4, "board_a.kicad_pcb")
+        let spec_b = std.bytes.Bytes.new()
+        put_uint(mut spec_b, 1, DOC_PCB)
+        put_text(mut spec_b, 4, "board_b.kicad_pcb")
+        assert find_doc_spec(s, spec_a.view_of()) == .Some(0)
+        assert find_doc_spec(s, spec_b.view_of()) == .Some(1)
+        // Close root.kicad_sch -> removes root + child, keeps other.kicad_sch and both boards.
+        let close_root = std.bytes.Bytes.new()
+        let spec_root = std.bytes.Bytes.new()
+        put_uint(mut spec_root, 1, DOC_SCH)
+        put_text(mut spec_root, 4, "root.kicad_sch")
+        put_message(mut close_root, 1, spec_root)
+        let close_call = Call { kind: "kiapi.common.commands.CloseDocument", client: "c", actor: "a", arrived: 0, now: 2 }
+        assert run_v1(mut s, close_call, close_root.view_of()).code == OK
+        let schs_after = open_documents(s, call, DOC_SCH)
+        assert schs_after.code == OK && every(schs_after.body.view_of(), 1).len() == 1
+        assert open_documents(s, call, DOC_PCB).code == OK
+        assert every(open_documents(s, call, DOC_PCB).body.view_of(), 1).len() == 2
+        // Close board_a -> board_b and other.kicad_sch remain open.
+        let close_a = std.bytes.Bytes.new()
+        put_message(mut close_a, 1, spec_a)
+        assert run_v1(mut s, close_call, close_a.view_of()).code == OK
+        assert every(open_documents(s, call, DOC_PCB).body.view_of(), 1).len() == 1
+        assert find_doc_spec(s, spec_b.view_of()).is_some()
+        assert find_doc_spec(s, spec_a.view_of()).is_none()
     }
 }

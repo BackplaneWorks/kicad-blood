@@ -57,7 +57,9 @@ impl KicadBloodPane {
         used.sort();
         used.dedup();
         let mut seen: HashSet<String> = used.iter().cloned().collect();
-        used.extend(crate::engine::library_footprints(&folder).into_iter().filter(|n| seen.insert(n.clone())));
+        let files = crate::engine::footprint_files(&folder);
+        used.extend(files.iter().map(|f| f.0.clone()).filter(|n| seen.insert(n.clone())));
+        self.pictured = super::chosen_footprint::Pictured::of(files);
         used
     }
     pub(super) fn open_change_footprint(&mut self) -> Result<(), String> {

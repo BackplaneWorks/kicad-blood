@@ -50,36 +50,76 @@ priv fn annot_collect_board_fps(d: Open, actor: str) -> (Map<str, BackAnnotFp>, 
         let .Some(raw) = seen_by(d, actor, id) else { continue }
         if opening(raw) != "(footprint" { continue }
         let fp = kicad_sexpr.tree(raw) catch { _ => continue }
+        let flags = marks_of(fp, Around { version: d.version })
+        let legacy_dnp = fp.find("dnp") is .Some(x) && (x.arg(0).is_empty() || x.arg(0) == "yes")
         let info = BackAnnotFp {
             refdes: net_field(fp, "Reference"),
             value: net_field(fp, "Value"),
             footprint: fp.arg(0),
-            dnp: raw.contains("(dnp)") || fp.value("dnp", 0) == "yes",
-            exclude_bom: raw.contains("exclude_from_bom"),
-            exclude_board: raw.contains("board_only"),
+            dnp: flags.dnp || legacy_dnp,
+            exclude_bom: flags.no_bom,
+            exclude_board: flags.loose,
         }
         let path = fp.value("path", 0)
-        if !path.is_empty() {
-            let leaf = path.clone()
-            for seg in path.split("/") { if !seg.is_empty() { leaf = seg.clone() } }
-            by_path.insert(leaf.clone(), info.clone())
-        }
+        if !path.is_empty() { by_path.insert(path.clone(), info.clone()) }
         if !info.refdes.is_empty() { by_ref.insert(info.refdes.clone(), move info) }
     }
     (move by_path, move by_ref)
 }
 
+// A schematic specifier normally carries a project and a sheet path, not a filename.
+// Resolve the pair together so a child opened first cannot take the root's place.
+priv fn annot_matches(d: Open, spec: [u8]) -> bool {
+    if uint(spec, 1) != 0 && uint(spec, 1) != d.kind { return false }
+    let file = text(spec, 4)
+    if !file.is_empty() && file != d.file && normalize_path(file) != normalize_path(d.path) { return false }
+    let project = part(spec, 5)
+    let name = text(project, 1)
+    let dir = text(project, 2)
+    (name.is_empty() || name == d.project) && (dir.is_empty() || normalize_path(dir) == normalize_path(d.dir))
+}
+
+priv fn annot_pair(s: Server, board: [u8], sheet: [u8], forward: bool, c: Call) -> Result<(u64, u64), Reply> {
+    let pair: Option<(u64, u64)> = .None
+    let target = false
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind == DOC_SCH && !forward && annot_matches(s.docs[i], sheet) { target = true }
+        if s.docs[i].kind != DOC_PCB || !annot_matches(s.docs[i], board) { continue }
+        if forward { target = true }
+        for j in 0..s.docs.len() {
+            if s.docs[j].kind != DOC_SCH || !annot_matches(s.docs[j], sheet) { continue }
+            if s.docs[i].project != s.docs[j].project || normalize_path(s.docs[i].dir) != normalize_path(s.docs[j].dir) { continue }
+            if pair.is_some() { return .Err(refuse(BAD, "ambiguous annotation project")) }
+            pair = .Some((i, j))
+        }
+    }
+    if !target { return .Err(unhandled(c.kind)) }
+    let .Some(indices) = pair else {
+        return .Err(refuse(ANNOT_NOT_READY, if forward { "the schematic is not open" } else { "the board is not open" }))
+    }
+    .Ok(indices)
+}
+
+priv fn annot_prefix(path: str) -> str {
+    let root = true
+    let prefix = "/"
+    for id in path.split("/") {
+        if id.is_empty() { continue }
+        if root { root = false } else { prefix.push("$id/") }
+    }
+    prefix
+}
+
 priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let board_spec = part(body, 1)
     if uint(board_spec, 1) != DOC_PCB { return unhandled(c.kind) }
-    let .Some(pcb_idx) = find_doc(s, DOC_PCB, text(board_spec, 4)) else { return unhandled(c.kind) }
+    let sch_spec = part(body, 2)
+    let (pcb_idx, sch_idx) = match annot_pair(s, board_spec, sch_spec, true, c) { .Ok(pair) => pair, .Err(e) => return e }
     if !s.docs[pcb_idx].txs.is_empty() {
         return refuse(BUSY, "annotation cannot run while a commit is open")
     }
-    let sch_spec = part(body, 2)
-    let sch_name = text(sch_spec, 4)
-    let .Some(sch_idx) = find_doc(s, DOC_SCH, sch_name) else {
-        return refuse(ANNOT_NOT_READY, "the schematic is not open")
+    if has(sch_spec, 3) {
+        let _ = resolve_sheet_entry(s.docs[sch_idx], sch_spec) catch { Failed { why } => return refuse(BAD, why) }
     }
     let sch_path = s.docs[sch_idx].path.clone()
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
@@ -104,38 +144,97 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
 priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     let sch_spec = part(body, 1)
     if uint(sch_spec, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(sch_idx) = find_doc(s, DOC_SCH, text(sch_spec, 4)) else { return unhandled(c.kind) }
-    if !s.docs[sch_idx].txs.is_empty() {
-        return refuse(BUSY, "annotation cannot run while a commit is open")
-    }
-    let pcb_spec = part(body, 2)
-    let .Some(pcb_idx) = find_doc(s, DOC_PCB, text(pcb_spec, 4)) else {
-        return refuse(ANNOT_NOT_READY, "the board is not open")
-    }
+    let (pcb_idx, root) = match annot_pair(s, part(body, 2), sch_spec, false, c) { .Ok(pair) => pair, .Err(e) => return e }
+    let sheets = hierarchy_entries(s.docs[root], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
+    let selected = if has(sch_spec, 3) {
+        let entry = resolve_sheet_entry(s.docs[root], sch_spec) catch { Failed { why } => return refuse(BAD, why) }
+        entry.uuid_path.clone()
+    } else { "" }
     let settings = part(body, 3)
     let dry = uint(settings, 1) != 0
+    let (by_path, by_ref) = annot_collect_board_fps(s.docs[pcb_idx], c.actor)
+    let changes: u64 = 0
+    let report = ""
+    // Publish only after every affected document has accepted its edits.
+    let pending: Vec<(u64, Open)> = []
+    let found = false
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind != DOC_SCH { continue }
+        let file = normalize_path(s.docs[i].path)
+        let paths: Vec<str> = []
+        for entry in sheets {
+            if entry.file_path == file { paths.push(entry.uuid_path.clone()) }
+        }
+        if paths.is_empty() || (!selected.is_empty() && !paths.any({ path => path == selected })) { continue }
+        found = true
+        if !s.docs[i].txs.is_empty() || !s.docs[root].txs.is_empty() {
+            return refuse(BUSY, "annotation cannot run while a commit is open")
+        }
+        let result = annot_sheet(s.docs[i], c, settings, paths, selected, s.docs[root].project, by_path, by_ref)
+        let (edits, count, lines) = match result { .Ok(v) => move v, .Err(why) => return refuse(BAD, why) }
+        changes += count
+        report.push(lines)
+        if !dry && !edits.is_empty() {
+            let staged = s.docs[i].clone()
+            if apply_edits(mut staged, c, "UpdateSchematicFromBoard", move edits) is .Some(err) { return err }
+            pending.push((i, move staged))
+        }
+    }
+    if !found { return refuse(ANNOT_NOT_READY, "the schematic is not open") }
+    for (i, doc) in move pending { s.docs[i] = move doc }
+    let resp = std.bytes.Bytes.new()
+    put_uint(mut resp, 3, changes)
+    put_text(mut resp, 4, report)
+    good("kiapi.common.commands.BackAnnotationResponse", move resp)
+}
+
+priv fn annot_sheet(d: Open, c: Call, settings: [u8], paths: Vec<str>, selected: str, project_name: str, by_path: Map<str, BackAnnotFp>, by_ref: Map<str, BackAnnotFp>) -> Result<(Vec<kicad_doc.Edit>, u64, str), str> {
+    let edits: Vec<kicad_doc.Edit> = []
+    let changes: u64 = 0
+    let report = ""
     let upd_fp = uint(settings, 2) != 0
     let upd_val = uint(settings, 3) != 0
     let upd_attr = uint(settings, 5) != 0
     let relink = uint(settings, 9) == 2
-
-    let (by_path, by_ref) = annot_collect_board_fps(s.docs[pcb_idx], c.actor)
-    let edits: Vec<kicad_doc.Edit> = []
-    let changes: u64 = 0
-    let report = ""
-
-    for id in visible(s.docs[sch_idx], c.actor) {
-        let .Some(raw) = seen_by(s.docs[sch_idx], c.actor, id) else { continue }
+    for id in visible(d, c.actor) {
+        let .Some(raw) = seen_by(d, c.actor, id) else { continue }
         if opening(raw) != "(symbol" { continue }
         let sym = kicad_sexpr.tree(raw) catch { _ => continue }
         let refdes = net_field(sym, "Reference")
         if refdes.is_empty() || refdes.starts_with("#") { continue }
-        let fp_opt: Option<BackAnnotFp> = if relink {
-            by_ref.lookup(refdes)
-        } else if by_path.lookup(id) is .Some(x) {
-            .Some(x)
-        } else {
-            by_ref.lookup(refdes)
+        let fp_opt: Option<BackAnnotFp> = .None
+        let renames: Vec<(str, str)> = []
+        let missing_use = false
+        for path in paths {
+            let reference = ""
+            if sym.find("instances") is .Some(instances) {
+                for project in instances.items() {
+                    if project.head() != "project" || project.arg(0) != project_name { continue }
+                    for instance in project.items() {
+                        if instance.head() == "path" && instance.arg(0) == path { reference = instance.value("reference", 0) }
+                    }
+                }
+            }
+            if reference.is_empty() {
+                missing_use = true
+                reference = refdes.clone()
+            }
+            if !selected.is_empty() && selected != path { continue }
+            let key = "${annot_prefix(path)}$id"
+            let candidate = if relink { by_ref.lookup(reference) } else { by_path.lookup(key) }
+            let .Some(next) = candidate else { continue }
+            if uint(settings, 9) == 1 && !next.refdes.is_empty() && reference != next.refdes {
+                renames.push((path.clone(), next.refdes.clone()))
+                changes += 1
+                report.push("Updated $reference Reference to ${next.refdes}.\n")
+            }
+            if fp_opt is .Some(prev) {
+                if (upd_fp && prev.footprint != next.footprint) || (upd_val && prev.value != next.value)
+                    || (upd_attr && (prev.dnp != next.dnp || prev.exclude_bom != next.exclude_bom || prev.exclude_board != next.exclude_board)) {
+                    return .Err("conflicting footprint values for a shared schematic symbol")
+                }
+            }
+            fp_opt = .Some(next)
         }
         let .Some(info) = fp_opt else { continue }
 
@@ -170,18 +269,19 @@ priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -
             updated = move n3
             if c3 { sym_changed = true; changes += 1 }
         }
-        if sym_changed {
-            edits.push(edit(s.docs[sch_idx], id, .Some(updated.pretty().trim().clone())))
+        if !renames.is_empty() && missing_use && paths.len() > 1 {
+            return .Err("cannot rename a shared symbol with missing instance references")
+        }
+        if sym_changed || !renames.is_empty() {
+            let changed = if sym_changed { updated.pretty().trim().clone() } else { raw.clone() }
+            for (path, reference) in renames {
+                changed = set_symbol_use(changed, path, project_name, reference, 0)
+            }
+            edits.push(edit(d, id, .Some(move changed)))
         }
     }
 
-    if !dry && !edits.is_empty() {
-        if apply_edits(mut s.docs[sch_idx], c, "UpdateSchematicFromBoard", move edits) is .Some(err) { return err }
-    }
-    let resp = std.bytes.Bytes.new()
-    put_uint(mut resp, 3, changes)
-    put_text(mut resp, 4, report)
-    good("kiapi.common.commands.BackAnnotationResponse", move resp)
+    .Ok((move edits, changes, move report))
 }
 
 priv fn dispatch_annotation(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
@@ -208,6 +308,8 @@ priv fn annotation_fixture() needs { std.sys.Fs } {
   (footprint "Resistor_SMD:R_0805" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000200") (at 10 10)
     (path "/00000000-0000-4000-8000-000000000100")
     (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))
+    (attr smd dnp)
+    (property "Description" "board_only exclude_from_bom")
     (property "Value" "4.7k" (at 0 0 0) (layer "F.Fab"))
   )
 )"#
@@ -222,18 +324,19 @@ test "UpdateBoardFromSchematic previews and applies the live schematic without s
         let s = server("human")
         assert preload(mut s, "/p/a.kicad_sch").is_none()
         assert preload(mut s, "/p/a.kicad_pcb").is_none()
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/a.kicad_sch", std.sys.Fs.read_text("/p/a.kicad_sch")?)?
+        std.sys.write_text("/other/a.kicad_pcb", std.sys.Fs.read_text("/p/a.kicad_pcb")?)?
+        assert preload(mut s, "/other/a.kicad_sch").is_none()
+        assert preload(mut s, "/other/a.kicad_pcb").is_none()
         let original = kicad_doc.render(s.docs[1].src)?
         let sentinel = "/p/.bp-fwd-annot-${s.jobs}.net"
         std.sys.write_text(sentinel, "keep")?
         std.sys.Fs.remove("/p/a.kicad_sch")?
         let call = Call { kind: "kiapi.common.commands.UpdateBoardFromSchematic", client: "agent:one", actor: "agent:one", arrived: 0, now: 1 }
         for dry in [true, false] {
-            let board = std.bytes.Bytes.new()
-            put_uint(mut board, 1, DOC_PCB)
-            put_text(mut board, 4, "a.kicad_pcb")
-            let sheet = std.bytes.Bytes.new()
-            put_uint(mut sheet, 1, DOC_SCH)
-            put_text(mut sheet, 4, "a.kicad_sch")
+            let board = specifier(s.docs[1], 1)
+            let sheet = specifier(s.docs[0], 2)
             let settings = std.bytes.Bytes.new()
             put_bool(mut settings, 2, dry)
             let req = std.bytes.Bytes.new()
@@ -245,6 +348,7 @@ test "UpdateBoardFromSchematic previews and applies the live schematic without s
             assert uint(rep.body.view_of(), 1) == 0
             assert text(rep.body.view_of(), 4).contains("R1")
             assert std.sys.Fs.read_text(sentinel)? == "keep"
+            assert !modified(s.docs[2]) && !modified(s.docs[3])
             let updated = kicad_doc.render(s.docs[1].src)?
             if dry { assert updated == original }
             else { assert updated.contains("10k") && !updated.contains("4.7k") }
@@ -268,6 +372,7 @@ test "UpdateSchematicFromBoard back-annotates footprint and value and enforces o
         let settings = std.bytes.Bytes.new()
         put_bool(mut settings, 2, true) // update_footprints
         put_bool(mut settings, 3, true) // update_values
+        put_bool(mut settings, 5, true) // update_attributes
         let req = std.bytes.Bytes.new()
         put_message(mut req, 1, sch_spec)
         put_message(mut req, 2, pcb_spec)
@@ -279,8 +384,66 @@ test "UpdateSchematicFromBoard back-annotates footprint and value and enforces o
         // Open board and run back-annotation
         assert preload(mut s, "/p/a.kicad_pcb").is_none()
         let r1 = handle_update_schematic_from_board(mut s, call, req.view_of())
-        assert r1.code == OK && uint(r1.body.view_of(), 3) == 2
+        assert r1.code == OK && uint(r1.body.view_of(), 3) == 3
         let updated_sch = kicad_doc.render(s.docs[0].src)?
+        assert updated_sch.contains("(dnp yes)")
+        assert updated_sch.contains("(in_bom yes)") && updated_sch.contains("(on_board yes)")
         assert updated_sch.contains("Resistor_SMD:R_0805") && updated_sch.contains("4.7k")
+    }
+}
+
+test "UpdateSchematicFromBoard isolates projects and resolves reused child instances by full path" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        annotation_fixture()
+        std.sys.Fs.make_dir_all("/q")?
+        let child_src = std.sys.Fs.read_text("/p/a.kicad_sch")?
+        let instances = r#"(instances (project "a"
+            (path "/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222" (reference "R7") (unit 1))
+            (path "/11111111-1111-1111-1111-111111111111/33333333-3333-3333-3333-333333333333" (reference "R8") (unit 1))))"#
+        std.sys.write_text("/q/child.kicad_sch", child_src.replace("(unit 1)", "(unit 1) $instances"))?
+        std.sys.write_text("/q/a.kicad_sch", r#"(kicad_sch (version 20250114) (generator "eeschema")
+          (uuid "11111111-1111-1111-1111-111111111111")
+          (sheet (at 10 10) (size 20 20) (uuid "22222222-2222-2222-2222-222222222222")
+            (property "Sheetname" "Left") (property "Sheetfile" "child.kicad_sch"))
+          (sheet (at 40 10) (size 20 20) (uuid "33333333-3333-3333-3333-333333333333")
+            (property "Sheetname" "Right") (property "Sheetfile" "child.kicad_sch")))"#)?
+        std.sys.write_text("/q/a.kicad_pcb", r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+          (footprint "Device:R" (layer "F.Cu") (uuid "44444444-4444-4444-4444-444444444444") (at 0 0)
+            (path "/22222222-2222-2222-2222-222222222222/00000000-0000-4000-8000-000000000100")
+            (property "Reference" "R1") (property "Value" "22k"))
+          (footprint "Device:R" (layer "F.Cu") (uuid "55555555-5555-5555-5555-555555555555") (at 10 0)
+            (path "/33333333-3333-3333-3333-333333333333/00000000-0000-4000-8000-000000000100")
+            (property "Reference" "R2") (property "Value" "33k")))"#)?
+        let s = server("human")
+        for path in ["/p/a.kicad_pcb", "/p/a.kicad_sch", "/q/child.kicad_sch", "/q/a.kicad_sch", "/q/a.kicad_pcb"] {
+            assert preload(mut s, path).is_none()
+        }
+        let c = Call { kind: "kiapi.common.commands.UpdateSchematicFromBoard", client: "one", actor: "one", arrived: 0, now: 1 }
+        for target in ["", "/Left/"] {
+            let sheet = specifier(s.docs[3], 2)
+            if !target.is_empty() {
+                let path = std.bytes.Bytes.new()
+                put_text(mut path, 2, target)
+                put_message(mut sheet, 3, path)
+            }
+            let req = std.bytes.Bytes.new()
+            put_message(mut req, 1, sheet)
+            put_message(mut req, 2, specifier(s.docs[4], 1))
+            let settings = std.bytes.Bytes.new()
+            put_bool(mut settings, 3, true)
+            put_uint(mut settings, 9, 1)
+            put_message(mut req, 3, settings)
+            let r = handle_update_schematic_from_board(mut s, c, req.view_of())
+            if target.is_empty() {
+                assert r.code == BAD
+                assert !modified(s.docs[2])
+            } else {
+                assert r.code == OK && uint(r.body.view_of(), 3) == 2
+                let child = kicad_doc.render(s.docs[2].src)?
+                assert child.contains("R8") && !child.contains("R7") && child.contains("(reference \"R1\")")
+                assert child.contains("22k") && !child.contains("33k")
+            }
+            for i in [0u64, 1, 3, 4] { assert !modified(s.docs[i]) }
+        }
     }
 }

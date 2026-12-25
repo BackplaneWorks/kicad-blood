@@ -19,7 +19,7 @@ python3 - "$bin" "$oracle" "$work" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 native, oracle, work = sys.argv[1:]
-root = Path(os.getenv("KICAD_TEST_PROJECTS", Path.home()/"Documents/i2cjak"))
+root = Path(os.getenv("KICAD_TEST_PROJECTS", Path.home()/"Documents/kicad-boards"))
 projects = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch",
             "MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch",
             "usb-test-board/usb-test-board.kicad_sch"]

@@ -7,7 +7,7 @@ from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
-SRC = Path(os.environ.get("KICAD_SRC", "/home/user/Documents/Backplane/kicad-blood/.ref/Backplane_KiCad"))
+SRC = Path(os.environ.get("KICAD_SRC") or Path(__file__).resolve().parents[2] / ".ref/Backplane_KiCad")
 WAYS = sys.argv[2:] or ["upgrade", "9.0", "10.0"]
 NATIVE = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
 

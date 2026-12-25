@@ -65,3 +65,53 @@ microseconds; any other change, undo included, reads the board again.
 `plan.propose`, `plan.update`, `plan.approve`, `plan.stop` and `plan.select` go to
 `kb_engine_dispatch`. `plan.route_step` is refused: the engine's version draws no
 copper. Route with `route.stage`, commit, then report the counts with `plan.update`.
+
+### Multi-board handles and assembly queries
+
+Call `kb_engine_dispatch("multiboard.capabilities", "{}")` to discover
+`{"capabilities":["multiboard-v1","assembly-v1"]}`. Older libraries return
+`KB_E_NOT_FOUND`. The IPC server advertises the separate protobuf capabilities
+`multiboard` and `assembly` through GetCapabilities.
+
+Open each document with `kb_doc_open` or `kb_doc_open_bytes`. The root selects
+`KB_DOC_MBSCH` (5) or `KB_DOC_MBASM` (6). These handles expose no flat drawing
+primitives. Each has independent revisions, undo, redo and serialization.
+
+Both dispatchers accept `multiboard.get`, `multiboard.edit`,
+`multiboard.validate` and `multiboard.import`. Supply an absolute `path`
+with the matching extension for relative child resolution. The stateless
+dispatcher reads the file unless given nonempty `source`. The document
+dispatcher always snapshots its handle. Neither writes files. Omit `save`.
+
+- `edit` takes `edits`, an array of records with required `action` and
+  optional `kind`, `id`, `module`, `entry`, `record` (S-expression),
+  `row_a` and `row_b`. Optional `expected_source` checks canonical disk text.
+- `validate` on an assembly requires positive `min_clearance_mm` for box
+  clearance. Exact solid contact requires the standalone IPC server.
+- `import` takes `expected_diff_json` and `action_ids` for schematic ECO.
+  Pushes to a PCB use IPC ApplyMultiBoardEco.
+
+Success returns `{base_seq,answer}` (stateless sequence 0). The answer has
+`source`, JSON strings `erc_json`, `import_diff_json`, `push_diff_json`,
+`netlist_json`, `bom_json`, `manifest_json` and arrays `collisions` and
+`alignment`. Unused fields are empty. Check for `{error}` before using a
+preview. See `pcbnew.mb.Answer` for record fields.
+
+To apply a preview, start a fresh transaction on the same handle and call
+`kb_doc_engine_dispatch` with `multiboard.commit` and
+`{tx,base_seq,source}` using the preview sequence and answer source.
+A size probe leaves the transaction open. Success returns `{"ok":true}`
+and consumes it. On `KB_E_STALE`, discard the transaction and preview again.
+The entire document is one undo step. Serialize to obtain the edited bytes.
+
+Stateless assembly queries use the JSON types in `pkg/pcbnew/src/assembly.blood`.
+The collision queries compare bounds. They do not mesh or export solids.
+
+| Operation | Input | Output |
+| --- | --- | --- |
+| assembly.resolve_mates | Manifest | ResolvedManifest |
+| assembly.sync_electrical | Manifest | ElectricalSync |
+| assembly.compose_pose | {parent,child} poses | Pose |
+| assembly.check_alignment | {manifest,tol_mm?} | Alignment[] |
+| assembly.check_collisions | {manifest,min_clearance_mm?} | Collision[] |
+| assembly.check_bounds | {manifest,clearance_mm?} with schema 1 resolved instances | Collision[] or {error} |
