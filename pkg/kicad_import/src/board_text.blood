@@ -61,7 +61,7 @@ fn layers_text(layers: Layers, all: i64, each: bool) -> str {
 }
 
 /// A drawn thing; `part` for one in a pad's own shape.
-fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str]) {
+fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str], id: str = "") {
     let (a, m, e) = (d.a, d.m, d.b)
     // Only the corners of a polygon go by the board.
     if f is .Some(o) { if !o.own_frame { a = o.inside(d.a); m = o.inside(d.m); e = o.inside(d.b) } }
@@ -77,7 +77,29 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
     s.put("(stroke (width ${mm(d.width)}) (type ${match d.pen { 0 => "solid", 1 => "default", _ => "dash" }}))$filled(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
+    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
     s.put(")")
+}
+
+/// The id of a drawn thing in a group; `place` tells one part from another.
+fn member_id(place: str, i: u64) -> str { id_of("drawn $i of $place") }
+
+fn Sheet.drawings(mut s: Sheet, all: [Drawn], groups: [Group], f: Option<Foot>, nets: [str], place: str) {
+    let held: Set<u64> = Set.new()
+    for g in groups { for m in g.members { held.insert(m) } }
+    for i in 0..all.len() { s.drawing(all[i], f, false, nets, if held.contains(i) { member_id(place, i) } else { "" }) }
+}
+
+fn Sheet.groups(mut s: Sheet, groups: [Group], place: str) {
+    for g in groups {
+        if g.members.is_empty() { continue }
+        s.put("(group ${quoted(g.name)} (members")
+        let ids: Vec<str> = []
+        for m in g.members { ids.push(member_id(place, m)) }
+        ids.sort()
+        for id in ids { s.put(" ${quoted(id)}") }
+        s.put("))")
+    }
 }
 
 fn effects(w: Words) -> str {
@@ -203,12 +225,13 @@ fn allowed(no: bool) -> str { if no { "not_allowed" } else { "allowed" } }
 
 fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str]) {
     let layers = z.layers.both(on)
-    let copper = layers.both(ALL_COPPER).count() > 0
+    let copper = z.layers.both(ALL_COPPER).count() > 0
     s.put("(zone")
     if copper && !z.rule && z.net > 0 { s.put("(net ${quoted(nets[z.net])})") }
     if z.locked { s.put("(locked yes)") }
     let list = layers.list()
-    if list.len() > 1 { s.put(layers_text(layers, 2, copper)) } else if list.len() == 1 { s.put("(layer ${quoted(layer_text(list[0]))})") }
+    // A zone on one layer has it also where the board does not.
+    if list.len() > 1 { s.put(layers_text(layers, 2, copper)) } else { for k in (if list.is_empty() { z.layers.list() } else { list.clone() }) { s.put("(layer ${quoted(layer_text(k))})"); break } }
     s.put("(hatch ${if z.edge { "edge" } else { "none" }} 0.5)")
     if z.priority > 0 { s.put("(priority ${z.priority})") }
     if z.tear { s.put("(attr (teardrop (type track_end)))") }
@@ -223,12 +246,13 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str]) {
     s.put(")")
     for r in z.rings {
         s.put("(polygon")
-        if f.is_some() { let bent = r.nodes.any({ n => n.round }); s.points(if bent { ring_of(r.points()) } else { r.clone() }, f) } else { s.points(r, .None) }
+        if f.is_some() { let bent = !z.bent && r.nodes.any({ n => n.round }); s.points(if bent { ring_of(r.points()) } else { r.clone() }, f) } else { s.points(r, .None) }
         s.put(")")
     }
+    if z.as_drawn && !z.rings.is_empty() { for k in list { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(z.rings[0], .None); s.put(")") } }
     for k in layers.list() {
         if z.fill_at(k) is .Some(n) {
-            for p in z.fills[n].1.polys { if !p.is_empty() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(ring_of(p[0]), .None); s.put(")") } }
+            for p in z.fills[n].1.polys { if !p.is_empty() { s.put("(filled_polygon (layer ${quoted(layer_text(k))})${if z.net == 0 { "(island yes)" } else { "" }}"); s.points(rebent(p[0], z.rounds), .None); s.put(")") } }
         }
     }
     s.put(")")
@@ -268,13 +292,14 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     }
     if !f.stack.is_empty() { s.put("(stackup"); for k in f.stack { s.put("(layer ${quoted(layer_text(k))})") }; s.put(")") }
     s.put("(duplicate_pad_numbers_are_jumpers no)")
-    for d in f.drawn { s.drawing(d, me, false, b.nets) }
+    s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     for t in f.texts { s.text(t, me) }
     for p in f.pads { s.pad(p, f, b.copper, b.nets, if alone { 32 } else { b.copper }) }
     // A library knows nothing of the board's number of copper layers.
     let on = if alone { b.enabled.either(layers_of(copper_of(32))) } else { b.enabled }
     own.baked = false
     for z in f.zones { s.zone(z, .Some(own.clone()), on, b.nets) }
+    s.groups(f.groups, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     s.put("(embedded_fonts no)")
     if !f.files.is_empty() {
         let names: Vec<(str, u64)> = f.files.clone()
@@ -286,7 +311,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
         } else { s.put("(embedded_files"); for n in names { s.put("(file (name ${quoted(n.0)}) (type model) (checksum ${quoted(sums[n.1].sum)}))") }; s.put(")") }
     }
     for m in f.shapes {
-        s.put("(model ${quoted("kicad-embed://${m.file}")}")
+        s.put("(model ${quoted(if m.outside { m.file.clone() } else { "kicad-embed://${m.file}" })}")
         if m.opacity != 1.0 { s.put("(opacity ${kicad_plot.fixed_text(m.opacity, 4)})") }
         s.put("(offset ${p3(m.offset)})(scale (xyz 1 1 1))(rotate ${p3(m.turn)}))")
     }
@@ -377,17 +402,18 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     s.put("(pad_to_mask_clearance ${mm(b.mask)})")
     if b.paste != 0 { s.put("(pad_to_paste_clearance ${mm(b.paste)})") }
     s.put("(allow_soldermask_bridges_in_footprints no)(tenting (front yes) (back yes))(covering (front no) (back no))(plugging (front no) (back no))(capping no)(filling no)")
-    if b.origin.x != 0 || b.origin.y != 0 { s.put("(aux_axis_origin ${mm2(b.origin)})(grid_origin ${mm2(b.origin)})") }
+    if b.origin.x != 0 || b.origin.y != 0 { s.put("(aux_axis_origin ${mm2(b.origin)})${if b.grid_too { "(grid_origin ${mm2(b.origin)})" } else { "" }}") }
     s.put(plot)
     s.put(")")
     for f in b.foots { s.foot(f, b, kept) }
-    for d in b.drawn { s.drawing(d, .None, false, b.nets) }
+    s.drawings(b.drawn, b.groups, .None, b.nets, "")
     for t in b.words { s.text(t, .None) }
     for d in b.dimensions { s.dimension(d) }
     for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
     for v in b.vias { s.via(v, b.nets) }
     for z in b.zones { s.zone(z, .None, b.enabled, b.nets) }
+    s.groups(b.groups, "")
     s.put("(embedded_fonts no)")
     if !kept.is_empty() { s.put(files_text(kept)) }
     s.put(")")

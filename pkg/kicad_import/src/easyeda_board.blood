@@ -1,0 +1,457 @@
+namespace kicad_import
+
+// The records of EasyEDA's standard edition.
+
+fn numbers(from: u64, to: u64) -> Vec<u64> { let out: Vec<u64> = []; for i in from..to { out.push(i) }; out }
+
+/// A field of a record. Exports differ in how many a record has.
+fn at_field(r: [str], i: u64) -> str { if i < r.len() { r[i].clone() } else { "" } }
+
+fn Easy.net(mut e: Easy, name: str) -> u64 {
+    if name.is_empty() { return 0 }
+    if e.nets.lookup(name) is .Some(n) { return n }
+    let n = e.board.nets.len()
+    e.board.nets.push(name.clone())
+    e.nets.insert(name.clone(), n)
+    n
+}
+
+/// The name of a part as KiCad's libraries can hold it.
+fn easy_name(s: str) -> str {
+    s.replace("\\", "{backslash}").replace("<", "{lt}").replace(">", "{gt}").replace(":", "{colon}").replace("\"", "{dblquote}").replace("\n", "").replace("\r", "")
+}
+
+fn file_escaped(s: str) -> str {
+    s.replace("/", "{slash}").replace("\\", "{backslash}").replace("\"", "{dblquote}").replace("<", "{lt}").replace(">", "{gt}").replace("|", "{bar}").replace(":", "{colon}").replace("\t", "{tab}").replace("\n", "{return}").replace("\r", "{return}")
+}
+
+/// A letter given by its number, or nothing.
+fn letter(code: u64) -> str {
+    if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return "" }
+    let b = std.bytes.Bytes.new()
+    if code < 0x80 { b.push_byte(code.to_u8()) }
+    else if code < 0x800 { b.push_byte((0xc0 | code >> 6).to_u8()); b.push_byte((0x80 | code & 63).to_u8()) }
+    else if code < 0x10000 { b.push_byte((0xe0 | code >> 12).to_u8()); b.push_byte((0x80 | code >> 6 & 63).to_u8()); b.push_byte((0x80 | code & 63).to_u8()) }
+    else { b.push_byte((0xf0 | code >> 18).to_u8()); b.push_byte((0x80 | code >> 12 & 63).to_u8()); b.push_byte((0x80 | code >> 6 & 63).to_u8()); b.push_byte((0x80 | code & 63).to_u8()) }
+    b.into_str_lossy()
+}
+
+/// Letters written the way HTML has them.
+fn without_html(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let rest = s[at..s.len()].clone()
+        let next = (try rest.find("&")).ok() ?? { out.push(rest); break }
+        out.push(rest[0..next])
+        at += next
+        let word = s[at + 1..s.len()].clone()
+        let end = (try word.find(";")).ok() ?? { out.push("&"); at += 1; continue }
+        let name = word[0..end].clone()
+        let said: Option<str> = match name { "quot" => .Some("\""), "apos" => .Some("'"), "amp" => .Some("&"), "lt" => .Some("<"), "gt" => .Some(">"), _ => .None }
+        if name.starts_with("#x") && name.len() == 6 {
+            let v: u64 = 0
+            let good = true
+            for i in 2..6u64 { if hex_digit(name.byte(i)) { v = v * 16 + (match name.byte(i) { c if c <= '9' => c - '0', c if c >= 'a' => c - 'a' + 10, c => c - 'A' + 10 }).to_u64() } else { good = false } }
+            if good { said = .Some(letter(v)) }
+        } else if name.starts_with("#") && name.len() < 10 {
+            let v: u64 = 0
+            let good = true
+            for i in 1..name.len() { if digit(name.byte(i)) { v = v * 10 + (name.byte(i) - '0').to_u64() } else { good = false } }
+            if good { said = .Some(letter(v)) }
+        }
+        if said is .Some(t) { out.push(t); at += 2 + end } else { out.push("&"); at += 1 }
+    }
+    out
+}
+
+/// One thing of the board, or `on_board` false, of a part. It goes into `f`, but for what only a board has.
+fn Easy.record(mut e: Easy, mut f: Foot, text: str, on_board: bool) fails { Broken } {
+    let r = text.split("~")
+    match r[0].clone() {
+        "LIB" => e.easy_part(text)?,
+        "TRACK" => e.easy_track(mut f, r, on_board)?,
+        "CIRCLE" => {
+            let (at, radius, layer) = (e.zero.place(at_field(r, 1), at_field(r, 2))?, easy_length(at_field(r, 3))?.to_i64(), easy_layer(at_field(r, 5)))
+            f.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x + radius, at.y), width: easy_length(at_field(r, 4))?.to_i64(), pen: 1, net: if is_copper(layer) { e.net(at_field(r, 8)) } else { 0 } })
+        }
+        "RECT" => {
+            let width = if at_field(r, 8).is_empty() { 0 } else { easy_length(at_field(r, 8))?.to_i64() }
+            let (at, layer) = (e.zero.place(at_field(r, 1), at_field(r, 2))?, easy_layer(at_field(r, 5)))
+            let to = pt(at.x + easy_length(at_field(r, 3))?.to_i64(), at.y + easy_length(at_field(r, 4))?.to_i64())
+            f.drawn.push(Drawn { layer, form: Form.Box, a: at, m: at, b: to, width, pen: 1, filled: at_field(r, 9) != "none", net: if is_copper(layer) { e.net(at_field(r, 11)) } else { 0 } })
+        }
+        "ARC" => e.easy_arc(mut f, r)?,
+        "DIMENSION" => {
+            let (layer, width) = (easy_layer(at_field(r, 1)), easy_length(if r.len() > 7 { r[7].clone() } else { "0.4" })?.to_i64())
+            let from = f.drawn.len()
+            for ring in e.zero.outlines(at_field(r, 2), false)? {
+                let joined = ring.nodes.len() > 1 && at_field(r, 2).contains("Z")
+                // Arcs and closed outlines of a dimension are not met in files; what KiCad makes of them stays its own.
+                if joined || ring.nodes.any({ n => n.round }) { fail broken("") }
+                for i in 1..ring.nodes.len() { let d = line(ring.nodes[i - 1].p, ring.nodes[i].p, width, layer); d.pen = 1; f.drawn.push(d) }
+            }
+            f.groups.push(Group { name: "Dimension", members: numbers(from, f.drawn.len()) })
+        }
+        "SOLIDREGION" => e.easy_region(mut f, r, on_board)?,
+        "COPPERAREA" => e.easy_pour(mut f, r, on_board)?,
+        "SVGNODE" => e.easy_picture(mut f, r, on_board)?,
+        "TEXT" => e.easy_text(mut f, r, on_board)?,
+        "VIA" => {
+            let (at, size, drill) = (e.zero.place(at_field(r, 1), at_field(r, 2))?, easy_length(at_field(r, 3))?.to_i64(), easy_length(at_field(r, 5))?.to_i64() * 2)
+            if on_board {
+                let net = e.net(at_field(r, 4))
+                e.board.vias.push(Via { at, size, drill, from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+            } else { let p = round_pad(at, size, drill, Mount.Plated); p.angle = f.angle; f.pads.push(p) }
+        }
+        "HOLE" => {
+            let (at, size) = (e.zero.place(at_field(r, 1), at_field(r, 2))?, easy_length(at_field(r, 3))?.to_i64() * 2)
+            let p = round_pad(at, size, size, Mount.Bare)
+            if on_board { e.lone_pad("Hole_${at_field(r, 4)}", at, .Some(p)) } else { p.angle = f.angle; f.pads.push(p) }
+        }
+        "PAD" => {
+            let p = e.easy_pad(r)?
+            if on_board { e.lone_pad("Pad_${at_field(r, 12)}", e.zero.place(at_field(r, 2), at_field(r, 3))?, p) } else if p is .Some(own) { f.pads.push(own) }
+        }
+        _ => {},
+    }
+}
+
+fn round_pad(at: kicad_plot.P, size: i64, drill: i64, mount: Mount) -> Pad {
+    Pad {
+        name: "", net: 0, at, angle: 0.0, mount, drill: pt(drill, drill), slot: false, layers: ALL_COPPER.either(layers_of([F_MASK, B_MASK])), mode: 0
+        lands: [Land { layer: F_CU, look: Look.Circle, size: pt(size, size), offset: pt(0, 0) }]
+    }
+}
+
+/// A pad or a hole of the board, which KiCad puts in a part of its own.
+fn Easy.lone_pad(mut e: Easy, name: str, at: kicad_plot.P, move pad: Option<Pad>) {
+    let f = blank_foot(name, at, F_FAB)
+    f.locked = true
+    f.reference = plain_words(name, F_SILK, pt(0, 0), 500000, 0)
+    f.value = plain_words(name, F_FAB, pt(0, 0), 500000, 0)
+    f.reference.hidden = true
+    f.value.hidden = true
+    if pad is .Some(one) { let p = one.clone(); p.at = pt(0, 0); f.pads.push(p) }
+    e.board.foots.push(f)
+}
+
+fn Easy.easy_track(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Broken } {
+    let (width, layer) = (easy_length(at_field(r, 1))?.to_i64(), easy_layer(at_field(r, 2)))
+    let way = at_field(r, 4).split(" ")
+    let i: u64 = 3
+    while i < way.len() {
+        let (a, b) = (e.zero.place(way[i - 3], way[i - 2])?, e.zero.place(way[i - 1], way[i])?)
+        if on_board && is_copper(layer) {
+            let net = e.net(at_field(r, 3))
+            e.board.tracks.push(Track { a, m: a, b, center: a, round: false, width, layer, net })
+        } else { let d = line(a, b, width, layer); d.pen = 1; f.drawn.push(d) }
+        i += 2
+    }
+}
+
+fn Easy.easy_arc(mut e: Easy, mut f: Foot, r: [str]) fails { Broken } {
+    let (width, layer) = (easy_length(at_field(r, 1))?.to_i64(), easy_layer(at_field(r, 2)))
+    let net = if is_copper(layer) { e.net(at_field(r, 3)) } else { 0 }
+    let p = Path { text: at_field(r, 4), at: 0 }
+    let from = kicad_plot.PF { x: 0.0, y: 0.0 }
+    let bend: Option<Bend> = .None
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        p.at += 1
+        if c == 'M' { from = kicad_plot.PF { x: p.number()?, y: p.number()? } } else if c == 'A' { bend = .Some(p.bend(from)?) }
+    }
+    let .Some(b) = bend else { fail broken("") }
+    let (first, last, center) = (e.zero.at(b.from.x, b.from.y), e.zero.at(b.to.x, b.to.y), e.zero.at(b.center.x, b.center.y))
+    if !b.clockwise { let t = first; first = last; last = t }
+    let m = kicad_plot.spin_about(first, center, -sweep_of(first, last, center) / 2.0)
+    f.drawn.push(Drawn { layer, form: Form.Arc, a: first, m, b: last, c: .Some(center), width, pen: 1, net })
+}
+
+fn cut_end(s: str) -> str { let n = s.len(); while n > 0 && (s.byte(n - 1) == ' ' || (s.byte(n - 1) >= 9 && s.byte(n - 1) <= 13)) { n -= 1 }; s[0..n].clone() }
+
+fn Easy.easy_region(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Broken } {
+    let rings = e.zero.outlines(cut_end(at_field(r, 3)), true)?
+    for ring in rings { if ring.points().len() < 3 { return } }
+    if rings.is_empty() { if at_field(r, 1) == "11" { fail broken("") }; return }
+    if at_field(r, 1) == "11" {
+        f.drawn.push(Drawn { layer: EDGE, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: 100000, pen: 1, rings })
+        return
+    }
+    let layer = easy_layer(at_field(r, 1))
+    let z = Zone { layers: layers_of([layer]), rings, priority: 100, clear: 0, thin: 0, bent: true }
+    if is_copper(layer) { z.net = e.net(at_field(r, 2)) }
+    if lower(at_field(r, 4)) == "cutout" { z.rule = true; z.no_pour = true }
+    // KiCad forgets the fill of a part's zone when it moves the part.
+    else { z.join = 1; z.filled = on_board; z.as_drawn = on_board }
+    f.zones.push(z)
+}
+
+fn Easy.easy_pour(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Broken } {
+    if r.len() < 11 { return }
+    let layer = easy_layer(r[2])
+    let z = Zone { layers: layers_of([layer]), rings: [], clear: easy_length(r[5])?.to_i64(), bent: true }
+    if is_copper(layer) { z.net = e.net(r[3]) }
+    z.gap = z.clear
+    z.rings = e.zero.outlines(cut_end(r[4]), true)?
+    if z.rings.is_empty() { fail broken("") }
+    if r[8] == "direct" { z.join = 1 }
+    if r[9] == "yes" { z.islands = 1 }
+    if (try std.json.Value.parse(r[10])).ok() is .Some(v) {
+        let area = kicad_plot.PolySet.new()
+        let .List { items } = v else { fail broken("") }
+        for g in 0..items.len() {
+            let .List { items: ways } = items[g] else { fail broken("") }
+            for w in 0..ways.len() {
+                let .Str { value } = ways[w] else { fail broken("") }
+                let one: Vec<Vec<kicad_plot.P>> = []
+                let all = e.zero.outlines(value, true)?
+                for ring in all { one.push(ring.points()) }
+                if all.len() == 1 { for n in all[0].nodes { if n.round { z.rounds.push(n) } } }
+                if one.is_empty() { fail broken("") }
+                area.polys.push(one)
+            }
+        }
+        z.filled = on_board
+        if on_board { z.fills.push((layer, area.fractured())) }
+    }
+    z.priority = 100 - lead_number(at_field(r, 13))
+    if z.priority < 0 { fail broken("") }
+    z.thin = if at_field(r, 17) == "none" { 0 } else { std.num.max(30000, easy_length(r[1])?.to_i64()) }
+    z.spoke = if r.len() > 18 { std.num.max(easy_length(r[18])?.to_i64(), z.thin) } else { z.thin }
+    f.zones.push(z)
+}
+
+fn Easy.easy_text(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Broken } {
+    let kind = at_field(r, 1)
+    let named = !on_board && kind == "P"
+    let valued = !on_board && kind == "N"
+    let layer = easy_layer(at_field(r, 7))
+    let high = held((easy_length(at_field(r, 9))? * 0.8).to_i64(), 1000, 250000000)
+    let w = plain_words(without_html(at_field(r, 10).replace("\\n", "\n")), layer, e.zero.place(at_field(r, 2), at_field(r, 3))?, high, easy_length(at_field(r, 4))?.to_i64())
+    w.angle = turned(easy_number(at_field(r, 5))?)
+    w.across = -1
+    w.down = -1
+    w.mirror = [B_CU, B_ADHES, B_PASTE, B_SILK, B_MASK, B_YARD, B_FAB].any({ k => k == layer })
+    w.face = at_field(r, 14)
+    // From the lower edge to the upper.
+    let up = kicad_plot.spin_about(pt(0, -high), pt(0, 0), w.angle)
+    w.at = plus(if on_board { w.at } else { f.outside(f.seen_from(w.at)) }, up)
+    if named { f.reference = w; return }
+    if valued { f.value = w; return }
+    // KiCad makes a hidden text and never puts it anywhere.
+    if at_field(r, 12) == "none" { return }
+    // KiCad measures letters for the part's outline; that is left to it.
+    w.free = !on_board
+    if !on_board && YARD_LAYERS.any({ k => k == layer }) { fail broken("") }
+    f.texts.push(w)
+}
+
+/// The layers that count for the outline KiCad draws around a part.
+const YARD_LAYERS: [i64; 5] = [F_CU, F_FAB, F_PASTE, F_MASK, EDGE]
+
+fn Easy.easy_pad(mut e: Easy, r: [str]) -> Option<Pad> fails { Broken } {
+    let at = e.zero.place(at_field(r, 2), at_field(r, 3))?
+    let size = pt(easy_length(at_field(r, 4))?.to_i64(), easy_length(at_field(r, 5))?.to_i64())
+    let layer = easy_layer(at_field(r, 6))
+    let l = Land { layer: F_CU, look: match at_field(r, 1) { "ELLIPSE" => Look.Oval, "RECT" => Look.Box, "OVAL" => if size.x == size.y { Look.Circle } else { Look.Oval }, "POLYGON" => Look.Custom, _ => Look.Circle }, size, offset: pt(0, 0), spoke: .Some(0.0) }
+    let net = e.net(at_field(r, 7))
+    let p = Pad { name: at_field(r, 8), net, at, angle: turned(easy_number(at_field(r, 11))?), mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([layer]), mode: 0, lands: [] }
+    if layer == F_CU { p.layers = layers_of([F_CU, F_MASK, F_PASTE]) } else if layer == B_CU { p.layers = layers_of([B_CU, B_MASK, B_PASTE]) }
+    else if at_field(r, 6) == "11" {
+        p.layers = ALL_COPPER.either(layers_of([F_MASK, B_MASK]))
+        p.mount = if at_field(r, 15) == "Y" { Mount.Plated } else { Mount.Bare }
+        p.drill = pt(762000, 762000)
+    }
+    if p.mount == Mount.Bare { p.name = ""; p.net = 0 }
+    if l.look == Look.Custom {
+        l.size = pt(1, 1)
+        let way = at_field(r, 10).split(" ")
+        let ring = Ring.new()
+        let i: u64 = 1
+        while i < way.len() { ring.point(e.zero.place(way[i - 1], way[i])?); i += 2 }
+        ring.close()
+        let own: Vec<kicad_plot.P> = []
+        for q in ring.points() { own.push(kicad_plot.spin_about(minus(q, at), pt(0, 0), -p.angle)) }
+        l.parts.push(filled_ring(-1, ring_of(own)))
+    }
+    if !at_field(r, 9).is_empty() {
+        let (wide, long) = (easy_length(at_field(r, 9))?.to_i64() * 2, if at_field(r, 13).is_empty() { 0 } else { easy_length(at_field(r, 13))?.to_i64() })
+        p.drill = pt(wide, wide)
+        // KiCad drops the shape of such a hole when it copies the pad, so no copy is like the first.
+        p.odd = p.mount == Mount.Smd
+        if long > 0 { p.slot = true; p.drill = if size.x < size.y { pt(wide, long) } else { pt(long, wide) } }
+    }
+    if !at_field(r, 17).is_empty() { p.paste = .Some(easy_length(at_field(r, 17))?.to_i64()) }
+    if !at_field(r, 18).is_empty() { p.mask = .Some(easy_length(at_field(r, 18))?.to_i64()) }
+    if l.size.x <= 0 || l.size.y <= 0 { return .None }
+    if l.look == Look.Circle && size.x != size.y { p.odd = true }
+    p.lands.push(l)
+    .Some(p)
+}
+
+/// The words of a picture's node.
+struct Attrs { rows: Vec<(str, str)> }
+/// The outline with its holes joined to it, as KiCad's drawn shapes have none.
+fn one_ring(rings: [Ring]) -> Vec<Ring> {
+    if rings.len() < 2 { return rings.to_vec() }
+    let area = kicad_plot.PolySet.new()
+    let one: Vec<Vec<kicad_plot.P>> = []
+    for r in rings { one.push(r.points()) }
+    area.polys.push(one)
+    let out: Vec<Ring> = []
+    for p in area.fractured().polys { if !p.is_empty() && out.is_empty() { out.push(ring_of(p[0])) } }
+    out
+}
+
+fn Attrs.word(a: Attrs, name: str) -> Option<str> { for r in a.rows { if r.0 == name { return .Some(r.1.clone()) } }; .None }
+
+fn Easy.easy_picture(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Broken } {
+    let node = std.json.Value.parse(at_field(r, 1)) catch { _ => fail broken("") }
+    let .Some(.Str { value: layer }) = node.get_view("layerid") else { fail broken("") }
+    let kind = (node.get_view("nodeType") ?? fail broken("")).as_i64() ?? fail broken("")
+    let .Some(.Object { keys, values }) = node.get_view("attrs") else { fail broken("") }
+    if kind != 1 { fail broken("") }
+    let a = Attrs { rows: [] }
+    for i in 0..keys.len() { let .Str { value } = values[i] else { fail broken("") }; a.rows.push((keys[i].clone(), value.clone())) }
+    if layer == "19" { if !on_board { e.easy_model(mut f, a)? }; return }
+    let way = a.word("d") ?? return
+    let shapes = nested(e.zero.outlines(cut_end(way), true, if way.len() >= 8000 { 50000 } else { 5000 })?)
+    let from = f.drawn.len()
+    for rings in shapes { f.drawn.push(Drawn { layer: easy_layer(layer), form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings: one_ring(rings) }) }
+    if shapes.len() > 1 { f.groups.push(Group { name: "", members: numbers(from, f.drawn.len()) }) }
+}
+
+/// A number with six digits that count.
+fn six_digits(v: f64) -> str {
+    let k = std.f64.abs(v)
+    let digits: u64 = 5
+    while k >= 10.0 && digits > 0 { k /= 10.0; digits -= 1 }
+    while k < 1.0 && k > 0.0 { k *= 10.0; digits += 1 }
+    without_zeros(kicad_plot.fixed_text(v, digits))
+}
+
+fn in_mm(v: f64) -> f64 { v / 1000000.0 }
+
+/// The part's 3D body, which the file only names.
+fn Easy.easy_model(mut e: Easy, mut f: Foot, a: Attrs) fails { Broken } {
+    let title = a.word("title") ?? return
+    if (a.word("c_etype") ?? "") != "outline3D" { return }
+    let own = plain_words("", CMTS, pt(0, 0), FIELD_SIZE, 0)
+    own.hidden = true
+    own.angle = f.angle
+    if a.word("uuid") is .Some(id) { own.text = id; f.more.push(("JLC_3DModel", own.clone())) }
+    if a.word("c_width") is .Some(wide) { if a.word("c_height") is .Some(high) {
+        let (x, y) = (nearest(in_mm(easy_length(wide)?) / 0.001).to_f64() * 0.001, nearest(in_mm(easy_length(high)?) / 0.001).to_f64() * 0.001)
+        own.text = "${six_digits(x)} ${six_digits(y)}"
+        f.more.push(("JLC_3D_Size", own))
+    } }
+    let (offset, turn) = (P3 { x: 0.0, y: 0.0, z: 0.0 }, P3 { x: 0.0, y: 0.0, z: 0.0 })
+    if a.word("c_origin") is .Some(at) {
+        let xy = at.split(",")
+        if xy.len() == 2 {
+            let p = e.zero.place(cut_end(xy[0]), cut_end(xy[1]))?
+            let v = kicad_plot.spin(kicad_plot.PF { x: -in_mm(p.x.to_f64()), y: -in_mm(p.y.to_f64()) }, -f.angle)
+            offset.x = v.x
+            offset.y = v.y
+        }
+    }
+    if a.word("z") is .Some(z) { offset.z = in_mm(easy_length(cut_end(z))?) }
+    if a.word("c_rotation") is .Some(t) {
+        let xyz = t.split(",")
+        if xyz.len() == 3 {
+            turn.x = -easy_number(cut_end(xyz[0]))?
+            turn.y = -easy_number(cut_end(xyz[1]))?
+            turn.z = -easy_number(cut_end(xyz[2]))? + f.angle
+        }
+    }
+    if f.back {
+        turn.z = 180.0 - turn.z
+        offset.x = -offset.x
+        offset.y = -offset.y
+    }
+    f.shapes.push(Shape3 { file: "$${KIPRJMOD}/EASYEDA_MODELS/${file_escaped(title)}.step", offset, turn, opacity: 1.0, outside: true })
+}
+
+/// A part. Its own things come after its head, each where it is on the board.
+fn Easy.easy_part(mut e: Easy, text: str) fails { Broken } {
+    let rows = text.replace("#@$", "\n").split("\n")
+    let head = rows[0].split("~")
+    if head.len() < 4 { return }
+    if head.len() < 8 { fail broken("") }
+    let own = Zero { x: easy_number(head[1])?, y: easy_number(head[2])? }
+    let turn = if head[4].is_empty() { 0.0 } else { easy_number(head[4])? }
+    let back = !head[7].is_empty() && easy_number(head[7])?.to_i64() == 2
+    let package = ""
+    let words = head[3].split("`")
+    let i: u64 = 1
+    while i < words.len() { if words[i - 1] == "package" { package = words[i].clone() }; i += 2 }
+    let place = e.zero.at(own.x, own.y)
+    let board_zero = e.zero
+    let f = blank_foot(easy_name(package), pt(0, 0), F_FAB)
+    f.value.text = package.clone()
+    f.back = back
+    f.angle = to_half(if back { turn - 180.0 } else { turn })
+    f.reference.angle = f.angle
+    f.value.angle = f.angle
+    for n in ["Datasheet", "Description"] { let w = plain_words("", F_FAB, pt(0, 0), FIELD_SIZE, 0); w.hidden = true; w.angle = f.angle; f.more.push((n.clone(), w)) }
+    e.zero = own
+    f.own_frame = false
+    for k in 1..rows.len() { if rows[k].starts_with("LIB~") { fail broken("") }; e.record(mut f, rows[k], false)? }
+    e.zero = board_zero
+    join_shapes(mut f.drawn, EDGE, 1500000)
+    f.add_yard()
+    if !f.texts.any({ t => t.layer == F_FAB && t.text == "$${REFERENCE}" }) {
+        let w = plain_words("$${REFERENCE}", F_FAB, pt(0, 0), 500000, 100000)
+        w.angle = f.angle
+        f.texts.push(w)
+    }
+    f.to_own_frame()
+    f.at = place
+    e.board.foots.push(f)
+}
+
+/// The box KiCad draws around a part that comes without a courtyard.
+fn Foot.add_yard(mut f: Foot) {
+    let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+    let on = layers_of(YARD_LAYERS)
+    let g = f.clone()
+    g.at = pt(0, 0)
+    g.own_frame = false
+    // Everything is where its place in the part puts it on the board.
+    for d in f.drawn {
+        if !on.has(d.layer) { continue }
+        let q = d.clone()
+        q.a = g.outside(g.seen_from(d.a)); q.m = g.outside(g.seen_from(d.m)); q.b = g.outside(g.seen_from(d.b))
+        for k in 0..q.rings.len() { for i in 0..q.rings[k].nodes.len() { let n = q.rings[k].nodes[i]; q.rings[k].nodes[i] = Node { p: g.outside(g.seen_from(n.p)), m: g.outside(g.seen_from(n.m)), e: g.outside(g.seen_from(n.e)), round: n.round } } }
+        r.drawing(q)
+    }
+    for p in f.pads { if p.layers.both(on).count() > 0 { let q = p.clone(); q.at = g.outside(g.seen_from(p.at)); r.pad(q) } }
+    for z in f.zones { if z.layers.both(on).count() > 0 { for ring in z.rings { for p in ring.points() { let q = g.outside(p); r.meet(q.x, q.y) } } } }
+    f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a: pt(r.x0 - 250000, r.y0 - 250000), m: pt(0, 0), b: pt(r.x1 + 250000, r.y1 + 250000), width: 50000, pen: 1 })
+}
+
+/// Gives the things of a part at zero, still where they are on the board, the part's own coordinates.
+/// KiCad takes the corners of a zone for the part's own already.
+fn Foot.to_own_frame(mut f: Foot) {
+    let g = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: f.angle, reference: f.reference.clone(), value: f.value.clone() }
+    for i in 0..f.drawn.len() {
+        f.drawn[i].a = g.seen_from(f.drawn[i].a); f.drawn[i].m = g.seen_from(f.drawn[i].m); f.drawn[i].b = g.seen_from(f.drawn[i].b)
+        if f.drawn[i].c is .Some(c) { f.drawn[i].c = .Some(g.seen_from(c)) }
+        for k in 0..f.drawn[i].rings.len() { f.drawn[i].rings[k].seen(g) }
+    }
+    // A copy of a pad takes its place from the board, rounded there.
+    for i in 0..f.pads.len() { f.pads[i].at = g.seen_from(g.outside(g.seen_from(f.pads[i].at))) }
+    for i in 0..f.texts.len() { f.texts[i].at = g.seen_from(f.texts[i].at) }
+    f.reference.at = g.seen_from(f.reference.at)
+    f.value.at = g.seen_from(f.value.at)
+    f.own_frame = true
+}
+
+fn Ring.seen(mut r: Ring, f: Foot) { for i in 0..r.nodes.len() { let n = r.nodes[i]; r.nodes[i] = Node { p: f.seen_from(n.p), m: f.seen_from(n.m), e: f.seen_from(n.e), round: n.round } } }
+
+test "names, letters in HTML and short numbers" {
+    assert easy_name("a:b<c") == "a{colon}b{lt}c" && file_escaped("a/b|c") == "a{slash}b{bar}c"
+    assert without_html("a&amp;b &lt;&#937;&#x03A9;&nope; &") == "a&b <ΩΩ&nope; &"
+    assert six_digits(12.345000000000001) == "12.345" && six_digits(123.4567) == "123.457" && six_digits(0.0) == "0" && six_digits(1.0) == "1"
+}

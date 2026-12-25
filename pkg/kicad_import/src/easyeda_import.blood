@@ -1,0 +1,140 @@
+namespace kicad_import
+
+// Reads a board of EasyEDA's standard edition into KiCad's: JSON, alone or in a ZIP archive, its things in lines of text.
+
+/// What is being read: the board, or one part with its things where they are when it stands at zero.
+struct Easy { board: Board, nets: Map<str, u64>, zero: Zero }
+
+/// The document of a board, or nothing when the file is not one.
+fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value> fails { Broken } {
+    let low = lower(name)
+    if low.ends_with(".json") {
+        let text = std.text.from_utf8_slice(data) ?? return .None
+        let v = std.json.Value.parse(text) catch { _ => return .None }
+        if v.get_view("head") is .None { if v.get_view("dataStr") is .Some(inner) { if inner.get_view("head") is .Some(_) { v = inner.to_owned() } } }
+        // A file KiCad cannot take apart is no board to it, and neither are those after it.
+        if !v.is_object() { fail broken("") }
+        let head = v.get_view("head") ?? return .None
+        let kind = match head.get_view("docType") { .Some(.Str { value }) => value.clone(), .Some(.Number { .. }) => "${(head.get_view("docType") ?? return .None).as_i64() ?? 0}", _ => return .None }
+        return if ["3", "4", "14"].any({ k => k == kind }) { .Some(v) } else { .None }
+    }
+    if low.ends_with(".zip") && is_zip(data) && depth < 8 {
+        for m in zip_members(data)? {
+            let inside = lower(m.name)
+            if !inside.ends_with(".json") && !inside.ends_with(".zip") { continue }
+            if easy_document(m.name, m.open(data)?, depth + 1)? is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+fn easy_texts(v: std.json.Value, name: str) -> Vec<str> fails { Broken } {
+    let .Some(.List { items }) = v.get_view(name) else { fail broken("") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { let .Str { value } = items[i] else { fail broken("") }; out.push(value.clone()) }
+    out
+}
+
+fn easy_coordinate(head: std.json.Value, name: str) -> f64 fails { Broken } {
+    match head.get_view(name) {
+        .None => 0.0,
+        .Some(.Str { value }) => easy_number(value)?,
+        .Some(.Number { .. }) => (head.get_view(name) ?? fail broken("")).as_f64() ?? fail broken(""),
+        _ => fail broken(""),
+    }
+}
+
+/// The whole number a text starts with, 0 when it does not.
+fn lead_number(s: str) -> i64 {
+    let out: i64 = 0
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == ' ' { from += 1 }
+    let minus = from < s.len() && s.byte(from) == '-'
+    if minus { from += 1 }
+    for i in from..s.len() { if !digit(s.byte(i)) || i > from + 9 { break }; out = out * 10 + (s.byte(i) - '0').to_i64() }
+    if minus { -out } else { out }
+}
+
+/// KiCad's layer for one of EasyEDA's numbers.
+fn easy_layer(s: str) -> i64 {
+    let n = lead_number(s)
+    if n >= 21 && n <= 50 { return IN1_CU + 2 * (n - 21) }
+    match n {
+        1 => F_CU, 2 => B_CU, 3 => F_SILK, 4 => B_SILK, 5 => F_PASTE, 6 => B_PASTE, 7 => F_MASK, 8 => B_MASK, 10 => EDGE, 11 => ECO1, 12 => DWGS, 13 => F_FAB, 14 => B_FAB, 15 => 23
+        19 => F_FAB, 99 => 43, 100 => 45, 101 => 47, _ => USER_1,
+    }
+}
+
+fn Board.set_easy_layers(mut b: Board, lines: [str]) fails { Broken } {
+    let most: i64 = 21
+    let names: Map<i64, str> = Map.new()
+    for l in lines {
+        let parts = l.split("~")
+        if parts.len() < 6 { fail broken("") }
+        let n = lead_number(parts[0])
+        if n >= 21 && n <= 52 && parts[5] != "false" { most = n + 1 }
+        names.insert(easy_layer(parts[0]), parts[1].clone())
+    }
+    b.copper = 2 + most - 21
+    // KiCad has boards with an even number only; what it makes of others is its own.
+    if b.copper % 2 != 0 || b.copper > 32 { fail broken("") }
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    for k in b.enabled.list() { if names.lookup(k) is .Some(name) { if !name.is_empty() && !name.contains("\"") { b.names.insert(k, name) } } }
+    b.name_layers()
+}
+
+/// Lists the board's own layers for the report, as KiCad does for files whose layers cannot be chosen.
+fn Board.name_layers(mut b: Board) {
+    for k in b.enabled.list() { b.layer_names.push((b.names.lookup(k) ?? (if is_copper(k) { layer_text(k) } else { usual_name(k) }), k)) }
+    b.layer_names.push(("Rescue", 37))
+}
+
+/// Whether the name is that of a file which can hold a board of EasyEDA's.
+pub fn is_easy_name(name: str) -> bool { let low = lower(name); low.ends_with(".json") || low.ends_with(".zip") }
+
+/// A board of the standard edition. A failure without words is something only KiCad reads.
+pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
+    let doc = easy_document(name, data)? ?? fail broken("")
+    let head = doc.get_view("head") ?? fail broken("")
+    let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(head, "x")?, y: easy_coordinate(head, "y")? } }
+    e.board.thick = 1600000
+    e.board.set_easy_layers(easy_texts(doc, "layers")?)?
+    let all = blank_foot("", pt(0, 0), F_FAB)
+    let shapes: Vec<str> = if doc.get_view("shape") is .Some(_) { easy_texts(doc, "shape")? } else { [] }
+    for s in shapes { e.record(mut all, s, true)? }
+    join_shapes(mut all.drawn, EDGE, 1500000)
+    let out = e.board.clone()
+    out.drawn = all.drawn.clone()
+    out.words = all.texts.clone()
+    out.zones = all.zones.clone()
+    out.groups = all.groups.clone()
+    out.settle_on_sheet()
+    out
+}
+
+/// Moves the board near the middle of the sheet, by whole centimetres.
+fn Board.settle_on_sheet(mut b: Board) {
+    let (low, high) = b.edge_box()
+    let middle = pt(low.x + (high.x - low.x) / 2, low.y + (high.y - low.y) / 2)
+    let by = pt(nearest((148501100 - middle.x).to_f64() / 10000000.0) * 10000000, nearest((105003600 - middle.y).to_f64() / 10000000.0) * 10000000)
+    b.move_all(by)
+    b.origin = by
+    b.grid_too = false
+}
+
+test "EasyEDA's layers and what a file is" {
+    assert easy_layer("21") == IN1_CU && easy_layer("50") == 62 && easy_layer("Hole") == USER_1 && easy_layer("101") == 47
+    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"3\"}}"))? is .Some(_)
+    assert easy_document("a.json", std.bytes.of_str("{\"dataStr\":{\"head\":{\"docType\":3}}}"))? is .Some(_)
+    assert easy_document("a.json", std.bytes.of_str("{\"head\":{\"docType\":\"5\"}}"))? is .None
+    assert easy_document("a.JSON", std.bytes.of_str("{"))? is .None
+}
+
+test "a track, a part with a pad and the layers of a small board" {
+    let text = "{\"head\":{\"docType\":\"3\",\"x\":\"0\",\"y\":\"0\"},\"layers\":[\"1~Top~#F~true~true~true~\",\"2~Bottom~#F~true~true~true~\"],\"shape\":[\"TRACK~1~1~GND~0 0 10 0~a~0\",\"TRACK~1~10~~0 0 100 0~b~0\",\"LIB~10~10~package`R1`~90~~c~1~~~~~~~~#@$$PAD~RECT~10~12~2~3~1~GND~1~0~~90~d~0~~Y~0~0~0.4~10,12\"]}"
+    let b = read_easyeda("a.json", std.bytes.of_str(text))?
+    assert b.tracks.len() == 1 && b.drawn.len() == 1 && b.foots.len() == 1 && b.nets.len() == 2
+    let f = b.foots[0].clone()
+    assert f.name == "R1" && f.angle == 90.0 && f.pads.len() == 1 && f.pads[0].net == 1 && f.pads[0].at.x == -508000 && f.pads[0].at.y == 0
+    assert b.names.lookup(F_CU) is .Some(n) && n == "Top"
+}
