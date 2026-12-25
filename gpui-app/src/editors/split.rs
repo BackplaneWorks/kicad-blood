@@ -320,6 +320,7 @@ const LEAST: f32 = 0.12;
 pub struct Group {
     pub main: WeakEntity<KicadBloodPane>,
     layout: RefCell<Node>,
+    watching_main: Cell<bool>,
     /// Every editor, the main one included.
     editors: RefCell<Vec<WeakEntity<KicadBloodPane>>>,
     /// The pane the person is in.
@@ -374,6 +375,7 @@ impl Group {
             editors: RefCell::new(vec![main.clone()]),
             main,
             layout: RefCell::new(Node::Leaf(Leaf::Main)),
+            watching_main: Cell::new(false),
             dragged: RefCell::default(),
             sheets: Cell::new(0),
         })
@@ -405,7 +407,7 @@ impl Group {
         self.leaves().into_iter().filter_map(|l| if let Leaf::Guest(g) = l { Some(g) } else { None }).collect()
     }
     /// Puts a pane beside or below another, or at the far side of all.
-    pub fn put(&self, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
+    pub fn put(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
         // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
         // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
@@ -416,6 +418,18 @@ impl Group {
             }
         }
         if let Leaf::Editor(pane) = &new {
+            // Each split editor owns this group, and the layout owns the editor.
+            // Break that cycle only when the last owner of the host pane lets go.
+            if !self.watching_main.get() {
+                let Some(main) = self.main.upgrade() else { return };
+                let group = Rc::downgrade(self);
+                cx.observe_release(&main, move |_, _| {
+                    if let Some(group) = group.upgrade() {
+                        group.layout.replace(Node::Leaf(Leaf::Main));
+                    }
+                }).detach();
+                self.watching_main.set(true);
+            }
             self.editors.borrow_mut().push(pane.downgrade());
         }
         self.active.set(self.id(&new));
@@ -613,6 +627,36 @@ impl Render for Own {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated X display"]
+    fn closing_host_releases_split_editors() {
+        use crate::editors::pane::{Options, tabs::Beside};
+        use std::time::{Duration, Instant};
+        Application::new().with_assets(crate::ui::icons::Assets).run(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: None, socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let board = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier/carrier.kicad_pcb");
+                host.update(cx, |p, cx| p.show_beside(Beside::File(board, None), false, window, cx)).unwrap();
+                let child = host.read(cx).other_panes()[0].downgrade();
+                let main = host.downgrade();
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    assert!(child.upgrade().is_some());
+                    drop(host);
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    cx.update(|cx| {
+                        assert!(main.upgrade().is_none());
+                        assert!(child.upgrade().is_none(), "split layout retained its child");
+                        cx.quit();
+                    }).unwrap();
+                }).detach();
+                cx.new(|_| EmptyView)
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn for_guest_routes_multiboard_and_gerber_files() {
