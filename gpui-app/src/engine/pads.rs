@@ -163,7 +163,7 @@ impl Face {
                 put(n, order, "primitives", None);
             }
         }
-        if now.size != was.size {
+        if now.size != was.size || place.size_scale(now.shape, rel_angle) != place.size_scale(was.shape, rel_angle) {
             let size = Place::unscale_xy(now.size, place.size_scale(now.shape, rel_angle));
             put(n, order, "size", Some(list("size", size.map(num))));
         }
