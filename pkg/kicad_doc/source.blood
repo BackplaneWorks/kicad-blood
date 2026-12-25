@@ -9,6 +9,8 @@ pub struct Source {
     close: u64
     // Where new symbol definitions go in a sheet.
     defs: Option<u64> = .None
+    // Insert numbered ECO nets after the original declarations, before any pad uses them.
+    net_end: Option<u64> = .None
     /// Set before the first edit by a host that settles the teardrops of every
     /// commit itself (zone_io.drops_after_edit). Without it a deleted track
     /// hides the anonymous teardrops beside it until the next refill.
@@ -97,6 +99,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     let parent: u64 = 0
     let root = if nodes.len() > 1 { text[nodes[1].start..nodes[1].end].clone() } else { "" }
     let board = root == "kicad_pcb"
+    let net_end: Option<u64> = .None
     let sheet = root == "kicad_sch"
     let defs: Option<u64> = .None
     doc.sheet = sheet
@@ -111,6 +114,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     while i < nodes[parent].after {
         let n = nodes[i]
         if n.list {
+            if board && i+3 < n.after && text[nodes[i+1].start..nodes[i+1].end] == "net" { net_end = .Some(n.end) }
             if sheet && defs is .None && i + 1 < n.after && text[nodes[i + 1].start..nodes[i + 1].end] == "lib_symbols" {
                 // After the last definition, or after the name of an empty list.
                 let last = i + 1
@@ -149,7 +153,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     if doc.ambiguous.len() > 0 {
         spans.retain { span => !doc.ambiguous.contains(span.id) }
     }
-    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs }
+    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end }
 }
 
 priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool, board: bool, sheet: bool) -> Option<str> {
@@ -172,6 +176,20 @@ priv fn checked(v: Item, id: str, at: u64, sheet: bool) -> str fails { kicad_sex
     let .Some(s) = v.fields.lookup("sexpr") else { fail kicad_sexpr.Bad { at } }
     if v.fields.len() != 1 { fail kicad_sexpr.Bad { at } }
     let nodes = kicad_sexpr.parse(s)?
+    // Internal undo group. Only validated net declarations are spliced into the board.
+    if !sheet && id == section_id("eco_nets") {
+        if !s.starts_with("(eco_nets ") || nodes.is_empty() || nodes[0].end != s.len() || nodes[0].after <= 2 {
+            fail kicad_sexpr.Bad { at }
+        }
+        let i: u64 = 2
+        while i < nodes[0].after {
+            if !nodes[i].list || nodes[i].after != i+4 || nodes[i+1].list || nodes[i+2].list || nodes[i+3].list ||
+               s[nodes[i+1].start..nodes[i+1].end] != "net" || s.byte(nodes[i+3].start) != '"' ||
+               (std.num.parse_u64(s[nodes[i+2].start..nodes[i+2].end]) ?? 0) == 0 { fail kicad_sexpr.Bad { at } }
+            i = nodes[i].after
+        }
+        return s.clone()
+    }
     let .Some(key) = owner(s, nodes, 0, true, !sheet, sheet) else { fail kicad_sexpr.Bad { at } }
     if nodes[0].start != 0 || nodes[0].end != s.len() || std.text.ascii_lower_str(key) != id {
         fail kicad_sexpr.Bad { at }
@@ -305,7 +323,15 @@ pub fn render_for_drop_update(src: Source, before: Source) -> str fails { kicad_
         }
     }
     let at = src.defs ?? src.close
-    if src.defs is .None && !added.is_empty() { added = "\n\t(lib_symbols$added\n\t)\n" }
+    let eco = section_id("eco_nets")
+    if !src.doc.sheet && src.doc.items.get_view(eco) is .Some(v) {
+        at = src.net_end ?? fail kicad_sexpr.Bad { at: src.close }
+        let group = checked(v, eco, at, false)?
+        added.push("\n\t")
+        added.push(group["(eco_nets ".len()..group.len()-1])
+        let _ = seen.insert(eco.clone())
+    }
+    if src.doc.sheet && src.defs is .None && !added.is_empty() { added = "\n\t(lib_symbols$added\n\t)\n" }
     for span in src.spans {
         if span.start >= at && !added.is_empty() {
             result.push(src.text[cursor..at])
@@ -443,4 +469,17 @@ pub fn cancel_eco_index(mut src: Source, owners: Map<str, str>) {
         }
     }
     src.spans.retain { s => !remove.contains(s.id) }
+}
+
+test "numbered net additions are validated and undone without rewriting existing declarations" {
+    let pcb = "(kicad_pcb\r\n\t(net 1 \"OLD\")\r\n\t(footprint \"J\" (uuid 00000000-0000-4000-8000-000000000001))\r\n)"
+    let src = open(pcb)?
+    let id = section_id("eco_nets")
+    let bad = raw(id, "(eco_nets (net 2 \"NEW\") (footprint \"extra\"))")
+    assert atomic(mut src.doc, 0, "a", "bad", [bad]).status != "OK"
+    let good = raw(id, "(eco_nets (net 2 \"NEW\")\n\t(net 3 \"ALT\"))")
+    assert atomic(mut src.doc, 0, "a", "new nets", [good]).status == "OK"
+    assert render(src)? == pcb.replace("(footprint", "(net 2 \"NEW\")\r\n\t(net 3 \"ALT\")\r\n\t(footprint")
+    assert undo(mut src.doc, "a")
+    assert render(src)? == pcb
 }
