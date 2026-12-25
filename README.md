@@ -8,10 +8,14 @@ language, with a desktop editor written in Rust on GPUI. It opens and saves KiCa
 exports fabrication files and answers KiCad's IPC API. [Backplane](https://github.com/BackplaneWorks/Backplane)
 uses it as an experimental KiCad engine.
 
-Builds for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64) are on the
+![The board editor with KiCad's kit-dev-coldfire-xilinx_5213 demo open](docs/images/pcb-editor.png)
+
+Experimental builds for Linux (x86_64), macOS (Apple silicon) and Windows (x86_64) are on the
 [releases page](https://github.com/BackplaneWorks/kicad-blood/releases). They contain the command line, the
 IPC server, the C library and KiCad's symbol, footprint and 3D model libraries. The desktop editor has to be
 built from source.
+
+![The schematic editor with KiCad's cm5_minima demo open](docs/images/schematic-editor.png)
 
 ## What works
 
