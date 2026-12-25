@@ -72,7 +72,7 @@ impl KicadBloodPane {
     pub(super) fn ask_class(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
         let (tools, mut pick) = sheet.picking(filter);
-        let ids = tools.chosen(&mut pick);
+        let ids = tools.asked(&mut pick);
         let sheet = self.sheet()?;
         let mut names = BTreeSet::new();
         for id in ids {

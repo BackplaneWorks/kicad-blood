@@ -65,6 +65,8 @@ mod stackup_table;
 pub mod statistics;
 #[path = "pads.rs"]
 pub mod pads;
+#[path = "pad_pieces.rs"]
+mod pad_pieces;
 #[path = "padstack.rs"]
 pub mod padstack;
 #[path = "teardrops.rs"]
@@ -1871,6 +1873,9 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn pad_place(&self, id: u64) -> R<(u64, usize)> {
+        Doc::pad_place(self, id)
+    }
     fn whole_stacks(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::whole_stacks(self, ids)
     }
@@ -2256,6 +2261,9 @@ impl Session for Doc {
         self.try_properties(id, changes)
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
+        if pieces::is_pad(id) {
+            return self.pad_properties(id);
+        }
         let t = self.raw(id)?;
         if pieces::is_sheet_field(id) {
             return self.field_properties(id);

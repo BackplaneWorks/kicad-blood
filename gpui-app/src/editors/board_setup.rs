@@ -31,7 +31,7 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Self; 11] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Stacks, Self::Dimensions, Self::Teardrops, Self::Zones, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Zone Patterns", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Zones", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 

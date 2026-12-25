@@ -17,7 +17,7 @@ use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, La
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_pad, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -249,10 +249,15 @@ impl Picker for Pick<'_> {
         let whole = self.doc.in_place_of_pins(&ids);
         self.ok(whole)
     }
+    fn as_chosen(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        if ids.iter().any(|id| is_pad(*id)) { ids } else { self.workable(ids) }
+    }
     fn hit(&mut self, at: XY) -> Option<u64> {
         // What the filter keeps out does not hide what lies under it.
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
-        self.ok(found).into_iter().find(|&id| self.allowed(id))
+        // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
+        let pads = self.filter.allows_kind("pad", false);
+        self.ok(found).into_iter().find(|&id| pads && is_pad(id) || self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
@@ -362,7 +367,7 @@ fn overlap(a: Rect, b: Rect) -> bool {
 }
 
 /// `allowed` has the last word. As in KiCad the texts of a footprint do not count for where it is, and are
-/// taken by themselves when it is not.
+/// taken by themselves when it is not. Pads do count, and are taken when there is nothing else, from the top.
 ///
 /// `pins`: the pieces that are no fields of a schematic are pins, which are only taken when there is nothing else.
 fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
@@ -384,6 +389,9 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
         grow(&mut all[1], b);
         match piece {
             Some(piece) => {
+                if is_pad(piece) {
+                    grow(&mut all[0], b);
+                }
                 let part = &mut parts.entry(piece).or_insert((item.id, [None; 2])).1;
                 grow(&mut part[1], b);
                 if !lines || is_sheet_field(piece) || !item.shape.is_text() {
@@ -396,11 +404,15 @@ fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, allowed: &mut d
     let [x, y, r, b] = area;
     let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
     let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
+    let (pads, parts): (Vec<_>, Vec<_>) = parts.into_iter().partition(|p| is_pad(p.0));
     let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
     let (fields, texts): (Vec<u64>, Vec<u64>) = texts.into_iter().partition(|id| is_sheet_field(*id));
     ids.extend(fields);
     if !pins || ids.is_empty() {
         ids.extend(texts);
+    }
+    if ids.is_empty() {
+        ids.extend(pads.into_iter().filter(|(id, (_, [own, _]))| holds(*own) && allowed(*id)).map(|p| p.0));
     }
     ids.sort_unstable();
     ids
@@ -1727,7 +1739,7 @@ impl KicadBloodPane {
     /// The board as it stands, unsaved edits included.
     fn board_3d(&mut self) -> Result<impl FnOnce() -> Result<viewer3d::Board3dSummary, String> + Send + use<>, String> {
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
-        let highlight = sheet.tools.selection.first().copied()
+        let highlight = sheet.whole_selection().first().copied()
             .and_then(|id| sheet.doc.properties(id).ok())
             .and_then(|props| props.into_iter().find(|p| p.0 == "Reference").map(|p| p.1));
         let (text, path) = (sheet.doc.text()?, sheet.doc.path().to_owned());
@@ -1945,7 +1957,24 @@ impl KicadBloodPane {
             Ok(sheet) => {
                 let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
                 let boxes = align::item_bounds(&sheet.scene, &ids);
-                align::plan_align(op, &boxes)
+                // A pad comes to the line with its footprint, and one of them moves that.
+                let mut moved = std::collections::HashSet::new();
+                align::plan_align(op, &boxes).and_then(|edits| {
+                    let mut out = vec![];
+                    for edit in edits {
+                        match edit {
+                            Edit::Move { ids, delta } if ids.iter().any(|id| is_pad(*id)) => {
+                                let mut ids = sheet.doc.in_place_of_pins(&ids)?;
+                                ids.retain(|id| moved.insert(*id));
+                                if !ids.is_empty() {
+                                    out.push(Edit::Move { ids, delta });
+                                }
+                            }
+                            edit => out.push(edit),
+                        }
+                    }
+                    Ok(out)
+                })
             }
             Err(e) => Err(e),
         };
@@ -2989,9 +3018,6 @@ impl KicadBloodPane {
                 self.ask(Ask::SaveAs, path);
             }
             Cut | Copy => {
-                if command == Cut {
-                    self.leave_locked()?;
-                }
                 self.copy(command == Cut, cx)?;
             }
             CopyText => self.copy_text(cx)?,
@@ -5482,6 +5508,21 @@ mod tests {
         assert_eq!(all([-1., -10., 7., 3.], false), [1], "and goes with it");
         assert_eq!(all([5., -10., 7., 3.], true), [7]);
         assert_eq!(all([3.5, -10., 7., -8.], true), [field]);
+    }
+
+    #[test]
+    fn a_box_takes_pads_when_there_is_nothing_else() {
+        let pad = |id, x| Item { id, layer: 0, color: 0, shape: Shape::Circle([x, 0.], 1., 0.) };
+        let mut scene = Scene::new(vec![pad(1, 0.), pad(1, 10.), pad(2, 20.)]);
+        let [a, b] = [0, 1].map(|n| 5 << 49 | n);
+        assert!(is_pad(a) && !is_sheet_field(a) && !is_pad(3 << 50));
+        scene.pieces = vec![(0, a), (1, b)].into();
+        let all = |area, touching, but: u64| within(&scene, area, touching, false, &mut |id| id != but);
+        assert_eq!(all([-2., -2., 5., 2.], false, 0), [a]);
+        assert_eq!(all([-2., -2., 5., 2.], true, 0), [1], "touched, the part itself is taken");
+        assert_eq!(all([-2., -2., 12., 2.], false, 0), [1]);
+        assert_eq!(all([-2., -2., 12., 2.], true, 1), [a, b], "without footprints in the filter");
+        assert_eq!(all([8., -2., 22., 2.], false, 0), [2], "something else comes first");
     }
 
     #[test]

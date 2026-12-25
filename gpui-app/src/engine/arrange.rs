@@ -68,7 +68,7 @@ fn next_free(reference: &str, taken: &mut HashSet<String>) -> String {
     }
 }
 
-fn reference(n: &Sexpr) -> Option<String> {
+pub(super) fn reference(n: &Sexpr) -> Option<String> {
     n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))
 }
 
@@ -202,7 +202,7 @@ impl Doc {
     pub(super) fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         let from: HashSet<u64> = ids.iter().copied().collect();
         let copper = |t: &Raw| matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) && t.net_len > 0;
-        let sources: Vec<u32> = (0..self.items.len()).filter(|&i| from.contains(&self.ids[i]) && copper(&self.items[i])).map(|i| i as u32).collect();
+        let sources: Vec<u32> = (0..self.items.len()).filter(|&i| self.means(&from, i) && copper(&self.items[i])).map(|i| i as u32).collect();
         let mut nets = HashSet::new();
         for &i in &sources {
             let t = self.items[i as usize];
@@ -241,12 +241,12 @@ impl Doc {
         let from: HashSet<u64> = ids.iter().copied().collect();
         let mut out = BTreeSet::new();
         for open in self.unrouted()? {
-            let parts = |p: XY| -> R<Vec<u64>> {
+            let parts = |p: XY| -> R<Vec<(bool, u64)>> {
                 let mut found = vec![];
                 for i in self.hits(p, 0.0005)? {
                     let t = self.items.get(i as usize).ok_or("Invalid hit")?;
                     if t.kind == KB_ITEM_PAD && self.text_at(t.net_off, t.net_len)? == open.net {
-                        found.push(self.ids[i as usize]);
+                        found.push((self.means(&from, i as usize), self.ids[i as usize]));
                     }
                 }
                 Ok(found)
@@ -254,8 +254,8 @@ impl Doc {
             for [a, b] in &open.lines {
                 let (a, b) = (parts(*a)?, parts(*b)?);
                 for (here, there) in [(&a, &b), (&b, &a)] {
-                    if here.iter().any(|id| from.contains(id)) {
-                        out.extend(there.iter().copied().filter(|id| !from.contains(id)));
+                    if here.iter().any(|h| h.0) {
+                        out.extend(there.iter().filter(|t| !t.0).map(|t| t.1));
                     }
                 }
             }

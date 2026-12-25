@@ -135,10 +135,17 @@ impl KicadBloodPane {
             let id = sheet.doc.hit_seen(at, 5. * reach, &sheet.scene)?.ok_or("Nothing is selected")?;
             // A pad is smaller than its part or the tracks that end on it, so it is what was meant.
             let layer = sheet.tools.layer.clone();
+            if crate::engine::is_pad(id) {
+                sheet.tools.selection = [id].into();
+                return self.open_pad();
+            }
             if !schematic && matches!(sheet.doc.kind(id)?.0.as_str(), "footprint" | "track") && sheet.doc.pad_at(at, 0., &layer)?.is_some() {
                 return self.open_pad();
             }
             sheet.tools.selection = [id].into();
+        }
+        if sheet.tools.selection.len() == 1 && sheet.tools.selection.first().is_some_and(|id| crate::engine::is_pad(*id)) {
+            return self.open_pad();
         }
         let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
         if ids.len() > MOST && schematic {

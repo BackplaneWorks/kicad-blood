@@ -2,14 +2,23 @@
 use super::*;
 
 impl Sheet {
-    /// The items selected, each once. A piece stands for what it belongs to.
+    /// The items selected, first chosen first, each once. A piece stands for what it belongs to.
     pub(super) fn whole_selection(&self) -> Vec<u64> {
-        owners(self.tools.selection.iter().copied(), &|id| self.doc.owner(id).unwrap_or(id))
+        owners(self.tools.ordered().into_iter(), &|id| self.doc.owner(id).unwrap_or(id))
     }
     /// These and the parts of which another program has selected a pin or a pad.
     pub(super) fn whole_parts(&self) -> Vec<u64> {
-        let all = self.tools.selection.iter().copied().chain(self.children.iter().map(|c| c.parent));
+        let all = self.tools.ordered().into_iter().chain(self.children.iter().map(|c| c.parent));
         owners(all, &|id| self.doc.owner(id).unwrap_or(id))
+    }
+    /// For pads their footprints are selected, before what works on whole ones.
+    pub(super) fn for_pads_their_parts(&mut self) -> Result<(), String> {
+        if self.tools.selection.iter().any(|id| crate::engine::is_pad(*id)) {
+            let ids = self.tools.ordered();
+            let ids = self.doc.in_place_of_pins(&ids)?;
+            self.tools.choose(&ids);
+        }
+        Ok(())
     }
 }
 fn owners(ids: impl Iterator<Item = u64>, owner: &dyn Fn(u64) -> u64) -> Vec<u64> {

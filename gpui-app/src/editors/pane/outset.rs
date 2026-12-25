@@ -181,11 +181,12 @@ impl KicadBloodPane {
         }
         let (mut things, mut parts, mut number) = (vec![], 0, None);
         for id in ids {
+            let part = sheet.doc.owner(id)?;
             let locked = sheet.doc.kind(id)?.1;
             let own = sheet.doc.outset_sources(id)?;
             parts += usize::from(own.first().is_some_and(|s| matches!(s.1, Source::Pad(_))));
             number = number.or(pointed.and_then(|p| own.get(p.1)).map(|s| s.0.clone()));
-            things.extend(own.into_iter().map(|(number, source)| Thing { id, number, locked, source }));
+            things.extend(own.into_iter().map(|(number, source)| Thing { id: part, number, locked, source }));
         }
         if things.is_empty() {
             return Err("Select drawn lines, arcs, rectangles, circles or footprints with pads first".into());
