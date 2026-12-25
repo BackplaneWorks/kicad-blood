@@ -161,6 +161,11 @@ pub(super) fn slid(pins: &[Slider], delta: XY) -> Vec<(XY, Side)> {
     out.into_iter().map(|(p, side)| (p.map(|v| (v * 1e4).round() / 1e4), side)).collect()
 }
 
+/// Whether two of these that were apart come to one place, which would join their nets.
+fn collide(pins: &[Slider], to: &[(XY, Side)]) -> bool {
+    (0..pins.len()).any(|i| (0..i).any(|k| same(to[i].0, to[k].0) && !same(pins[i].at, pins[k].at)))
+}
+
 /// A pin of a sheet put at `at` on this side.
 fn put(pin: &mut Sexpr, at: XY, side: Side) {
     let turned = pin.get("at").and_then(|a| a.num(2)).map(Side::of) != Some(side);
@@ -224,6 +229,9 @@ impl Doc {
     }
     /// The sheets with these pins at their new places.
     fn with_pins_at(&self, pins: &[Slider], to: &[(XY, Side)]) -> R<Vec<Sexpr>> {
+        if collide(pins, to) {
+            return Err("Two of these pins would come to one place. Move them one after the other".into());
+        }
         let mut sheets: Vec<(u64, Sexpr)> = vec![];
         for (pin, (at, side)) in pins.iter().zip(to) {
             if !sheets.iter().any(|s| s.0 == pin.sheet) {
@@ -339,6 +347,18 @@ mod tests {
         assert_eq!(slid(&[pin(1, [35., 0.], Top), pin(2, [35., 10.], Bottom)], [2., 0.]), [([37., 0.], Top), ([37., 10.], Bottom)]);
         // In a corner a pin is on the edge that the border has there.
         assert_eq!(slid(&[pin(1, [40., 0.], Right), pin(2, [30., 0.], Top)], [-2., 0.]), [([38., 0.], Top), ([28., 0.], Top)]);
+    }
+    #[test]
+    fn pins_from_two_edges_do_not_meet_in_the_corner() {
+        let two = [pin(1, [2., 0.], Top), pin(2, [0., 2.], Left)];
+        assert_eq!(slid(&two, [-3., -3.]), [([0., 0.], Top); 2]);
+        assert!(collide(&two, &slid(&two, [-3., -3.])) && !collide(&two, &slid(&two, [1., 1.])));
+        // One that is there already and stays.
+        let one = [pin(1, [0., 0.], Top), pin(2, [0., 2.], Left)];
+        assert!(collide(&one, &slid(&one, [0., -3.])));
+        // What lay on one another may stay so.
+        let on = [pin(1, [5., 0.], Top), pin(2, [5., 0.], Top)];
+        assert!(!collide(&on, &slid(&on, [3., 0.])));
     }
     #[test]
     fn turned_and_mirrored_in_its_sheet() {

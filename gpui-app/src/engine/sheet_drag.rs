@@ -630,8 +630,9 @@ mod tests {
             let mut doc = open_doc(path.as_ref()).unwrap();
             let was = doc.render().unwrap();
             let pins: Vec<u64> = doc.items.iter().zip(&doc.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|p| *p.1).collect();
-            let before = nets(&doc.parts(&pins).unwrap());
-            let (mut done, mut refused, mut more, mut slowest) = (0, 0, 0, 0);
+            let parts = doc.parts(&pins).unwrap();
+            let before = nets(&parts);
+            let (mut done, mut refused, mut more, mut slowest, mut forced) = (0, 0, 0, 0, vec![]);
             for i in (0..pins.len()).step_by(pins.len() / 25 + 1) {
                 for ids in [&pins[i..=i], &pins[i..(i + 3).min(pins.len())]] {
                     for delta in [[0., 2.54], [0., -3.81], [25.4, 12.7]] {
@@ -641,7 +642,7 @@ mod tests {
                         slowest = slowest.max(clock.elapsed().as_millis());
                         let edit = Edit::Drag { ids: ids.to_vec(), delta };
                         match doc.apply("", &edit) {
-                            Err(e) if e.contains("one after the other") => {
+                            Err(e) if e.ends_with("one after the other") => {
                                 refused += 1;
                                 if std::env::var_os("KICAD_TEST_SAY").is_some() {
                                     println!("note: {delta:?} {e} {:?}", laid.pins.as_ref().unwrap().pins.iter().zip(laid.pins.as_ref().unwrap().slid(delta)).map(|(p, to)| (p.at, p.side, to)).collect::<Vec<_>>());
@@ -654,14 +655,27 @@ mod tests {
                         if let Some(n) = before.iter().find(|n| !after.iter().any(|a| a.is_superset(n))) {
                             lost.push(format!("{path}: {ids:?} by {delta:?}: {n:?}"));
                         }
-                        more += usize::from(after.iter().any(|a| !before.contains(a)));
+                        if after.iter().any(|a| !before.contains(a)) {
+                            more += 1;
+                            // A pin was put on something, or else a wire did it.
+                            let (pins, now) = (laid.pins.as_ref().unwrap(), doc.parts(&pins).unwrap());
+                            let own = pins.slid(delta).iter().zip(&pins.pins).any(|((to, _), pin)| parts.iter().any(|(id, p)| *id != pin.id && match p {
+                                Part::Line { ends, .. } => on(*to, *ends),
+                                Part::Entry(e) => e.iter().any(|q| same(*q, *to)),
+                                Part::Pin(q, _) | Part::Label(q, _) | Part::Dot(q) | Part::Cross(q) => same(*q, *to),
+                            }));
+                            if !own {
+                                forced.push(format!("{path}: {:?} by {delta:?}: {:?}\n{:?}", pins.pins, pins.slid(delta), now.iter().filter(|(id, _)| after.iter().any(|a| !before.contains(a) && a.iter().any(|m| m.0 == *id))).collect::<Vec<_>>()));
+                            }
+                        }
                         done += 1;
                         doc.undo("").unwrap();
                         assert!(doc.render().unwrap() == was, "undo gives the same bytes");
                     }
                 }
             }
-            println!("note: {} pins, {done} drags, {refused} refused, {more} also touched something else, slowest {slowest} ms | {path}", pins.len());
+            println!("note: {} pins, {done} drags, {refused} refused, {more} also touched something else, {} by a wire, slowest {slowest} ms | {path}", pins.len(), forced.len());
+            lost.extend(forced);
         }
         assert!(lost.is_empty(), "{} lost a connection:\n{}", lost.len(), lost[..lost.len().min(12)].join("\n"));
     }
