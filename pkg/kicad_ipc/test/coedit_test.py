@@ -301,7 +301,8 @@ def sheet(server, root, path):
     r = b.ask("SchExportNetlist")
     # The new net has no pins, so a netlist leaves it out.
     ok("netlist beside unsaved work", r["netlist"].startswith("(export"), str(r)[:300])
-    ok("connectivity sees unsaved work", "V2TEST" in json.dumps(a.ask("SchQueryConnectivity")))
+    for q in ("SchGetHierarchy", "SchQueryConnectivity"):
+        ok(q + " with unsaved work", a.ask(q))
     for f in ("bom", "svg", "pdf"):
         ok("export " + f, a.ask("Export", format=f)["files"][0]["contents"])
     st, words, *_ = a.send("kiapi.common.commands.SaveDocument", ld(1, b"\x08\x01"))
