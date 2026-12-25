@@ -1,0 +1,161 @@
+/// Numbers as KiCad's JSON files have them. Its library writes them by the Grisu2 method, which
+/// sometimes gives more digits than a number needs: 87.75263699999999 for 87.752637.
+namespace kicad_doc.json_number
+
+// Powers of ten from 1e-300, eight apart: their upper 64 bits, and the power of two these are times.
+priv const TENS: [u64; 79] = [
+    0xAB70FE17C79AC6CA, 0xFF77B1FCBEBCDC4F, 0xBE5691EF416BD60C, 0x8DD01FAD907FFC3C,
+    0xD3515C2831559A83, 0x9D71AC8FADA6C9B5, 0xEA9C227723EE8BCB, 0xAECC49914078536D,
+    0x823C12795DB6CE57, 0xC21094364DFB5637, 0x9096EA6F3848984F, 0xD77485CB25823AC7,
+    0xA086CFCD97BF97F4, 0xEF340A98172AACE5, 0xB23867FB2A35B28E, 0x84C8D4DFD2C63F3B,
+    0xC5DD44271AD3CDBA, 0x936B9FCEBB25C996, 0xDBAC6C247D62A584, 0xA3AB66580D5FDAF6,
+    0xF3E2F893DEC3F126, 0xB5B5ADA8AAFF80B8, 0x87625F056C7C4A8B, 0xC9BCFF6034C13053,
+    0x964E858C91BA2655, 0xDFF9772470297EBD, 0xA6DFBD9FB8E5B88F, 0xF8A95FCF88747D94,
+    0xB94470938FA89BCF, 0x8A08F0F8BF0F156B, 0xCDB02555653131B6, 0x993FE2C6D07B7FAC,
+    0xE45C10C42A2B3B06, 0xAA242499697392D3, 0xFD87B5F28300CA0E, 0xBCE5086492111AEB,
+    0x8CBCCC096F5088CC, 0xD1B71758E219652C, 0x9C40000000000000, 0xE8D4A51000000000,
+    0xAD78EBC5AC620000, 0x813F3978F8940984, 0xC097CE7BC90715B3, 0x8F7E32CE7BEA5C70,
+    0xD5D238A4ABE98068, 0x9F4F2726179A2245, 0xED63A231D4C4FB27, 0xB0DE65388CC8ADA8,
+    0x83C7088E1AAB65DB, 0xC45D1DF942711D9A, 0x924D692CA61BE758, 0xDA01EE641A708DEA,
+    0xA26DA3999AEF774A, 0xF209787BB47D6B85, 0xB454E4A179DD1877, 0x865B86925B9BC5C2,
+    0xC83553C5C8965D3D, 0x952AB45CFA97A0B3, 0xDE469FBD99A05FE3, 0xA59BC234DB398C25,
+    0xF6C69A72A3989F5C, 0xB7DCBF5354E9BECE, 0x88FCF317F22241E2, 0xCC20CE9BD35C78A5,
+    0x98165AF37B2153DF, 0xE2A0B5DC971F303A, 0xA8D9D1535CE3B396, 0xFB9B7CD9A4A7443C,
+    0xBB764C4CA7A44410, 0x8BAB8EEFB6409C1A, 0xD01FEF10A657842C, 0x9B10A4E5E9913129,
+    0xE7109BFBA19C0C9D, 0xAC2820D9623BF429, 0x80444B5E7AA7CF85, 0xBF21E44003ACDD2D,
+    0x8E679C2F5E44FF8F, 0xD433179D9C8CB841, 0x9E19DB92B4E31BA9
+]
+priv const TWOS: [i64; 79] = [
+    -1060, -1034, -1007, -980, -954, -927, -901, -874, -847, -821, -794, -768, -741, -715, -688, -661,
+    -635, -608, -582, -555, -529, -502, -475, -449, -422, -396, -369, -343, -316, -289, -263, -236,
+    -210, -183, -157, -130, -103, -77, -50, -24, 3, 30, 56, 83, 109, 136, 162, 189,
+    216, 242, 269, 295, 322, 348, 375, 402, 428, 455, 481, 508, 534, 561, 588, 614,
+    641, 667, 694, 720, 747, 774, 800, 827, 853, 880, 907, 933, 960, 986, 1013
+]
+
+priv struct Digits { all: Vec<u8>, power: i64 }
+
+// The upper half of a product, rounded.
+priv fn upper(x: u64, y: u64) -> u64 {
+    let low: u64 = 0xFFFFFFFF
+    let (a, b, c, d) = (x >> 32, x & low, y >> 32, y & low)
+    let (bd, bc, ad) = (b * d, b * c, a * d)
+    let middle = (bd >> 32) + (bc & low) + (ad & low) + 0x80000000
+    a * c + (ad >> 32) + (bc >> 32) + (middle >> 32)
+}
+
+// Lowers the last digit while that comes nearer to the number.
+priv fn nearer(mut s: Digits, dist: u64, delta: u64, move rest: u64, unit: u64) {
+    let last = s.all.len() - 1
+    while rest < dist && delta - rest >= unit && (rest + unit < dist || dist - rest > rest + unit - dist) {
+        s.all[last] -= 1
+        rest += unit
+    }
+}
+
+// The digits of a number above zero.
+priv fn digits_of(v: f64) -> Digits {
+    let bits = v.to_bits()
+    let hidden: u64 = 1 << 52
+    let (field, part) = (bits >> 52, bits & (hidden - 1))
+    let f = if field == 0 { part } else { part + hidden }
+    let e = if field == 0 { -1074 } else { field.to_i64() - 1075 }
+    // The number and half way to its neighbours, all by the power of two of the upper one.
+    let (high, he) = (2 * f + 1, e - 1)
+    while high >> 63 == 0 {
+        high = high << 1
+        he -= 1
+    }
+    let low = if part == 0 && field > 1 { (4 * f - 1) << (e - 2 - he).to_u64() } else { (2 * f - 1) << (e - 1 - he).to_u64() }
+    let mid = f << (e - he).to_u64()
+    let want = -61 - he
+    // Towards zero, as C divides.
+    let k = (if want < 0 { -(-want * 78913 / 262144) } else { want * 78913 / 262144 }) + (if want > 0 { 1 } else { 0 })
+    let at = ((307 + k) / 8).to_u64()
+    let ten = TENS[at]
+    let shift = (-(he + TWOS[at] + 64)).to_u64()
+    let top = upper(high, ten) - 1
+    let delta = top - (upper(low, ten) + 1)
+    let dist = top - upper(mid, ten)
+    let one: u64 = 1 << shift
+    let whole = top >> shift
+    let rest = top & (one - 1)
+    let out = Digits { all: [], power: 300 - 8 * at.to_i64() }
+    let unit: u64 = 1
+    let left = 1i64
+    while whole / unit >= 10 {
+        unit *= 10
+        left += 1
+    }
+    while left > 0 {
+        out.all.push((48 + whole / unit).to_u8())
+        whole %= unit
+        left -= 1
+        let over = (whole << shift) + rest
+        if over <= delta {
+            out.power += left
+            nearer(mut out, dist, delta, over, unit << shift)
+            return out
+        }
+        unit /= 10
+    }
+    loop {
+        rest *= 10
+        out.all.push((48 + (rest >> shift)).to_u8())
+        rest = rest & (one - 1)
+        out.power -= 1
+        delta *= 10
+        dist *= 10
+        if rest <= delta { break }
+    }
+    nearer(mut out, dist, delta, rest, one)
+    out
+}
+
+/// Adds a number, with a point or an exponent always.
+pub fn push(mut out: std.bytes.Bytes, v: f64) {
+    if v == 0.0 {
+        out.push_str(if v.to_bits() >> 63 == 1 { "-0.0" } else { "0.0" })
+        return
+    }
+    if v < 0.0 { out.push_byte(45) }
+    let s = digits_of(if v < 0.0 { -v } else { v })
+    let count = s.all.len().to_i64()
+    // Where the point goes among the digits.
+    let point = count + s.power
+    if point > -4 && point <= 15 {
+        if point <= 0 {
+            out.push_str("0.")
+            for _ in 0..-point { out.push_byte(48) }
+        }
+        for i in 0..count {
+            if i > 0 && i == point { out.push_byte(46) }
+            out.push_byte(s.all[i.to_u64()])
+        }
+        if point >= count {
+            for _ in count..point { out.push_byte(48) }
+            out.push_str(".0")
+        }
+        return
+    }
+    out.push_byte(s.all[0])
+    if count > 1 { out.push_byte(46) }
+    for i in 1..s.all.len() { out.push_byte(s.all[i]) }
+    let power = point - 1
+    out.push_str(if power < 0 { "e-" } else { "e+" })
+    if power < 0 { power = -power }
+    if power < 10 { out.push_byte(48) }
+    out.push_str("$power")
+}
+
+test "numbers have the digits KiCad's files have" {
+    let rows: [(f64, str)] = [
+        (87.752637, "87.75263699999999"), (170.732996, "170.73299600000001"), (143.87988, "143.87988000000001"), (150.441986, "150.44198600000001"),
+        (0.0, "0.0"), (-3.5, "-3.5"), (100.0, "100.0"), (0.01, "0.01"), (0.0001, "0.0001"), (0.00001, "1e-05"), (0.000012, "1.2e-05"), (1e15, "1e+15"), (1.6, "1.6")
+    ]
+    for x in rows {
+        let out = std.bytes.Bytes.new()
+        push(mut out, x.0)
+        assert (out.to_str() ?? "") == x.1
+    }
+}

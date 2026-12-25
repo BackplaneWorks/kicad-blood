@@ -1,0 +1,213 @@
+/// The simulator's requests, as KiCad's `api_pcb_openems.cpp` answers them. Whoever serves them
+/// reads and writes the files; see `simulate` for what is to be written where.
+namespace pcbnew.ems
+
+@derive(std.Json)
+pub struct PortInfo {
+    pub name: str
+    pub x_mm: f64
+    pub y_mm: f64
+    pub width_mm: f64
+    pub length_mm: f64
+    pub signal_layer: i64
+    pub reference_layer: i64
+    pub z0_ohm: f64
+    pub active: bool
+    pub microstrip: bool
+    pub net: str
+    pub source_uuid: str
+}
+
+@derive(std.Json)
+pub struct SettingsInfo {
+    pub backend: str
+    pub gpu_index: i64
+    pub gpu_name: Option<str>
+    pub cpu_threads: i64
+    pub start_ghz: f64
+    pub stop_ghz: f64
+    pub points: i64
+    pub cell_mm: f64
+    pub padding_mm: f64
+    pub graded_ratio: f64
+    pub max_timesteps: i64
+    pub end_criteria_db: f64
+    pub boundary: str
+    pub excitation: str
+    pub density: str
+    pub auto_ports: bool
+    pub ports: Vec<PortInfo>
+}
+
+@derive(std.Json)
+pub struct DeviceInfo {
+    pub backend: str
+    pub name: str
+    pub vendor: str = ""
+    pub compute_units: u64 = 0
+    pub memory_bytes: u64 = 0
+    pub selected: bool = false
+    pub index: u64 = 0
+}
+
+/// One sample of the matrix.
+@derive(std.Json, Copy)
+pub struct Sample { pub real: f64, pub imag: f64, pub db: f64, pub phase_deg: f64 }
+
+@derive(std.Json, Copy)
+pub struct Impedance { pub real_ohm: f64 = 0.0, pub imag_ohm: f64 = 0.0, pub singular: bool = false }
+
+/// What a run or an export gives. Times are for the caller to add.
+@derive(std.Json)
+pub struct Outcome {
+    /// The ports used, in the order of the matrix.
+    pub ports: Vec<PortInfo> = []
+    pub ran: bool = false
+    pub backend: str = ""
+    pub device_name: str = ""
+    pub fallback: bool = false
+    pub cell_count: u64 = 0
+    pub timesteps: u64 = 0
+    pub nx: u64 = 0
+    pub ny: u64 = 0
+    pub nz: u64 = 0
+    pub field_z_mm: f64 = 0.0
+    pub field_samples: u64 = 0
+    pub threads_used: i64 = 0
+    pub dt_seconds: f64 = 0.0
+    pub final_energy_db: f64 = 0.0
+    pub frequency_ghz: Vec<f64> = []
+    /// By frequency, receiving port, driven port.
+    pub s: Vec<Sample> = []
+    /// By frequency, then port.
+    pub zin: Vec<Impedance> = []
+    /// Texts of the files asked for, to be written to their paths, Touchstone first.
+    pub touchstone: str = ""
+    pub xml: str = ""
+}
+
+priv fn port_info(p: Port) -> PortInfo {
+    PortInfo {
+        name: p.name.clone(), x_mm: p.x, y_mm: p.y, width_mm: p.width, length_mm: p.length, signal_layer: p.signal, reference_layer: p.reference
+        z0_ohm: p.ohm, active: p.active, microstrip: p.microstrip, net: p.net.clone(), source_uuid: p.uuid.clone()
+    }
+}
+
+pub fn Setup.info(s: Setup, gpus: [Gpu]) -> SettingsInfo {
+    let g = s.solver.clone()
+    let kind = g.backend_used()
+    let ports: Vec<PortInfo> = []
+    for p in s.ports { ports.push(port_info(p)) }
+    SettingsInfo {
+        backend: if kind == GPU { if g.gpu_fallback { "auto" } else { "gpu" } } else if kind == EXTERNAL { "external" } else { "cpu" }
+        gpu_index: g.gpu_index
+        gpu_name: if g.gpu_index >= 0 && g.gpu_index < gpus.len().to_i64() { .Some(gpus[g.gpu_index.to_u64()].name.clone()) } else { .None }
+        cpu_threads: g.cpu_threads
+        start_ghz: g.start_ghz
+        stop_ghz: g.stop_ghz
+        points: g.points
+        cell_mm: g.cell_mm
+        padding_mm: g.padding_mm
+        graded_ratio: g.graded_ratio
+        max_timesteps: g.steps
+        end_criteria_db: g.end_db
+        boundary: g.boundary_name()
+        excitation: g.excitation_name()
+        density: g.density_name()
+        auto_ports: s.ports.is_empty()
+        ports
+    }
+}
+
+pub fn Setup.devices(s: Setup, gpus: [Gpu], cores: i64) -> Vec<DeviceInfo> {
+    let gpu = s.solver.backend_used() == GPU
+    let at = s.solver.gpu_index
+    let there = at >= 0 && at < gpus.len().to_i64()
+    let out: Vec<DeviceInfo> = [DeviceInfo { backend: "cpu", name: "CPU", compute_units: std.num.max(cores, 0).to_u64(), selected: !gpu || (!there && s.solver.gpu_fallback) }]
+    for i in 0..gpus.len() {
+        out.push(DeviceInfo { backend: "gpu", name: gpus[i].name.clone(), vendor: gpus[i].vendor.clone(), compute_units: gpus[i].units, memory_bytes: gpus[i].memory, index: i, selected: gpu && i.to_i64() == at })
+    }
+    out
+}
+
+/// A path's ending with its dot; none for a name that only begins with one.
+priv fn ending(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let name: view str = path[from..path.len()]
+    if name == ".." { return "" }
+    let dot = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    name[dot..name.len()]
+}
+
+/// Answers a run or an export: `setup` with the request's changes, which are not kept in any file.
+/// The rest is as for `simulate`.
+pub fn perform(b: pcbnew.board.Board, name: str, mut setup: Setup, change: Patch, gpus: [Gpu], run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks } fails { Bad } {
+    if !run && xml.is_empty() && touchstone.is_empty() { fail Bad { why: "Specify an XML or Touchstone path" } }
+    setup.apply(change, gpus, cores)?
+    simulate(b, name, setup, run, xml, touchstone, cores)?
+}
+
+/// Runs a setup on a board, or only draws it. `xml` and `touchstone` are the paths the files are
+/// wanted at, empty for none; Touchstone always needs a run. `cores` are the machine's processors.
+pub fn simulate(b: pcbnew.board.Board, name: str, setup: Setup, run: bool, xml: str, touchstone: str, cores: i64) -> Outcome needs { std.tasks.Tasks } fails { Bad } {
+    let g = setup.solver.clone()
+    let m = extract(b, name, setup, [])
+    let out = Outcome {}
+    for p in m.ports { out.ports.push(port_info(p)) }
+    let n = m.ports.len()
+    if !xml.is_empty() && ending(xml) != ".xml" { fail Bad { why: "Expected .xml output" } }
+    if !touchstone.is_empty() {
+        if ending(touchstone) != ".s${n}p" { fail Bad { why: "Touchstone extension must match the port count" } }
+        for p in m.ports { if p.ohm != m.ports[0].ohm { fail Bad { why: "Touchstone 1.x requires a common reference impedance" } } }
+    }
+    if run || !touchstone.is_empty() {
+        if n == 0 || n > 64 || (n * n).to_i64() * g.points > 1000000 || n.to_i64() * g.steps > 8000000 { fail Bad { why: "Missing ports or excessive port/sweep dimensions" } }
+        if g.backend_used() == EXTERNAL { fail Bad { why: "Select a native backend (auto, cpu or gpu)" } }
+        if m.cells() > 16000000 { fail Bad { why: "FDTD grid too large. Select a coarser mesh." } }
+        if g.backend_used() == GPU {
+            if !g.gpu_fallback { fail Bad { why: "GPU execution failed: No OpenCL GPU compute devices were detected." } }
+            out.fallback = true
+        }
+        let threads = if g.backend_used() == CPU_SINGLE { 1 } else { g.threads(cores) }
+        let r = solve(m, g, threads.to_u64())?
+        out.ran = true
+        out.backend = "cpu"
+        out.device_name = if threads == 1 { "Host CPU (1 thread)" } else { "Host CPU ($threads threads)" }
+        out.threads_used = threads
+        out.cell_count = r.nx * r.ny * r.nz
+        out.timesteps = r.steps
+        out.nx = r.nx
+        out.ny = r.ny
+        out.nz = r.nz
+        out.field_z_mm = r.field_z
+        out.field_samples = r.field.len()
+        out.dt_seconds = r.dt
+        out.final_energy_db = r.energy_db
+        for i in 0..r.ghz.len() {
+            let from = i * n * n
+            for k in from..from + n * n {
+                let (re, im) = (r.s[k].0, r.s[k].1)
+                let abs = std.f64.hypot(re, im)
+                if !std.f64.is_finite(abs) { fail Bad { why: "Non-finite FDTD output" } }
+                out.s.push(Sample { real: re, imag: im, db: 20.0 * std.f64.log10(std.f64.max(1.0e-15, abs)), phase_deg: std.f64.atan2(im, re) * 180.0 / PI })
+            }
+            for p in 0..n {
+                let (re, im) = (r.s[from + p * n + p].0, r.s[from + p * n + p].1)
+                let rest = Complex { re: 1.0 - re, im: -im }
+                if size(rest) < 1.0e-12 {
+                    out.zin.push(Impedance { singular: true })
+                    continue
+                }
+                let ohm = m.ports[p].ohm
+                let z = over(Complex { re: ohm * (1.0 + re), im: ohm * im }, rest)
+                out.zin.push(Impedance { real_ohm: z.re, imag_ohm: z.im })
+            }
+        }
+        if !touchstone.is_empty() { out.touchstone = pcbnew.ems.touchstone(r.ghz, r.s, n, r.ohm) }
+        out.frequency_ghz = r.ghz.clone()
+    }
+    if !xml.is_empty() { out.xml = drawing(m, g) }
+    out
+}

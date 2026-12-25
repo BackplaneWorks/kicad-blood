@@ -1,0 +1,104 @@
+/// The field simulator on a board of a track, an arc, a via and a zone. The numbers are KiCad 17.4's;
+/// `ems_oracle.py` compares whole boards.
+namespace pcbnew.ems
+
+const BOARD: str = r#"(kicad_pcb (version 20260101) (generator "pcbnew") (general (thickness 1.6))
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user))
+	(setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035))
+		(layer "dielectric 1" (type "core") (thickness 0.8) (material "FR4") (epsilon_r 4.2) (loss_tangent 0.01) addsublayer (thickness 0.4) (material "Glue"))
+		(layer "B.Cu" (type "copper") (thickness 0.035))))
+	(net 0 "") (net 1 "RF") (net 2 "GND")
+	(segment (start 10 10) (end 14 10) (width 0.6) (layer "F.Cu") (net "RF") (uuid "a0000000-0000-0000-0000-000000000001"))
+	(arc (start 14 10) (mid 15.414214 10.585786) (end 16 12) (width 0.6) (layer "F.Cu") (net "RF") (uuid "a0000000-0000-0000-0000-000000000002"))
+	(via (at 12 14) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "GND") (uuid "a0000000-0000-0000-0000-000000000003"))
+	(zone (net "GND") (layer "B.Cu") (uuid "a0000000-0000-0000-0000-000000000004") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+		(polygon (pts (xy 8 8) (xy 18 8) (xy 18 16) (xy 8 16)))
+		(filled_polygon (layer "B.Cu") (pts (xy 8 8) (xy 18 8) (xy 18 16) (xy 8 16))))
+)
+"#
+
+priv fn board() -> pcbnew.board.Board fails { pcbnew.board.Bad } { pcbnew.board.parse(BOARD)? }
+
+priv fn quick() -> Patch { Patch { backend: .Some("cpu"), density: .Some("coarse"), points: .Some(5), max_timesteps: .Some(400) } }
+
+priv fn refused(p: Patch) -> str {
+    let s = Setup {}
+    s.apply(p, [], 8) catch { Bad { why } => { return why } }
+    ""
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1.0e-9 }
+
+test "a run gives KiCad's matrix on any number of threads" {
+    provide { std.tasks.PoolTasks } {
+        for threads in [1i64, 3] {
+            let ask = quick()
+            ask.cpu_threads = .Some(threads)
+            let s = Setup {}
+            let r = perform(board()?, "/t/tiny.kicad_pcb", mut s, ask, [], true, "", "/t/a.s2p", 8)?
+            assert r.nx == 70 && r.ny == 65 && r.nz == 34 && r.cell_count == 154700 && r.timesteps == 800
+            assert r.field_z_mm == 1.002 && r.field_samples == 4550 && r.dt_seconds == 1.5880568073663864e-13
+            assert r.device_name == (if threads == 1 { "Host CPU (1 thread)" } else { "Host CPU (3 threads)" })
+            assert r.s.len() == 20 && r.zin.len() == 10
+            assert near(r.s[0].real, 0.25626806128243224) && near(r.s[0].imag, -1.4140853405847148e-06)
+            assert near(r.s[1].real, 0.003984713213155445) && near(r.s[2].real, 0.00403915141867663)
+            assert near(r.s[19].real, 0.24733742650556947) && near(r.s[19].imag, 7.361770686144708e-05)
+            assert std.f64.abs(r.zin[1].real_ohm - 82.87945595676396) < 1.0e-6
+            assert r.touchstone.starts_with("! Exported by KiCad EM Simulator (openEMS)\n! Ports: 2\n# GHz S DB R 50.00\n  0.100000   -11.826110   -0.000316   -47.874184   -0.101175   -47.992045   -0.101405   -12.130664    0.000314\n")
+        }
+    }
+}
+
+test "ports are found at the ends of the longest net" {
+    let m = extract(board()?, "", Setup {}, [])
+    assert m.name == "Untitled Board" && m.tracks.len() == 9 && m.barrels.len() == 1 && m.pours.len() == 1
+    assert m.ports.len() == 2 && m.ports[0].name == "P1 (RF)" && m.ports[1].x == 16.0 && m.ports[1].y == -12.0
+    assert m.ports[0].signal == 0 && m.ports[0].reference == 2 && m.ports[0].active && !m.ports[1].active
+}
+
+test "the drawing names every layer of the board" {
+    let s = Setup {}
+    let x = drawing(extract(board()?, "a & b", s, []), s.solver)
+    for want in [
+        "from a &amp; b -->", "<Material Name=\"substrate_1_Glue\">\n        <Property Epsilon=\"4.5000\" Kappa=\"0.000000e+00\"/>"
+        "<Property Epsilon=\"4.2000\" Kappa=\"1.179965e-02\"/>", "<Vertex X1=\"14.0473\" X2=\"-9.7037\"/>"
+        "<P2 X=\"12.0000\" Y=\"-14.0000\" Z=\"1.2525\"/>", "<Metal Name=\"copper_B.Cu\">", "<LumpedElement Name=\"port_2_R\" R=\"50.0000\" Caps=\"1\" Direction=\"2\">"
+    ] { assert x.contains(want) }
+}
+
+test "a board without a stackup gets FR4 between foils, less the solder mask" {
+    let at = BOARD.find("\t(setup") ?? 0
+    let end = BOARD.find("\t(net 0") ?? 0
+    let b = pcbnew.board.parse("${BOARD[0..at]}${BOARD[end..BOARD.len()]}")?
+    let m = extract(b, "", Setup {}, [])
+    assert m.sheets.len() == 3 && m.sheets[1].thickness == 1.51 && m.sheets[1].epsilon == 4.5
+}
+
+test "chosen nets bring the ground with them" {
+    let m = extract(board()?, "", Setup { scope: .Nets, nets: ["RF"] }, [])
+    assert m.tracks.len() == 9 && m.barrels.is_empty() && m.pours.len() == 1
+    let n = extract(board()?, "", Setup { scope: .Items, items: ["a0000000-0000-0000-0000-000000000003"] }, [])
+    assert n.tracks.is_empty() && n.barrels.len() == 1 && n.pours.len() == 1 && n.ports.is_empty()
+}
+
+test "settings are refused with KiCad's words" {
+    assert refused(Patch {}) == ""
+    assert refused(Patch { backend: .Some("fpga") }) == "Unknown openEMS option: fpga"
+    assert refused(Patch { points: .Some(4) }) == "Frequency sweep points must be between 5 and 4001."
+    assert refused(Patch { start_ghz: .Some(20.0) }) == "Stop frequency must be strictly greater than start frequency."
+    assert refused(Patch { gpu_name: .Some("none") }) == "Unknown OpenCL device"
+    assert refused(Patch { cpu_threads: .Some(65) }) == "Invalid CPU thread count"
+    assert refused(Patch { auto_ports: .Some(false) }) == "Manual mode requires ports"
+    assert refused(Patch { ports: [PortPatch { signal_layer: .Some(2) }] }) == "Invalid port coordinates, dimensions, impedance or copper layers"
+}
+
+test "the file beside a board comes back as it was written" {
+    assert sidecar("/a.b/tiny.kicad_pcb") == "/a.b/tiny.kicad_ems" && sidecar("") == ""
+    let s = Setup { shared: false, scope: .Nets, nets: ["Ü \"1\""], ports: [Port { id: 3, x: 0.1 }] }
+    let text = s.text()
+    let back = read_setup(text)?
+    assert back.text() == text && text.contains("    \"end_criteria_db\": -40.0,\n") && text.contains("\"selected_net_names\": [\n    \"Ü \\\"1\\\"\"\n  ],")
+    let said = ""
+    let _ = read_setup("{\"scope\": \"x\"}") catch { Bad { why } => { said = why; Setup {} } }
+    assert said == "[json.exception.type_error.302] type must be number, but is string"
+}

@@ -1,0 +1,204 @@
+/// The simulator's files: the CSXCAD drawing openEMS reads, and Touchstone. As KiCad's `openems_csxcad_xml.cpp`.
+namespace pcbnew.ems
+
+const PI: f64 = 3.14159265358979323846
+
+priv struct Page { out: std.bytes.Bytes }
+
+priv fn Page.say(mut p: Page, s: str) { p.out.push_str(s) }
+
+priv fn f4(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 4) }
+
+/// Six decimals and an exponent of two digits at least, as C prints it.
+fn e6(v: f64) -> str {
+    let s = std.text.fmt_f64_sci(v, 6)
+    let e = s.len()
+    for i in 0..s.len() { if s.byte(i) == 'e' { e = i } }
+    if e == s.len() { return s }
+    let sign = "+"
+    let from = e + 1
+    if from < s.len() && (s.byte(from) == '-' || s.byte(from) == '+') {
+        sign = if s.byte(from) == '-' { "-" } else { "+" }
+        from += 1
+    }
+    let digits: view str = s[from..s.len()]
+    "${s[0..e]}e$sign${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+priv fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;") }
+
+priv fn Page.point(mut p: Page, tag: str, x: f64, y: f64, z: f64) { p.say("            <$tag X=\"${f4(x)}\" Y=\"${f4(y)}\" Z=\"${f4(z)}\"/>\n") }
+
+priv fn Page.block(mut p: Page, priority: u64, a: (f64, f64, f64), b: (f64, f64, f64)) {
+    p.say("          <Box Priority=\"$priority\">\n")
+    p.point("P1", a.0, a.1, a.2)
+    p.point("P2", b.0, b.1, b.2)
+    p.say("          </Box>\n")
+}
+
+priv fn Page.post(mut p: Page, priority: u64, radius: f64, x: f64, y: f64, z0: f64, z1: f64) {
+    p.say("          <Cylinder Priority=\"$priority\" Radius=\"${f4(radius)}\">\n")
+    p.point("P1", x, y, z0)
+    p.point("P2", x, y, z1)
+    p.say("          </Cylinder>\n")
+}
+
+priv fn Page.vertex(mut p: Page, x: f64, y: f64) { p.say("            <Vertex X1=\"${f4(x)}\" X2=\"${f4(y)}\"/>\n") }
+
+priv fn Page.lines(mut p: Page, tag: str, all: [f64]) {
+    p.say("      <$tag>")
+    for i in 0..all.len() {
+        if i > 0 { p.say(",") }
+        p.say(f4(all[i]))
+    }
+    p.say("</$tag>\n")
+}
+
+priv fn Page.copper(mut p: Page, m: Model, s: Sheet) {
+    let on = false
+    for t in m.tracks { if t.layer == s.layer { on = true } }
+    for q in m.lands { if q.layer == s.layer { on = true } }
+    for q in m.pours { if q.layer == s.layer { on = true } }
+    if !on { return }
+    let z = 0.5 * (s.bottom + s.top)
+    p.say("      <Metal Name=\"copper_${escape(pcbnew.board.layer_name(s.layer))}\">\n")
+    p.say("        <FillColor R=\"212\" G=\"145\" B=\"60\" a=\"220\"/>\n        <Primitives>\n")
+    for t in m.tracks {
+        if t.layer != s.layer { continue }
+        let (dx, dy) = (t.x1 - t.x0, t.y1 - t.y0)
+        let len = std.f64.hypot(dx, dy)
+        let half = t.width * 0.5
+        if len < 1.0e-4 {
+            p.block(100, (t.x0 - half, t.y0 - half, z), (t.x0 + half, t.y0 + half, z))
+            continue
+        }
+        let (nx, ny) = (-dy / len * half, dx / len * half)
+        p.say("          <LinPoly Priority=\"100\" Elevation=\"${f4(z)}\" Length=\"0.0000\" NormDir=\"2\">\n")
+        p.vertex(t.x0 + nx, t.y0 + ny)
+        p.vertex(t.x1 + nx, t.y1 + ny)
+        p.vertex(t.x1 - nx, t.y1 - ny)
+        p.vertex(t.x0 - nx, t.y0 - ny)
+        p.say("          </LinPoly>\n")
+    }
+    for q in m.lands {
+        if q.layer != s.layer { continue }
+        if q.round { p.post(110, 0.5 * q.w, q.x, q.y, s.bottom, s.top) } else {
+            let (hx, hy) = (0.5 * q.w, 0.5 * q.h)
+            p.block(110, (q.x - hx, q.y - hy, z), (q.x + hx, q.y + hy, z))
+        }
+    }
+    for q in m.pours {
+        if q.layer != s.layer { continue }
+        p.say("          <LinPoly Priority=\"80\" Elevation=\"${f4(z)}\" Length=\"0.0000\" NormDir=\"2\">\n")
+        for v in q.ring { p.vertex(v.0, v.1) }
+        p.say("          </LinPoly>\n")
+    }
+    p.say("        </Primitives>\n      </Metal>\n")
+}
+
+priv fn Page.port(mut p: Page, m: Model, q: Port) {
+    let (a, b) = (m.height(layer_of(q.signal)), m.height(layer_of(q.reference)))
+    let (z0, z1) = (std.f64.min(a, b), std.f64.max(a, b))
+    if z1 - z0 < 0.05 {
+        z0 = m.z0
+        z1 = m.z1
+    }
+    let (x0, x1) = (q.x - 0.5 * q.width, q.x + 0.5 * q.width)
+    let (y0, y1) = (q.y - 0.5 * q.length, q.y + 0.5 * q.length)
+    let zm = 0.5 * (z0 + z1)
+    let end = "        </Primitives>\n"
+    p.say("      <LumpedElement Name=\"port_${q.id}_R\" R=\"${f4(q.ohm)}\" Caps=\"1\" Direction=\"2\">\n        <Primitives>\n")
+    p.block(200, (x0, y0, z0), (x1, y1, z1))
+    p.say("$end      </LumpedElement>\n")
+    if q.active {
+        p.say("      <Excitation Name=\"port_${q.id}_excite\" Type=\"0\" Excite=\"0,0,-1\">\n        <Primitives>\n")
+        p.block(200, (x0, y0, z0), (x1, y1, z1))
+        p.say("$end      </Excitation>\n")
+    }
+    p.say("      <ProbeBox Name=\"port_${q.id}_ut\" Type=\"0\">\n        <Primitives>\n")
+    p.block(200, (q.x, q.y, z0), (q.x, q.y, z1))
+    p.say("$end      </ProbeBox>\n      <ProbeBox Name=\"port_${q.id}_it\" Type=\"1\">\n        <Primitives>\n")
+    p.block(200, (x0, y0, zm), (x1, y1, zm))
+    p.say("$end      </ProbeBox>\n")
+}
+
+/// The drawing of a model with its run.
+pub fn drawing(m: Model, g: Solver) -> str {
+    let p = Page { out: std.bytes.Bytes.new() }
+    let f0 = 0.5 * (g.start_ghz + g.stop_ghz) * 1.0e9
+    let fc = std.f64.max(0.05e9, 0.5 * (g.stop_ghz - g.start_ghz) * 1.0e9)
+    let edge = std.text.ascii_upper_str(g.boundary_name())
+    p.say("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?>\n")
+    p.say("<!-- Generated by KiCad EM Simulator (openEMS) from ${escape(m.name)} -->\n<openEMS>\n")
+    p.say("  <FDTD NumberOfTimesteps=\"${g.steps}\" endCriteria=\"${e6(std.f64.pow(10.0, g.end_db / 10.0))}\" f_max=\"${e6(g.stop_ghz * 1.0e9)}\">\n")
+    p.say("    <Excitation Type=\"${g.excitation_used()}\" f0=\"${e6(f0)}\" fc=\"${e6(fc)}\"/>\n")
+    p.say("    <BoundaryCond xmin=\"$edge\" xmax=\"$edge\" ymin=\"$edge\" ymax=\"$edge\" zmin=\"$edge\" zmax=\"$edge\"/>\n")
+    p.say("  </FDTD>\n  <ContinuousStructure CoordSystem=\"0\">\n    <Properties>\n")
+    let n: u64 = 0
+    for s in m.sheets {
+        if s.copper { continue }
+        n += 1
+        let kappa = 2.0 * PI * f0 * 8.8541878128e-12 * s.epsilon * s.loss
+        p.say("      <Material Name=\"${escape("substrate_${n}_${s.material}")}\">\n")
+        p.say("        <Property Epsilon=\"${f4(s.epsilon)}\" Kappa=\"${e6(kappa)}\"/>\n")
+        p.say("        <FillColor R=\"46\" G=\"139\" B=\"87\" a=\"120\"/>\n        <Primitives>\n")
+        p.block(10, (m.x0, m.y0, s.bottom), (m.x1, m.y1, s.top))
+        p.say("        </Primitives>\n      </Material>\n")
+    }
+    for s in m.sheets { if s.copper { p.copper(m, s) } }
+    if !m.barrels.is_empty() {
+        p.say("      <Metal Name=\"vias\">\n        <FillColor R=\"230\" G=\"180\" B=\"50\" a=\"255\"/>\n        <Primitives>\n")
+        for v in m.barrels {
+            let (a, b) = (m.height(v.bottom), m.height(v.top))
+            p.post(120, 0.5 * v.diameter, v.x, v.y, std.f64.min(a, b), std.f64.max(a, b))
+        }
+        p.say("        </Primitives>\n      </Metal>\n")
+    }
+    for q in m.ports { p.port(m, q) }
+    if g.write_field {
+        let z = m.height(0)
+        p.say("      <DumpBox Name=\"Et_slice\" DumpType=\"0\" DumpMode=\"2\">\n        <Primitives>\n")
+        p.block(0, (m.x0, m.y0, z), (m.x1, m.y1, z))
+        p.say("        </Primitives>\n      </DumpBox>\n")
+    }
+    p.say("    </Properties>\n    <RectilinearGrid DeltaUnit=\"0.001\" CoordSystem=\"0\">\n")
+    p.lines("XLines", m.xs)
+    p.lines("YLines", m.ys)
+    p.lines("ZLines", m.zs)
+    p.say("    </RectilinearGrid>\n  </ContinuousStructure>\n</openEMS>\n")
+    p.out.to_str() ?? ""
+}
+
+priv fn right(v: f64, width: u64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even(v, 6)
+    let out = std.bytes.Bytes.new()
+    for _ in s.len()..std.num.max(width, s.len()) { out.push_byte(' ') }
+    out.push_str(s)
+    out.to_str() ?? ""
+}
+
+priv fn pair(v: (f64, f64)) -> str {
+    let db = 20.0 * std.f64.log10(std.f64.max(1.0e-12, std.f64.hypot(v.0, v.1)))
+    "  ${right(db, 11)} ${right(std.f64.atan2(v.1, v.0) * (180.0 / PI), 11)}"
+}
+
+/// Magnitude in dB and angle of each sample, `s` by frequency, receiving port, driven port.
+pub fn touchstone(ghz: [f64], s: [(f64, f64)], ports: u64, ohm: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("! Exported by KiCad EM Simulator (openEMS)\n! Ports: $ports\n# GHz S DB R ${std.text.fmt_f64_fixed_ties_even(ohm, 2)}\n")
+    for f in 0..ghz.len() {
+        let at = f * ports * ports
+        out.push_str(right(ghz[f], 10))
+        if ports == 2 {
+            // Two ports go down the columns, more go along the rows.
+            for k in [0u64, 2, 1, 3] { out.push_str(pair(s[at + k])) }
+        } else {
+            for r in 0..ports {
+                if r > 0 { out.push_str("\n          ") }
+                for c in 0..ports { out.push_str(pair(s[at + r * ports + c])) }
+            }
+        }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}

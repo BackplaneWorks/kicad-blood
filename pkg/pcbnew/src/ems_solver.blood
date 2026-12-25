@@ -1,0 +1,716 @@
+/// The field solver itself: Maxwell's equations stepped through time on a graded grid, once for
+/// each port, then turned into S-parameters. As KiCad's `openems_fdtd_solver.cpp`: the same
+/// numbers of the same size in the same order, so results agree to rounding whatever the threads.
+///
+/// Fields lie plane by plane, x then y then z of each plane, so that a run of planes is one piece
+/// a thread can have to itself.
+namespace pcbnew.ems
+
+const C0: f64 = 299792458.0
+const MU0: f64 = 4.0 * PI * 1.0e-7
+const EPS0: f64 = 1.0 / (MU0 * C0 * C0)
+
+@derive(Copy)
+priv struct Gap {
+    i0: u64
+    i1: u64
+    j0: u64
+    j1: u64
+    k0: u64
+    k1: u64
+    ohm: f32
+    area: f32
+    share: f32
+}
+
+priv struct Grid {
+    nx: u64
+    ny: u64
+    nz: u64
+    dt: f32 = 0.0
+    slice: u64 = 0
+    mur: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    dz: Vec<f32> = []
+    ix: Vec<f32> = []
+    iy: Vec<f32> = []
+    iz: Vec<f32> = []
+    dual_x: Vec<f32> = []
+    dual_y: Vec<f32> = []
+    dual_z: Vec<f32> = []
+    /// What stays of the electric field and what the curl adds, laid out as the field is.
+    ca: Vec<f32> = []
+    cb: Vec<f32> = []
+    /// The same of the magnetic field, one for all three directions.
+    da: Vec<f32> = []
+    db: Vec<f32> = []
+    ports: Vec<Gap> = []
+    wave: Vec<f32> = []
+}
+
+/// One sample of a run's matrix and what comes out of it.
+pub struct Result {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    /// Of all ports together.
+    pub steps: u64 = 0
+    pub dt: f64 = 0.0
+    pub energy_db: f64 = 0.0
+    pub ports: u64 = 0
+    pub ohm: f64 = 50.0
+    pub ghz: Vec<f64> = []
+    /// By frequency, receiving port, driven port.
+    pub s: Vec<(f64, f64)> = []
+    /// Port voltages and currents while the first port is driven: by step, then port.
+    pub volts: Vec<f32> = []
+    pub amps: Vec<f32> = []
+    pub source: Vec<f32> = []
+    pub energies: Vec<(u64, f64)> = []
+    /// Strongest electric field at each point of the plane through the driven copper, x first.
+    pub field: Vec<f32> = []
+    pub field_z: f64 = 0.0
+}
+
+priv fn f(v: f64) -> f32 { std.f64.to_f32(v) }
+priv fn d(v: f32) -> f64 { std.f32.to_f64(v) }
+
+priv fn nearest(lines: [f64], at: f64) -> u64 {
+    let (lo, hi) = (0u64, lines.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lines[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == lines.len() { return lines.len() - 1 }
+    if lo == 0 { return 0 }
+    if std.f64.abs(lines[lo] - at) < std.f64.abs(lines[lo - 1] - at) { lo } else { lo - 1 }
+}
+
+priv fn apart(px: f64, py: f64, t: Track) -> f64 {
+    let (vx, vy) = (t.x1 - t.x0, t.y1 - t.y0)
+    let (wx, wy) = (px - t.x0, py - t.y0)
+    let c1 = vx * wx + vy * wy
+    if c1 <= 0.0 { return wx * wx + wy * wy }
+    let c2 = vx * vx + vy * vy
+    if c2 <= c1 {
+        let (dx, dy) = (px - t.x1, py - t.y1)
+        return dx * dx + dy * dy
+    }
+    let k = c1 / c2
+    let (dx, dy) = (px - (t.x0 + k * vx), py - (t.y0 + k * vy))
+    dx * dx + dy * dy
+}
+
+/// Cell sizes in metres with their inverses, and the inverses of the cells between middles.
+priv fn sizes(mm: [f64]) -> (Vec<f32>, Vec<f32>, Vec<f32>, f64) {
+    let n = mm.len()
+    let (size, inverse, dual): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    let least = 1.0e9
+    for i in 0..n {
+        let v = (if i + 1 < n { mm[i + 1] - mm[i] } else { mm[n - 1] - mm[n - 2] }) * 1.0e-3
+        v = std.f64.max(v, 1.0e-6)
+        size.push(f(v))
+        inverse.push(f(1.0 / v))
+        least = std.f64.min(least, v)
+    }
+    for i in 0..n {
+        let v = if i > 0 && i + 1 < n { 0.5 * d(size[i - 1] + size[i]) } else { d(size[i]) }
+        dual.push(f(1.0 / v))
+    }
+    (size, inverse, dual, least)
+}
+
+/// Where the edges of the grid are metal, by direction.
+priv struct Metal { nx: u64, ny: u64, nz: u64, x: Vec<bool>, y: Vec<bool>, z: Vec<bool> }
+
+priv fn Metal.at(m: Metal, i: u64, j: u64, k: u64) -> u64 { (k * m.ny + j) * m.nx + i }
+
+priv fn Metal.stamp(mut m: Metal, i: u64, j: u64, k: u64) {
+    if i < 1 || i + 1 >= m.nx || j < 1 || j + 1 >= m.ny || k < 1 || k + 1 >= m.nz { return }
+    let id = m.at(i, j, k)
+    m.x[id] = true
+    m.y[id] = true
+}
+
+priv fn stamp_copper(mut p: Metal, m: Model) {
+    let (nx, ny) = (p.nx, p.ny)
+    let used: u64 = 0
+    for t in m.tracks {
+        used |= pcbnew.board.bit(t.layer)
+        let k = nearest(m.zs, m.height(t.layer))
+        let half = t.width * 0.5
+        let reach = half * half
+        let (x0, x1) = (std.f64.min(t.x0, t.x1) - half, std.f64.max(t.x0, t.x1) + half)
+        let (y0, y1) = (std.f64.min(t.y0, t.y1) - half, std.f64.max(t.y0, t.y1) + half)
+        for j in 1..ny - 1 {
+            let y = m.ys[j]
+            if y < y0 - 0.5 || y > y1 + 0.5 { continue }
+            for i in 1..nx - 1 {
+                let x = m.xs[i]
+                if x < x0 - 0.5 || x > x1 + 0.5 { continue }
+                if apart(0.5 * (x + m.xs[i + 1]), y, t) <= reach { p.x[(k * ny + j) * nx + i] = true }
+                if apart(x, 0.5 * (y + m.ys[j + 1]), t) <= reach { p.y[(k * ny + j) * nx + i] = true }
+            }
+        }
+    }
+    for q in m.lands {
+        used |= pcbnew.board.bit(q.layer)
+        let k = nearest(m.zs, m.height(q.layer))
+        let (hx, hy) = (q.w * 0.5, q.h * 0.5)
+        let reach = std.f64.max(hx, hy)
+        for j in 1..ny - 1 {
+            let dy = m.ys[j] - q.y
+            if std.f64.abs(dy) > reach + 0.5 { continue }
+            for i in 1..nx - 1 {
+                let dx = m.xs[i] - q.x
+                if std.f64.abs(dx) > reach + 0.5 { continue }
+                if if q.round { dx * dx + dy * dy <= reach * reach } else { std.f64.abs(dx) <= hx && std.f64.abs(dy) <= hy } { p.stamp(i, j, k) }
+            }
+        }
+        if q.through {
+            let (a, b) = (nearest(m.zs, m.height(2)), nearest(m.zs, m.height(0)))
+            let (i, j) = (nearest(m.xs, q.x), nearest(m.ys, q.y))
+            for k in std.num.min(a, b)..std.num.max(a, b) {
+                let id = p.at(i, j, k)
+                p.z[id] = true
+            }
+        }
+    }
+    for q in m.pours {
+        if q.ring.len() < 3 { continue }
+        used |= pcbnew.board.bit(q.layer)
+        stamp_pour(mut p, m, q, nearest(m.zs, m.height(q.layer)))
+    }
+    for v in m.barrels {
+        let (a, b) = (nearest(m.zs, m.height(v.bottom)), nearest(m.zs, m.height(v.top)))
+        let (k0, k1) = (std.num.min(a, b), std.num.max(a, b))
+        let r = 0.5 * v.diameter
+        for j in 1..ny - 1 {
+            let dy = m.ys[j] - v.y
+            if std.f64.abs(dy) > r + 0.5 { continue }
+            for i in 1..nx - 1 {
+                let dx = m.xs[i] - v.x
+                if std.f64.abs(dx) > r + 0.5 || dx * dx + dy * dy > r * r { continue }
+                p.stamp(i, j, k0)
+                p.stamp(i, j, k1)
+                for k in k0..k1 {
+                    let id = p.at(i, j, k)
+                    p.z[id] = true
+                }
+            }
+        }
+    }
+    // A port needs a plane to work against: a layer without any copper counts as solid.
+    let bare: Set<i64> = Set.new()
+    for q in m.ports {
+        let l = layer_of(q.reference)
+        if bare.contains(q.reference) || (used & pcbnew.board.bit(l)) != 0 { continue }
+        let _ = bare.insert(q.reference)
+        let k = nearest(m.zs, m.height(l))
+        for j in 1..ny - 1 {
+            if m.ys[j] < m.y0 - 0.5 || m.ys[j] > m.y1 + 0.5 { continue }
+            for i in 1..nx - 1 { if !(m.xs[i] < m.x0 - 0.5 || m.xs[i] > m.x1 + 0.5) { p.stamp(i, j, k) } }
+        }
+    }
+}
+
+// Each row of the grid meets the outline at a few places; a point is inside when an odd number of them lie beyond it.
+priv fn stamp_pour(mut p: Metal, m: Model, q: Pour, k: u64) {
+    let (x0, x1, y0, y1) = (1.0e9f64, -1.0e9f64, 1.0e9f64, -1.0e9f64)
+    for v in q.ring {
+        x0 = std.f64.min(x0, v.0)
+        x1 = std.f64.max(x1, v.0)
+        y0 = std.f64.min(y0, v.1)
+        y1 = std.f64.max(y1, v.1)
+    }
+    let n = q.ring.len()
+    let meets: Vec<Vec<f64>> = []
+    for _ in 0..p.ny { meets.push([]) }
+    for i in 0..n {
+        let (a, b) = (q.ring[i], q.ring[if i == 0 { n - 1 } else { i - 1 }])
+        if a.1 == b.1 { continue }
+        let (lo, hi) = (std.f64.min(a.1, b.1), std.f64.max(a.1, b.1))
+        let j = first_from(m.ys, lo)
+        while j < p.ny && m.ys[j] < hi {
+            meets[j].push((b.0 - a.0) * (m.ys[j] - a.1) / (b.1 - a.1 + 1.0e-18) + a.0)
+            j += 1
+        }
+    }
+    for j in 1..p.ny - 1 {
+        if m.ys[j] < y0 - 0.1 || m.ys[j] > y1 + 0.1 { continue }
+        for i in 1..p.nx - 1 {
+            if m.xs[i] < x0 - 0.1 || m.xs[i] > x1 + 0.1 { continue }
+            let inside = false
+            for x in meets[j] { if m.xs[i] < x { inside = !inside } }
+            if inside { p.stamp(i, j, k) }
+        }
+    }
+}
+
+priv fn first_from(lines: [f64], at: f64) -> u64 {
+    let (lo, hi) = (0u64, lines.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lines[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn hold(v: u64, lo: u64, hi: u64) -> u64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+priv fn put_port(mut g: Grid, mut p: Metal, mut sig: Vec<f32>, m: Model, q: Port) {
+    let (nx, ny, nz) = (g.nx, g.ny, g.nz)
+    let i0 = nearest(m.xs, q.x - 0.5 * q.width)
+    let i1 = nearest(m.xs, q.x + 0.5 * q.width)
+    let j0 = nearest(m.ys, q.y - 0.5 * q.length)
+    let j1 = nearest(m.ys, q.y + 0.5 * q.length)
+    let at = nearest(m.zs, m.height(layer_of(q.signal)))
+    let to = nearest(m.zs, m.height(layer_of(q.reference)))
+    let (k0, k1) = (std.num.min(at, to), std.num.max(at, to))
+    i0 = hold(i0, 2, nx - 3)
+    i1 = hold(std.num.max(i0, i1), 2, nx - 3)
+    j0 = hold(j0, 2, ny - 3)
+    j1 = hold(std.num.max(j0, j1), 2, ny - 3)
+    k0 = hold(k0, 1, nz - 3)
+    k1 = hold(std.num.max(k0 + 1, k1), 2, nz - 2)
+    let (width, length, height) = (0.0f64, 0.0f64, 0.0f64)
+    for i in i0..i1 + 1 { width += 1.0 / d(g.dual_x[i]) }
+    for j in j0..j1 + 1 { length += 1.0 / d(g.dual_y[j]) }
+    for k in k0..k1 { height += d(g.dz[k]) }
+    let area = std.f64.max(1.0e-12, width * length)
+    let ohm = std.f64.max(1.0, q.ohm)
+    let more = f(height / (ohm * area))
+    for k in k0..k1 {
+        for j in j0..j1 + 1 {
+            for i in i0..i1 + 1 {
+                let id = p.at(i, j, k)
+                p.z[id] = false
+                sig[id] += more
+            }
+        }
+    }
+    for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+            p.stamp(i, j, k0)
+            p.stamp(i, j, k1)
+        }
+    }
+    g.ports.push(Gap { i0, i1, j0, j1, k0, k1, ohm: f(ohm), area: f(area), share: 1.0f32 / f(((i1 - i0 + 1) * (j1 - j0 + 1)).to_f64()) })
+    if q.active { g.slice = std.num.max(k0, if at == 0 { 0 } else { at - 1 }) }
+}
+
+priv fn pulse(s: Solver, dt: f64) -> Vec<f32> {
+    let (from, to) = (s.start_ghz * 1.0e9, s.stop_ghz * 1.0e9)
+    let f0 = 0.5 * (from + to)
+    let out: Vec<f32> = []
+    let kind = s.excitation_used()
+    let base = from <= 0.15 * to
+    let tau = if kind == 0 { if base { 0.42 / to } else { 0.85 / (PI * std.f64.max(0.1e9, 0.5 * (to - from))) } } else { 0.25 / std.f64.max(1.0e9, to) }
+    let t0 = (if kind == 0 { 3.5 } else { 4.0 }) * tau
+    let ramp = 2.0 / std.f64.max(1.0e8, f0)
+    for n in 0..s.steps {
+        let t = n.to_f64() * dt
+        if kind == 1 {
+            out.push(f(std.f64.min(1.0, t / ramp) * std.f64.sin(2.0 * PI * f0 * t)))
+            continue
+        }
+        let arg = (t - t0) / tau
+        let bell = std.f64.exp(-arg * arg)
+        out.push(f(if kind == 2 || base { bell } else { bell * std.f64.cos(2.0 * PI * f0 * (t - t0)) }))
+    }
+    out
+}
+
+priv fn build(m: Model, s: Solver) -> Option<Grid> {
+    let (nx, ny, nz) = (m.xs.len(), m.ys.len(), m.zs.len())
+    if nx < 8 || ny < 8 || nz < 6 { return .None }
+    let plane = nx * ny
+    let total = plane * nz
+    let (dx, ix, dual_x, least_x) = sizes(m.xs)
+    let (dy, iy, dual_y, least_y) = sizes(m.ys)
+    let (dz, iz, dual_z, least_z) = sizes(m.zs)
+    let step = 0.95 / (C0 * std.f64.sqrt(1.0 / (least_x * least_x) + 1.0 / (least_y * least_y) + 1.0 / (least_z * least_z)))
+    let mur: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ends = [dx[0], dx[nx - 2], dy[0], dy[ny - 2], dz[0], dz[nz - 2]]
+    for i in 0..6 { mur[i] = f((C0 * step - d(ends[i])) / (C0 * step + d(ends[i]))) }
+    let g = Grid { nx, ny, nz, dt: f(step), mur, dz, ix, iy, iz, dual_x, dual_y, dual_z }
+
+    // Along the sheets, and across them.
+    let flat: Vec<f32> = Vec.filled(total, 1.0f32)
+    let flat_sig: Vec<f32> = Vec.filled(total, 0.0f32)
+    let deep: Vec<f32> = Vec.filled(total, 1.0f32)
+    let deep_sig: Vec<f32> = Vec.filled(total, 0.0f32)
+    let middle = 0.5 * (s.start_ghz + s.stop_ghz) * 1.0e9
+    for q in m.sheets {
+        if q.copper { continue }
+        let er = f(std.f64.max(1.0, q.epsilon))
+        let kappa = f(2.0 * PI * middle * EPS0 * q.epsilon * q.loss)
+        for k in 0..nz {
+            let z = m.zs[k]
+            let zm = if k + 1 < nz { 0.5 * (z + m.zs[k + 1]) } else { z }
+            let on = z >= q.bottom - 1.0e-4 && z <= q.top + 1.0e-4
+            let across = zm >= q.bottom && zm <= q.top
+            if !on && !across { continue }
+            let edge = std.f64.abs(z - q.bottom) < 0.04 || std.f64.abs(z - q.top) < 0.04
+            let half_er = if edge { 0.5f32 * (1.0f32 + er) } else { er }
+            let half_sig = if edge { 0.5f32 * kappa } else { kappa }
+            for j in 0..ny {
+                if m.ys[j] < m.y0 - 0.5 || m.ys[j] > m.y1 + 0.5 { continue }
+                for i in 0..nx {
+                    if m.xs[i] < m.x0 - 0.5 || m.xs[i] > m.x1 + 0.5 { continue }
+                    let id = (k * ny + j) * nx + i
+                    if on {
+                        if half_er > flat[id] { flat[id] = half_er }
+                        if half_sig > flat_sig[id] { flat_sig[id] = half_sig }
+                    }
+                    if across {
+                        deep[id] = er
+                        deep_sig[id] = kappa
+                    }
+                }
+            }
+        }
+    }
+
+    let p = Metal { nx, ny, nz, x: Vec.filled(total, false), y: Vec.filled(total, false), z: Vec.filled(total, false) }
+    stamp_copper(mut p, m)
+    g.slice = nearest(m.zs, m.height(0))
+    for q in m.ports { put_port(mut g, mut p, mut deep_sig, m, q) }
+    g.slice = hold(g.slice, 1, nz - 2)
+
+    let edge = s.boundary_used()
+    let thick: u64 = if edge == 0 { 8 } else { 0 }
+    let mean = (least_x + least_y + least_z) / 3.0
+    let most = if thick > 0 { 2.6 / (376.730313668 * std.f64.max(mean, 1.0e-4) * thick.to_f64()) } else { 0.0 }
+    let dt = d(g.dt)
+    g.ca = Vec.filled(3 * total, 0.0f32)
+    g.cb = Vec.filled(3 * total, 0.0f32)
+    g.da = Vec.filled(total, 0.0f32)
+    g.db = Vec.filled(total, 0.0f32)
+    for k in 0..nz {
+        let fz = guard(k, nz, thick)
+        for j in 0..ny {
+            let fy = guard(j, ny, thick)
+            for i in 0..nx {
+                let id = (k * ny + j) * nx + i
+                let outer = i == 0 || i + 1 == nx || j == 0 || j + 1 == ny || k == 0 || k + 1 == nz
+                let loss = most * std.f64.min(1.5, guard(i, nx, thick) + fy + fz)
+                for c in 0..3 {
+                    if (outer && edge == 2) || (if c == 0 { p.x[id] } else if c == 1 { p.y[id] } else { p.z[id] }) { continue }
+                    let rel = d(if c == 2 { deep[id] } else { flat[id] })
+                    let sig = d(if c == 2 { deep_sig[id] } else { flat_sig[id] }) + loss * rel
+                    let eps = EPS0 * rel
+                    let alpha = (sig * dt) / (2.0 * eps)
+                    let at = (3 * k + c) * plane + j * nx + i
+                    g.ca[at] = f((1.0 - alpha) / (1.0 + alpha))
+                    g.cb[at] = f((dt / eps) / (1.0 + alpha))
+                }
+                if outer && edge == 3 { continue }
+                let alpha = (loss * (MU0 / EPS0) * dt) / (2.0 * MU0)
+                g.da[id] = f((1.0 - alpha) / (1.0 + alpha))
+                g.db[id] = f((dt / MU0) / (1.0 + alpha))
+            }
+        }
+    }
+    g.wave = pulse(s, dt)
+    .Some(g)
+}
+
+/// How far a cell is into the absorbing rim.
+priv fn guard(i: u64, n: u64, thick: u64) -> f64 {
+    let dist = std.num.min(i, n - 1 - i)
+    if dist >= thick { return 0.0 }
+    let u = (thick - dist).to_f64() / thick.to_f64()
+    u * u * u
+}
+
+/// One row: `out = c·out + e·((P₁−P₀)·s − (Q₁−Q₀)·t)`. An empty `s` or `t` list stands for the one number beside it.
+priv fn row(mut out: [f32], c: [f32], e: [f32], p1: [f32], p0: [f32], q1: [f32], q0: [f32], s: [f32], s1: f32, t: [f32], t1: f32) {
+    let n = out.len()
+    let (vs, vt) = (std.simd.f32x8.splat(s1), std.simd.f32x8.splat(t1))
+    let (many_s, many_t) = (!s.is_empty(), !t.is_empty())
+    let i: u64 = 0
+    while i + 8 <= n {
+        if many_s { vs = std.simd.f32x8.load_slice(s, i) }
+        if many_t { vt = std.simd.f32x8.load_slice(t, i) }
+        let a = (std.simd.f32x8.load_slice(p1, i) - std.simd.f32x8.load_slice(p0, i)) * vs
+        let b = (std.simd.f32x8.load_slice(q1, i) - std.simd.f32x8.load_slice(q0, i)) * vt
+        let v = std.simd.f32x8.load_slice(c, i) * std.simd.f32x8.load_slice(out, i) + std.simd.f32x8.load_slice(e, i) * (a - b)
+        std.simd.f32x8.store_slice(v, mut out, i)
+        i += 8
+    }
+    while i < n {
+        let a = (p1[i] - p0[i]) * (if many_s { s[i] } else { s1 })
+        let b = (q1[i] - q0[i]) * (if many_t { t[i] } else { t1 })
+        out[i] = c[i] * out[i] + e[i] * (a - b)
+        i += 1
+    }
+}
+
+const ONE: [f32; 0] = []
+
+/// Steps the magnetic field of the planes from `first` on, all that `part` holds.
+priv fn step_h(mut part: [f32], first: u64, g: Grid, e: [f32]) {
+    let (nx, ny) = (g.nx, g.ny)
+    let plane = nx * ny
+    let n = nx - 1
+    for r in 0..part.len() / (3 * plane) {
+        let k = first + r
+        if k + 1 >= g.nz { return }
+        let iz = g.iz[k]
+        for j in 0..ny - 1 {
+            let iy = g.iy[j]
+            let at = j * nx
+            let x = 3 * k * plane + at
+            let (y, z, up) = (x + plane, x + 2 * plane, 3 * plane)
+            let id = k * plane + at
+            let (c, w): ([f32], [f32]) = (g.da[id..id + n], g.db[id..id + n])
+            let o = 3 * r * plane + at
+            row(mut part[o..o + n], c, w, e[y + up..y + up + n], e[y..y + n], e[z + nx..z + nx + n], e[z..z + n], ONE, iz, ONE, iy)
+            o += plane
+            row(mut part[o..o + n], c, w, e[z + 1..z + 1 + n], e[z..z + n], e[x + up..x + up + n], e[x..x + n], g.ix[0..n], 0.0, ONE, iz)
+            o += plane
+            row(mut part[o..o + n], c, w, e[x + nx..x + nx + n], e[x..x + n], e[y + 1..y + 1 + n], e[y..y + n], ONE, iy, g.ix[0..n], 0.0)
+        }
+    }
+}
+
+/// Steps the electric field of the planes from `first` on.
+priv fn step_e(mut part: [f32], first: u64, g: Grid, h: [f32]) {
+    let (nx, ny) = (g.nx, g.ny)
+    let plane = nx * ny
+    let n = nx - 1
+    for r in 0..part.len() / (3 * plane) {
+        let k = first + r
+        if k + 1 >= g.nz { return }
+        let iz = g.dual_z[k]
+        for j in 0..ny - 1 {
+            let iy = g.dual_y[j]
+            let at = j * nx
+            let x = 3 * k * plane + at
+            let (y, z, up) = (x + plane, x + 2 * plane, 3 * plane)
+            let o = 3 * r * plane + at
+            if j > 0 && k > 0 { row(mut part[o..o + n], g.ca[x..x + n], g.cb[x..x + n], h[z..z + n], h[z - nx..z - nx + n], h[y..y + n], h[y - up..y - up + n], ONE, iy, ONE, iz) }
+            // The first column of these two stays as it is.
+            let m = n - 1
+            o += plane + 1
+            let (x1, y1, z1) = (x + 1, y + 1, z + 1)
+            if k > 0 { row(mut part[o..o + m], g.ca[y1..y1 + m], g.cb[y1..y1 + m], h[x1..x1 + m], h[x1 - up..x1 - up + m], h[z1..z1 + m], h[z..z + m], ONE, iz, g.dual_x[1..1 + m], 0.0) }
+            o += plane
+            if j > 0 { row(mut part[o..o + m], g.ca[z1..z1 + m], g.cb[z1..z1 + m], h[y1..y1 + m], h[y..y + m], h[x1..x1 + m], h[x1 - nx..x1 - nx + m], g.dual_x[1..1 + m], 0.0, ONE, iy) }
+        }
+    }
+}
+
+/// The planes next to the six faces, kept from before a step to carry waves out of the box.
+/// Each entry: which face, the point on it and its neighbour inside.
+priv struct Rim { face: Vec<u64>, at: Vec<u64>, inner: Vec<u64>, kept: Vec<f32> }
+
+priv fn rim(g: Grid) -> Rim {
+    let r = Rim { face: [], at: [], inner: [], kept: [] }
+    let (nx, ny, nz) = (g.nx, g.ny, g.nz)
+    let plane = nx * ny
+    let add = [(1u64, 2u64), (0, 2), (0, 1)]
+    for face in 0..6 {
+        let pair = add[face / 2]
+        let (nu, nv) = if face < 2 { (ny, nz) } else if face < 4 { (nx, nz) } else { (nx, ny) }
+        for v in 1..nv - 1 {
+            for u in 1..nu - 1 {
+                for c in [pair.0, pair.1] {
+                    let (a, b) = if face == 0 { (cell(plane, nx, c, 0, u, v), cell(plane, nx, c, 1, u, v)) } else if face == 1 { (cell(plane, nx, c, nx - 1, u, v), cell(plane, nx, c, nx - 2, u, v)) } else if face == 2 { (cell(plane, nx, c, u, 0, v), cell(plane, nx, c, u, 1, v)) } else if face == 3 { (cell(plane, nx, c, u, ny - 1, v), cell(plane, nx, c, u, ny - 2, v)) } else if face == 4 { (cell(plane, nx, c, u, v, 0), cell(plane, nx, c, u, v, 1)) } else { (cell(plane, nx, c, u, v, nz - 1), cell(plane, nx, c, u, v, nz - 2)) }
+                    r.face.push(face)
+                    r.at.push(a)
+                    r.inner.push(b)
+                }
+            }
+        }
+    }
+    r.kept = Vec.filled(r.at.len(), 0.0f32)
+    r
+}
+
+priv fn cell(plane: u64, nx: u64, c: u64, i: u64, j: u64, k: u64) -> u64 { (3 * k + c) * plane + j * nx + i }
+
+priv struct Drive { volts: Vec<f32> = [], amps: Vec<f32> = [], energies: Vec<(u64, f64)> = [], field: Vec<f32> = [], steps: u64 = 0 }
+
+priv fn feed(mut e: Vec<f32>, h: [f32], g: Grid, port: u64, source: f32, driven: bool, mut out: Drive) {
+    let q = g.ports[port]
+    let (nx, plane) = (g.nx, g.nx * g.ny)
+    if driven && source != 0.0 {
+        let push = source / (q.ohm * q.area)
+        for k in q.k0..q.k1 {
+            for j in q.j0..q.j1 + 1 {
+                for i in q.i0..q.i1 + 1 {
+                    let id = cell(plane, nx, 2, i, j, k)
+                    e[id] -= g.cb[id] * push
+                }
+            }
+        }
+    }
+    let volts = 0.0f32
+    for j in q.j0..q.j1 + 1 {
+        for i in q.i0..q.i1 + 1 {
+            let column = 0.0f32
+            for k in q.k0..q.k1 { column -= e[cell(plane, nx, 2, i, j, k)] * g.dz[k] }
+            volts += column
+        }
+    }
+    let amps = 0.0f32
+    let k = (q.k0 + q.k1) / 2
+    for i in q.i0..q.i1 + 1 {
+        let w = 1.0f32 / g.dual_x[i]
+        amps += h[cell(plane, nx, 0, i, q.j0 - 1, k)] * w
+        amps -= h[cell(plane, nx, 0, i, std.num.min(q.j1, g.ny - 2), k)] * w
+    }
+    for j in q.j0..q.j1 + 1 {
+        let w = 1.0f32 / g.dual_y[j]
+        amps += h[cell(plane, nx, 1, std.num.min(q.i1, nx - 2), j, k)] * w
+        amps -= h[cell(plane, nx, 1, q.i0 - 1, j, k)] * w
+    }
+    out.volts.push(volts * q.share)
+    out.amps.push(amps)
+}
+
+/// The sum of all squares, added cell by cell as KiCad does.
+priv fn energy(e: [f32], plane: u64) -> f64 {
+    let sum = 0.0f64
+    for k in 0..e.len() / (3 * plane) {
+        let x = 3 * k * plane
+        let ex: [f32] = e[x..x + plane]
+        let ey: [f32] = e[x + plane..x + 2 * plane]
+        let ez: [f32] = e[x + 2 * plane..x + 3 * plane]
+        for i in 0..plane { sum += d(ex[i]) * d(ex[i]) + d(ey[i]) * d(ey[i]) + d(ez[i]) * d(ez[i]) }
+    }
+    sum
+}
+
+priv fn run(g: Grid, s: Solver, threads: u64, driven: u64, with_field: bool) -> Drive needs { std.tasks.Tasks } {
+    let plane = g.nx * g.ny
+    let n = 3 * plane * g.nz
+    let e: Vec<f32> = Vec.filled(n, 0.0f32)
+    let h: Vec<f32> = Vec.filled(n, 0.0f32)
+    let out = Drive {}
+    if with_field { out.field = Vec.filled(plane, 0.0f32) }
+    let open = s.boundary_used() < 2
+    let r = if open { rim(g) } else { Rim { face: [], at: [], inner: [], kept: [] } }
+    let steps = s.steps.to_u64()
+    let deep = (g.nz + threads - 2) / std.num.max(1, std.num.min(threads, g.nz - 1))
+    let piece = 3 * plane * deep
+    let peak = 0.0
+    for step in 0..steps {
+        if threads <= 1 { step_h(mut h, 0, g, e) } else { std.tasks.par_for_chunks_mut(mut h, piece, |c: u64, mut part: [f32]| { step_h(mut part, c * deep, g, e) }) }
+        for i in 0..r.at.len() { r.kept[i] = e[r.inner[i]] }
+        if threads <= 1 { step_e(mut e, 0, g, h) } else { std.tasks.par_for_chunks_mut(mut e, piece, |c: u64, mut part: [f32]| { step_e(mut part, c * deep, g, h) }) }
+        for i in 0..r.at.len() { e[r.at[i]] = r.kept[i] + g.mur[r.face[i]] * (e[r.inner[i]] - e[r.at[i]]) }
+        for p in 0..g.ports.len() { feed(mut e, h, g, p, g.wave[step], p == driven, mut out) }
+        if with_field && step % 8 == 0 {
+            let x = 3 * g.slice * plane
+            for i in 0..plane {
+                let (a, b, c) = (e[x + i], e[x + plane + i], e[x + 2 * plane + i])
+                let v = std.f32.sqrt(a * a + b * b + c * c)
+                if v > out.field[i] { out.field[i] = v }
+            }
+        }
+        out.steps = step + 1
+        if out.steps % 200 == 0 || out.steps == steps {
+            let now = energy(e, plane)
+            peak = std.f64.max(peak, now)
+            let db = if peak > 1.0e-30 && now > 1.0e-30 { 10.0 * std.f64.log10(now / peak) } else { 0.0 }
+            out.energies.push((out.steps, d(f(db))))
+            if out.steps >= std.num.min(600, steps / 2) && peak > 1.0e-20 && db <= s.end_db { break }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Complex { pub re: f64, pub im: f64 }
+
+fn size(c: Complex) -> f64 { std.f64.hypot(c.re, c.im) }
+
+fn over(a: Complex, b: Complex) -> Complex {
+    if std.f64.abs(b.re) < std.f64.abs(b.im) {
+        let r = b.re / b.im
+        let w = b.re * r + b.im
+        return Complex { re: (a.re * r + a.im) / w, im: (a.im * r - a.re) / w }
+    }
+    let r = b.im / b.re
+    let w = b.im * r + b.re
+    Complex { re: (a.im * r + a.re) / w, im: (a.im - a.re * r) / w }
+}
+
+/// One frequency of one drive: what each port sends back, by what went in.
+priv fn column(g: Grid, o: Drive, driven: u64, ghz: f64) -> Vec<(f64, f64)> {
+    let ports = g.ports.len()
+    let dt = d(g.dt)
+    let turn = 2.0 * PI * std.f64.max(1.0e6, ghz * 1.0e9)
+    let step = Complex { re: std.f64.cos(-turn * dt), im: std.f64.sin(-turn * dt) }
+    let w = Complex { re: 1.0, im: 0.0 }
+    let volts: Vec<Complex> = Vec.filled(ports, Complex { re: 0.0, im: 0.0 })
+    let amps: Vec<Complex> = Vec.filled(ports, Complex { re: 0.0, im: 0.0 })
+    let source = Complex { re: 0.0, im: 0.0 }
+    for n in 0..o.steps {
+        let v = d(g.wave[n])
+        source.re += v * w.re
+        source.im += v * w.im
+        for p in 0..ports {
+            let v = d(o.volts[n * ports + p])
+            let now = d(o.amps[n * ports + p])
+            // Currents lie half a step beside the voltages.
+            let a = if n > 0 { 0.5 * (now + d(o.amps[(n - 1) * ports + p])) } else { 0.5 * now }
+            volts[p].re += v * w.re
+            volts[p].im += v * w.im
+            amps[p].re += a * w.re
+            amps[p].im += a * w.im
+        }
+        w = Complex { re: w.re * step.re - w.im * step.im, im: w.re * step.im + w.im * step.re }
+    }
+    let ohm = d(g.ports[driven].ohm)
+    let root = 2.0 * std.f64.sqrt(ohm)
+    let (v, i) = (volts[driven], amps[driven])
+    let sent = Complex { re: (v.re + ohm * i.re) / root, im: (v.im + ohm * i.im) / root }
+    if size(sent) < 1.0e-12 { sent = Complex { re: source.re / root, im: source.im / root } }
+    if size(sent) < 1.0e-12 { sent = Complex { re: 1.0e-12, im: 0.0 } }
+    let out: Vec<(f64, f64)> = []
+    for p in 0..ports {
+        let ohm = d(g.ports[p].ohm)
+        let root = 2.0 * std.f64.sqrt(ohm)
+        let (v, i) = (volts[p], amps[p])
+        let back = over(Complex { re: (v.re - ohm * i.re) / root, im: (v.im - ohm * i.im) / root }, sent)
+        out.push((back.re, back.im))
+    }
+    out
+}
+
+/// Solves a model on `threads` threads: every port driven once.
+pub fn solve(m: Model, s: Solver, threads: u64) -> Result needs { std.tasks.Tasks } fails { Bad } {
+    let wrong = s.wrong()
+    if !wrong.is_empty() { fail Bad { why: "Invalid solver settings: $wrong" } }
+    if m.ports.is_empty() { fail Bad { why: "No simulation ports defined. Add or auto-detect at least one port." } }
+    let .Some(g) = build(m, s) else { fail Bad { why: "Failed to construct FDTD Yee mesh from board geometry." } }
+    let ports = g.ports.len()
+    let r = Result { nx: g.nx, ny: g.ny, nz: g.nz, dt: d(g.dt), ports, ohm: d(g.ports[0].ohm), field_z: m.zs[g.slice] }
+    let count = s.points.to_u64()
+    for i in 0..count { r.ghz.push(s.start_ghz + (i.to_f64() / (count - 1).to_f64()) * (s.stop_ghz - s.start_ghz)) }
+    r.s = Vec.filled(count * ports * ports, (0.0, 0.0))
+    for driven in 0..ports {
+        let o = run(g, s, threads, driven, driven == 0 && s.write_field)
+        r.steps += o.steps
+        let columns = if threads <= 1 { alone(r.ghz, g, o, driven) } else { std.tasks.par_map(r.ghz, |ghz: f64| { column(g, o, driven, ghz) }) }
+        for i in 0..count { for p in 0..ports { r.s[(i * ports + p) * ports + driven] = columns[i][p] } }
+        if driven == 0 {
+            if !o.energies.is_empty() { r.energy_db = o.energies[o.energies.len() - 1].1 }
+            r.volts = o.volts.clone()
+            r.amps = o.amps.clone()
+            r.energies = o.energies.clone()
+            r.field = o.field.clone()
+        }
+    }
+    r.source = g.wave.clone()
+    r
+}
+
+priv fn alone(ghz: [f64], g: Grid, o: Drive, driven: u64) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    for x in ghz { out.push(column(g, o, driven, x)) }
+    out
+}
