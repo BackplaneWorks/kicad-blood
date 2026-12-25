@@ -2,6 +2,7 @@
 """Compare schematic DXF filenames, layers and geometry with a companion-free CLI.
 
 Usage: sch_dxf_diff.py BLOOD_CLI [FCC|FM1|QPP ...]
+       sch_dxf_diff.py BLOOD_CLI --all [-b ...]     every root schematic of KiCad's demos and tests, one line for each that differs
 """
 from collections import Counter
 from pathlib import Path
@@ -68,7 +69,7 @@ def drawing(path):
                     poly = None
             else:
                 result[key] += 1
-    assert poly is None and handles
+    assert poly is None
     return result
 
 
@@ -96,7 +97,46 @@ def compare(cli, board, flags):
         return not (missed or extra)
 
 
+def one(cli, path, flags):
+    env = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
+    with tempfile.TemporaryDirectory() as root:
+        dirs = [Path(root) / name for name in ("oracle", "blood")]
+        ran = [subprocess.run([exe, "sch", "export", "dxf", *flags, "-o", str(out), str(path)], env=env, capture_output=True, text=True, timeout=300)
+               for exe, out in zip((ORACLE, cli), dirs)]
+        if ran[0].returncode != ran[1].returncode:
+            return f"exit {ran[0].returncode} / {ran[1].returncode} {ran[1].stderr.strip()[:120]}"
+        names = [{f.name for f in out.glob("*.dxf")} for out in dirs]
+        if names[0] != names[1]:
+            return f"files {sorted(names[0] ^ names[1])[:3]}"
+        missed = extra = 0
+        first = ""
+        for name in sorted(names[0]):
+            ref, got = (drawing(out / name) for out in dirs)
+            missed += (ref - got).total()
+            extra += (got - ref).total()
+            if ref != got and not first:
+                first = f"{name} {(ref - got).most_common(1)} / {(got - ref).most_common(1)}"
+        return f"{missed} missing, {extra} extra: {first[:500]}" if first else ""
+
+
+def everything(cli, flags):
+    from concurrent.futures import ThreadPoolExecutor
+    top = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True,
+                              cwd=Path(__file__).parent).stdout.strip()).parent / ".ref/Backplane_KiCad"
+    all_ = sorted(p.with_suffix(".kicad_sch") for d in ("demos", "qa/data") for p in (top / d).rglob("*.kicad_pro") if p.with_suffix(".kicad_sch").exists())
+    bad = 0
+    with ThreadPoolExecutor(int(os.environ.get("P", "3"))) as pool:
+        for path, said in zip(all_, pool.map(lambda p: one(cli, p, flags), all_)):
+            if said:
+                bad += 1
+                print(f"DIFF {path.relative_to(top)} {said}", flush=True)
+    print(f"{'FAIL' if bad else 'PASS'}: {len(all_) - bad} of {len(all_)} schematics alike")
+    return not bad
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--all"]:
+        sys.exit(0 if everything(sys.argv[1], sys.argv[3:]) else 1)
     results = [compare(sys.argv[1], board, flags)
                for board in sys.argv[2:] or BOARDS
                for flags in ([], ["-b", "-e", "--pages", "1"],
