@@ -6,7 +6,7 @@ namespace kicad_import
 const SLACK: i64 = 10
 
 /// A footprint the way a library has it, and what two of them must share to be the same.
-struct Flat { foot: Foot, wide: i64, high: i64, angle: f64, back: bool }
+struct Flat { foot: Foot, wide: i64, high: i64, angle: f64, back: bool, at: kicad_plot.P, spots: Vec<kicad_plot.P> }
 
 struct Reach4 { x0: i64, y0: i64, x1: i64, y1: i64, any: bool }
 
@@ -54,6 +54,14 @@ fn Ring.laid(r: Ring, f: Foot) -> Ring {
     out
 }
 
+/// A place in a footprint standing at `at` and turned by `angle`, after one way to the board and back.
+fn settled(p: kicad_plot.P, at: kicad_plot.P, angle: f64) -> kicad_plot.P {
+    let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, angle)
+    let q = pt(nearest(v.x + at.x.to_f64()), nearest(v.y + at.y.to_f64()))
+    let w = kicad_plot.spin(kicad_plot.PF { x: (q.x - at.x).to_f64(), y: (q.y - at.y).to_f64() }, -angle)
+    pt(nearest(w.x), nearest(w.y))
+}
+
 fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
     let out = d.clone()
     out.net = 0
@@ -99,7 +107,8 @@ fn Words.laid(w: Words, f: Foot, copper: i64) -> Words {
 fn Pad.laid(p: Pad, f: Foot, copper: i64) -> Pad {
     let out = p.clone()
     out.net = 0
-    out.at = mirrored(f.inside(p.at), f.back)
+    // Copying a pad, KiCad rounds its place on the board and goes back from there.
+    out.at = mirrored(settled(f.inside(p.at), f.at, f.angle), f.back)
     out.angle = turned(p.angle - f.angle)
     if !f.back { return out }
     out.angle = turned(-out.angle)
@@ -181,6 +190,8 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
             let w = std.num.min(half.x, half.y)
             let way = turned_by(pt(half.x - w, half.y - w), p.angle)
             r.around(minus(at, way), plus(at, way), (2 * w + 1) / 2)
+        } else if look == Look.Cut {
+            for poly in p.area(l.layer, FINE).polys { for q in poly[0] { r.meet(q.x, q.y) } }
         } else {
             let round: i64 = if look == Look.Soft { nearest(std.num.min(l.size.x, l.size.y).to_f64() * l.ratio) } else { 0 }
             half = minus(half, pt(round, round))
@@ -202,7 +213,9 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
 
 /// The size KiCad finds for a footprint without its texts when it stands at `at`. The middles of arcs are rounded there,
 /// so the size can depend on the place.
-fn Foot.reach(f: Foot, at: kicad_plot.P) -> (i64, i64) {
+fn Foot.reach(f: Foot, at: kicad_plot.P) -> (i64, i64) { let r = f.extent(at); (r.x1 - r.x0, r.y1 - r.y0) }
+
+fn Foot.extent(f: Foot, at: kicad_plot.P) -> Reach4 {
     let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     r.around(at, at, 250000)
     let on_side = false
@@ -217,7 +230,7 @@ fn Foot.reach(f: Foot, at: kicad_plot.P) -> (i64, i64) {
     }
     for p in f.pads { let q = p.clone(); q.at = plus(p.at, at); r.pad(q) }
     for z in f.zones { for ring in z.rings { for p in ring.moved(at).points() { r.meet(p.x, p.y) } } }
-    (r.x1 - r.x0, r.y1 - r.y0)
+    r
 }
 
 fn Ring.moved(r: Ring, by: kicad_plot.P) -> Ring {
@@ -345,6 +358,14 @@ fn same_pad(a: Pad, b: Pad, copper: i64) -> bool {
     true
 }
 
+/// Whether the settings of two pads are the same that KiCad does not look at in its check against a library.
+fn same_settings(a: Pad, b: Pad, copper: i64) -> bool {
+    if a.odd || b.odd || a.tear != b.tear || a.die_delay != b.die_delay { return false }
+    let ways: Vec<i64> = if a.mode == 0 && b.mode == 0 { [F_CU] } else { copper_of(copper) }
+    for k in ways { if !same_bridge(a.lands[a.land_on(k)], b.lands[b.land_on(k)]) { return false } }
+    true
+}
+
 fn same_zone(a: Zone, b: Zone) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads || a.no_parts != b.no_parts { return false }
     if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
@@ -367,7 +388,9 @@ fn in_turn(keys: [str]) -> Vec<u64> {
 fn Flat.of(f: Foot, copper: i64) -> Flat {
     let foot = f.laid(copper)
     let (wide, high) = foot.reach(f.at)
-    Flat { foot, wide, high, angle: f.angle, back: f.back }
+    let spots: Vec<kicad_plot.P> = []
+    for p in f.pads { spots.push(f.inside(p.at)) }
+    Flat { foot, wide, high, angle: f.angle, back: f.back, at: f.at, spots }
 }
 
 /// The drawings in KiCad's order, seen from the side and at the angle of a footprint on the board.
@@ -384,7 +407,22 @@ fn Flat.seen(a: Flat, back: bool, angle: f64) -> Vec<Drawn> {
     out
 }
 
-fn pad_key(p: Pad) -> str { "${p.name} ${sort_point(p.at)}${sort_point(p.lands[0].size)}" }
+/// The footprint a library gets: copied once more where it stands, so its pads are rounded there again.
+fn Flat.saved(a: Flat) -> Foot {
+    let out = a.foot.clone()
+    for i in 0..out.pads.len() { out.pads[i].at = mirrored(settled(mirrored(out.pads[i].at, a.back), a.at, a.angle), a.back) }
+    out
+}
+
+fn pad_key(p: Pad, at: kicad_plot.P) -> str { "${p.name} ${sort_point(at)}${sort_point(p.lands[0].size)}" }
+
+/// The pads in KiCad's order when the footprint stands at `at`, seen from the side `back` and turned by `angle`. Going to
+/// the board and back moves some by a nanometre, which can change the order of pads in one line.
+fn Flat.pads_in_turn(a: Flat, back: bool, at: kicad_plot.P, angle: f64) -> Vec<u64> {
+    let keys: Vec<str> = []
+    for i in 0..a.spots.len() { keys.push(pad_key(a.foot.pads[i], settled(mirrored(a.spots[i], a.back != back), at, angle))) }
+    in_turn(keys)
+}
 
 /// Whether `b`, which stands on the board, is what `a` of the library is.
 fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
@@ -395,12 +433,12 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     // KiCad looks at a widened polygon only where it need not turn it.
     let still = !b.back && b.angle == 0.0
     for i in 0..left.len() { if !same_shape(left[i], right[i], false) || (still && left[i].widened != right[i].widened) { return false } }
-    let one: Vec<str> = []
-    let two: Vec<str> = []
-    for p in f.pads { one.push(pad_key(p)) }
-    for p in g.pads { two.push(pad_key(p)) }
-    let (x, y) = (in_turn(one), in_turn(two))
+    let y = b.pads_in_turn(b.back, b.at, b.angle)
+    let x = a.pads_in_turn(b.back, a.at, b.angle)
     for i in 0..f.pads.len() { if !same_pad(f.pads[x[i]], g.pads[y[i]], copper) { return false } }
+    // The settings a library replaces are compared with the library's footprint as it was turned before.
+    let was = a.pads_in_turn(b.back, a.at, if a.back != b.back { -a.angle } else { a.angle })
+    for i in 0..f.pads.len() { if was[i] != x[i] && !same_settings(f.pads[was[i]], g.pads[y[i]], copper) { return false } }
     let (u, v) = (f.zones_in_turn(b.back, copper), g.zones_in_turn(b.back, copper))
     for i in 0..f.zones.len() { if !same_zone(f.zones[u[i]], g.zones[v[i]]) { return false } }
     true
@@ -455,7 +493,8 @@ fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kep
     for t in 0..own.texts.len() { own.texts[t].at = plus(own.texts[t].at, own.at) }
     for t in 0..own.pads.len() {
         own.pads[t].at = plus(own.pads[t].at, own.at)
-        // What a copy of a pad loses in KiCad.
+        // What a copy of a pad loses in KiCad, and what it says of its layers.
+        for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].join.is_none() { own.pads[t].lands[l].join = .Some(-1) } }
         if own.pads[t].mount == Mount.Smd { own.pads[t].drill = pt(0, 0); own.pads[t].slot = false }
         for l in 0..own.pads[t].lands.len() { if own.pads[t].lands[l].look == Look.Circle { own.pads[t].lands[l].size.y = own.pads[t].lands[l].size.x } }
     }
@@ -501,7 +540,7 @@ pub fn Board.make_library(mut b: Board, nick: str, kept: [Kept], known: Vec<Foot
             if at == found.len() { found.push((me, "")) }
             if found[at].1.is_empty() {
                 let called = free_name(name, mut taken)
-                items.push(b.library_item(found[at].0.foot, called, if at == 0 && own_one { pt(0, 0) } else { b.foots[i].at }, kept))
+                items.push(b.library_item(found[at].0.saved(), called, if at == 0 && own_one { pt(0, 0) } else { b.foots[i].at }, kept))
                 found[at].1 = called.clone()
             }
             b.foots[i].name = found[at].1.clone()
@@ -546,4 +585,19 @@ test "an upright polygon of four sides is a box, on the side and at the angle wh
     let poly = Drawn { layer: F_YARD, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: 50000, rings: [ring] }
     for turn in [0.0f64, 90.0, 180.0, 270.0] { assert same_shape(box.upright(turn), poly.upright(turn), false) }
     assert !same_shape(box.upright(30.0), poly.upright(30.0), false)
+}
+
+test "a pad's place in a turned part is rounded on the way to the board and back" {
+    assert alike(settled(pt(2750000, 0), pt(-20000000, 30000000), 90.0), pt(2750000, 0))
+    let moved: i64 = 0
+    for i in 0..50i64 { let p = settled(pt(100000 * i, -100000), pt(480000000, 480000000), 30.0); assert near(p, pt(100000 * i, -100000)); if !alike(p, pt(100000 * i, -100000)) { moved += 1 } }
+    assert moved > 0
+}
+
+test "the box around a pad with cut corners is that of its outline" {
+    let land = Land { layer: F_CU, look: Look.Cut, size: pt(1400000, 1400000), offset: pt(0, 0), chamfer: 0.25, cuts: 15 }
+    let p = Pad { name: "1", net: 0, at: pt(0, 0), angle: 45.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([F_CU]), mode: 0, lands: [land] }
+    let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+    r.pad(p)
+    assert r.x1 < 800000 && r.x1 > 700000
 }

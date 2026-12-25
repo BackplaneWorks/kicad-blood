@@ -1,0 +1,471 @@
+namespace kicad_import
+
+// CADSTAR's outlines, texts and dimensions as KiCad's.
+
+/// How a symbol lies where it is drawn: turned and scaled about `about`, mirrored or not, and then moved.
+struct CadMove { by: kicad_plot.P, angle: f64 = 0.0, scale: f64 = 1.0, about: kicad_plot.P, mirror: bool = false }
+
+/// A line, or an arc; `back` when the arc was drawn from its end.
+struct CadEdge { a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, round: bool = false, back: bool = false }
+
+/// A corner of an outline: a point, or an arc to one. `way` is 0 for a point, 1 for an arc and 2 for half a circle.
+@derive(Copy)
+struct CadCorner { way: u64, clockwise: bool, center: kicad_plot.P, end: kicad_plot.P }
+
+/// What is drawn goes to the board and maybe into a group there, or into a part.
+struct CadPlace { group: str = "", part: bool = false }
+
+fn cad_still() -> CadMove { CadMove { by: pt(0, 0), about: pt(0, 0) } }
+
+fn CadMove.point(m: CadMove, p: kicad_plot.P) -> kicad_plot.P {
+    let q = if m.mirror { pt(2 * m.about.x - p.x, p.y) } else { p }
+    if m.scale != 1.0 { q = pt(nearest((q.x - m.about.x).to_f64() * m.scale) + m.about.x, nearest((q.y - m.about.y).to_f64() * m.scale) + m.about.y) }
+    if m.angle != 0.0 { q = kicad_plot.spin_about(q, m.about, m.angle) }
+    plus(q, m.by)
+}
+
+fn is_corner(name: str) -> bool { name == "PT" || name == "ACWARC" || name == "CWARC" || name == "ACWSEMI" || name == "CWSEMI" }
+
+fn Cadstar.corner(c: Cadstar, k: u64) -> CadCorner fails { Broken } {
+    let name = c.nodes[k].name.clone()
+    if name == "PT" { return CadCorner { way: 0, clockwise: false, center: pt(-1, -1), end: c.place(k) } }
+    let all = c.all(k, "PT")
+    if name == "ACWARC" || name == "CWARC" {
+        if all.len() != 2 { fail broken("") }
+        return CadCorner { way: 1, clockwise: name == "CWARC", center: c.place(all[0]), end: c.place(all[1]) }
+    }
+    if all.len() != 1 { fail broken("") }
+    CadCorner { way: 2, clockwise: name == "CWSEMI", center: pt(-1, -1), end: c.place(all[0]) }
+}
+
+fn Cadstar.corners(c: Cadstar, k: u64) -> Vec<CadCorner> fails { Broken } {
+    let out: Vec<CadCorner> = []
+    for i in c.nodes[k].kids { if is_corner(c.nodes[i].name) { out.push(c.corner(i)?) } }
+    out
+}
+
+fn Cadstar.holes(c: Cadstar, k: u64) -> Vec<u64> { if c.nodes[k].name == "OPENSHAPE" { [] } else { c.all(k, "CUTOUT") } }
+
+/// The edge from a point of the file to a corner.
+fn CadBoard.edge(o: CadBoard, from: kicad_plot.P, to: CadCorner, m: CadMove) -> CadEdge {
+    let (a, b) = (o.at(from), o.at(to.end))
+    if to.way == 0 { return CadEdge { a: m.point(a), b: m.point(b), c: pt(0, 0) } }
+    let c = if to.way == 2 { mid_of(a, b) } else { o.at(to.center) }
+    let angle = turned(bearing_of(minus(b, c)) - bearing_of(minus(a, c)))
+    if !to.clockwise && angle > 0.0 { angle -= 360.0 }
+    let e = kicad_plot.spin_about(a, c, -angle)
+    let back = angle < 0.0
+    let (one, two) = if back { (e, a) } else { (a, e) }
+    if m.mirror { let held = one; one = two; two = held }
+    CadEdge { a: m.point(one), b: m.point(two), c: m.point(c), round: true, back }
+}
+
+fn CadBoard.edges(o: CadBoard, corners: [CadCorner], m: CadMove) -> Vec<CadEdge> {
+    let out: Vec<CadEdge> = []
+    for i in 1..std.num.max(corners.len(), 1) { out.push(o.edge(corners[i - 1].end, corners[i], m)) }
+    out
+}
+
+fn CadEdge.mid(e: CadEdge) -> kicad_plot.P { if e.round { kicad_plot.spin_about(e.a, e.c, -sweep_of(e.a, e.b, e.c) / 2.0) } else { e.a } }
+
+/// The outline the edges make.
+fn cad_ring(edges: [CadEdge]) -> Ring fails { Broken } {
+    let way: Vec<kicad_plot.P> = []
+    for e in edges {
+        if !e.round {
+            for p in [e.a, e.b] { if way.is_empty() || !alike(way[way.len() - 1], p) { way.push(p) } }
+            continue
+        }
+        let node = arc_around(e.c, e.a, sweep_of(e.a, e.b, e.c))
+        let (from, to) = if e.back { (node.e, node.p) } else { (node.p, node.e) }
+        if way.is_empty() || !alike(way[way.len() - 1], from) { way.push(from) }
+        kicad_plot.arc_points(mut way, from, node.m, to, 1000.0)
+    }
+    if way.len() > 1 && alike(way[0], way[way.len() - 1]) { way.truncate(way.len() - 1) }
+    if way.len() < 3 { fail broken("") }
+    ring_of(way)
+}
+
+/// Whether an outline goes back the way it came, with next to nothing inside.
+fn flat(ring: [kicad_plot.P]) -> bool {
+    let twice: f64 = 0.0
+    let way: f64 = 0.0
+    let last = ring[ring.len() - 1]
+    for p in ring {
+        twice += (last.x - ring[0].x).to_f64() * (p.y - ring[0].y).to_f64() - (p.x - ring[0].x).to_f64() * (last.y - ring[0].y).to_f64()
+        way += length(minus(p, last))
+        last = p
+    }
+    std.f64.abs(twice) < way * 10.0
+}
+
+/// What to say of something that is not in the file. Once there are texts KiCad tells of their fonts first, so then it is left to it.
+fn CadBoard.lost(o: CadBoard, what: str) -> str {
+    if o.b.words.any({ w => !w.face.is_empty() }) { return "" }
+    for f in o.b.foots { if !f.reference.face.is_empty() || !f.value.face.is_empty() || f.more.any({ m => !m.1.face.is_empty() }) { return "" } }
+    what.clone()
+}
+
+/// The area of a shape, with its holes, grown by half the width of its line.
+fn CadBoard.shape_area(o: CadBoard, shape: u64, width: i64, m: CadMove) -> kicad_plot.PolySet fails { Broken } {
+    let rings: Vec<Vec<kicad_plot.P>> = [cad_ring(o.edges(o.c.corners(shape)?, m))?.points()]
+    for h in o.c.holes(shape) { rings.push(cad_ring(o.edges(o.c.corners(h)?, m))?.points()) }
+    if width > 0 && flat(rings[0]) { fail broken("") }
+    let out = kicad_plot.PolySet { polys: [rings] }
+    if width > 0 { return out.grown(width / 2, kicad_plot.Corners.Round, FINE) }
+    out
+}
+
+fn CadBoard.keep(mut o: CadBoard, move d: Drawn, place: CadPlace) fails { Broken } {
+    if place.part { o.making.push(d); return }
+    if !place.group.is_empty() { o.join(place.group, (3, o.b.drawn.len()))? }
+    o.b.drawn.push(d)
+}
+
+fn CadBoard.draw_edges(mut o: CadBoard, node: u64, layer: i64, width: i64, pen: u64, place: CadPlace, m: CadMove) fails { Broken } {
+    for e in o.edges(o.c.corners(node)?, m) {
+        let d = line(e.a, e.b, width, layer)
+        d.pen = pen
+        if e.round { d.form = Form.Arc; d.m = e.mid(); d.c = .Some(e.c) }
+        o.keep(d, place)?
+    }
+}
+
+/// Draws a shape with a line as wide and of the kind asked for.
+fn CadBoard.draw_shape(mut o: CadBoard, shape: u64, layer: i64, width: i64, pen: u64, place: CadPlace, m: CadMove) fails { Broken } {
+    let kind = o.c.nodes[shape].name.clone()
+    if kind == "OPENSHAPE" || kind == "OUTLINE" || o.c.corners(shape)?.len() < 3 {
+        o.draw_edges(shape, layer, width, pen, place, m)?
+        for h in o.c.holes(shape) { o.draw_edges(h, layer, width, 0, place, m)? }
+        return
+    }
+    let d = Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width, pen, filled: kind == "SOLID" }
+    if kind == "HATCHED" { d.lines = if o.hatch_turn(o.c.s(shape, 0))? > 90.0 { 2 } else { 1 } }
+    let whole = o.shape_area(shape, -1, m)?.fractured()
+    for poly in whole.polys { d.rings.push(ring_of(poly[0])) }
+    if d.rings.len() != 1 { fail broken("") }
+    o.keep(d, place)?
+}
+
+fn CadBoard.width_of(o: CadBoard, id: str) -> i64 fails { Broken } { let k = o.lines.lookup(id) ?? fail broken(""); cad_size(o.c.n(k, 2), 50000) }
+
+fn CadBoard.pen_of(o: CadBoard, id: str) -> u64 fails { Broken } {
+    let k = o.lines.lookup(id) ?? fail broken("")
+    let first = o.c.nodes[k].kids[0]
+    if o.c.nodes[first].name != "STYLE" { fail broken("") }
+    match o.c.s(first, 0) { "SOLID" => 0, "DASH" => 2, "DOT" => 3, "DASHDOT" => 4, "DASHDOTDOT" => 5, _ => fail broken("") }
+}
+
+/// A length as KiCad's messages have it. Those too small for its four digits are for KiCad.
+fn said_length(v: i64) -> str fails { Broken } {
+    if v != 0 && size_of(v) < 100 { fail broken("") }
+    "${kicad_plot.fixed_text(v.to_f64() / 1000000.0, 4)} mm"
+}
+
+/// Tells once of a pattern of lines that KiCad cannot have.
+fn CadBoard.hatch(mut o: CadBoard, id: str) -> Vec<u64> fails { Broken } {
+    let k = o.hatches.lookup(id) ?? fail broken("")
+    let all = o.c.all(k, "HATCH")
+    if all.len() != 2 {
+        o.once(1, "The CADSTAR Hatching code '${o.c.s(k, 1)}' has ${all.len()} hatches defined. KiCad only supports 2 hatches (crosshatching) 90 degrees apart.  The imported hatching will be crosshatched.")
+        return all
+    }
+    let turn = o.c.number(all[0], "ORIENT", 0) - o.c.number(all[1], "ORIENT", 0)
+    let name = o.c.s(k, 1)
+    if o.c.n(all[0], 2) != o.c.n(all[1], 2) { o.once(1, "The CADSTAR Hatching code '$name' has different line widths for each hatch. KiCad only supports one width for the hatching. The imported hatching will use the width defined in the first hatch definition, i.e. ${said_length(cad_size(o.c.n(all[0], 2), 1000000))?}.") }
+    if o.c.n(all[0], 0) != o.c.n(all[1], 0) { o.once(1, "The CADSTAR Hatching code '$name' has different step sizes for each hatch. KiCad only supports one step size for the hatching. The imported hatching will use the step size defined in the first hatching definition, i.e. ${said_length(cad_size(o.c.n(all[0], 0), 1500000))?}.") }
+    if size_of(turn) != 90000 { o.once(1, "The hatches in CADSTAR Hatching code '$name' have an angle difference of ${kicad_plot.fixed_text(o.turn(size_of(turn)), 1)}°. KiCad only supports hatching at 90 degree angles.  The imported hatching will have two hatches 90 degrees apart, oriented ${kicad_plot.fixed_text(o.turn(o.c.number(all[0], "ORIENT", 0)), 1)}° from horizontal.") }
+    all
+}
+
+fn CadBoard.hatch_turn(mut o: CadBoard, id: str) -> f64 fails { Broken } {
+    let all = o.hatch(id)?
+    if all.is_empty() { 0.0 } else { o.turn(o.c.number(all[0], "ORIENT", 0)) }
+}
+
+/// Fills a zone with a pattern of lines.
+fn CadBoard.hatch_zone(mut o: CadBoard, mut z: Zone, id: str) fails { Broken } {
+    let all = o.hatch(id)?
+    z.hatched = true
+    z.hatch_gap = 1500000
+    z.hatch = 1000000
+    z.hatch_turn = o.hatch_turn(id)?
+    if !all.is_empty() { z.hatch_gap = cad_size(o.c.n(all[0], 0), 1500000); z.hatch = cad_size(o.c.n(all[0], 2), 1000000) }
+}
+
+/// A zone with the outline of a shape.
+fn CadBoard.zone_of(mut o: CadBoard, shape: u64, width: i64) -> Zone fails { Broken } {
+    let area = o.shape_area(shape, width, cad_still())?
+    if area.polys.is_empty() { fail broken("") }
+    let z = Zone { layers: NO_LAYERS, rings: [], edge: false, hatch: 1000000, hatch_gap: 1500000, hatch_least: 0.15 }
+    for r in area.polys[0] { z.rings.push(ring_of(r)) }
+    if o.c.nodes[shape].name == "HATCHED" { z.hatched = true; z.edge = true; z.all_lines = true }
+    z
+}
+
+/// How a text looks, by one of the file's kinds of texts.
+fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) fails { Broken } {
+    let k = o.looks.lookup(id) ?? fail broken("")
+    let face = "CADSTAR"
+    if !o.c.nodes[k].kids.is_empty() {
+        let f = o.c.nodes[k].kids[0]
+        if o.c.nodes[f].name != "FONT" { fail broken("") }
+        face = o.c.s(f, 0)
+        w.bold = o.c.n(f, 1) == 700
+        w.italic = o.c.has(f, "ITALIC")
+    }
+    if face != "CADSTAR" { fail broken("") }
+    w.face = "KiCad Font"
+    o.b.said.push("Font 'CADSTAR' not found; substituting 'KiCad Font'.")
+    let high = cad_size(o.c.n(k, 3), 800000)
+    let wide = cad_size(o.c.n(k, 4), 800000)
+    if wide == 0 { wide = high }
+    high = nearest((24.0 - 5.0) / 24.0 * high.to_f64())
+    if wide == 0 || high == 0 { wide = 1270000; high = 1270000 }
+    w.wide = std.num.min(std.num.max(wide, 1000), 250000000)
+    w.high = std.num.min(std.num.max(high, 1000), 250000000)
+    w.pen = cad_size(o.c.n(k, 2), 80000)
+    if w.bold && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
+}
+
+/// Which corner of a text is its place; with true for one that goes by its first line.
+fn Cadstar.aligned(c: Cadstar, k: u64, mut w: Words) -> bool fails { Broken } {
+    let (word, loose) = ("BOTTOMLEFT", true)
+    for i in c.all(k, "ALIGN") { word = c.s(i, 0); loose = false }
+    let (rest, down) = if word.starts_with("BOTTOM") { (word[6..word.len()].clone(), 1i64) } else if word.starts_with("CENTER") { (word[6..word.len()].clone(), 0i64) } else if word.starts_with("TOP") { (word[3..word.len()].clone(), -1i64) } else { fail broken("") }
+    w.down = down
+    w.across = match rest { "LEFT" => -1, "CENTER" => 0, "RIGHT" => 1, _ => fail broken("") }
+    loose
+}
+
+/// Moves a text of several lines so that its first one stays where it was.
+fn Words.by_first_line(mut w: Words) {
+    if w.text.is_empty() { return }
+    let more: i64 = 0
+    for i in 0..w.text.len() - 1 { if w.text.byte(i) == '\n' { more += 1 } }
+    let by = kicad_plot.spin_about(pt(0, nearest(kicad_plot.line_pitch(w.high))), pt(0, 0), w.angle)
+    w.at = plus(w.at, pt(by.x * more, by.y * more))
+}
+
+const CAD_FIELDS: [(str, str); 20] = [
+    ("DESIGN TITLE", "DESIGN_TITLE"), ("SHORT_JOBNAME", "SHORT_JOBNAME"), ("LONG_JOBNAME", "LONG_JOBNAME"), ("NUM_OF_SHEETS", "##"), ("SHEET_NUMBER", "#"), ("SHEET_NAME", "SHEETNAME"),
+    ("VARIANT_NAME", "VARIANT_NAME"), ("VARIANT_DESCRIPTION", "VARIANT_DESCRIPTION"), ("REG_USER", "REG_USER"), ("COMPANY_NAME", "COMPANY_NAME"), ("CURRENT_USER", "CURRENT_USER"), ("DATE", "DATE"), ("TIME", "TIME"), ("MACHINE_NAME", "MACHINE_NAME"),
+    ("FROM_FILE", ""), ("DISTANCE", ""), ("UNITS SHORT", ""), ("UNITS ABBREV", ""), ("UNITS FULL", ""), ("HYPERLINK", ""),
+]
+
+/// A text with CADSTAR's fields as KiCad's. Texts out of files and links are for KiCad.
+fn cad_words(s: str) -> str fails { Broken } {
+    let left = s.clone()
+    let out = ""
+    while !left.is_empty() {
+        let at = left.find("<@") ?? { out.push(left); break }
+        out.push(left[0..at])
+        if at + 2 >= left.len() { break }
+        left = left[at + 2..left.len()].clone()
+        let field: Option<(str, str)> = .None
+        for f in CAD_FIELDS { if left.starts_with(f.0) { field = .Some((f.0.clone(), f.1.clone())); break } }
+        let .Some(f) = field else { out.push("<@"); continue }
+        let end = left.find("@>") ?? { out.push("<@"); out.push(left); break }
+        if f.0 == "FROM_FILE" || f.0 == "HYPERLINK" || end < f.0.len() { fail broken("") }
+        if f.1.is_empty() { out.push(left[f.0.len()..end]) } else { out.push("$${${f.1}}") }
+        if end + 2 >= left.len() { break }
+        left = left[end + 2..left.len()].clone()
+    }
+    out
+}
+
+/// Draws a text; `on` are other layers than its own.
+fn CadBoard.draw_text(mut o: CadBoard, k: u64, on: str, group: str, m: CadMove) fails { Broken } {
+    let at = o.at_node(o.c.last(k, "PT") ?? fail broken(""))
+    at = kicad_plot.spin_about(at, m.about, m.angle)
+    at = plus(m.about, pt(nearest((at.x - m.about.x).to_f64() * m.scale), nearest((at.y - m.about.y).to_f64() * m.scale)))
+    let w = plain_words(cad_words(o.c.s(k, 1))?, 0, at, 0, 0)
+    w.angle = o.turn(o.c.number(k, "ORIENT", 0)) + m.angle
+    w.mirror = o.c.has(k, "MIRROR")
+    o.look(mut w, o.c.s(k, 2))?
+    let loose = o.c.aligned(k, mut w)?
+    if m.mirror { w.at = pt(2 * m.about.x - w.at.x, w.at.y); w.angle = 360.0 - w.angle; w.mirror = !w.mirror }
+    if m.scale != 1.0 {
+        w.wide = std.num.min(std.num.max(nearest(w.wide.to_f64() * m.scale), 1000), 250000000)
+        w.high = std.num.min(std.num.max(nearest(w.high.to_f64() * m.scale), 1000), 250000000)
+        w.pen = nearest(w.pen.to_f64() * m.scale)
+    }
+    w.at = plus(w.at, m.by)
+    if loose { w.by_first_line() }
+    let layers = if on.is_empty() { o.c.s(k, 3) } else { on.clone() }
+    let all: Vec<i64> = if o.on_many(layers) { o.layer_set(layers)?.list() } else { [o.layer(layers)?] }
+    for layer in all {
+        let one = w.clone()
+        one.layer = layer
+        if !group.is_empty() { o.join(group, (4, o.b.words.len()))? }
+        o.b.words.push(one)
+    }
+}
+
+fn CadBoard.read_outlines(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "BOARD") {
+        let group = o.new_group("Board")
+        let shape = o.c.shape_in(x.1) ?? fail broken("")
+        o.draw_shape(shape, EDGE, o.width_of(o.c.s(x.1, 1))?, o.pen_of(o.c.s(x.1, 1))?, CadPlace { group: group.clone() }, cad_still())?
+        let up = o.c.said(x.1, "GROUPREF")
+        if !up.is_empty() { o.join(up, (6, o.groups.lookup(group) ?? 0))? }
+    }
+}
+
+fn CadBoard.read_drawings(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "FIGURE") {
+        let shape = o.c.shape_in(x.1) ?? fail broken("")
+        for layer in o.layer_set(o.c.s(x.1, 2))?.list() {
+            o.draw_shape(shape, layer, o.width_of(o.c.s(x.1, 1))?, o.pen_of(o.c.s(x.1, 1))?, CadPlace { group: o.c.said(x.1, "GROUPREF") }, cad_still())?
+        }
+    }
+    for x in o.c.by_id(o.layout, "TEXT") { o.draw_text(x.1, "", "", cad_still())? }
+}
+
+/// Symbols that are only drawn, each in a group of its own.
+fn CadBoard.read_doc_symbols(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "DOCSYMBOL") {
+        let k = x.1
+        let s = o.symbol.lookup(o.c.s(k, 1)) ?? fail broken(o.lost("Unable to find documentation symbol in the library (Symdef ID: '${o.c.s(k, 1)}')"))
+        let home = o.at_node(o.c.last(s, "PT") ?? fail broken(""))
+        let place = o.at_node(o.c.first(k, "PT") ?? fail broken(""))
+        let m = CadMove { by: minus(place, home), about: home, mirror: o.c.has(k, "MIRROR") }
+        let turn = o.c.number(k, "ORIENT", 0)
+        m.angle = if o.fine { turn.to_f64() / 100.0 / 10.0 } else { turn.to_f64() / 10.0 }
+        if o.c.last(k, "SCALE") is .Some(r) { if o.c.n(r, 1) == 0 { fail broken("") }; m.scale = o.c.n(r, 0).to_f64() / o.c.n(r, 1).to_f64() }
+        let group = o.new_group(o.c.part_name(s))
+        let on = o.c.s(k, 2)
+        for layer in o.layer_set(on)?.list() {
+            for f in o.c.by_id([s], "FIGURE") {
+                o.draw_shape(o.c.shape_in(f.1) ?? fail broken(""), layer, o.width_of(o.c.s(f.1, 1))?, o.pen_of(o.c.s(f.1, 1))?, CadPlace { group: group.clone() }, m)?
+            }
+        }
+        for t in o.c.by_id([s], "TEXT") { o.draw_text(t.1, on, group, m)? }
+    }
+}
+
+/// A symbol's name, with the other one it has in brackets.
+fn Cadstar.part_name(c: Cadstar, k: u64) -> str { if c.s(k, 2).is_empty() { c.s(k, 1) } else { "${c.s(k, 1)} (${c.s(k, 2)})" } }
+
+const CAD_UNITS: [(str, u64); 7] = [("DESIGN", 9), ("THOU", 1), ("INCH", 0), ("MICROMETRE", 3), ("MM", 2), ("CENTIMETER", 3), ("METER", 3)]
+
+fn CadBoard.unit(o: CadBoard, k: u64) -> u64 fails { Broken } {
+    let word = o.c.s(k, 0)
+    for u in CAD_UNITS { if u.0 == word { return u.1 } }
+    fail broken("")
+}
+
+/// What all kinds of dimensions have.
+fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> Dimension fails { Broken } {
+    let t = o.c.first(k, "TEXT") ?? fail broken("")
+    let points = o.c.all(ext, "PT")
+    let w = plain_words("", 0, pt(0, 0), 0, 0)
+    o.look(mut w, o.c.s(t, 2))?
+    let layer = o.layer(o.c.s(k, 1))?
+    w.layer = layer
+    let digits = o.c.n(k, 3)
+    let d = Dimension { kind: 0, layer, a: o.at_node(points[0]), b: o.at_node(points[1]), line: o.width_of(code)?, precision: digits, away: o.c.n(ext, 4) * 10, words: w }
+    let text = o.c.s(t, 1)
+    if (try text.find("<@DISTANCE")).ok() is .Some(at) {
+        d.prefix = cad_words(text[0..at])?
+        let rest = text[at..text.len()].clone()
+        let end = rest.find("@>") ?? fail broken("")
+        d.suffix = cad_words(rest[end + 2..rest.len()])?
+    }
+    if d.suffix.starts_with("mm") { d.suffix = d.suffix[2..d.suffix.len()].clone(); d.unit_text = 1 }
+    let unit = if o.c.first(k, "UNITS") is .Some(u) { o.unit(u)? } else { fail broken("") }
+    if unit == 9 {
+        let found = false
+        for x in o.tech {
+            if o.c.last(x, "UNITSPRECISION") is .Some(p) { d.precision = o.c.n(p, 0) }
+            if o.c.last(x, "UNITS") is .Some(u) { unit = o.unit(u)?; found = true }
+        }
+        if !found || unit == 9 { fail broken("") }
+    }
+    if digits < 0 || digits > 12 || d.precision < 0 { fail broken("") }
+    if unit == 3 { o.b.tell(1, "Dimension ID $id uses a type of unit that is not supported in KiCad. Millimeters were applied instead."); unit = 2 }
+    d.unit = unit.to_i64()
+    d
+}
+
+/// Has a dimension read what it reads in KiCad: as it was with inches and no height, before it knew better.
+fn Dimension.read_early(mut d: Dimension, digits: i64) {
+    let to = if d.kind == 0 { d.b } else if d.upright { pt(d.a.x, d.b.y) } else { pt(d.b.x, d.a.y) }
+    let early = Dimension { kind: 0, layer: d.layer, a: d.a, b: to, line: d.line, precision: digits, unit_text: 1, words: d.words.clone() }
+    if early.words.bold { early.words.bold = false; early.words.pen = nearest(early.words.pen.to_f64() * 1.6) }
+    early.settle()
+    d.words.text = early.words.text.clone()
+    d.words.at = early.words.at
+    d.words.angle = early.words.angle
+}
+
+fn CadBoard.read_dimensions(mut o: CadBoard) fails { Broken } {
+    let all: Vec<(str, u64)> = []
+    let met: Set<str> = Set.new()
+    for l in o.layout { for g in o.c.all(l, "DIMENSIONS") { for i in o.c.nodes[g].kids {
+        let name = o.c.nodes[i].name.clone()
+        if name != "LINEARDIM" && name != "LEADERDIM" && name != "ANGLEDIM" { fail broken("") }
+        let id = if o.c.first(i, "DIMREF") is .Some(r) { o.c.s(r, 0) } else { "" }
+        if met.insert(id.clone()) { all.push((id, i)) }
+    } } }
+    all.sort()
+    for x in all {
+        let (id, k) = (x.0.clone(), x.1)
+        let (kind, sort) = (o.c.nodes[k].name.clone(), o.c.s(k, 2))
+        if kind == "ANGLEDIM" { o.b.tell(2, "Dimension $id is an angular dimension which has no KiCad equivalent. The object was not imported."); continue }
+        if kind == "LINEARDIM" && (sort == "DIMENSION_DIAMETER" || sort == "DIMENSION_RADIUS" || sort == "DIMENSION_ANGULAR") { o.b.tell(2, "Unexpected Dimension type (ID $id). This was not imported."); continue }
+        let ext = o.c.first(k, "EXTLINE") ?? fail broken("")
+        let bar: Option<u64> = .None
+        for i in o.c.nodes[k].kids { let n = o.c.nodes[i].name.clone(); if bar.is_none() && (n == "LINEARLINE" || n == "LEADERLINE" || n == "ANGULARLINE") { bar = .Some(i) } }
+        let line = bar ?? fail broken("")
+        let ends = o.c.all(line, "PT")
+        let (from, to) = (o.c.place(ends[0]), o.c.place(ends[1]))
+        let style = o.c.said(line, "DIMLINETYPE")
+        if style != "DIMENSION_INTERNAL" && style != "DIMENSION_EXTERNAL" { fail broken("") }
+        if kind == "LINEARDIM" {
+            if sort != "DIMENSION_ORTHOGONAL" && sort != "DIMENSION_DIRECT" && sort != "DIMENSION_ANGLED" { fail broken("") }
+            if sort == "DIMENSION_ANGLED" { o.b.tell(1, "Dimension ID $id is an angled dimension, which has no KiCad equivalent. An aligned dimension was loaded instead.") }
+            if style == "DIMENSION_EXTERNAL" { o.b.tell(1, "Dimension ID $id has 'External' style in CADSTAR. External dimension styles are not yet supported in KiCad. The dimension object was imported with an internal dimension style instead.") }
+        }
+        let d = o.dimension(k, id, ext, o.c.s(line, 0))?
+        let digits = o.c.n(k, 3)
+        if kind == "LINEARDIM" {
+            d.beyond = cad_size(o.c.n(ext, 3), 0)
+            let (a, b) = (o.at(from), o.at(to))
+            let up = minus(a, d.a)
+            if sort == "DIMENSION_ORTHOGONAL" {
+                d.kind = 4
+                d.upright = o.c.place(o.c.all(ext, "PT")[0]).x != from.x
+                d.height = if d.upright { up.x } else { up.y }
+            } else {
+                let (sine, cosine) = kicad_plot.sin_cos_deg(bearing_of(minus(b, a)) + 90.0)
+                d.height = (up.x.to_f64() * cosine + up.y.to_f64() * sine).to_i64()
+            }
+            d.read_early(digits)
+        } else if style == "DIMENSION_INTERNAL" {
+            // An arrow with two ends and no more lines.
+            d.read_early(digits)
+            d.a = o.at(from)
+            d.b = o.at(to)
+            d.away = 0
+            d.beyond = 0
+        } else {
+            let turn = radians(o.turn(o.c.number(line, "LEADERANG", 0)))
+            let long = o.c.n(line, 5).to_f64()
+            let (x, y): (i64, i64) = (if to.x >= from.x { 1 } else { -1 }, if to.y >= from.y { 1 } else { -1 })
+            let end = plus(to, pt((long * std.f64.cos(turn) * x.to_f64()).to_i64(), (long * std.f64.sin(turn) * y.to_f64()).to_i64()))
+            d.kind = 3
+            d.a = o.at(to)
+            d.b = o.at(end)
+            d.words.at = o.at(pt(end.x + o.c.n(line, 6) * x, end.y))
+            d.words.text = cad_words(o.c.s(o.c.first(k, "TEXT") ?? fail broken(""), 1))?
+            d.words.across = x
+            d.prefix = ""
+            d.suffix = ""
+            d.unit_text = 0
+            d.away = 0
+            d.along = false
+        }
+        o.b.dimensions.push(d)
+    }
+}
