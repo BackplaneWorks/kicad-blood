@@ -277,6 +277,9 @@ impl KicadBloodPane {
                     viewer.update(cx, |v, _| v.hide());
                 }
                 this.clear_live_probe(cx);
+                if !main {
+                    this.leave_transactions(cx);
+                }
                 group.take(id, cx);
                 let next = group.active.get();
                 window.defer(cx, move |window, cx| group.focus(next, window, cx));

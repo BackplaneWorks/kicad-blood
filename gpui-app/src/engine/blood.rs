@@ -374,6 +374,17 @@ impl Origin for Open {
         let _turn = agents::person();
         read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })
     }
+    fn handle(&self) -> u64 {
+        self.h
+    }
+    fn ask(&self, op: &str, input: &Value) -> R<Value> {
+        let _turn = agents::person();
+        let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+        let reply = read(65536, |p, n, r| unsafe {
+            api().kb_doc_engine_dispatch(self.h, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r)
+        })?;
+        serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))
+    }
 }
 impl Drop for Open {
     fn drop(&mut self) {
@@ -2199,9 +2210,9 @@ impl Session for Doc {
         if let Edit::UpdateFromSchematic { path } = edit {
             // The person may be on a sheet inside; a board belongs to the whole schematic.
             let whole = self.folder.join(format!("{}.kicad_sch", self.project));
-            let (netlist, sheets) = update_pcb::schematic(if whole.is_file() { &whole } else { path })?;
+            let read = update_pcb::schematic(if whole.is_file() { &whole } else { path })?;
             let options = UpdateOptions { replace: true, ..Default::default() };
-            let update = self.plan_board_update(&netlist, sheets, options)?;
+            let update = self.plan_board_update(&read.netlist, update_pcb::read_sheets(&read), options)?;
             if update.lines.is_empty() {
                 return Err(update_pcb::MATCHES.into());
             }

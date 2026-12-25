@@ -5,6 +5,7 @@ pub mod board_setup;
 pub mod corners;
 pub mod editing;
 pub mod footprint_editor;
+pub mod gerbview;
 pub mod keymap;
 pub mod library;
 pub mod multiboard;
