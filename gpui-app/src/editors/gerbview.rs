@@ -1656,12 +1656,7 @@ pub fn build_scene_highlighted(
                 ),
                 GerbPrimitive::Rect { center, w, h, clear } => (
                     if *clear { clear_color } else { fg },
-                    Shape::Rect(
-                        [center[0] - w * 0.5, center[1] - h * 0.5],
-                        [center[0] + w * 0.5, center[1] + h * 0.5],
-                        0.0,
-                        0.0,
-                    ),
+                    Shape::Rect(*center, [*w, *h], 0.0, 0.0),
                 ),
                 GerbPrimitive::Polygon { pts, clear } => (
                     if *clear { clear_color } else { fg },
@@ -2357,6 +2352,33 @@ M30
         let b = layer.bounds.unwrap();
         assert!(b[2] - b[0] >= 10.0);
         assert!(b[3] - b[1] >= 10.0);
+    }
+
+    /// Far from the origin, as boards lie on their sheet.
+    #[test]
+    fn shapes_are_drawn_where_and_as_large_as_the_file_says() {
+        let p = [150.0, -100.0];
+        let primitives = vec![
+            GerbPrimitive::Rect { center: p, w: 3.0, h: 2.0, clear: false },
+            GerbPrimitive::Circle { center: p, radius: 1.0, clear: false },
+            GerbPrimitive::Stroke { a: p, b: [152.0, -100.0], width: 0.5, clear: false },
+        ];
+        for prim in primitives {
+            let want = prim_bounds(&prim).unwrap();
+            let layer = GerbLayer {
+                path: PathBuf::from("a.gtl"),
+                name: "a".into(),
+                function: String::new(),
+                color_rgb: 0xc83434,
+                visible: true,
+                bounds: Some(want),
+                meta: vec![],
+                resolved_lpc: None,
+                primitives: vec![prim],
+            };
+            let got = build_scene(&[layer], true, 0).bounds();
+            assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-6), "{want:?} drawn as {got:?}");
+        }
     }
 
     #[test]
