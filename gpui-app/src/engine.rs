@@ -360,7 +360,7 @@ trait Session {
     fn pair_lead(
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
     ) -> Result<PairLead, String>;
-    fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> Result<(), String>;
+    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY) -> Result<(), String>;
     fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
     fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> Result<bool, String>;
     fn start_fill(&mut self) -> Result<Fill, String>;

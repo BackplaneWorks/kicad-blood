@@ -12,25 +12,32 @@ pub(super) const BURIED_SINCE: i64 = 20250926;
 
 impl crate::engine::Document {
     /// Ask the retained router about the stackup at the actual via centre.
-    pub(crate) fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
+    pub(crate) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
         let _turn = self.turn()?;
-        self.engine.check_toggle(from, pair, at)
+        self.engine.check_layer_change(from, next, pair, span, at)
     }
 }
 
 impl Doc {
-    pub(super) fn check_toggle(&mut self, from: &str, pair: &[String; 2], at: XY) -> R<()> {
+    pub(super) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
         let id = |name: &str| self.layers.iter()
             .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))
             .map(|l| l.id).ok_or_else(|| format!("{name} is not a copper layer here"));
-        let (from, top, bottom) = (id(from)?, id(&pair[0])?, id(&pair[1])?);
-        let target = if from == top { bottom } else { top };
-        // Engines predating toggle step through visible layers. Only the intended
-        // destination may be considered, even when it is hidden on screen.
-        let input = json!({
-            "from": from, "at": at_nm(at)?, "toggle": {"top":top, "bottom":bottom},
-            "spans":"through", "visible": 1u64 << target
-        });
+        let target = id(next)?;
+        let kind = match span {
+            Some(span) => self.sort(span)?.unwrap_or("through"),
+            None => "through",
+        };
+        let mut input = json!({"from": id(from)?, "at": at_nm(at)?, "via_kind": kind});
+        if let Some([top, bottom]) = pair {
+            input["toggle"] = json!({"top": id(top)?, "bottom": id(bottom)?});
+            // Engines predating toggle step through visible layers. Limit those
+            // engines to the intended destination even when hidden on screen.
+            input["visible"] = json!(1u64 << target);
+        } else {
+            // For microvias onward() has already selected the adjacent layer.
+            input["to"] = json!(target);
+        }
         let op = "route.layer_change";
         let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
         let mut unknown = false;
