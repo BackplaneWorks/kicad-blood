@@ -414,6 +414,14 @@ to In1.Cu or from B.Cu to In2.Cu. A direct `to` selects that layer.
 Blind and buried commands use the endpoint layers to determine the type.
 Any via spanning both outer faces is through.
 
+For a through via with `toggle`, the caller may supply the nearest
+ratsnest endpoint as `"anchor":{"layers":4,"hole_layers":0}`. Both
+numbers are board layer masks. The hole mask defaults to zero. The
+example targets B.Cu. A multilayer endpoint selects its first copper
+layer in stack order. If its copper or hole spans the board, the
+selected routing pair wins. An endpoint on the current layer switches
+to the other member of the pair if the current layer belongs to it.
+
 `python3 pkg/pcbnew/region_oracle.py PROBE --boards 60 --seed 100`
 compares with KiCad, where `PROBE` is `router_probe.selection.main`. It
 has both engines straighten detours round regions and rule areas.
