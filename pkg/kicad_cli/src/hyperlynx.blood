@@ -12,7 +12,10 @@ priv fn fmt_fixed(v: f64, digits: u64) -> str {
     if neg { x = -x }
     let scale: f64 = 1.0
     for _ in 0u64..digits { scale = scale * 10.0 }
-    let scaled = (x * scale + 0.5).floor().to_i64()
+    // As printf rounds: by the number's exact value, and a tie to the even digit.
+    let scaled = (x * scale).floor().to_i64()
+    let over = std.f64.fma(x, scale, -(scaled.to_f64() + 0.5))
+    if over > 0.0 || over == 0.0 && scaled % 2 == 1 { scaled += 1 }
     if scaled == 0 { neg = false }
     let div: i64 = 1
     for _ in 0u64..digits { div *= 10 }
@@ -256,20 +259,11 @@ priv fn via_shape_on(v: kicad_cli.model.Via, layer: str) -> PadShapeEntry {
 }
 
 priv fn padstack_key(drill: i64, angle: f64, raw_layers_key: str, shapes: [PadShapeEntry]) -> str {
-    let k = "${drill}|${fmt1(angle)}|${raw_layers_key}"
+    let k = "${drill}|${angle}|${raw_layers_key}"
     for s in shapes {
         k.push("|${s.layer}:${s.raw_shape}:${s.sx}:${s.sy}")
     }
     move k
-}
-
-priv fn raw_layers_sig(specs: [str]) -> str {
-    let s = ""
-    for i in 0..specs.len() {
-        if i > 0 { s.push(",") }
-        s.push(specs[i])
-    }
-    move s
 }
 
 priv fn format_pad_shape(s: PadShapeEntry, angle: f64) -> str {
@@ -331,46 +325,51 @@ priv fn build_stackup(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> Ve
     move out
 }
 
-priv fn round_nm(v: f64) -> i64 {
-    if v >= 0.0 { (v + 0.5).floor().to_i64() } else { -((-v + 0.5).floor().to_i64()) }
+/// The layers of a pad or via, in one order however the file lists them.
+priv fn layers_sig(specs: [str], extra: [str]) -> str {
+    let all: Vec<str> = []
+    for list in [specs, extra] { for sp in list {
+        if sp == "F&B.Cu" { all.push("F.Cu"); all.push("B.Cu") }
+        else if sp.starts_with("*.") && sp != "*.Cu" { all.push("F${sp[1..sp.len()]}"); all.push("B${sp[1..sp.len()]}") }
+        else { all.push(sp.clone()) }
+    } }
+    all.sort_by { x, y => x.cmp(y) }
+    let out = ""
+    let last = ""
+    for one in all { if one != last { out.push(one); out.push(","); last = one.clone() } }
+    out
 }
 
-priv fn arc_center_radius_ccw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (i64, i64, f64, bool) {
-    // Shift to local coords relative to (x1, y1) to avoid f64 catastrophic cancellation on large nm coords.
-    let ax = x1.to_f64()
-    let ay = y1.to_f64()
-    let dx1 = (mx - x1).to_f64()
-    let dy1 = (my - y1).to_f64()
-    let dx2 = (x2 - x1).to_f64()
-    let dy2 = (y2 - y1).to_f64()
-    let d = 2.0 * (dx1 * dy2 - dy1 * dx2)
-    if d.abs() < 1e-6 {
-        return (round_nm(ax + dx2 * 0.5), round_nm(ay + dy2 * 0.5), 0.0, true)
+/// The tracks, arcs and vias of the board, each as its kind and number, in the order of the file.
+priv fn loose_in_order(src: str, nodes: [kicad_sexpr.Node], board: kicad_cli.model.BoardModel) -> Vec<(u8, u64)> {
+    let out: Vec<(u8, u64)> = []
+    let seen: [u64; 3] = [0, 0, 0]
+    if !nodes.is_empty() {
+        let c: u64 = 1
+        while c < nodes[0].after {
+            if nodes[c].list {
+                let head = kicad_cli.model.list_head(src, nodes, c)
+                let kind: u64 = if head == "segment" { 0 } else if head == "arc" { 1 } else if head == "via" { 2 } else { 3 }
+                if kind < 3 { out.push((kind.to_u8(), seen[kind])); seen[kind] += 1 }
+            }
+            c = nodes[c].after
+        }
     }
-    let s1 = dx1 * dx1 + dy1 * dy1
-    let s2 = dx2 * dx2 + dy2 * dy2
-    let ux = ax + (dy2 * s1 - dy1 * s2) / d
-    let uy = ay + (dx1 * s2 - dx2 * s1) / d
-    let rux = round_nm(ux)
-    let ruy = round_nm(uy)
-    let dx = (x1 - rux).to_f64()
-    let dy = (y1 - ruy).to_f64()
-    let r = (dx * dx + dy * dy).sqrt()
-    let cross_yup = dx1 * (-dy2) - (-dy1) * dx2
-    (rux, ruy, r, cross_yup < 0.0)
-}
-
-priv struct ZoneKey {
-    zone_idx: u64
-    layer: str
+    let have = [board.segments.len(), board.arcs.len(), board.vias.len()]
+    if seen[0] == have[0] && seen[1] == have[1] && seen[2] == have[2] { return out }
+    let plain: Vec<(u8, u64)> = []
+    for k in 0..3 { for i in 0..have[k] { plain.push((k.to_u8(), i)) } }
+    plain
 }
 
 /// Export a parsed board to HyperLynx 2.14 `.hyp` text.
 pub fn export_board(
     board: kicad_cli.model.BoardModel,
     board_path: str,
-    src_no_zones: str
-) -> str {
+    outline: (kicad_plot.PolySet, bool),
+    with_setup: bool,
+    loose: [(u8, u64)]
+) -> str needs { std.tasks.Tasks } {
     let cu_layers = cu_order(board)
     let cu_set: Set<str> = Set.new()
     for c in cu_layers { cu_set.insert(c.clone()) }
@@ -380,27 +379,21 @@ pub fn export_board(
 
     // {BOARD ...}
     out.push("{BOARD \"${board_path}\"\n")
-    if !kicad_cli.ipc2581.extract_edge_loops(board).is_empty() {
-        let pb_opt = (try pcbnew.board.parse(src_no_zones)).ok()
-        if pb_opt is .Some(pb) {
-            let polys = pcbnew.structure.board_outline(pb)
-            for poly in polys {
-                let n = poly.outline.len()
-                if n < 2 { continue }
-                for i in 0..n {
-                    let a = poly.outline[i]
-                    let b = poly.outline[(i + 1) % n]
-                    out.push("  (PERIMETER_SEGMENT X1=${fmt9(iu2hyp(a.x))} Y1=${fmt9(iu2hyp(-a.y))} X2=${fmt9(iu2hyp(b.x))} Y2=${fmt9(iu2hyp(-b.y))})\n")
-                }
-            }
+    for poly in outline.0.polys {
+        let n = poly[0].len()
+        for i in 0..n {
+            let a = poly[0][i]
+            let b = poly[0][(i + 1) % n]
+            out.push("  (PERIMETER_SEGMENT X1=${fmt9(iu2hyp(a.x))} Y1=${fmt9(iu2hyp(-a.y))} X2=${fmt9(iu2hyp(b.x))} Y2=${fmt9(iu2hyp(-b.y))})\n")
         }
     }
     // KiCad breaks off where it finds no outline.
-    if !kicad_cli.ipc2581.extract_edge_loops(board).is_empty() { out.push("}\n\n") }
+    if outline.1 { out.push("}\n\n") }
 
     // {STACKUP ...}
     out.push("{STACKUP\n")
-    let stack = build_stackup(board, cu_layers)
+    // Without settings KiCad knows of no stackup at all.
+    let stack = if with_setup { build_stackup(board, cu_layers) } else { [] }
     let last_cu_name = ""
     for sm in stack {
         if sm.layer.ends_with(".Cu") {
@@ -418,8 +411,8 @@ pub fn export_board(
                 out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sm.thickness))} C=${fmt_g(first_eps)} L=\"DE${sub_idx}_${trunc_bytes(last_cu_name, 16)}\" M=\"${trunc_bytes(first_mat, 20)}\")\n")
                 for sh in sm.sheets {
                     sub_idx += 1
-                    let seps = parse_f64_or(sh.epsilon, 4.5)
-                    let smat = if sh.material.is_empty() { "FR4" } else { sh.material.clone() }
+                    let seps = parse_f64_or(sh.epsilon, 1.0)
+                    let smat = sh.material
                     out.push("  (DIELECTRIC T=${fmt_g(iu2hyp(sh.thickness))} C=${fmt_g(seps)} L=\"DE${sub_idx}_${trunc_bytes(last_cu_name, 16)}\" M=\"${trunc_bytes(smat, 20)}\")\n")
                 }
             }
@@ -449,19 +442,21 @@ pub fn export_board(
     for fp in board.footprints {
         let row: Vec<u64> = []
         for pad in fp.pads {
+            // KiCad gives a plated pad without a drill the smallest one there is.
+            let drill = if pad.drill_nm == 0 && pad.kind == "thru_hole" { 1 } else { pad.drill_nm }
             let angle = pad_angle_deg(pad.angle_mdeg)
             let cl = expand_cu_layers(pad.layers, cu_layers)
             let shapes: Vec<PadShapeEntry> = []
             for l in by_number(cl) { shapes.push(pad_shape_on(pad, l)) }
-            let rsig = raw_layers_sig(pad.layers)
-            let key = padstack_key(pad.drill_nm, angle, rsig, shapes)
+            let rsig = layers_sig(pad.layers, [])
+            let key = padstack_key(drill, angle, rsig, shapes)
             let id = match ps_map.lookup(key) {
                 .Some(existing) => existing,
                 .None => {
                     let nid = padstacks.len()
                     ps_map.insert(key, nid)
                     padstacks.push(PadStack {
-                        id: nid, drill: pad.drill_nm, angle, raw_layers_key: rsig,
+                        id: nid, drill, angle, raw_layers_key: rsig,
                         cu_layers: move cl, shapes: move shapes,
                     })
                     nid
@@ -477,7 +472,11 @@ pub fn export_board(
         let cl = expand_via_layers(via.layers, cu_layers)
         let shapes: Vec<PadShapeEntry> = []
         for l in by_number(cl) { shapes.push(via_shape_on(via, l)) }
-        let rsig = raw_layers_sig(via.layers)
+        // An open via is on the mask layers too.
+        let open: Vec<str> = []
+        if !via.tent_front && cl.contains("F.Cu") { open.push("F.Mask") }
+        if !via.tent_back && cl.contains("B.Cu") { open.push("B.Mask") }
+        let rsig = layers_sig(cl, open)
         let key = padstack_key(via.drill_nm, 0.0, rsig, shapes)
         let id = match ps_map.lookup(key) {
             .Some(existing) => existing,
@@ -521,269 +520,173 @@ pub fn export_board(
         out.push("}\n\n")
     }
 
-    // Group zone fills by (zone_idx, layer) in zone order
-    let zone_order: Vec<(u64, str, str)> = [] // (zone_idx, layer, net)
-    let zone_rings: Map<str, Vec<Vec<pcbnew.polygon.Point>>> = Map.new()
+    // The copper of each zone, by layer in the order of KiCad's numbers.
+    let zone_nets: Map<u64, str> = Map.new()
+    let zone_ids: Vec<u64> = []
+    // KiCad drops a zone without an outline.
+    for zp in board.zone_planes { if cu_set.contains(zp.layer) && !zp.outline.is_empty() { if zone_nets.lookup(zp.zone_idx) is .None { zone_nets.insert(zp.zone_idx, zp.net.clone()); zone_ids.push(zp.zone_idx) } } }
+    let at_pour: Map<str, u64> = Map.new()
+    let sets: Vec<kicad_plot.PolySet> = []
     for zf in board.zones {
         if !cu_set.contains(zf.layer) { continue }
-        let zk = "${zf.zone_idx}|${zf.layer}"
-        let cur = match zone_rings.lookup(zk) {
-            .Some(v) => v,
-            .None => {
-                zone_order.push((zf.zone_idx, zf.layer.clone(), zf.net.clone()))
-                []
-            },
+        if zone_nets.lookup(zf.zone_idx) is .None { zone_nets.insert(zf.zone_idx, zf.net.clone()); zone_ids.push(zf.zone_idx) }
+        let key = "${zf.zone_idx}|${zf.layer}"
+        let k = at_pour.lookup(key) ?? sets.len()
+        if k == sets.len() {
+            at_pour.insert(key, k)
+            sets.push(kicad_plot.PolySet.new())
         }
         for poly in zf.polys {
             if poly.len() < 3 { continue }
-            let ring: Vec<pcbnew.polygon.Point> = []
-            for p in poly { ring.push(pcbnew.polygon.point(p.x, p.y)) }
-            cur.push(move ring)
+            let ring: Vec<kicad_plot.P> = []
+            for p in poly { ring.push(kicad_plot.P { x: p.x, y: p.y }) }
+            sets[k].add(ring)
         }
-        zone_rings.insert(zk, move cur)
     }
+    sets = kicad_plot.all_simplified(move sets)
+    zone_ids.sort_by { a, c => a.cmp(c) }
+    let numbered = by_number(cu_layers)
 
-    // Collect named nets sorted alphabetically by netname (matching KiCad m_netsByName)
-    let net_names: Vec<str> = []
-    for n in board.nets {
-        if n.id > 0 && !n.name.is_empty() { net_names.push(n.name.clone()) }
+    // What each net has: pads, then tracks, arcs and vias as the file lists them, then zones.
+    let by_net: Map<str, u64> = Map.new()
+    let own: Vec<Vec<Thing>> = [[]]
+    for fi in 0..board.footprints.len() {
+        for pi in 0..board.footprints[fi].pads.len() {
+            let pad = board.footprints[fi].pads[pi]
+            if !expand_cu_layers(pad.layers, cu_layers).is_empty() { put(mut own, mut by_net, pad.net, Thing { kind: 3, i: pi, part: fi }) }
+        }
     }
+    for t in loose {
+        let (net, on) = if t.0 == 0 { (board.segments[t.1].net.clone(), cu_set.contains(board.segments[t.1].layer)) }
+            else if t.0 == 1 { (board.arcs[t.1].net.clone(), cu_set.contains(board.arcs[t.1].layer)) }
+            else { (board.vias[t.1].net.clone(), !expand_via_layers(board.vias[t.1].layers, cu_layers).is_empty()) }
+        if on { put(mut own, mut by_net, net, Thing { kind: t.0, i: t.1 }) }
+    }
+    for z in zone_ids { put(mut own, mut by_net, zone_nets.lookup(z) ?? "", Thing { kind: 4, i: z }) }
+
+    // Nets by name, as KiCad keeps them.
+    let net_names: Vec<str> = []
+    for n in board.nets { if n.id > 0 && !n.name.is_empty() { net_names.push(n.name.clone()) } }
     net_names.sort_by { a, c => a.cmp(c) }
 
-    // Pre-index net objects by net name for O(N) instead of O(Nets * Items)
-    let pad_by_net: Map<str, Vec<(u64, u64)>> = Map.new()
-    let empty_pads: Vec<(u64, u64)> = []
-    for fi in 0..board.footprints.len() {
-        let fp = board.footprints[fi]
-        for pi in 0..fp.pads.len() {
-            let pad = fp.pads[pi]
-            if expand_cu_layers(pad.layers, cu_layers).is_empty() { continue }
-            if pad.net.is_empty() {
-                empty_pads.push((fi, pi))
-            } else {
-                let v = pad_by_net.lookup(pad.net) ?? []
-                v.push((fi, pi))
-                pad_by_net.insert(pad.net.clone(), move v)
-            }
-        }
-    }
-
-    let seg_by_net: Map<str, Vec<u64>> = Map.new()
-    let empty_segs: Vec<u64> = []
-    for si in 0..board.segments.len() {
-        let seg = board.segments[si]
-        if !cu_set.contains(seg.layer) { continue }
-        if seg.net.is_empty() {
-            empty_segs.push(si)
-        } else {
-            let v = seg_by_net.lookup(seg.net) ?? []
-            v.push(si)
-            seg_by_net.insert(seg.net.clone(), move v)
-        }
-    }
-
-    let arc_by_net: Map<str, Vec<u64>> = Map.new()
-    let empty_arcs: Vec<u64> = []
-    for ai in 0..board.arcs.len() {
-        let a = board.arcs[ai]
-        if !cu_set.contains(a.layer) { continue }
-        if a.net.is_empty() {
-            empty_arcs.push(ai)
-        } else {
-            let v = arc_by_net.lookup(a.net) ?? []
-            v.push(ai)
-            arc_by_net.insert(a.net.clone(), move v)
-        }
-    }
-
-    let via_by_net: Map<str, Vec<u64>> = Map.new()
-    let empty_vias: Vec<u64> = []
-    for vi in 0..board.vias.len() {
-        let v = board.vias[vi]
-        if expand_via_layers(v.layers, cu_layers).is_empty() { continue }
-        if v.net.is_empty() {
-            empty_vias.push(vi)
-        } else {
-            let list = via_by_net.lookup(v.net) ?? []
-            list.push(vi)
-            via_by_net.insert(v.net.clone(), move list)
-        }
-    }
-
-    let zone_by_net: Map<str, Vec<u64>> = Map.new()
-    let empty_zones: Vec<u64> = []
-    for zi in 0..zone_order.len() {
-        let net = zone_order[zi].2
-        if net.is_empty() {
-            empty_zones.push(zi)
-        } else {
-            let list = zone_by_net.lookup(net) ?? []
-            list.push(zi)
-            zone_by_net.insert(net.clone(), move list)
-        }
-    }
-
     let poly_id: u64 = 1
-
     for net in net_names {
-        let pads = pad_by_net.lookup(net) ?? []
-        let segs = seg_by_net.lookup(net) ?? []
-        let arcs = arc_by_net.lookup(net) ?? []
-        let vias = via_by_net.lookup(net) ?? []
-        let zones = zone_by_net.lookup(net) ?? []
-        if pads.is_empty() && segs.is_empty() && arcs.is_empty() && vias.is_empty() && zones.is_empty() {
-            continue
-        }
+        let .Some(k) = by_net.lookup(net) else { continue }
         out.push("{NET=\"${net}\"\n")
-        for pair in pads {
-            let fp = board.footprints[pair.0]
-            let pad = fp.pads[pair.1]
-            let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
-            let num_s = if pad.num.is_empty() { "1" } else { pad.num.clone() }
-            let ps_id = fp_pad_ps[pair.0][pair.1]
-            out.push("  (PIN X=${fmt10(iu2hyp(pad.x))} Y=${fmt10(iu2hyp(-pad.y))} R=\"${ref_s}.${num_s}\" P=${ps_id})\n")
-        }
-        for si in segs {
-            let s = board.segments[si]
-            out.push("  (SEG X1=${fmt10(iu2hyp(s.x1))} Y1=${fmt10(iu2hyp(-s.y1))} X2=${fmt10(iu2hyp(s.x2))} Y2=${fmt10(iu2hyp(-s.y2))} W=${fmt10(iu2hyp(s.width_nm))} L=\"${display_layer(lmap, s.layer)}\")\n")
-        }
-        for ai in arcs {
-            let a = board.arcs[ai]
-            let (ux, uy, r, is_ccw) = arc_center_radius_ccw(a.x1, a.y1, a.mx, a.my, a.x2, a.y2)
-            let sx = if is_ccw { a.x1 } else { a.x2 }
-            let sy = if is_ccw { a.y1 } else { a.y2 }
-            let ex = if is_ccw { a.x2 } else { a.x1 }
-            let ey = if is_ccw { a.y2 } else { a.y1 }
-            out.push("  (ARC X1=${fmt10(iu2hyp(sx))} Y1=${fmt10(iu2hyp(-sy))} X2=${fmt10(iu2hyp(ex))} Y2=${fmt10(iu2hyp(-ey))} XC=${fmt10(iu2hyp(ux))} YC=${fmt10(iu2hyp(-uy))} R=${fmt10(r / 1000000000.0 / 0.0254)} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
-        }
-        for vi in vias {
-            let v = board.vias[vi]
-            out.push("  (VIA X=${fmt10(iu2hyp(v.x))} Y=${fmt10(iu2hyp(-v.y))} P=${via_ps[vi]})\n")
-        }
-        for zi in zones {
-            let zentry = zone_order[zi]
-            let zk = "${zentry.0}|${zentry.1}"
-            let rings = zone_rings.lookup(zk) ?? []
-            poly_id = write_zone_polys(mut out, rings, display_layer(lmap, zentry.1), poly_id)
-        }
+        for t in own[k] { poly_id = write_thing(mut out, t, board, lmap, fp_pad_ps, via_ps, at_pour, sets, numbered, poly_id) }
         out.push("}\n\n")
     }
-
-    // Unconnected copper items: one EmptyNet<idx> per item
-    let empty_idx: u64 = 0
-    for pair in empty_pads {
-        let fp = board.footprints[pair.0]
-        let pad = fp.pads[pair.1]
-        let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
-        let num_s = if pad.num.is_empty() { "1" } else { pad.num.clone() }
-        let ps_id = fp_pad_ps[pair.0][pair.1]
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        out.push("  (PIN X=${fmt10(iu2hyp(pad.x))} Y=${fmt10(iu2hyp(-pad.y))} R=\"${ref_s}.${num_s}\" P=${ps_id})\n")
+    for k in 0..own[0].len() {
+        out.push("{NET=\"EmptyNet${k}\"\n")
+        poly_id = write_thing(mut out, own[0][k], board, lmap, fp_pad_ps, via_ps, at_pour, sets, numbered, poly_id)
         out.push("}\n\n")
-        empty_idx += 1
     }
-    for si in empty_segs {
-        let s = board.segments[si]
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        out.push("  (SEG X1=${fmt10(iu2hyp(s.x1))} Y1=${fmt10(iu2hyp(-s.y1))} X2=${fmt10(iu2hyp(s.x2))} Y2=${fmt10(iu2hyp(-s.y2))} W=${fmt10(iu2hyp(s.width_nm))} L=\"${display_layer(lmap, s.layer)}\")\n")
-        out.push("}\n\n")
-        empty_idx += 1
-    }
-    for ai in empty_arcs {
-        let a = board.arcs[ai]
-        let (ux, uy, r, is_ccw) = arc_center_radius_ccw(a.x1, a.y1, a.mx, a.my, a.x2, a.y2)
-        let sx = if is_ccw { a.x1 } else { a.x2 }
-        let sy = if is_ccw { a.y1 } else { a.y2 }
-        let ex = if is_ccw { a.x2 } else { a.x1 }
-        let ey = if is_ccw { a.y2 } else { a.y1 }
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        out.push("  (ARC X1=${fmt10(iu2hyp(sx))} Y1=${fmt10(iu2hyp(-sy))} X2=${fmt10(iu2hyp(ex))} Y2=${fmt10(iu2hyp(-ey))} XC=${fmt10(iu2hyp(ux))} YC=${fmt10(iu2hyp(-uy))} R=${fmt10(r / 1000000000.0 / 0.0254)} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
-        out.push("}\n\n")
-        empty_idx += 1
-    }
-    for vi in empty_vias {
-        let v = board.vias[vi]
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        out.push("  (VIA X=${fmt10(iu2hyp(v.x))} Y=${fmt10(iu2hyp(-v.y))} P=${via_ps[vi]})\n")
-        out.push("}\n\n")
-        empty_idx += 1
-    }
-    let seen_empty_zidx: Set<u64> = Set.new()
-    for zi in empty_zones {
-        let zentry = zone_order[zi]
-        seen_empty_zidx.insert(zentry.0)
-        let zk = "${zentry.0}|${zentry.1}"
-        let rings = zone_rings.lookup(zk) ?? []
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        poly_id = write_zone_polys(mut out, rings, display_layer(lmap, zentry.1), poly_id)
-        out.push("}\n\n")
-        empty_idx += 1
-    }
-    for zp in board.zone_planes {
-        if !zp.net.is_empty() || !cu_set.contains(zp.layer) { continue }
-        if !seen_empty_zidx.insert(zp.zone_idx) { continue }
-        out.push("{NET=\"EmptyNet${empty_idx}\"\n")
-        out.push("}\n\n")
-        empty_idx += 1
-    }
-
-    move out
+    out
 }
 
-priv fn write_zone_polys(
-    mut out: str,
-    rings: Vec<Vec<pcbnew.polygon.Point>>,
-    layer_name: str,
-    start_id: u64
-) -> u64 {
-    if rings.is_empty() { return start_id }
-    let unified = pcbnew.polygon.boolean(rings, [], .Union)
-    let pieces = pcbnew.shapes.pieces(unified)
-    let poly_id = start_id
-    for poly in pieces {
-        if poly.outline.is_empty() { continue }
-        let p0 = poly.outline[0]
-        out.push("  {POLYGON T=POUR L=\"${layer_name}\" ID=${poly_id} X=${fmt10(iu2hyp(p0.x))} Y=${fmt10(iu2hyp(-p0.y))}\n")
-        for p in poly.outline {
-            out.push("    (LINE X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))})\n")
+/// One thing with copper: a track, an arc, a via, a pad of a part or a zone.
+@derive(Copy)
+priv struct Thing {
+    kind: u8
+    i: u64
+    part: u64 = 0
+}
+
+priv fn put(mut own: Vec<Vec<Thing>>, mut by_net: Map<str, u64>, net: str, t: Thing) {
+    let k: u64 = 0
+    if !net.is_empty() {
+        k = by_net.lookup(net) ?? own.len()
+        if k == own.len() { by_net.insert(net.clone(), k); own.push([]) }
+    }
+    own[k].push(t)
+}
+
+/// Writes a thing; gives the number of the next poured area.
+priv fn write_thing(mut out: str, t: Thing, board: kicad_cli.model.BoardModel, lmap: Map<str, str>, fp_pad_ps: [Vec<u64>], via_ps: [u64],
+    at_pour: Map<str, u64>, sets: [kicad_plot.PolySet], numbered: [str], next: u64) -> u64 {
+    let poly_id = next
+    if t.kind == 3 {
+        let fp = board.footprints[t.part]
+        let pad = fp.pads[t.i]
+        let ref_s = if fp.refdes.is_empty() { "EMPTY" } else { fp.refdes.clone() }
+        let num_s = if pad.num.is_empty() { "1" } else { pad.num.clone() }
+        out.push("  (PIN X=${fmt10(iu2hyp(pad.x))} Y=${fmt10(iu2hyp(-pad.y))} R=\"${ref_s}.${num_s}\" P=${fp_pad_ps[t.part][t.i]})\n")
+    } else if t.kind == 0 {
+        let s = board.segments[t.i]
+        out.push("  (SEG X1=${fmt10(iu2hyp(s.x1))} Y1=${fmt10(iu2hyp(-s.y1))} X2=${fmt10(iu2hyp(s.x2))} Y2=${fmt10(iu2hyp(-s.y2))} W=${fmt10(iu2hyp(s.width_nm))} L=\"${display_layer(lmap, s.layer)}\")\n")
+    } else if t.kind == 1 {
+        let a = board.arcs[t.i]
+        if pcbnew.geom.straight(pcbnew.geom.pt(a.x1, a.y1), pcbnew.geom.pt(a.mx, a.my), pcbnew.geom.pt(a.x2, a.y2)) {
+            // KiCad loads an arc whose points are in line as a track.
+            out.push("  (SEG X1=${fmt10(iu2hyp(a.x1))} Y1=${fmt10(iu2hyp(-a.y1))} X2=${fmt10(iu2hyp(a.x2))} Y2=${fmt10(iu2hyp(-a.y2))} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
+            return poly_id
         }
-        out.push("    (LINE X=${fmt10(iu2hyp(p0.x))} Y=${fmt10(iu2hyp(-p0.y))})\n")
-        out.push("  }\n")
-        for hole in poly.holes {
-            if hole.is_empty() { continue }
-            let ph0 = hole[0]
-            out.push("  {POLYVOID ID=${poly_id} X=${fmt10(iu2hyp(ph0.x))} Y=${fmt10(iu2hyp(-ph0.y))}\n")
-            for p in hole {
-                out.push("    (LINE X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))})\n")
-            }
-            out.push("    (LINE X=${fmt10(iu2hyp(ph0.x))} Y=${fmt10(iu2hyp(-ph0.y))})\n")
-            out.push("  }\n")
+        let c = kicad_plot.whole_center(kicad_plot.P { x: a.x1, y: a.y1 }, kicad_plot.P { x: a.mx, y: a.my }, kicad_plot.P { x: a.x2, y: a.y2 })
+        let (cx, cy) = (nearest(c.x), nearest(c.y))
+        let dx = (cx - a.x1).to_f64()
+        let dy = (cy - a.y1).to_f64()
+        let r = (dx * dx + dy * dy).sqrt()
+        let ccw = (a.x2 - a.x1) * (a.my - a.y1) - (a.y2 - a.y1) * (a.mx - a.x1) < 0
+        let (sx, sy, ex, ey) = if ccw { (a.x1, a.y1, a.x2, a.y2) } else { (a.x2, a.y2, a.x1, a.y1) }
+        out.push("  (ARC X1=${fmt10(iu2hyp(sx))} Y1=${fmt10(iu2hyp(-sy))} X2=${fmt10(iu2hyp(ex))} Y2=${fmt10(iu2hyp(-ey))} XC=${fmt10(iu2hyp(cx))} YC=${fmt10(iu2hyp(-cy))} R=${fmt10(r / 1000000000.0 / 0.0254)} W=${fmt10(iu2hyp(a.width_nm))} L=\"${display_layer(lmap, a.layer)}\")\n")
+    } else if t.kind == 2 {
+        let v = board.vias[t.i]
+        out.push("  (VIA X=${fmt10(iu2hyp(v.x))} Y=${fmt10(iu2hyp(-v.y))} P=${via_ps[t.i]})\n")
+    } else {
+        for l in numbered {
+            if at_pour.lookup("${t.i}|${l}") is .Some(k) { poly_id = write_pour(mut out, sets[k], display_layer(lmap, l), poly_id) }
         }
-        poly_id += 1
     }
     poly_id
 }
 
-// Use the same trailing-text recovery as the other board exports. Keep
-// the source and node offsets together for the later connectivity pass.
-priv fn load_board(mut src: str, leaf: str) -> (kicad_cli.model.BoardModel, Vec<kicad_sexpr.Node>) fails { kicad_sexpr.Bad } {
-    let loaded = (try kicad_cli.model.checked_board_with_nodes(src, leaf, true)).ok()
-    if loaded is .Some(pair) { return move pair }
+priv fn nearest(v: f64) -> i64 {
+    let held = std.f64.max(-2147483647.0, std.f64.min(2147483647.0, v))
+    if held < 0.0 { (held - 0.5).to_i64() } else { (held + 0.5).to_i64() }
+}
+
+priv fn write_ring(mut out: str, ring: [kicad_plot.P]) {
+    for i in 0..ring.len() + 1 {
+        let p = ring[i % ring.len()]
+        out.push("    (LINE X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))})\n")
+    }
+    out.push("  }\n")
+}
+
+priv fn write_pour(mut out: str, area: kicad_plot.PolySet, layer_name: str, start_id: u64) -> u64 {
+    let id = start_id
+    for poly in area.polys {
+        for h in 0..poly.len() {
+            let p = poly[h][0]
+            let head = if h == 0 { "POLYGON T=POUR L=\"${layer_name}\"" } else { "POLYVOID" }
+            out.push("  {${head} ID=${id} X=${fmt10(iu2hyp(p.x))} Y=${fmt10(iu2hyp(-p.y))}\n")
+            write_ring(mut out, poly[h])
+        }
+        id += 1
+    }
+    id
+}
+
+// Use the same trailing-text recovery as the other board exports.
+priv fn load_board(mut src: str, leaf: str, project: str) -> (kicad_cli.model.BoardModel, Vec<kicad_sexpr.Node>) needs { std.tasks.Tasks } fails { kicad_sexpr.Bad } {
     let _ = kicad_plot.board_nodes(mut src) catch { _ => fail kicad_sexpr.Bad { at: 0 } }
-    kicad_cli.model.checked_board_with_nodes(src, leaf, true)?
+    src = kicad_plot.with_via_drills(kicad_plot.with_known_layers(src), project)
+    kicad_cli.model.checked_export_board(src, leaf, true, .Some(project.clone()), false)?
 }
 
 test "hyperlynx ignores trailing text only after a complete board" {
     let text = "(kicad_pcb (version 20261031))\ntrailing"
-    let (_, nodes) = load_board(mut text, "test")?
-    assert !text.contains("trailing") && nodes[0].after == nodes.len()
-    for bad in ["(kicad_pcb (version 20261031)","(kicad_sch) trailing","not a board"] {
-        let src = bad.clone()
-        assert (try load_board(mut src, "test")).ok().is_none()
+    provide { std.tasks.Tasks.Deterministic } {
+        let (_, nodes) = load_board(mut text, "test", "")?
+        assert !text.contains("trailing") && nodes[0].after == nodes.len()
+        for bad in ["(kicad_pcb (version 20261031)","(kicad_sch) trailing","not a board"] {
+            let src = bad.clone()
+            assert (try load_board(mut src, "test", "")).ok().is_none()
+        }
     }
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let out_path = ""
     let board_path = ""
     let vars: Map<str, str> = Map.new()
@@ -835,13 +738,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
         return 2
     } }
-    let (board, nodes) = load_board(mut src, leaf) catch { _ => {
+    let project = if board_path.ends_with(".kicad_pcb") { std.sys.Fs.read_text("${board_path[0..board_path.len() - 10]}.kicad_pro") ?? "" } else { "" }
+    let (board, nodes) = load_board(mut src, leaf, project) catch { _ => {
         std.sys.Stdio.eprintln("Failed to load board")
         return 3
     } }
-    let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
-    let pb_src = if skipped.is_empty() { src.clone() } else { move short }
-    let hyp = export_board(board, abs_board, pb_src)
+    let hyp = export_board(board, abs_board, outline_of(src, nodes), has_setup(src, nodes), loose_in_order(src, nodes, board))
     let ok = kicad_cli.paths.write_export(out_path, hyp)
     if !ok {
         std.sys.Stdio.eprintln("Failed to write Hyperlynx file '${out_path}'")
@@ -866,21 +768,54 @@ test "hyperlynx fmt_g and angle" {
     assert(pad_angle_deg(270000) == 270.0)
 }
 
-test "hyperlynx minimal board" {
-    let src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal \"top_cu\") (31 \"B.Cu\" signal \"bot_cu\") (38 \"F.Mask\" user) (39 \"B.Mask\" user) (44 \"Edge.Cuts\" user))\n  (net 0 \"\") (net 1 \"GND\") (net 2 \"VCC\")\n  (gr_rect (start 0 0) (end 25.4 25.4) (layer \"Edge.Cuts\"))\n  (footprint \"R\" (layer \"F.Cu\") (at 12.7 12.7 0) (property \"Reference\" \"R1\")\n    (pad \"1\" thru_hole circle (at 0 0 180) (size 2.54 2.54) (drill 1.27) (layers \"*.Cu\") (net 1 \"GND\"))\n    (pad \"2\" smd rect (at 2.54 0 0) (size 1.27 2.54) (layers \"F.Cu\") (net 0 \"\"))\n  )\n  (segment (start 12.7 12.7) (end 15.24 12.7) (width 0.254) (layer \"F.Cu\") (net 1))\n  (via (at 15.24 12.7) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1))\n)\n"
-    let (board, nodes) = kicad_cli.model.checked_board_with_nodes(src, "test.kicad_pcb", true, kicad_cli.model.Settled {}, false) catch { _ => { assert(false); return } }
+/// The board's outline, and whether KiCad finds one; the zones are left out, as they have no say in it.
+priv fn outline_of(src: str, nodes: [kicad_sexpr.Node]) -> (kicad_plot.PolySet, bool) {
     let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
-    let pb_src = if skipped.is_empty() { src.clone() } else { move short }
-    let hyp = export_board(board, "/tmp/test.kicad_pcb", pb_src)
-    assert(hyp.starts_with("{VERSION=2.14}\n{UNITS=ENGLISH LENGTH}\n\n"))
-    assert(hyp.contains("(PERIMETER_SEGMENT "))
-    assert(hyp.contains("L=\"top_cu\" M=COPPER)"))
-    assert(hyp.contains("(? REF=\"R1\" L=\"top_cu\")"))
-    assert(hyp.contains("{PADSTACK=0, 0.050000000\n  (\"MDEF\", 0, 0.100000000, 0.100000000, 0.0, M)\n}"))
-    assert(hyp.contains("{PADSTACK=1\n  (\"top_cu\", 1, 0.050000000, 0.100000000, 180.0, M)\n}"))
-    assert(hyp.contains("{NET=\"GND\""))
-    assert(hyp.contains("(PIN X=0.5000000000 Y=-0.5000000000 R=\"R1.1\" P=0)"))
-    assert(hyp.contains("(SEG X1=0.5000000000 Y1=-0.5000000000 X2=0.6000000000 Y2=-0.5000000000 W=0.0100000000 L=\"top_cu\")"))
-    assert(hyp.contains("(VIA X=0.6000000000 Y=-0.5000000000 P=2)"))
-    assert(hyp.contains("{NET=\"EmptyNet0\""))
+    let parsed = if skipped.is_empty() { (try pcbnew.board.parse(src)).ok() } else { (try pcbnew.board.parse(short)).ok() }
+    let .Some(b) = parsed else { return (kicad_plot.PolySet.new(), false) }
+    let (whole, holes) = kicad_plot.board_and_cutouts(b)
+    let found = !whole.polys.is_empty() || !holes.polys.is_empty()
+    (whole.cut_by(holes), found)
+}
+
+priv fn has_setup(src: str, nodes: [kicad_sexpr.Node]) -> bool { kicad_cli.model.find_child(src, nodes, 0, "setup") is .Some(_) }
+
+test "hyperlynx minimal board" {
+    let src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal \"top_cu\") (31 \"B.Cu\" signal \"bot_cu\") (38 \"F.Mask\" user) (39 \"B.Mask\" user) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\") (net 1 \"GND\") (net 2 \"VCC\")\n  (gr_rect (start 0 0) (end 25.4 25.4) (layer \"Edge.Cuts\"))\n  (footprint \"R\" (layer \"F.Cu\") (at 12.7 12.7 0) (property \"Reference\" \"R1\")\n    (pad \"1\" thru_hole circle (at 0 0 180) (size 2.54 2.54) (drill 1.27) (layers \"*.Cu\") (net 1 \"GND\"))\n    (pad \"2\" smd rect (at 2.54 0 0) (size 1.27 2.54) (layers \"F.Cu\") (net 0 \"\"))\n  )\n  (segment (start 12.7 12.7) (end 15.24 12.7) (width 0.254) (layer \"F.Cu\") (net 1))\n  (via (at 15.24 12.7) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1))\n)\n"
+    let (board, nodes) = kicad_cli.model.checked_board_with_nodes(src, "test.kicad_pcb", true, kicad_cli.model.Settled {}, false) catch { _ => { assert(false); return } }
+    provide { std.tasks.Tasks.Deterministic } {
+        let hyp = export_board(board, "/tmp/test.kicad_pcb", outline_of(src, nodes), has_setup(src, nodes), loose_in_order(src, nodes, board))
+        assert(hyp.starts_with("{VERSION=2.14}\n{UNITS=ENGLISH LENGTH}\n\n"))
+        assert(hyp.contains("(PERIMETER_SEGMENT "))
+        assert(hyp.contains("L=\"top_cu\" M=COPPER)"))
+        assert(hyp.contains("(? REF=\"R1\" L=\"top_cu\")"))
+        assert(hyp.contains("{PADSTACK=0, 0.050000000\n  (\"MDEF\", 0, 0.100000000, 0.100000000, 0.0, M)\n}"))
+        assert(hyp.contains("{PADSTACK=1\n  (\"top_cu\", 1, 0.050000000, 0.100000000, 180.0, M)\n}"))
+        assert(hyp.contains("{NET=\"GND\""))
+        assert(hyp.contains("(PIN X=0.5000000000 Y=-0.5000000000 R=\"R1.1\" P=0)"))
+        assert(hyp.contains("(SEG X1=0.5000000000 Y1=-0.5000000000 X2=0.6000000000 Y2=-0.5000000000 W=0.0100000000 L=\"top_cu\")"))
+        assert(hyp.contains("(VIA X=0.6000000000 Y=-0.5000000000 P=2)"))
+        assert(hyp.contains("{NET=\"EmptyNet0\""))
+    }
+}
+
+test "hyperlynx writes items as KiCad orders and loads them" {
+    let text = r#"(kicad_pcb (version 20241229) (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (net 0 "") (net 1 "A")
+      (via (at 25.4 25.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+      (via (at 50.8 25.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front no) (back no)) (net 1))
+      (arc (start 25.4 25.4) (mid 38.1 25.4) (end 50.8 25.4) (width 0.254) (layer "F.Cu") (net 1))
+      (zone (net 0) (net_name "") (layer "F.Cu") (hatch edge 0.5)))"#
+    provide { std.tasks.Tasks.Deterministic } {
+        let (board, nodes) = load_board(mut text, "t", "")?
+        let hyp = export_board(board, "t", outline_of(text, nodes), has_setup(text, nodes), loose_in_order(text, nodes, board))
+        // Without settings there is no stackup, without an outline the board is left open.
+        assert hyp.contains("{BOARD \"t\"\n{STACKUP\n}\n")
+        // An open via has a stack of its own, and an arc whose points are in line is a track.
+        assert hyp.contains("P=0)\n  (VIA X=2.0000000000 Y=-1.0000000000 P=1)\n  (SEG X1=1.0000000000 Y1=-1.0000000000 X2=2.0000000000")
+        // A zone without an outline is not there.
+        assert !hyp.contains("EmptyNet")
+    }
+    assert fmt1(271.45) == "271.4" && fmt1(195.55) == "195.6" && fmt1(0.25) == "0.2"
 }
