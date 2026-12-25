@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,56 @@ def compare_case(name, blood_cli, kicad_cli, args_fn):
                 if json.load(open(pb)) != json.load(open(pk)):
                     diffs.append(f"{fn} differs")
         return diffs
+
+
+def make_minimal_t3001(path):
+    """Build a minimal TARGET 3001! v31 file containing both a 2-layer board and a schematic sheet."""
+    def lstr(s):
+        b = s.encode("cp1252")
+        return struct.pack("<I", len(b)) + b
+    def base(tag, comp=0, sig=0, x=0, y=0, flags=0, status=0, layer=0):
+        return bytes([tag]) + struct.pack("<HHiiBBBBI", comp, sig, x, y, flags, status, layer, tag, 0)
+    def elist(items):
+        return bytes([16]) + struct.pack("<I", len(items)) + b"".join(items)
+    def line(x1, y1, x2, y2, w, layer, sig=0, comp=0):
+        return base(1, comp=comp, sig=sig, x=x1, y=y1, layer=layer) + struct.pack("<iiiiBB", x2, y2, w, 0, 0, 1)
+    def pad(x, y, w, h, drill, shape, layer, number=1, sig=0, comp=0):
+        return base(3, comp=comp, sig=sig, x=x, y=y, layer=layer) + struct.pack("<fBiiiiiH", 0.0, shape, w, h, 0, drill, 0, number)
+    def pkg(x, y, name, layer=21, comp=1):
+        return base(9, comp=comp, x=x, y=y, layer=layer) + struct.pack("<fBB", 0.0, 0, 1) + lstr(name) + lstr("") + struct.pack("<i", 0)
+    def sym(x, y, name, comp=1):
+        return base(8, comp=comp, x=x, y=y, layer=1) + struct.pack("<fBBB", 0.0, 0, 1, 1) + lstr(name) + lstr("")
+    def pin(x, y, num, sig=0, comp=1):
+        return base(14, comp=comp, sig=sig, x=x, y=y, layer=1) + struct.pack("<fBHB", 0.0, 0, num, 0) + lstr(str(num))
+    MM = 1_000_000
+    outline = [
+        line(0, 0, 20 * MM, 0, 150000, 23),
+        line(20 * MM, 0, 20 * MM, 15 * MM, 150000, 23),
+        line(20 * MM, 15 * MM, 0, 15 * MM, 150000, 23),
+        line(0, 15 * MM, 0, 0, 150000, 23),
+    ]
+    r1_elems = [
+        pkg(10 * MM, 7 * MM, "R0805", comp=1),
+        pad(9 * MM, 7 * MM, MM, 1200000, 0, 2, 16, number=1, sig=1, comp=1),
+        pad(11 * MM, 7 * MM, MM, 1200000, 0, 2, 16, number=2, sig=0, comp=1),
+        sym(50 * MM, 50 * MM, "R", comp=1),
+        pin(45 * MM, 50 * MM, 1, sig=1, comp=1),
+        pin(55 * MM, 50 * MM, 2, sig=0, comp=1),
+    ]
+    comp1 = bytes([21]) + struct.pack("<HH", 1, 0) + lstr("R") + struct.pack("<H", 1) + lstr("10k") + lstr("") + lstr("") + lstr("") + struct.pack("<II", 0, 0) + elist(r1_elems)
+    sig1_elems = [
+        line(9 * MM, 7 * MM, 15 * MM, 7 * MM, 250000, 16, sig=1),
+        line(35 * MM, 50 * MM, 45 * MM, 50 * MM, 150000, 1, sig=1),
+    ]
+    sig1 = bytes([22]) + struct.pack("<H", 1) + lstr("VCC") + struct.pack("<III", 0, 0, 0) + elist(sig1_elems)
+    out = bytearray(struct.pack("<HBBBBBB", 31, 0, 0, 0, 0, 0, 0))
+    out += elist(outline) + struct.pack("<I", 1) + comp1 + struct.pack("<I", 1) + sig1
+    out += bytes(26) + struct.pack("<I", 0) + bytes(30) + lstr("") + struct.pack("<HIIII", 0, 0, 0, 0, 0)
+    out += bytes(100 + 13 + 208) + b"".join(lstr("") for _ in range(16))
+    out += bytes([0]) + lstr("") + lstr("") + bytes(37) + lstr("") + lstr("") + struct.pack("<I", 0) + bytes([0])
+    out += b"".join(lstr("") for _ in range(132)) + bytes([0])
+    with open(path, "wb") as f:
+        f.write(out)
 
 
 def compare_merge(blood_cli, kicad_cli, pcb, sch):
@@ -146,6 +197,21 @@ def main():
             print(f"  {df}")
     else:
         print("SAME    existing_pro_merge")
+
+    # Combined single-file TARGET 3001! board + schematic project import
+    total += 1
+    with tempfile.TemporaryDirectory(prefix="proj_imp_t3001_") as td:
+        t_path = os.path.join(td, "combo.t3001")
+        make_minimal_t3001(t_path)
+        tdiffs = compare_case("t3001_combined", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "tproj"), t_path])
+        if tdiffs:
+            failed += 1
+            print("DIFFERS t3001_combined:")
+            for df in tdiffs:
+                print(f"  {df}")
+        else:
+            print("SAME    t3001_combined")
+
     print(f"{total - failed} same, {failed} differ of {total}")
     return 1 if failed else 0
 
