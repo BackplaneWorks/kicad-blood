@@ -3,8 +3,10 @@
     python3 copper_json_diff.py CLI BOARD... [-- OPTION...]
 
 SAME is byte for byte. EDGE has the same nets and the same copper, but for points a few
-nanometres off. Anything else is FAIL with what differs. REFUSED is a board we leave to KiCad.
+nanometres off or polygons in another order. Anything else is FAIL with what differs. REFUSED is a board we leave to KiCad.
 """
+from collections import Counter
+from pathlib import Path
 import concurrent.futures, hashlib, json, os, re, subprocess, sys, tempfile
 
 KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
@@ -27,9 +29,13 @@ def copper(polygons): return sum(abs(size(p["outline"])) - sum(abs(size(h)) for 
 def points(polygons): return sum(len(p["outline"]) + sum(map(len, p["holes"])) for p in polygons)
 
 
+def polygon_counts(polygons):
+    return Counter(json.dumps(p, sort_keys=True, separators=(",", ":")) for p in polygons)
+
+
 def compare(a, b):
     """What differs badly, and how many nets differ by a hair."""
-    bad, near = [], 0
+    bad, near, order = [], 0, 0
     for key in sorted(set(a) | set(b)):
         if key == "layers" or a.get(key) == b.get(key): continue
         if key == "board_outline" and abs(copper(a[key]) - copper(b[key])) < 1e-3 and points(a[key]) == points(b[key]): near += 1
@@ -37,7 +43,7 @@ def compare(a, b):
             k = next(i for i in range(len(a[key])) if a[key][i] != b[key][i])
             bad.append(f"{key}[{k}] " + " ".join(f"{f}:{v}/{b[key][k].get(f)}" for f, v in a[key][k].items() if b[key][k].get(f) != v))
         else: bad.append(f"{key} {str(a.get(key))[:60]} / {str(b.get(key))[:60]}" if key != "vias" else f"vias {len(a[key])}/{len(b[key])}")
-    if [x["name"] for x in a["layers"]] != [x["name"] for x in b["layers"]]: return bad + ["layers"], near
+    if [x["name"] for x in a["layers"]] != [x["name"] for x in b["layers"]]: return bad + ["layers"], near, order
     for x, y in zip(a["layers"], b["layers"]):
         if {k: v for k, v in x.items() if k != "nets"} != {k: v for k, v in y.items() if k != "nets"}: bad.append(f"{x['name']} heights")
         p, q = ({n["net"]: n for n in z["nets"]} for z in (x, y))
@@ -47,15 +53,21 @@ def compare(a, b):
             m, n = p[name], q[name]
             if m["net_code"] != n["net_code"]: bad.append(f"{x['name']} '{name}' code {m['net_code']}/{n['net_code']}")
             if m["polygons"] == n["polygons"]: continue
+            if polygon_counts(m["polygons"]) == polygon_counts(n["polygons"]):
+                order += 1
+                continue
             u, v = copper(m["polygons"]), copper(n["polygons"])
             if abs(u - v) < 1e-5 * max(1, u) and abs(points(m["polygons"]) - points(n["polygons"])) <= 2 + points(m["polygons"]) // 500: near += 1
             else: bad.append(f"{x['name']} '{name}' {u:.5f}/{v:.5f} mm2, {points(m['polygons'])}/{points(n['polygons'])} points, {len(m['polygons'])}/{len(n['polygons'])} pieces")
-    return bad, near
+    return bad, near, order
 
 
 def check(cli, board, options):
-    text = open(board, "rb").read()
-    key = hashlib.sha256(text + repr((options, KICAD, os.path.basename(board))).encode()).hexdigest()[:24]
+    # Project and custom rules beside an unchanged board can alter its refill.
+    digest = hashlib.sha256(repr((options, KICAD, os.path.abspath(board))).encode())
+    for src in (Path(board), Path(board).with_suffix(".kicad_pro"), Path(board).with_suffix(".kicad_dru")):
+        digest.update(hashlib.sha256(src.read_bytes()).digest() if src.is_file() else bytes(32))
+    key = digest.hexdigest()[:24]
     os.makedirs(CACHE, exist_ok=True)
     kept = os.path.join(CACHE, key + ".json")
     with tempfile.TemporaryDirectory(dir=CACHE) as folder:
@@ -70,8 +82,9 @@ def check(cli, board, options):
     if a == b: return "SAME", ""
     a, b = json.loads(a), json.loads(b)
     if a == b: return "FAIL", "same values, written otherwise"
-    bad, near = compare(a, b)
-    return ("FAIL", f"{len(bad)}: " + "; ".join(bad[:3])) if bad else ("EDGE", f"{near} nets")
+    bad, near, order = compare(a, b)
+    if bad: return "FAIL", f"{len(bad)}: " + "; ".join(bad[:3])
+    return "EDGE", f"geometry differences: {near}, polygon order only: {order}"
 
 
 def main():
