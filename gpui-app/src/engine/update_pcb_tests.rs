@@ -181,7 +181,7 @@ fn a_new_part_takes_its_dimensions_along() {
         (pad "1" smd rect (at 1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
         (dimension (type orthogonal) (layer "F.Fab") (pts (xy 0 0) (xy 1 0)) (height 3) (orientation 0) (format (prefix "") (suffix "") (units 3) (units_format 0) (precision 4))
             (style (thickness 0.1) (arrow_length 1) (text_position_mode 0) (arrow_direction outward) (extension_height 0.5) (extension_offset 0.5) keep_text_aligned)
-            (gr_text "1" (at 0.5 2 0) (layer "F.Fab") {effects})))"#)).unwrap();
+            (gr_text "1" (at 0.5 1.85 0) (layer "F.Fab") {effects})))"#)).unwrap();
     let at = folder.join("x.kicad_pcb");
     fs::write(&at, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#).unwrap();
     let mut doc = Document::open(&at).unwrap();
@@ -198,7 +198,7 @@ fn a_new_part_takes_its_dimensions_along() {
     let d = fp.get("dimension").unwrap();
     let points: Vec<_> = d.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap() - to[0], p.num(1).unwrap() - to[1]]).collect();
     assert!(to[0] > 1. && points == [[0., 0.], [1., 0.]], "{to:?} {}", d.compact());
-    assert_eq!(d.get("gr_text").unwrap().xy("at"), Some([to[0] + 0.5, to[1] + 2.]));
+    assert_eq!(d.get("gr_text").unwrap().xy("at"), Some([to[0] + 0.5, to[1] + 1.85]));
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         doc.save().unwrap();
         fs::copy(&at, Path::new(&out).join("new-part.kicad_pcb")).unwrap();
