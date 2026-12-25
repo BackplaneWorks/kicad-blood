@@ -211,3 +211,43 @@ test "SaveFootprintToLibrary resolves project nicknames and relinks explicit pat
         }
     }
 }
+
+test "SaveFootprintToLibrary resolves global variables, stock fallback and project overrides" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let .Some(d) = open_rep_mini("/project/board.kicad_pcb") else { assert(false); return }
+        let home = eeschema.erc.LibraryHome.new("/config", "/stock")
+        home.vars.insert("MY_FP", "/custom")
+        for dir in ["/project", "/config", "/stock/template"] { std.sys.Fs.make_dir_all(dir) ?? () }
+        std.sys.write_text("/stock/template/fp-lib-table", r#"(fp_lib_table (lib (name "Stock") (uri "${MY_FP}/First.pretty")))"#) ?? ()
+        let call = test_call("kiapi.backplane.SaveFootprintToLibrary")
+        for (spec, nick, path) in [
+            ("Stock", "Stock", "/custom/First.pretty"),
+            ("Global", "Global", "/custom/User.pretty"),
+            (r#"${MY_FP}/User.pretty"#, "Global", "/custom/User.pretty"),
+            ("Local", "Local", "/project/Local.pretty"),
+            ("Blocked", "", ""), ("Stock", "", "")
+        ] {
+            if spec == "Global" {
+                std.sys.write_text("/config/fp-lib-table", r#"(fp_lib_table
+                    (lib (name "Global") (uri "${MY_FP}/User.pretty"))
+                    (lib (name "Local") (uri "/wrong.pretty"))
+                    (lib (name "Blocked") (uri "/wrong.pretty")))"#) ?? ()
+                std.sys.write_text("/project/fp-lib-table", r#"(fp_lib_table
+                    (lib (name "Local") (uri "${KIPRJMOD}/Local.pretty"))
+                    (lib (name "Blocked") (uri "Other.pretty") (disabled)))"#) ?? ()
+            }
+            let req = std.bytes.Bytes.new()
+            put_id(mut req, 2, "00000000-0000-4000-8000-000000001001")
+            put_text(mut req, 3, spec)
+            put_text(mut req, 4, "Example")
+            put_bool(mut req, 6, true)
+            let r = save_footprint_to_library(mut d, call, req.view_of(), .Some(home.clone()))
+            if path.is_empty() { assert r.code == BAD; continue }
+            assert r.code == OK
+            assert text(part(r.body.view_of(), 3), 1) == nick
+            assert text(r.body.view_of(), 4) == "$path/Example.kicad_mod"
+            assert std.sys.Fs.exists("$path/Example.kicad_mod") ?? false
+        }
+        assert !(std.sys.Fs.exists("/wrong.pretty") ?? true)
+    }
+}

@@ -1,0 +1,122 @@
+/// Tables and maps KiCad draws from the board itself: drill charts, stackup tables and drill maps, as API messages.
+namespace kicad_ipc;
+
+/// Word in the file, heading, alignment (1 left, 2 center, 3 right), and whether a table that names no columns has it.
+/// The API numbers them from 1 in this order.
+priv const CHART_COLUMNS: [(str, str, u64, bool); 12] = [
+    ("symbol", "SYM", 2, true), ("drill_diameter", "DRILL DIA", 3, true), ("slot_size", "SLOT W x L", 3, true),
+    ("plating", "PLATED", 2, true), ("operation_count", "OPS", 3, true), ("site_count", "SITE COUNT", 3, false),
+    ("layer_span", "FROM / TO", 2, true), ("operation", "OPERATION", 1, false), ("protection", "PROTECTION", 1, false),
+    ("backdrill_stub", "BACKDRILL STUB", 3, false), ("aspect_ratio", "ASPECT RATIO", 3, false), ("description", "DESCRIPTION", 1, false),
+]
+
+priv const STACKUP_COLUMNS: [(str, str, u64, bool); 7] = [
+    ("layer", "Layer Name", 1, true), ("type", "Type", 1, true), ("material", "Material", 1, true), ("thickness", "Thickness", 3, true),
+    ("color", "Color", 1, true), ("epsilon_r", "Epsilon R", 3, true), ("loss_tangent", "Loss Tangent", 3, true),
+]
+
+priv fn put_column(mut o: std.bytes.Bytes, num: u64, id: u64, heading: str, align: u64, width: i64, hidden: bool) {
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, id)
+    put_text(mut m, 2, heading)
+    put_uint(mut m, 3, align)
+    put_distance(mut m, 4, width)
+    put_bool(mut m, 5, hidden)
+    put_message(mut o, num, m)
+}
+
+priv fn put_columns(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, schema: [(str, str, u64, bool)]) {
+    let named = false
+    let seen: Set<u64> = Set.new()
+    for x in t.parts() {
+        if !x.is("column") { continue }
+        named = true
+        let word = x.value("id", 0)
+        let .Some(k) = schema.find_index({ c => c.0 == word }) else { continue }
+        if !seen.insert(k) { continue }
+        let align = match x.value("justify", 0) { "left" => 1u64, "center" => 2u64, "right" => 3u64, _ => schema[k].2 }
+        let heading = if x.find("name") is .Some(n) { n.arg(0) } else { schema[k].1.clone() }
+        let width = std.num.min(std.num.max(length_of(x, "width", 0), 0), 1000000000)
+        put_column(mut o, num, k + 1, heading, align, width, if x.find("hide") is .Some(h) { tree_yes(h) } else { false })
+    }
+    if named { return }
+    for k in 0..schema.len() { if schema[k].3 { put_column(mut o, num, k + 1, schema[k].1, schema[k].2, 0, false) } }
+}
+
+/// The `(name (word KEY VALUE) ...)` of a table as a protobuf map, a later entry in place of an earlier one.
+priv fn put_rows(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, name: str, word: str, counted: bool) {
+    let .Some(all) = t.find(name) else { return }
+    let rows: Vec<(i64, str)> = []
+    for x in all.parts() {
+        if !x.is(word) { continue }
+        let row = whole_number(x.arg(0), 0)
+        rows.retain({ r => r.0 != row })
+        rows.push((row, x.arg(1)))
+    }
+    rows.sort_by { p, q => p.0.cmp(q.0) }
+    for r in rows {
+        // Entries of a map are written whole, with their zeros.
+        let m = std.bytes.Bytes.new()
+        if r.0 == 0 { put_told(mut m, 1, 0) } else { put_int(mut m, 1, r.0) }
+        if counted { let v = whole_number(r.1, 0); if v == 0 { put_told(mut m, 2, 0) } else { put_int(mut m, 2, v) } } else { put_part(mut m, 2, std.bytes.of_str(r.1)) }
+        put_message(mut o, num, m)
+    }
+}
+
+priv fn put_measure(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree) {
+    put_uint(mut o, num, match t.value("units", 0) { "inch" => 1, "mils" => 3, _ => 2 })
+    put_int(mut o, num + 1, std.num.min(std.num.max(whole_number(t.value("precision", 0), 3), 0), 6))
+}
+
+priv fn drill_chart_message(t: kicad_sexpr.Tree, id: str, parent: str, a: Around) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    put_message(mut o, 1, table_message(t, id, parent, a))
+    let kept = std.bytes.Bytes.new()
+    let num: u64 = 0
+    for word in ["plated", "npth", "vias", "slots", "backdrill", "castellated"] {
+        num += 1
+        let said = if t.find("filter") is .Some(f) { f.find(word) } else { t.find("no filter") }
+        put_bool(mut kept, num, if said is .Some(x) { tree_yes(x) } else { true })
+    }
+    put_message(mut o, 2, kept)
+    put_columns(mut o, 3, t, CHART_COLUMNS)
+    put_measure(mut o, 4, t)
+    put_bool(mut o, 6, if t.find("totals") is .Some(x) { tree_yes(x) } else { true })
+    put_rows(mut o, 7, t, "row_shapes", "shape", true)
+    put_int(mut o, 8, if t.find("row_shapes") is .Some(s) { whole_number(s.value("column", 0), -1) } else { -1 })
+    put_rows(mut o, 9, t, "row_keys", "key", false)
+    o
+}
+
+priv fn stackup_table_message(t: kicad_sexpr.Tree, id: str, parent: str, a: Around) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    put_message(mut o, 1, table_message(t, id, parent, a))
+    put_columns(mut o, 2, t, STACKUP_COLUMNS)
+    put_measure(mut o, 3, t)
+    put_rows(mut o, 5, t, "row_keys", "key", false)
+    o
+}
+
+/// `usual` is the size of the marks of a map that does not say.
+priv fn drill_map_message(t: kicad_sexpr.Tree, id: str, usual: i64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(128)
+    put_id(mut o, 1, id)
+    put_uint(mut o, 2, if t.find("layer") is .Some(x) { bg_layer_num(x.arg(0)) } else { 0 })
+    put_pos(mut o, 3, spot_of(t, "offset"))
+    put_lock(mut o, 4, lock_said(t))
+    let span = t.find("span")
+    let every = if span is .Some(s) { s.arg(0) == "all" } else { true }
+    put_bool(mut o, 5, every)
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, if span is .Some(s) && !every { bg_layer_num(s.arg(0)) } else { F_CU })
+    put_uint(mut m, 2, if span is .Some(s) && !every { bg_layer_num(s.arg(1)) } else { B_CU })
+    if span is .Some(s) && !every {
+        for k in 2..4 { if s.arg(k) == "backdrill" { put_bool(mut m, 3, true) } }
+        for k in 2..4 { if s.arg(k) == "npth" { put_bool(mut m, 4, true) } }
+    }
+    put_message(mut o, 6, m)
+    put_bool(mut o, 7, if t.find("outline_slots") is .Some(x) { tree_yes(x) } else { true })
+    put_bool(mut o, 8, if t.find("guide_cross") is .Some(x) { tree_yes(x) } else { false })
+    put_distance(mut o, 9, std.num.max(length_of(t, "size", usual), 1))
+    o
+}

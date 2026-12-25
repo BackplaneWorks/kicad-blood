@@ -34,11 +34,10 @@ pub struct Last {
     pub keep: bool,
     pub simplify: f64,
     pub heal: f64,
-    pub outset: f64,
 }
 impl Default for Last {
     fn default() -> Self {
-        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false, simplify: 0.1, heal: 0.5, outset: 1. }
+        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false, simplify: 0.1, heal: 0.5 }
     }
 }
 /// What the prompt line asks for.
@@ -46,7 +45,6 @@ pub fn mend_asks(how: Mend) -> &'static str {
     match how {
         Mend::Simplify { .. } => "Take out corners this near to the line without them",
         Mend::Heal { .. } => "Join ends less than this apart",
-        Mend::Outset { .. } => "Distance around it",
     }
 }
 /// What the prompt line asks for.
@@ -87,7 +85,6 @@ impl KicadBloodPane {
                 let mm = match how {
                     Mend::Simplify { .. } => last.simplify,
                     Mend::Heal { .. } => last.heal,
-                    Mend::Outset { .. } => last.outset,
                 };
                 self.ask(Ask::Mend(how), tool_options::shown(mm, mils));
             }
@@ -149,7 +146,7 @@ impl KicadBloodPane {
             _ => crate::engine::length(value),
         }
     }
-    /// The length typed for fewer corners, ends that meet or an outline around.
+    /// The length typed for fewer corners, or ends that meet.
     pub(super) fn mend_answer(&mut self, how: Mend, value: &str) -> Result<(), String> {
         let mm = self.typed(value)?;
         let last = &mut self.corners;
@@ -162,10 +159,6 @@ impl KicadBloodPane {
                 last.heal = mm;
                 Mend::Heal { tolerance: mm }
             }
-            Mend::Outset { round, .. } => {
-                last.outset = mm;
-                Mend::Outset { by: mm, round }
-            }
         };
         let sheet = self.sheet()?;
         let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
@@ -175,7 +168,6 @@ impl KicadBloodPane {
         let mut said = match how {
             Mend::Simplify { .. } => format!("{n} outline{s} simplified"),
             Mend::Heal { .. } => format!("{n} line{s} moved so that the ends meet"),
-            Mend::Outset { .. } => format!("{n} new item{s} around the selection"),
         };
         if failed > 0 {
             said += &format!(". {failed} left out");

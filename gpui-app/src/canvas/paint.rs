@@ -203,11 +203,12 @@ pub(super) struct Cache {
 }
 
 /// Vertices sent ahead in one frame, 32 MB: half of what the renderer sends in one. The Mac's GPU reads them where they
-/// are written, without a copy pass, and takes 64 MB in the same time.
+/// are written, without a copy pass, and takes 64 MB in the same time. On Windows (Radeon 780M, VCU118) a frame costs
+/// 27 ms with 32 MB and 34 ms with 64 MB, so fewer frames are sooner done; 128 MB holds single frames up for 80 ms.
 /// (Few in the tests, whose pictures are small.)
 const AHEAD: usize = if cfg!(test) {
     1 << 13
-} else if cfg!(target_os = "macos") {
+} else if cfg!(any(target_os = "macos", target_os = "windows")) {
     1 << 22
 } else {
     1 << 21

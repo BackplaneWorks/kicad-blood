@@ -27,7 +27,7 @@ def requests(file, board):
     yield "nets", B + "GetNets", ld(1, doc)
     for f in ("Default", "*", "P*", "none"): yield f"nets in {f}", B + "GetNets", ld(1, doc) + ld(2, f)
     for net in net_names(board): yield f"class of {net}", B + "GetNetClassForNets", ld(1, ld(2, net))
-    for label, kind in (("pads", 2), ("shapes", 3), ("texts", 7), ("footprints", 1), ("images", 4), ("text boxes", 8), ("tables", 9), ("dimensions", 15), ("groups", 17), ("barcodes", 52), ("constraints", 53), ("points", 56), ("generated", 6), ("tracks", 11), ("vias", 12), ("arcs", 13), ("zones", 16)): yield label, C + "GetItems", ld(1, ld(1, doc)) + varint(16) + varint(kind)
+    for label, kind in (("pads", 2), ("shapes", 3), ("texts", 7), ("footprints", 1), ("images", 4), ("text boxes", 8), ("tables", 9), ("dimensions", 15), ("groups", 17), ("barcodes", 52), ("constraints", 53), ("points", 56), ("generated", 6), ("tracks", 11), ("vias", 12), ("arcs", 13), ("zones", 16), ("drill charts", 57), ("drill maps", 58), ("stackup tables", 60)): yield label, C + "GetItems", ld(1, ld(1, doc)) + varint(16) + varint(kind)
     yield "no such board", B + "GetBoardStackup", ld(1, varint(8) + varint(3) + ld(4, "other.kicad_pcb"))
 
 
@@ -38,7 +38,7 @@ def sorted_maps(rows):
     """Protobuf writes a map in no particular order."""
     out, i = [], 0
     while i < len(rows):
-        m = re.match(r"( *)fields$", rows[i])
+        m = re.match(r"( *)(fields|row_shapes|row_keys)$", rows[i])
         if not m:
             out.append(rows[i])
             i += 1
@@ -73,9 +73,10 @@ def sorted_members(rows):
     return out
 
 
-def lines(kind, data):
+def lines(kind, data, known):
+    """The message's lines, sorted. Ids that are not in the file are KiCad's own inventions, new on every load."""
     try:
-        return sorted_members(sorted_maps(text(kind, data)))
+        return sorted_members(sorted_maps([UUID.sub(lambda m: m[0] if m[0] in known else "NEW", x) for x in text(kind, data)]))
     except (IndexError, ValueError):
         return [repr(data)]
 
@@ -104,10 +105,8 @@ def one_board(server, board, verbose):
                 if k[:3] != z[:3]:
                     bad.append((label, [str(k[:3]), str(z[:3])]))
                     continue
-                a, b = lines(k[2], k[3]), lines(z[2], z[3])
-                # Ids that are not in the file are KiCad's own inventions, new on every load.
                 known = set(UUID.findall(open(sides[0].path).read().lower()))
-                a, b = ([UUID.sub(lambda m: m[0] if m[0] in known else "NEW", x) for x in y] for y in (a, b))
+                a, b = lines(k[2], k[3], known), lines(z[2], z[3], known)
                 if a == b:
                     continue
                 i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))

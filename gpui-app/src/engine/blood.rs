@@ -83,6 +83,8 @@ mod sheet_figures;
 mod convert;
 #[path = "mend.rs"]
 mod mend;
+#[path = "outset.rs"]
+pub mod outset;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
@@ -1192,8 +1194,8 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Mend { how, .. } => match how {
             Mend::Simplify { .. } => "Simplify outlines",
             Mend::Heal { .. } => "Heal shapes",
-            Mend::Outset { .. } => "Outset",
         },
+        Edit::Outset { .. } => "Outset",
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
@@ -1761,6 +1763,9 @@ impl Session for Doc {
     }
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
+    }
+    fn outset_sources(&mut self, id: u64) -> R<Vec<(String, outset::Source)>> {
+        Doc::outset_sources(self, id)
     }
     fn wires(&mut self, ids: &[u64]) -> R<Vec<[XY; 2]>> {
         Ok(self.lines_of(ids)?.into_iter().map(|l| l.1).collect())

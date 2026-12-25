@@ -210,78 +210,12 @@ pub(super) fn brought_together(all: Vec<Sexpr>, most: f64) -> Vec<(usize, Sexpr)
     at.into_iter().zip(pieces).filter(|(_, p)| p.changed).map(|(i, p)| (i, p.done())).collect()
 }
 
-enum Around {
-    Ring(Ring),
-    Circle(XY, f64),
-    Rect(XY, XY),
-}
-/// What lies `by` nm around a drawing, or inside it when less than nothing. None when nothing would be left.
-fn around(n: &Sexpr, by: f64, round: bool) -> Option<Around> {
-    let xy = |k: &str| n.xy(k).map(nm);
-    match n.key() {
-        "gr_rect" => {
-            let (a, b) = (xy("start")?, xy("end")?);
-            let (l, h) = ([a[0].min(b[0]) - by, a[1].min(b[1]) - by], [a[0].max(b[0]) + by, a[1].max(b[1]) + by]);
-            if h[0] <= l[0] || h[1] <= l[1] {
-                return None;
-            }
-            let own = n.get("radius").and_then(|r| r.num(0)).map_or(0., |r| (r * 1e6).round());
-            let r = if round { (own + by).max(0.) } else { own };
-            Some(if r > 0. { Around::Ring(rounded(l, h, r)) } else { Around::Rect(l, h) })
-        }
-        "gr_circle" => {
-            let c = xy("center")?;
-            let r = len(sub(xy("end")?, c)).round() + by;
-            (r > 0.).then_some(if round { Around::Circle(c, r) } else { Around::Rect([c[0] - r, c[1] - r], [c[0] + r, c[1] + r]) })
-        }
-        "gr_line" if by > 0. => {
-            let (a, b) = (xy("start")?, xy("end")?);
-            if a == b {
-                return None;
-            }
-            let (u, back) = (sub(b, a), sub(a, b));
-            let side = |p: XY, by: f64| along(p, [u[1], -u[0]], by);
-            Some(Around::Ring(if round {
-                let (p, q, r, s) = (side(a, by), side(b, by), side(b, -by), side(a, -by));
-                vec![Side { a: p, mid: None, b: q }, Side { a: q, mid: Some(along(b, u, by)), b: r }, Side { a: r, mid: None, b: s }, Side { a: s, mid: Some(along(a, back, by)), b: p }]
-            } else {
-                let (a, b) = (along(a, back, by), along(b, u, by));
-                let v = [side(a, by), side(a, -by), side(b, -by), side(b, by)];
-                (0..4).map(|i| Side { a: v[i], mid: None, b: v[(i + 1) % 4] }).collect()
-            }))
-        }
-        "gr_arc" if by > 0. => {
-            let (a, m, b) = (xy("start")?, xy("mid")?, xy("end")?);
-            let c = center([a, m, b])?.map(f64::round);
-            let r = len(sub(a, c));
-            if r < by {
-                return None;
-            }
-            let out = |p: XY, by: f64| along(p, sub(p, c), by);
-            let turn = |p: XY| (p[1] - c[1]).atan2(p[0] - c[0]);
-            let to = |p: XY| (turn(p) - turn(a)).rem_euclid(TAU);
-            let way = if to(m) <= to(b) { 1. } else { -1. };
-            // The round ends go on the way that the arc does.
-            let half = if way > 0. { to(b) } else { to(b) - TAU } / 2.;
-            let bent = |by: f64| turned(out(a, by), c, half);
-            let (outer, inner) = ([out(a, by), bent(by), out(b, by)], [out(b, -by), bent(-by), out(a, -by)]);
-            let mut ring = vec![Side { a: outer[0], mid: Some(outer[1]), b: outer[2] }, Side { a: outer[2], mid: Some(turned(outer[2], b, way * PI / 2.)), b: inner[0] }];
-            if r.round() > by {
-                ring.push(Side { a: inner[0], mid: Some(inner[1]), b: inner[2] });
-            }
-            ring.push(Side { a: inner[2], mid: Some(turned(inner[2], a, way * PI / 2.)), b: outer[0] });
-            Some(Around::Ring(ring))
-        }
-        _ => None,
-    }
-}
-
 impl Doc {
     /// Gives also how many of them did not take it.
     pub(super) fn mend(&self, ids: &[u64], how: Mend) -> R<(Batch, usize)> {
-        let (Mend::Simplify { tolerance: length } | Mend::Heal { tolerance: length } | Mend::Outset { by: length, .. }) = how;
+        let (Mend::Simplify { tolerance: length } | Mend::Heal { tolerance: length }) = how;
         let most = (length * 1e6).round();
-        if !(length.abs() < 1e4 && most != 0.) || most < 0. && !matches!(how, Mend::Outset { .. }) {
+        if !(length < 1e4 && most > 0.) {
             return Err("Type a length above zero".into());
         }
         let mut items = vec![];
@@ -341,38 +275,6 @@ impl Doc {
                 batch.put = all.into_iter().filter(|p| p.changed).map(Piece::done).collect();
                 if batch.put.is_empty() {
                     return Err("All ends that are this near meet already".into());
-                }
-            }
-            Mend::Outset { round, .. } => {
-                for n in &items {
-                    let Some(shape) = around(n, most, round) else {
-                        failed += 1;
-                        continue;
-                    };
-                    let wide = width(n).unwrap_or(LINE);
-                    let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
-                    let at = |k: &str, p: XY| list(k, mm_of(p).map(num));
-                    let (key, body) = match shape {
-                        // With arcs it is made of lines, as in KiCad; without, it is an outline.
-                        Around::Ring(r) if r.iter().any(|s| s.mid.is_some()) => {
-                            batch.put.extend(r.into_iter().filter(|s| s.a != s.b).map(|s| drawn(s, &layer, wide, None, false)));
-                            continue;
-                        }
-                        Around::Ring(r) => ("gr_poly", vec![pts(&r)]),
-                        Around::Circle(c, r) => ("gr_circle", vec![at("center", c), at("end", [c[0] + r, c[1]])]),
-                        Around::Rect(a, b) => ("gr_rect", vec![at("start", a), at("end", b)]),
-                    };
-                    let mut n = list(key, body);
-                    n.items_mut().extend([
-                        list("stroke", [list("width", [num(wide)]), list("type", [atom("solid")])]),
-                        list("fill", [atom("no")]),
-                        list("layer", [quote(&layer)]),
-                        placement::fresh(),
-                    ]);
-                    batch.put.push(n);
-                }
-                if batch.put.is_empty() {
-                    return Err(if most < 0. { "Nothing would be left inside" } else { "Select drawn lines, arcs, rectangles or circles first" }.into());
                 }
             }
         }

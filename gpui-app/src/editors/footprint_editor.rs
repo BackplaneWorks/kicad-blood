@@ -22,6 +22,17 @@ const CONNECTION: &[(&str, &str)] = &[("", "from zone"), ("0", "none"), ("1", "t
 
 pub struct FootprintKind;
 
+/// Puts these where `KiCad` writes them: drawings, then pads, then models.
+pub(super) fn insert(cell: &mut Sexpr, made: Vec<Sexpr>) -> Vec<u64> {
+    let last = ["zone", "group", "embedded_fonts", "embedded_files", "model"];
+    let pads = made.iter().all(|n| n.key() == "pad");
+    let before = |n: &Sexpr| last.contains(&n.key()) || (!pads && n.key() == "pad");
+    let place = cell.items().iter().position(before).unwrap_or(cell.items().len());
+    let ids = (place..place + made.len()).map(|i| id(0, i)).collect();
+    cell.items_mut().splice(place..place, made);
+    ids
+}
+
 fn color(layer: &str) -> u32 {
     layer_color_u32(layer) << 8 | 0xff
 }
@@ -263,17 +274,7 @@ impl Kind for FootprintKind {
             }
             _ => {}
         }
-        // KiCad writes drawings, then pads, then models.
-        let last = ["zone", "group", "embedded_fonts", "embedded_files", "model"];
-        let before = |n: &Sexpr| last.contains(&n.key()) || (tool != Tool::Pin && n.key() == "pad");
-        let mut place = cell.items().iter().position(before).unwrap_or(cell.items().len());
-        let mut out = None;
-        for n in made {
-            cell.items_mut().insert(place, n);
-            out = Some(id(0, place));
-            place += 1;
-        }
-        out
+        insert(cell, made).pop()
     }
 
     fn holder(&self, _: &mut Sexpr, _: Unit) -> usize {
