@@ -150,3 +150,77 @@ fn link_export_only_overwrites_the_exact_chosen_filename() {
     assert_eq!(std::fs::read_to_string(&cmp).unwrap(), "confirmed");
     assert!(save_links(cmp.with_extension("txt"), "wrong type").is_err());
 }
+
+#[test]
+fn project_equ_list_persists_to_kicad_pro_and_reloads_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("assoc");
+    std::fs::create_dir_all(&sub).unwrap();
+    let first_equ = sub.join("first.equ");
+    let second_equ = outside.path().join("second.equ");
+    std::fs::write(&first_equ, "'1k' 'R:First'\n").unwrap();
+    std::fs::write(&second_equ, "'1k' 'R:Second'\n'10u' 'C:Ten'\n").unwrap();
+
+    // Paths inside project_dir use ${KIPRJMOD}; external paths stay absolute.
+    let e1 = equ_entry_for_path(&first_equ, dir.path());
+    let e2 = equ_entry_for_path(&second_equ, dir.path());
+    assert_eq!(e1, "${KIPRJMOD}/assoc/first.equ");
+    assert_eq!(e2, second_equ.to_string_lossy());
+
+    // Malformed .kicad_pro is refused without clobbering.
+    let pro = dir.path().join("demo.kicad_pro");
+    std::fs::write(&pro, "{not valid json").unwrap();
+    assert!(save_project_equ_files(&pro, &[e1.clone()]).is_err());
+    assert_eq!(std::fs::read_to_string(&pro).unwrap(), "{not valid json");
+
+    // Valid .kicad_pro preserves unrelated keys and cvpcb sibling fields.
+    std::fs::write(
+        &pro,
+        r#"{"meta":{"filename":"demo.kicad_pro"},"board":{"keep":42},"cvpcb":{"extra":true}}"#,
+    )
+    .unwrap();
+
+    let mut a = Assign::new(&[], vec![], vec![], vec![]);
+    a.project_file = pro.clone();
+    a.project_dir = dir.path().to_path_buf();
+    a.symbols = vec![Symbol {
+        target: None,
+        file: dir.path().join("demo.kicad_sch"),
+        uuid: String::new(),
+        values: HashMap::new(),
+    }];
+    a.items = vec![Item {
+        reference: "R1".into(),
+        value: "1k".into(),
+        symbols: vec![0],
+        filters: vec![],
+        pins: 2,
+    }];
+    a.have(vec![print("R:First", 2), print("R:Second", 2)]);
+
+    // Add both files: first.equ wins for 1k.
+    a.update_equ_files(vec![e1.clone(), e2.clone()], "added").unwrap();
+    assert_eq!(a.equ_files, vec![e1.clone(), e2.clone()]);
+    assert!(a.error.is_empty());
+    a.automatic(None).unwrap();
+    assert_eq!(a.of(0), "R:First");
+
+    // Verify persisted JSON kept all unrelated keys.
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+    assert_eq!(saved["board"]["keep"], 42);
+    assert_eq!(saved["cvpcb"]["extra"], true);
+    assert_eq!(saved["cvpcb"]["equivalence_files"], serde_json::json!([e1, e2]));
+
+    // Reorder (second.equ first): Automatic now picks R:Second.
+    a.to.clear();
+    a.update_equ_files(vec![e2.clone(), e1.clone()], "reordered").unwrap();
+    a.automatic(None).unwrap();
+    assert_eq!(a.of(0), "R:Second");
+
+    // Remove second.equ: Automatic falls back to R:First.
+    a.to.clear();
+    a.update_equ_files(vec![e1.clone()], "removed").unwrap();
+    a.automatic(None).unwrap();
+    assert_eq!(a.of(0), "R:First");
+}

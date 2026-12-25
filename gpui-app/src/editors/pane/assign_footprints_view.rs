@@ -15,6 +15,13 @@ pub(in crate::editors::pane) fn render(a: &Assign, t: &Theme, cx: &mut Context<K
             .child(icon(glyph).size(px(13.)).text_color(fg))
             .when(!label.is_empty(), |d| d.child(label))
     };
+    let row_btn = |id: (&'static str, usize), glyph: Icon, command: Command, able: bool| {
+        let fg = if !able { t.faint() } else { t.text() };
+        div().id(id).h(px(18.)).px_1().flex().flex_shrink_0().items_center()
+            .bg(t.raise()).text_color(fg)
+            .when(able, |d| d.cursor_pointer().on_mouse_down(MouseButton::Left, click(command)))
+            .child(icon(glyph).size(px(11.)).text_color(fg))
+    };
     let switch = |id: &'static str, label: &'static str, tip: &'static str, on: bool, command| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(if on { t.text() } else { t.dim() })
             .on_mouse_down(MouseButton::Left, click(command))
@@ -116,6 +123,70 @@ pub(in crate::editors::pane) fn render(a: &Assign, t: &Theme, cx: &mut Context<K
             .child(SharedString::from(chosen.map_or_else(|| "No footprint chosen".into(), |p| if p.says.is_empty() { p.id.clone() } else { p.says.clone() }))));
     let column = || div().h_full().min_w_0().flex().flex_col().border_r_1().border_color(t.line());
     let reading = a.prints.is_none();
+    let equ_label = if a.equ_files.is_empty() {
+        "Project .equ".to_string()
+    } else {
+        format!("Project .equ ({})", a.equ_files.len())
+    };
+    let equ_drawer = a.show_equ_list.then(|| {
+        let mut list = div()
+            .id("assign-equ-list")
+            .max_h(px(110.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        if a.equ_files.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(t.dim())
+                    .child("No project .equ files configured. Add .equ files to use with Automatic."),
+            );
+        } else {
+            let count = a.equ_files.len();
+            for (i, entry) in a.equ_files.iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(("assign-equ-row", i))
+                        .h(px(22.))
+                        .px_2()
+                        .gap_2()
+                        .flex()
+                        .items_center()
+                        .bg(t.bg())
+                        .border_1()
+                        .border_color(t.line())
+                        .child(div().w(px(20.)).flex_shrink_0().text_color(t.faint()).child(SharedString::from(format!("{}.", i + 1))))
+                        .child(div().flex_1().min_w_0().truncate().text_color(t.text()).child(SharedString::from(entry.clone())))
+                        .child(row_btn(("assign-equ-up", i), Icon::ChevronUp, Command::MoveProjectEqu(i, -1), i > 0))
+                        .child(row_btn(("assign-equ-down", i), Icon::ChevronDown, Command::MoveProjectEqu(i, 1), i + 1 < count))
+                        .child(row_btn(("assign-equ-del", i), Icon::Close, Command::RemoveProjectEqu(i), true)),
+                );
+            }
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_1p5()
+            .bg(t.panel())
+            .border_b_1()
+            .border_color(t.line())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_color(t.dim()).child("Project footprint association files (.equ)"))
+                    .child(button("assign-equ-add", Icon::Folder, "+ Add .equ", Command::AddProjectEqu, false, true)),
+            )
+            .child(list)
+    });
     div().absolute().inset_0().p(px(28.)).flex().occlude().bg(t.overlay_backdrop()).child(
         div().size_full().flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule()).text_size(px(11.))
             .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_3().px_3().py_1p5().bg(t.raise()).border_b_1().border_color(t.line())
@@ -124,6 +195,25 @@ pub(in crate::editors::pane) fn render(a: &Assign, t: &Theme, cx: &mut Context<K
                 .child(search)
                 .child(button("assign-equ", Icon::Folder, "Use .equ", Command::LoadEqu, false, !reading && missing > 0)
                     .tooltip(tooltip("Assign missing footprints using selected files once", None, t)))
+                .child(
+                    div()
+                        .id("assign-project-equ")
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .bg(if a.show_equ_list { t.active() } else { t.raise() })
+                        .border_1()
+                        .border_color(if a.show_equ_list { t.accent() } else { t.line() })
+                        .text_color(if a.show_equ_list { t.text() } else { t.dim() })
+                        .on_mouse_down(MouseButton::Left, click(Command::ToggleEquList))
+                        .tooltip(tooltip("Edit the project's saved .equ association file list", None, t))
+                        .child(SharedString::from(equ_label)),
+                )
                 .child(button("assign-load-cmp", Icon::Folder, "Import .cmp", Command::LoadCmp, false, true)
                     .tooltip(tooltip("Match footprint links by reference for review", None, t)))
                 .child(button("assign-save-cmp", Icon::Save, "Export .cmp", Command::SaveCmp, false, true)
@@ -134,6 +224,7 @@ pub(in crate::editors::pane) fn render(a: &Assign, t: &Theme, cx: &mut Context<K
                 .child(div().flex_1().min_w_0().truncate().text_color(t.dim()).child(SharedString::from(suits)))
                 .child(div().id("assign-close").p(px(3.)).cursor_pointer().hover(move |s| s.bg(t.hover())).tooltip(tooltip("Close", Some("Esc"), t))
                     .on_mouse_down(MouseButton::Left, click(Command::Close)).child(icon(Icon::Close).size(px(13.)).text_color(t.dim()))))
+            .when_some(equ_drawer, |d, drawer| d.child(drawer))
             .child(div().flex_1().min_h_0().flex()
                 .child(column().w(px(200.)).flex_shrink_0()
                     .child(head(format!("Libraries  {}", a.libraries.len()), a.focus == Focus::Libraries))

@@ -194,6 +194,10 @@ pub(in crate::editors::pane) enum Command {
     LoadEqu,
     LoadCmp,
     SaveCmp,
+    ToggleEquList,
+    AddProjectEqu,
+    RemoveProjectEqu(usize),
+    MoveProjectEqu(usize, isize),
     Undo,
     Redo,
     Apply,
@@ -225,6 +229,10 @@ pub(in crate::editors::pane) struct Assign {
     past: Vec<Given>,
     future: Vec<Given>,
     pairs: Vec<(String, String)>,
+    pub project_file: PathBuf,
+    pub project_dir: PathBuf,
+    pub equ_files: Vec<String>,
+    pub show_equ_list: bool,
     pub drawn: Option<(PathBuf, canvas::Scene)>,
     pub view: canvas::Viewport,
     session: Arc<()>,
@@ -259,7 +267,9 @@ impl Assign {
         let mut out = Self {
             symbols, items, prints: None, libraries: vec![], library: 0, by_symbol: true, by_pins: false, by_library: false,
             text: TextBox::line(String::new()), shown: vec![], at: 0, picked: [0].into(), from: 0, print: 0, focus: Focus::Parts,
-            to: Given::new(), past: vec![], future: vec![], pairs, drawn: None, view: Default::default(), session: Arc::new(()), leaving: false,
+            to: Given::new(), past: vec![], future: vec![], pairs,
+            project_file: PathBuf::new(), project_dir: PathBuf::new(), equ_files: vec![], show_equ_list: false,
+            drawn: None, view: Default::default(), session: Arc::new(()), leaving: false,
             error: String::new(), note: String::new(), scrolls: Default::default(),
         };
         if !out.items.is_empty() && !out.of(0).is_empty() {
@@ -481,6 +491,71 @@ impl Assign {
     }
 }
 
+/// Format a chosen `.equ` path relative to `${KIPRJMOD}` when it lies inside `project_dir`.
+fn equ_entry_for_path(path: &Path, project_dir: &Path) -> String {
+    let rel = path.strip_prefix(project_dir).ok().map(PathBuf::from).or_else(|| {
+        let canon_p = std::fs::canonicalize(path).ok()?;
+        let canon_d = std::fs::canonicalize(project_dir).ok()?;
+        canon_p.strip_prefix(&canon_d).ok().map(PathBuf::from)
+    });
+    if let Some(rel) = rel {
+        let joined = rel.to_string_lossy().replace('\\', "/");
+        if !joined.is_empty() {
+            return format!("${{KIPRJMOD}}/{joined}");
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Expand `${KIPRJMOD}` / `${KI*}` and load all `(value, footprint)` pairs from project `.equ` entries.
+fn load_equ_pairs(entries: &[String], project_dir: &Path) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut known, mut errors) = (vec![], vec![]);
+    let dir_str = project_dir.to_string_lossy();
+    for name in entries {
+        let mut path = name.replace("${KIPRJMOD}", &dir_str);
+        for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("KI")) {
+            path = path.replace(&format!("${{{k}}}"), &v);
+        }
+        match std::fs::read_to_string(project_dir.join(&path)) {
+            Ok(text) => known.extend(pairs(&text)),
+            Err(e) => errors.push(format!("Association file {name}: {e}")),
+        }
+    }
+    (known, errors)
+}
+
+/// Atomically persist `cvpcb.equivalence_files` in `<project>.kicad_pro`, preserving all other keys.
+fn save_project_equ_files(project_file: &Path, entries: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let mut root: serde_json::Value = if project_file.exists() {
+        let raw = std::fs::read_to_string(project_file)
+            .map_err(|e| format!("{}: {e}", project_file.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid project JSON {}: {e}", project_file.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("Expected JSON object in {}", project_file.display()))?;
+    let cvpcb = obj
+        .entry("cvpcb")
+        .or_insert_with(|| serde_json::json!({}));
+    let cvpcb_obj = cvpcb
+        .as_object_mut()
+        .ok_or_else(|| format!("Expected 'cvpcb' object in {}", project_file.display()))?;
+    cvpcb_obj.insert("equivalence_files".into(), serde_json::json!(entries));
+
+    let mut text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let parent = project_file.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    tmp.persist(project_file)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", project_file.display()))
+}
+
 /// Only overwrite the exact name confirmed in the save dialog.
 fn save_links(mut path: PathBuf, text: &str) -> Result<(), String> {
     use std::io::Write;
@@ -626,6 +701,86 @@ impl Assign {
         }).detach();
         Ok(())
     }
+
+    fn update_equ_files(&mut self, next: Vec<String>, label: &str) -> Result<(), String> {
+        if self.project_file.as_os_str().is_empty() {
+            return Err("No project file available to save .equ list".into());
+        }
+        save_project_equ_files(&self.project_file, &next)?;
+        let (known, errors) = load_equ_pairs(&next, &self.project_dir);
+        self.equ_files = next;
+        self.pairs = known;
+        self.error = errors.join(". ");
+        self.note = label.into();
+        Ok(())
+    }
+
+    fn choose_project_equ(&self, cx: &mut Context<KicadBloodPane>) -> Result<(), String> {
+        if self.project_file.as_os_str().is_empty() {
+            return Err("No project file available to save .equ list".into());
+        }
+        let session = self.session.clone();
+        let project_dir = self.project_dir.clone();
+        let open = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add project .equ files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result: Result<Option<Vec<String>>, String> = async {
+                let Some(paths) = open.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())? else {
+                    return Ok(None);
+                };
+                cx.background_executor().spawn(async move {
+                    let mut entries = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("equ")) {
+                            return Err("Choose a .equ file".into());
+                        }
+                        let text = std::fs::read_to_string(&path)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        if pairs(&text).is_empty() {
+                            return Err(format!("No equivalences in {}", path.display()));
+                        }
+                        entries.push(equ_entry_for_path(&path, &project_dir));
+                    }
+                    Ok(Some(entries))
+                }).await
+            }.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(a) = this.assign.as_mut().filter(|a| Arc::ptr_eq(&a.session, &session)) else { return };
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(added)) => {
+                        let mut next = a.equ_files.clone();
+                        let before = next.len();
+                        for entry in added {
+                            if !next.contains(&entry) {
+                                next.push(entry);
+                            }
+                        }
+                        let diff = next.len() - before;
+                        if diff == 0 {
+                            a.note = "Already in project .equ list".into();
+                        } else {
+                            let msg = format!(
+                                "Added {} project .equ file{} and saved project",
+                                diff,
+                                if diff == 1 { "" } else { "s" }
+                            );
+                            if let Err(e) = a.update_equ_files(next, &msg) {
+                                a.error = e;
+                            }
+                        }
+                    }
+                    Err(e) => a.error = e,
+                }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
+    }
 }
 
 impl KicadBloodPane {
@@ -653,20 +808,20 @@ impl KicadBloodPane {
         let copies = |file: &Path| tree.find_by_file(file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let folder = tree.root_file.parent().unwrap_or(Path::new(".")).to_owned();
-        let settings: serde_json::Value = std::fs::read(tree.root_file.with_extension("kicad_pro")).ok().and_then(|f| serde_json::from_slice(&f).ok()).unwrap_or_default();
+        let project_file = tree.root_file.with_extension("kicad_pro");
+        let settings: serde_json::Value = std::fs::read(&project_file).ok().and_then(|f| serde_json::from_slice(&f).ok()).unwrap_or_default();
         let (symbols, parts) = collect_project(&sheets, copies, &project, &settings["schematic"]);
-        let (mut known, mut errors) = (vec![], vec![]);
-        for name in settings["cvpcb"]["equivalence_files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
-            let mut path = name.replace("${KIPRJMOD}", &folder.to_string_lossy());
-            for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("KI")) {
-                path = path.replace(&format!("${{{k}}}"), &v);
-            }
-            match std::fs::read_to_string(folder.join(&path)) {
-                Ok(text) => known.extend(pairs(&text)),
-                Err(e) => errors.push(format!("Association file {name}: {e}")),
-            }
-        }
+        let equ_files: Vec<String> = settings["cvpcb"]["equivalence_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(str::to_owned))
+            .collect();
+        let (known, errors) = load_equ_pairs(&equ_files, &folder);
         let mut assign = Assign::new(&sheets, symbols, parts, known);
+        assign.project_file = project_file;
+        assign.project_dir = folder.clone();
+        assign.equ_files = equ_files;
         if assign.items.is_empty() {
             return Err("There are no parts for a board in this schematic yet".into());
         }
@@ -765,6 +920,30 @@ impl KicadBloodPane {
             }
             Command::Automatic => a.automatic(None),
             Command::LoadEqu | Command::LoadCmp | Command::SaveCmp => a.choose_links(command, cx),
+            Command::ToggleEquList => {
+                a.show_equ_list = !a.show_equ_list;
+                Ok(())
+            }
+            Command::AddProjectEqu => a.choose_project_equ(cx),
+            Command::RemoveProjectEqu(i) => {
+                if i < a.equ_files.len() {
+                    let mut next = a.equ_files.clone();
+                    next.remove(i);
+                    a.update_equ_files(next, "Removed project .equ file and saved project")
+                } else {
+                    Ok(())
+                }
+            }
+            Command::MoveProjectEqu(i, by) => {
+                let target = i as isize + by;
+                if i < a.equ_files.len() && target >= 0 && (target as usize) < a.equ_files.len() {
+                    let mut next = a.equ_files.clone();
+                    next.swap(i, target as usize);
+                    a.update_equ_files(next, "Reordered project .equ files and saved project")
+                } else {
+                    Ok(())
+                }
+            }
             Command::Undo | Command::Redo => {
                 let redo = command == Command::Redo;
                 if let Some(to) = if redo { &mut a.future } else { &mut a.past }.pop() {
