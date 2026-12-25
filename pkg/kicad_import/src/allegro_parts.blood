@@ -1,0 +1,382 @@
+namespace kicad_import
+
+// Allegro's parts: their pads from stacks of shapes, their drawings, texts and areas.
+
+/// One shape in a stack of pads. `rim` is the radius of its corners, 0 for none said.
+@derive(Copy)
+struct AlgPart { kind: u64, wide: i64, high: i64, rim: i64, x: i64, y: i64, shape: u64 }
+
+/// The shape at a place in a stack.
+fn Alg.pad_part(g: Alg, s: AlgBlock, i: u64) -> AlgPart {
+    if g.a == 0 {
+        let at = 21 + g.since(4) + 7 * i
+        return AlgPart { kind: g.w(s, at) & 0xff, wide: g.s(s, at + 1), high: g.s(s, at + 2), rim: 0, x: g.s(s, at + 3), y: g.s(s, at + 4), shape: g.w(s, at + 5) }
+    }
+    let at = 48 + 8 * g.since(9) + 9 * i
+    AlgPart { kind: g.w(s, at) & 0xff, wide: g.s(s, at + 2), high: g.s(s, at + 3), rim: g.s(s, at + 4), x: g.s(s, at + 5), y: g.s(s, at + 6), shape: g.w(s, at + 8) }
+}
+
+/// A land KiCad has before anything is known of it.
+fn blank_land(layer: i64) -> Land { Land { layer, look: Look.Circle, size: pt(0, 0), offset: pt(0, 0), ratio: 0.0 } }
+
+fn same_land(a: Land, b: Land) -> bool {
+    if a.look != b.look || !alike(a.size, b.size) || !alike(a.offset, b.offset) || a.ratio != b.ratio || a.chamfer != b.chamfer || a.clear != b.clear || a.parts.len() != b.parts.len() { return false }
+    for i in 0..a.parts.len() {
+        let (p, q) = (a.parts[i].rings[0].points(), b.parts[i].rings[0].points())
+        if p.len() != q.len() { return false }
+        for k in 0..p.len() { if !alike(p[k], q[k]) { return false } }
+    }
+    true
+}
+
+/// A land in the shape of an outline, with a small round anchor.
+fn outline_land(move r: Ring, share: i64) -> Land {
+    r.close()
+    let l = blank_land(F_CU)
+    let (low, high) = (pt(9999999999, 9999999999), pt(-9999999999, -9999999999))
+    for p in r.points() { low = pt(std.num.min(low.x, p.x), std.num.min(low.y, p.y)); high = pt(std.num.max(high.x, p.x), std.num.max(high.y, p.y)) }
+    let size = std.num.max(1, std.num.min(high.x - low.x, high.y - low.y) / share)
+    l.look = Look.Custom
+    l.size = pt(size, size)
+    l.parts = [Drawn { form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, rings: [r] }]
+    l
+}
+
+/// The copper of a stack on one of its layers; .None when there is none. `gap` is the room of the first thermal.
+fn AlgBoard.land(mut o: AlgBoard, s: AlgBlock, i: u64, mut gap: Option<i64>) -> Option<Land> {
+    let first = o.g.fixed_parts() + i * (3 + o.g.a)
+    let (anti, warm, p) = (o.g.pad_part(s, first), o.g.pad_part(s, first + 1), o.g.pad_part(s, first + 2))
+    let name = o.g.word(o.g.w(s, 3))
+    if p.kind == 0 {
+        if anti.kind != 0 { o.g.warn("Padstack $name: Copper layer $i has no pad component, but has antipad") }
+        if warm.kind != 0 { o.g.warn("Copper layer $i has no pad component, but has thermal relief") }
+        return .None
+    }
+    let l = blank_land(F_CU)
+    let size = pt(o.long(size_of(p.wide)), o.long(size_of(p.high)))
+    let short = std.num.min(size_of(p.wide), size_of(p.high))
+    let part = if p.rim > 0 && short > 0 { p.rim.to_f64() / short.to_f64() } else { 0.25 }
+    let known = true
+    match p.kind {
+        0x06 => l.look = Look.Box
+        0x05 => { l.look = Look.Box; size.y = size.x }
+        0x02 => {}
+        0x0b | 0x0c => l.look = Look.Oval
+        0x1b => { l.look = Look.Soft; l.ratio = part }
+        0x1c => { l.look = Look.Cut; l.chamfer = part }
+        0x03 => { l.look = Look.Cut; l.chamfer = 1.0 - 1.0 / std.f64.sqrt(2.0) }
+        0x16 => {
+            known = false
+            if o.g.want(p.shape, 0x28) is .Some(k) {
+                let r = o.chain(o.g.w(k, 8 + 2 * o.g.a))
+                if r.points_open() >= 3 { r.shift(o.spot(p.x, p.y)); l = outline_land(r, 4) }
+            }
+        }
+        0x0a => {
+            known = false
+            let (w, h) = (std.num.max(p.wide, 300), std.num.max(p.high, 220))
+            let r = Ring.new()
+            for c in [(0i64, -h / 2), (w / 2, -h / 6), (w / 3, h / 2), (-w / 3, h / 2), (-w / 2, -h / 6)] { r.point(o.spot(c.0, c.1)) }
+            r.shift(o.spot(p.x, p.y))
+            l = outline_land(r, 7)
+        }
+        _ => { known = false; o.g.warn("Padstack $name: unhandled copper pad shape type ${p.kind} on layer $i") }
+    }
+    if known { l.size = size; l.offset = o.spot(p.x, p.y) }
+    if anti.kind != 0 { l.clear = .Some(o.long((anti.wide - p.wide) / 2)) }
+    if warm.kind != 0 && gap.is_none() && anti.kind != 0 && p.wide > 0 { let v = o.long((anti.wide - p.wide) / 2); if v > 0 { gap = .Some(v) } }
+    .Some(l)
+}
+
+/// Whether the lands from one to before another are all there and the same.
+fn level_lands(all: [Option<Land>], from: u64, to: u64) -> bool {
+    let i = from + 1
+    while i < to {
+        if all[i - 1] is .Some(a) { if all[i] is .Some(b) { if same_land(a, b) { i += 1; continue } } }
+        return false
+    }
+    true
+}
+
+/// The way the lands of a pad go together: the mode and the lands, as they are on a part that is not turned over.
+fn level_stack(all: [Option<Land>], back: bool, copper: i64, blank: Land) -> (u64, Vec<Land>) {
+    let n = all.len()
+    if n == 0 { return (0, [blank.clone()]) }
+    if all[0] is .Some(a) { if all[n - 1] is .Some(z) {
+        if level_lands(all, 0, n) { return (0, [a.clone()]) }
+        if level_lands(all, 1, n - 1) {
+            let mid = if n > 2 { all[1] ?? a } else { a }
+            return (1, [a.clone(), mid.clone(), z.clone()])
+        }
+    } }
+    let out: Vec<Land> = [blank.clone()]
+    for i in 0..n {
+        let l = (all[i] ?? continue).clone()
+        l.layer = nth_copper(i, n)
+        if back && n % 2 != 0 { l.layer = other_side(nth_copper(n - 1 - i, n), copper) }
+        if l.layer == F_CU { out[0] = l } else if at_layer(out, l.layer) is .Some(k) { out[k] = l } else { out.push(l) }
+    }
+    (2, out)
+}
+
+fn at_layer(all: [Land], layer: i64) -> Option<u64> { for i in 0..all.len() { if all[i].layer == layer { return .Some(i) } }; .None }
+
+/// The pad of a stack, its place in the part's own coordinates; .None when nothing is there.
+fn AlgBoard.pad(mut o: AlgBoard, s: AlgBlock, name: str, net: u64, back: bool) -> Option<Pad> {
+    let layers = o.g.pad_layers(s)
+    let gap: Option<i64> = .None
+    let lands: Vec<Option<Land>> = []
+    for i in 0..layers { let l = o.land(s, i, mut gap); lands.push(l) }
+    let blank = blank_land(F_CU)
+    blank.spoke = .Some(45.0)
+    blank.join = .Some(-1)
+    let (mode, all) = level_stack(lands, back, o.b.copper, blank)
+    let (hole, x, y) = if o.g.a == 1 { (16u64, 19u64, 20u64) } else { (4u64, 18u64, 19u64) }
+    let drill = if o.g.s(s, y) > 0 { pt(o.long(o.g.s(s, x)), o.long(o.g.s(s, y))) } else { pt(o.long(o.g.s(s, hole)), 0) }
+    if drill.y == 0 { drill.y = drill.x }
+    if drill.x != drill.y && layers > 0 {
+        let p = o.g.pad_part(s, o.g.fixed_parts() + 2)
+        if (size_of(p.high) > size_of(p.wide)) != (drill.y > drill.x) { drill = pt(drill.y, drill.x) }
+    }
+    let smd = drill.x == 0 || layers == 1
+    let plated = if o.g.a == 1 { o.g.d[s.at + 4 * 7 + 2] & 0x20 != 0 } else { o.g.d[s.at + 4 * 10 + 1] & 0x01 != 0 }
+    if smd && !lands.any({ l => l.is_some() }) { return .None }
+    if !smd && !plated { for i in 0..all.len() { if all[i].size.x <= 0 || all[i].size.y <= 0 { all[i].look = if drill.x == drill.y { Look.Circle } else { Look.Oval }; all[i].size = drill } } }
+    if gap.is_some() { for i in 0..all.len() { all[i].gap = gap } }
+    let on = layers_of([F_CU, B_CU, F_MASK, B_MASK])
+    if smd {
+        let layer = F_CU
+        let first = o.g.d[s.at + 3].to_u64()
+        if layers == 1 && first < o.l.copper {
+            let k = o.layer(C_ETCH << 8 | (if back { o.l.copper - 1 - first } else { first }))
+            if is_copper(k) { layer = if back { other_side(k, o.b.copper) } else { k } }
+        }
+        on = layers_of([layer])
+        if layer == F_CU { on.put(F_PASTE); on.put(F_MASK) }
+        if layer == B_CU { on.put(B_MASK); if o.g.a == 1 { on.put(B_PASTE) } }
+    } else if plated { on = ALL_COPPER.either(layers_of([F_MASK, B_MASK])) }
+    let masks: Vec<(u64, i64)> = if o.g.a == 1 { [(14, F_MASK), (15, B_MASK), (16, F_PASTE), (17, B_PASTE)] } else { [(1, F_MASK), (5, B_MASK), (6, F_PASTE)] }
+    for m in masks { if m.0 < o.g.fixed_parts() && o.g.pad_part(s, m.0).kind == 0 { on.cut(m.1) } }
+    let p = Pad {
+        name: name.clone(), net, at: pt(0, 0), angle: 0.0, mount: if smd { Mount.Smd } else if plated { Mount.Plated } else { Mount.Bare }, drill: if smd { pt(0, 0) } else { drill }
+        slot: !smd && drill.x != drill.y, layers: on, mode, lands: all
+    }
+    // A hole without copper has neither number nor net.
+    if p.mount == Mount.Bare { p.name = ""; p.net = 0 }
+    if back { p.flip(o.b.copper) }
+    p.clear = p.lands[0].clear
+    .Some(p)
+}
+
+/// Turns a pad over, top to bottom.
+fn Pad.flip(mut p: Pad, copper: i64) {
+    let metal = p.layers.both(ALL_COPPER)
+    p.layers = p.layers.less(metal).over(copper).either(if metal.same(ALL_COPPER) { metal } else { metal.over_on(copper) })
+    for i in 0..p.lands.len() {
+        p.lands[i].offset.y = -p.lands[i].offset.y
+        for k in 0..p.lands[i].parts.len() { p.lands[i].parts[k] = p.lands[i].parts[k].over() }
+    }
+    if p.mode == 1 { let (a, b) = (p.lands[0].clone(), p.lands[2].clone()); p.lands[0] = b; p.lands[2] = a }
+    if p.mode != 2 { return }
+    // What KiCad takes for a front that has no land is the first in its hash map.
+    let keys: Vec<u64> = []
+    for l in p.lands { keys.push(l.layer.to_u64()) }
+    let (order, room) = hashed_order(keys)
+    let turned: Vec<Land> = []
+    let next: Vec<u64> = []
+    for i in order { let l = p.lands[i].clone(); l.layer = other_side(l.layer, copper); next.push(l.layer.to_u64()); turned.push(l) }
+    let (after, _) = hashed_order(next, room)
+    let front = at_layer(turned, F_CU) ?? after[0]
+    let first = turned[front].clone()
+    first.layer = F_CU
+    let all: Vec<Land> = [first]
+    for l in turned { if l.layer != F_CU { all.push(l.clone()) } }
+    p.lands = move all
+}
+
+fn stem_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c == '<' || c == '>' || c == '"' || c == '\\' || c == ':' || c == '\t' || c == '\n' || c == '\r' { '_' } else { c }) }
+    out.into_str_lossy()
+}
+
+/// The 3D body of a kind of part.
+fn AlgBoard.model(o: AlgBoard, k: AlgBlock) -> Option<Shape3> fails { Broken } {
+    let (head, tail) = (o.g.w(k, 13), o.g.key(k))
+    let .Some(.Text(said)) = o.g.field(head, tail, 0x345)? else { return .None }
+    let file = blanks_off(said.split(",")[0])
+    if file.is_empty() { return .None }
+    let m = Shape3 { file, offset: P3 { x: 0.0, y: 0.0, z: 0.0 }, turn: P3 { x: 0.0, y: 0.0, z: 0.0 }, opacity: 1.0, outside: true }
+    let .Some(.Text(place)) = o.g.field(head, tail, 0x346)? else { return .Some(m) }
+    let words = place.split(",")
+    if words.len() < 7 { return .Some(m) }
+    let unit = match upper(blanks_off(words[0])) { "MM" => 1.0, "CM" => 10.0, "MICRONS" => 0.001, "MILS" => 0.0254, "INCH" => 25.4, _ => return .Some(m) }
+    let v: Vec<f64> = []
+    for i in 1..7u64 { v.push((try std.num.parse_f64(blanks_off(words[i]))).ok() ?? return .Some(m)) }
+    m.offset = P3 { x: v[0] * unit, y: v[1] * unit, z: v[2] * unit }
+    m.turn = P3 { x: -v[3], y: -v[4], z: -v[5] }
+    .Some(m)
+}
+
+fn blanks_off(s: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && (s.byte(from) == ' ' || (s.byte(from) >= 9 && s.byte(from) <= 13)) { from += 1 }
+    while to > from && (s.byte(to - 1) == ' ' || (s.byte(to - 1) >= 9 && s.byte(to - 1) <= 13)) { to -= 1 }
+    s[from..to].clone()
+}
+
+/// Which is drawn first of a part's drawings (0), texts (1).
+struct AlgMade { foot: Foot, seen: AlgSeen, order: Vec<(u64, u64)> }
+
+fn AlgMade.put(mut m: AlgMade, all: [AlgItem]) {
+    for i in all {
+        match i {
+            .Shape(d) => if m.seen.first(d) { m.order.push((0, m.foot.drawn.len())); m.foot.drawn.push(d.clone()) },
+            .Text(w) => if m.seen.first_words(w) { m.write(w) },
+        }
+    }
+}
+fn AlgMade.write(mut m: AlgMade, w: Words) { m.order.push((1, m.foot.texts.len())); let t = w.clone(); t.free = true; m.foot.texts.push(t) }
+
+fn AlgBoard.read_parts(mut o: AlgBoard) fails { Broken } {
+    for d in o.g.list(L_PARTS)? {
+        if d.kind != 0x2b { continue }
+        let key = o.g.key(d)
+        let model = o.model(d)?
+        let name = stem_name(o.g.word(o.g.w(d, 2)))
+        for k in o.g.walk(o.g.w(d, 9), key)? {
+            if k.kind != 0x2d { o.g.notes.push(Note { weight: 2, text: "Unexpected object of type ${kind_text(k.kind)} found in footprint ${key_text(key)}" }); continue }
+            let f = o.part(k)?
+            f.name = name.clone()
+            if model is .Some(m) { f.shapes.push(m.clone()) }
+            f.number(o.g.key(k))
+            o.b.foots.push(f)
+        }
+    }
+}
+
+/// How much a text is wanted for the reference (class 13) or value: more on the part's own side, in the layer that is meant for it.
+fn text_rank(sub: u64, back: bool, low: u64) -> i64 { if sub != low && sub != low + 1 { 0 } else if (sub == low) == back { 2 } else { 1 } }
+
+fn AlgBoard.part(mut o: AlgBoard, k: AlgBlock) -> Foot fails { Broken } {
+    let a = o.g.a
+    let (key, back) = (o.g.key(k), o.g.d[k.at + 2] != 0)
+    let name = ""
+    if o.g.want(o.g.w(k, if a == 1 { 10 } else { 3 }), 0x07) is .Some(c) {
+        name = o.g.word(o.g.w(c, 5 + 2 * a))
+        if name.is_empty() { o.g.warn("Empty ref des for 0x2D key ${key_text(key)}") }
+    }
+    let at = o.at(k, 7 + a)
+    let by = milli(o.g.w(k, 6 + a))
+    let angle = to_half(if back { 180.0 + by } else { by })
+    // The fields every part has were there before it was turned.
+    let upright = turned(angle)
+    if upright >= 180.0 { upright -= 180.0 }
+    let field = hold_words("", if back { B_FAB } else { F_FAB }, at)
+    field.angle = upright
+    field.mirror = back
+    let f = Foot { lib: "", name: "", back, at, angle, reference: field.clone(), value: field.clone(), board_only: name.is_empty(), arcs_at_home: true }
+    f.reference.text = name.clone()
+    f.reference.layer = if back { B_SILK } else { F_SILK }
+    f.reference.hidden = true
+    field.hidden = true
+    f.more = [("Datasheet", field.clone()), ("Description", field.clone())]
+    let m = AlgMade { foot: f, seen: AlgSeen.new(), order: [] }
+    for q in o.g.walk(o.g.w(k, 10 + 2 * a), key, 5 + a)? {
+        if q.kind != 0x32 { fail broken("") }
+        let link = o.g.want(o.g.w(q, 3), 0x04)
+        let .Some(p) = o.g.want(o.g.w(q, 8 + a), 0x0d) else { continue }
+        let .Some(s) = o.g.want(o.g.w(p, 6 + o.g.b), 0x1c) else { continue }
+        let net: u64 = 0
+        if link is .Some(l) { net = o.nets.lookup(o.g.w(l, 3)) ?? 0 }
+        let .Some(pad) = o.pad(s, o.g.word(o.g.w(p, 2)), net, back) else { continue }
+        let own = turned(milli(o.g.w(p, 9 + a + o.g.b)))
+        pad.at = m.foot.outside(mirrored(o.at(p, 4 + o.g.b), back))
+        pad.angle = turned(turned(if back { -own } else { own }) + angle)
+        m.foot.pads.push(pad)
+    }
+    for q in o.g.walk(o.g.w(k, 9 + 2 * a), key)? {
+        if q.kind != 0x14 { o.g.warn("Unexpected type in graphics list: ${kind_text(q.kind)}"); continue }
+        let all = o.items(q)?
+        m.put(all)
+    }
+    let texts: Vec<AlgBlock> = []
+    for q in o.g.walk(o.g.w(k, 11 + 2 * a), key)? { if q.kind == 0x30 { texts.push(q) } }
+    let (ref_key, ref_rank, value_key, value_rank) = (0u64, -1i64, 0u64, -1i64)
+    for q in texts {
+        let (class, sub) = (o.g.on(q) >> 8, o.g.on(q) & 0xff)
+        if class == C_VALUE { let r = text_rank(sub, back, 0xfc); if r > value_rank { value_key = o.g.key(q); value_rank = r } }
+        if class == C_REF { let r = text_rank(sub, back, 0xfa); if r > ref_rank { ref_key = o.g.key(q); ref_rank = r } }
+    }
+    for q in texts {
+        let w = o.words(q) ?? continue
+        m.name(w, o.g.key(q), o.g.on(q), ref_key, value_key)
+    }
+    for q in o.g.walk(o.g.w(k, 12 + 2 * a), key)? { let all = o.items(q)?; m.put(all) }
+    for q in o.g.walk(o.g.w(k, 13 + 2 * a), key)? {
+        if (q.kind == 0x0e || q.kind == 0x14 || q.kind == 0x24 || q.kind == 0x28) && alg_zone(o.g.on(q)) {
+            if o.zone(q, []) is .Some(z) { m.foot.zones.push(z.0.clone()) }
+            continue
+        }
+        let all = o.items(q)?
+        m.put(all)
+    }
+    if m.foot.pads.len() == 2 {
+        let (p, q) = (m.foot.pads[0].clone(), m.foot.pads[1].clone())
+        if p.net != 0 && q.net != 0 && p.net != q.net && alike(p.at, q.at) {
+            let meet = false
+            for l in p.layers.both(q.layers).both(layers_of(copper_of(o.b.copper))).list() {
+                let (x, y) = (p.area(l, 5000), q.area(l, 5000))
+                if !x.polys.is_empty() && !y.polys.is_empty() && sets_meet(x, y) { meet = true; break }
+            }
+            if meet {
+                let names: Vec<str> = [tie_name(p.name)]
+                if p.name != q.name { names.push(tie_name(q.name)); if names[1] < names[0] { names = [names[1].clone(), names[0].clone()] } }
+                m.foot.ties.push(if names.len() == 2 { "${names[0]},${names[1]}" } else { names[0].clone() })
+                o.g.warn("Footprint $name has stacked pads on different nets and is imported as a net tie")
+            }
+        }
+    }
+    // The drawings are numbered in the order they were made.
+    let n: u64 = 0
+    for i in m.order { n += 1; if i.0 == 0 { m.foot.drawn[i.1].stamp = n } else { m.foot.texts[i.1].stamp = n } }
+    m.foot.clone()
+}
+
+fn tie_name(s: str) -> str { s.replace("\\", "\\\\").replace(",", "\\,") }
+
+/// Puts a text of a part where it belongs: one is its reference, one its value, some are other fields.
+fn AlgMade.name(mut m: AlgMade, w: Words, key: u64, on: u64, ref_key: u64, value_key: u64) {
+    let (class, sub) = (on >> 8, on & 0xff)
+    let (silk, fab) = (sub == 0xfa || sub == 0xfb, sub == 0xfc || sub == 0xfd)
+    let t = w.clone()
+    t.free = true
+    if key == ref_key {
+        if m.foot.board_only || t.text.contains("*") { t.text = m.foot.reference.text.clone(); t.hidden = t.text.is_empty() }
+        else if !t.text.is_empty() && !((t.text.byte(0) | 32) >= 'a' && (t.text.byte(0) | 32) <= 'z') { t.text = "UNK${t.text}" }
+        m.foot.reference = t
+        return
+    }
+    if key == value_key { m.foot.value = t; return }
+    if class == C_REF && (silk || fab) { if t.text.contains("*") { t.text = "$${REFERENCE}" }; m.write(t); return }
+    let title = match class { C_VALUE => "Component Value", C_DEVICE => "Device Type", C_TOLERANCE => "Tolerance", C_NUMBER => "User Part Number", _ => { if m.seen.first_words(w) { m.write(t) }; return } }
+    t.hidden = if class == C_DEVICE { fab } else { !silk }
+    m.foot.more.push((title.clone(), t))
+}
+
+/// Gives the part and all in it their ids, in KiCad's order: of pads, zones and drawings the last made is the first.
+/// The drawings have their own order in them already.
+fn Foot.number(mut f: Foot, key: u64) {
+    let n: u64 = 1
+    f.stamp = alg_stamp(key, 0)
+    f.reference.stamp = alg_stamp(key, n); n += 1
+    f.value.stamp = alg_stamp(key, n); n += 1
+    for i in 0..f.more.len() { f.more[i].1.stamp = alg_stamp(key, n); n += 1 }
+    n += f.pads.len()
+    for i in 0..f.pads.len() { f.pads[i].stamp = alg_stamp(key, n - 1 - i) }
+    n += f.zones.len()
+    for i in 0..f.zones.len() { f.zones[i].stamp = alg_stamp(key, n - 1 - i) }
+    n += f.drawn.len() + f.texts.len()
+    for i in 0..f.drawn.len() { f.drawn[i].stamp = alg_stamp(key, n - f.drawn[i].stamp) }
+    for i in 0..f.texts.len() { f.texts[i].stamp = alg_stamp(key, n - f.texts[i].stamp) }
+}

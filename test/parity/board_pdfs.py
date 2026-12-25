@@ -21,14 +21,15 @@ import svg_bytes
 # A text turned to minus zero degrees and a table in a turned part.
 QA = ('issue12609', 'embedded_table_rotated_legacy_v10')
 # Text in a font of the board's own, where this corpus is on the computer.
-FONTS = '~/Documents/kicad-boards/kicad_monkey/tests/corpus/.unpacked/kicad/pcb_foundation/case030__text_ttf_arial/input/complex_font.kicad_pcb'
+FONTS = 'kicad_monkey/tests/corpus/.unpacked/kicad/pcb_foundation/case030__text_ttf_arial/input/complex_font.kicad_pcb'
 KICAD = svg_bytes.KICAD
 
 
 def default_boards():
     boards = svg_bytes.default_boards()
+    mine = os.environ.get('KICAD_BOARDS') or os.path.expanduser('~/Documents/kicad-boards')
     folder = next((os.path.dirname(b) for b in boards if '/qa/data/pcbnew/issue14549' in b), '')
-    boards += [p for p in [f'{folder}/{f}.kicad_pcb' for f in QA] + [os.path.expanduser(FONTS)] if os.path.exists(p)]
+    boards += [p for p in [f'{folder}/{f}.kicad_pcb' for f in QA] + [f'{mine}/{FONTS}'] if os.path.exists(p)]
     return boards
 
 

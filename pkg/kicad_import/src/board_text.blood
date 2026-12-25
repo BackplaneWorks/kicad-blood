@@ -80,7 +80,7 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
     let kind = if f is .Some(_) { "fp" } else { "gr" }
     match d.form {
         .Line => s.put("(${kind}_line (start ${mm2(a)}) (end ${mm2(e)})"),
-        .Box => s.put("(${kind}_rect (start ${mm2(a)}) (end ${mm2(e)})"),
+        .Box => s.put("(${kind}_rect (start ${mm2(a)}) (end ${mm2(e)})${if d.rim > 0 { " (radius ${mm(d.rim)})" } else { "" }}"),
         .Circle => s.put("(${kind}_circle (center ${mm2(a)}) (end ${mm2(e)})"),
         .Arc => s.put("(${kind}_arc (start ${mm2(a)}) (mid ${mm2(m)}) (end ${mm2(e)})"),
         .Poly => { s.put("(${kind}_poly"); if !d.rings.is_empty() { s.points(d.rings[0], f) } }
@@ -89,9 +89,12 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
     s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", _ => "dash" }}))$filled(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
-    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
+    s.put_id(id, d.stamp)
     s.put(")")
 }
+
+/// An id, when the thing has one.
+fn Sheet.put_id(mut s: Sheet, id: str, stamp: u64) { if stamp != 0 { s.put("(uuid ${quoted(stamp_id(stamp))})") } else if !id.is_empty() { s.put("(uuid ${quoted(id)})") } }
 
 /// The id of a drawn thing in a group; `place` tells one part from another.
 fn member_id(place: str, i: u64) -> str { id_of("drawn $i of $place") }
@@ -122,7 +125,7 @@ fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
         for i in g.tracks { out.insert((1, i), track_id(b, i)) }
         for i in g.vias { out.insert((2, i), id_of("via $i ${mm2(b.vias[i].at)} ${b.nets[b.vias[i].net]}")) }
     }
-    for c in b.clusters { for m in c.members { out.insert(m, id_of("${match m.0 { 0 => "part", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}")) } }
+    for c in b.clusters { for m in c.members { out.insert(m, if m.0 == 3 && b.drawn[m.1].stamp != 0 { stamp_id(b.drawn[m.1].stamp) } else if m.0 == 4 && b.words[m.1].stamp != 0 { stamp_id(b.words[m.1].stamp) } else { id_of("${match m.0 { 0 => "part", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}") }) } }
     out
 }
 
@@ -143,8 +146,8 @@ fn Sheet.bundles(mut s: Sheet, b: Board, held: Map<(u64, u64), str>) {
 fn Sheet.clusters(mut s: Sheet, all: [Cluster], held: Map<(u64, u64), str>) {
     for i in 0..all.len() {
         if all[i].members.is_empty() { continue }
-        s.put("(group \"\"")
-        if held.lookup((6, i)) is .Some(id) { s.put("(uuid ${quoted(id)})") }
+        s.put("(group ${quoted(all[i].name)}")
+        s.put_id(held.lookup((6, i)) ?? "", all[i].stamp)
         s.put("(members")
         let ids: Vec<str> = []
         for m in all[i].members { ids.push(held.lookup(m) ?? "") }
@@ -180,7 +183,7 @@ fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "
     if f.is_some() && w.free { s.put("(unlocked yes)") }
     s.put("(layer ${quoted(layer_text(w.layer))}${if w.knock { " knockout" } else { "" }})")
     if field && w.hidden { s.put("(hide yes)") }
-    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
+    s.put_id(id, w.stamp)
     s.put(effects(w))
 }
 
@@ -201,6 +204,9 @@ fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
     s.words(w, f, false, id)
     s.put(")")
 }
+
+/// What KiCad writes of a pad or via whose teardrops are on and else as usual.
+const TEARS: str = "(teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))"
 
 fn look_text(l: Look) -> str { match l { .Circle => "circle", .Box => "rect", .Oval => "oval", .Soft | .Cut => "roundrect", .Custom => "custom" } }
 
@@ -232,6 +238,7 @@ fn Sheet.layer_land(mut s: Sheet, l: Land) {
     s.put(spokes_text(l))
     if l.gap is .Some(v) { s.put("(thermal_gap ${mm(v)})") }
     if l.bridge is .Some(v) { s.put("(thermal_bridge_width ${mm(v)})") }
+    if l.clear is .Some(v) { s.put("(clearance ${mm(v)})") }
     if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { s.put("(zone_connect $v)") }
 }
 
@@ -266,7 +273,9 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
     s.put(spokes_text(l))
     if l.gap is .Some(v) { s.put("(thermal_gap ${mm(v)})") }
     s.shape(l)
+    if p.tear { s.put(TEARS) }
     if p.tent_front is .Some(a) { if p.tent_back is .Some(b) { s.put("(tenting (front ${yes_no(a)}) (back ${yes_no(b)}))") } }
+    s.put_id("", p.stamp)
     if p.mode == 1 {
         s.put("(padstack (mode front_inner_back)(layer \"Inner\"")
         s.layer_land(p.lands[1])
@@ -300,7 +309,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
             s.put("(layer ${quoted(layer_text(k))})")
         }
     }
-    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
+    s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.edge { "edge" } else { "none" }} 0.5)")
     if z.priority > 0 { s.put("(priority ${z.priority})") }
@@ -342,7 +351,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(footprint ${quoted(name)}")
     if f.locked { s.put("(locked yes)") }
     s.put("(layer ${quoted(layer_text(if f.back { B_CU } else { F_CU }))})")
-    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
+    s.put_id(id, f.stamp)
     s.put("(transform (translate ${mm2(f.at)}) (rotate ${angle_text(f.angle)}) (scale 1 1))")
     if !f.about.is_empty() { s.put("(descr ${quoted(f.about)})") }
     if f.height != 0 { s.put("(height ${mm(f.height)})") }
@@ -362,6 +371,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
         s.put("(attr${if f.smd { " smd" } else { "" }}${if f.through { " through_hole" } else { "" }}${if f.board_only { if f.listed { " board_only" } else { " board_only exclude_from_pos_files exclude_from_bom" } } else { "" }})")
     }
     if !f.stack.is_empty() { s.put("(stackup"); for k in f.stack { s.put("(layer ${quoted(layer_text(k))})") }; s.put(")") }
+    if !f.ties.is_empty() { s.put("(net_tie_pad_groups"); for t in f.ties { s.put(" ${quoted(t)}") }; s.put(")") }
     s.put("(duplicate_pad_numbers_are_jumpers no)")
     s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     for t in f.texts { s.text(t, me) }
@@ -416,12 +426,17 @@ fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str) {
         for z in v.sizes { if z.0 != F_CU { s.put("(layer ${quoted(layer_text(z.0))} (size ${mm(z.1)}))") } }
         s.put(")")
     }
-    s.put("(net ${quoted(nets[v.net])})${if id.is_empty() { "" } else { "(uuid ${quoted(id)})" }})")
+    if v.tear { s.put(TEARS) }
+    s.put("(net ${quoted(nets[v.net])})")
+    s.put_id(id, v.stamp)
+    s.put(")")
 }
 
 fn Sheet.track(mut s: Sheet, t: Track, nets: [str], id: str) {
     if t.round { s.put("(arc (start ${mm2(t.a)}) (mid ${mm2(t.m)}) (end ${mm2(t.b)})") } else { s.put("(segment (start ${mm2(t.a)}) (end ${mm2(t.b)})") }
-    s.put("(width ${mm(t.width)})(layer ${quoted(layer_text(t.layer))})(net ${quoted(nets[t.net])})${if id.is_empty() { "" } else { "(uuid ${quoted(id)})" }})")
+    s.put("(width ${mm(t.width)})(layer ${quoted(layer_text(t.layer))})(net ${quoted(nets[t.net])})")
+    s.put_id(id, t.stamp)
+    s.put(")")
 }
 
 const LAYER_ORDER: [i64; 18] = [9, 11, 13, 15, 5, 7, 1, 3, 17, 19, 21, 23, 25, 27, 31, 29, 35, 33]
@@ -435,7 +450,11 @@ fn usual_name(k: i64) -> str {
 
 fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put("(layers")
-    for k in copper_of(b.copper) {
+    // A layer beyond the board's own is there too when something was sent to it.
+    let copper: Vec<i64> = [F_CU]
+    for k in b.enabled.either(layers_of(copper_of(b.copper))).list() { if is_inner(k) { copper.push(k) } }
+    if b.copper > 1 { copper.push(B_CU) }
+    for k in copper {
         let name = b.names.lookup(k) ?? layer_text(k)
         s.put("($k ${quoted(layer_text(k))} ${b.kinds.lookup(k) ?? "signal"}${if name != layer_text(k) { " ${quoted(name)}" } else { "" }})")
     }
