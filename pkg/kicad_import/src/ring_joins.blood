@@ -1,0 +1,96 @@
+namespace kicad_import
+
+// Outlines with arcs put through KiCad's polygon joining, which keeps an arc as long as its corners last.
+
+/// A corner, with the arcs it is of: -1 for none, two where one arc ends and the next begins.
+@derive(Copy)
+struct ArcCorner { p: kicad_plot.P, one: i64, two: i64 }
+
+fn ArcCorner.arc(b: ArcCorner) -> i64 { if b.one != -1 && b.two != -1 { b.two } else { b.one } }
+
+/// The corners, wound the positive way, and the arcs they are of.
+fn Ring.bends(r: Ring, mut arcs: Vec<Node>) -> Vec<ArcCorner> {
+    let out: Vec<ArcCorner> = []
+    let base = arcs.len().to_i64()
+    for n in r.nodes {
+        let k = arcs.len().to_i64()
+        let joined = !out.is_empty() && alike(out[out.len() - 1].p, n.p)
+        if !n.round { if !joined { out.push(ArcCorner { p: n.p, one: -1, two: -1 }) }; continue }
+        if !joined { out.push(ArcCorner { p: n.p, one: k, two: -1 }) } else { let i = out.len() - 1; if out[i].one == -1 { out[i].one = k } else { out[i].two = k } }
+        let way: Vec<kicad_plot.P> = []
+        kicad_plot.arc_points(mut way, n.p, n.m, n.e, r.error)
+        for p in way { out.push(ArcCorner { p, one: k, two: -1 }) }
+        arcs.push(n)
+    }
+    let n = out.len()
+    if n > 1 && alike(out[0].p, out[n - 1].p) {
+        if out[n - 1].one != -1 { out[0].two = out[0].one; out[0].one = out[n - 1].one }
+        out.truncate(n - 1)
+    }
+    let sum = 0.0
+    if !out.is_empty() {
+        let last = out[out.len() - 1].p
+        for b in out { sum += (last.x + b.p.x).to_f64() * (last.y - b.p.y).to_f64(); last = b.p }
+    }
+    if sum <= 0.0 { return out }
+    let back: Vec<ArcCorner> = []
+    for i in 0..out.len() { let b = out[out.len() - 1 - i]; back.push(if b.two != -1 { ArcCorner { p: b.p, one: b.two, two: b.one } } else { b }) }
+    for k in base..arcs.len().to_i64() { let i = k.to_u64(); let a = arcs[i]; arcs[i] = Node { p: a.e, m: a.m, e: a.p, round: true } }
+    back
+}
+
+/// Whether the side from a corner to the next is a piece of an arc.
+fn on_arc(all: [ArcCorner], i: u64) -> bool {
+    let next = if i + 1 < all.len() { i + 1 } else if all[0].one != -1 && all[0].two != -1 { 0 } else { return false }
+    all[i].one != -1 && all[i].arc() == all[next].one
+}
+
+/// An outline and its holes simplified and joined. What only KiCad does fails without words.
+fn fractured_rings(rings: [Ring]) -> Vec<Ring> fails { Broken } {
+    let arcs: Vec<Node> = []
+    let known: Map<(i64, i64), ArcCorner> = Map.new()
+    let one: Vec<Vec<kicad_plot.P>> = []
+    for r in rings {
+        let way: Vec<kicad_plot.P> = []
+        for b in r.bends(mut arcs) { way.push(b.p); if !known.contains((b.p.x, b.p.y)) { known.insert((b.p.x, b.p.y), b) } }
+        if one.is_empty() || way.len() > 2 { one.push(way) }
+    }
+    let s = kicad_plot.PolySet { polys: [one] }.simplified()
+    let out: Vec<Ring> = []
+    if arcs.is_empty() || s.polys.any({ p => p.len() > 1 }) {
+        for p in s.fractured().polys { if !p.is_empty() { out.push(ring_of(p[0])) } }
+        return out
+    }
+    for poly in s.polys {
+        let all: Vec<ArcCorner> = []
+        for p in poly[0] { all.push(known.lookup((p.x, p.y)) ?? fail broken("")) }
+        let turns: u64 = 0
+        while all[0].arc() != -1 && !(on_arc(all, 0) && ((all[0].one != -1 && all[0].two != -1) || alike(arcs[all[0].arc().to_u64()].p, all[0].p))) {
+            let next: Vec<ArcCorner> = [all[all.len() - 1]]
+            for i in 0..all.len() - 1 { next.push(all[i]) }
+            all = next
+            turns += 1
+            if turns > all.len() + 1 { break }
+        }
+        let r = Ring.new()
+        let i: u64 = 0
+        while i < all.len() {
+            let k = all[i].arc()
+            if k == -1 { r.nodes.push(dot(all[i].p)); i += 1; continue }
+            r.nodes.push(arcs[k.to_u64()])
+            while i < all.len() && all[i].arc() == k { i += 1 }
+        }
+        out.push(r)
+    }
+    out
+}
+
+test "an arc lasts through the joining" {
+    let r = Ring.new()
+    r.point(pt(0, 0))
+    r.point(pt(2000000, 0))
+    r.arc(Node { p: pt(2000000, 0), m: pt(1000000, 1000000), e: pt(0, 0), round: true })
+    r.close()
+    let out = fractured_rings([r.clone()])?
+    assert out.len() == 1 && out[0].nodes.any({ n => n.round }) && out[0].points().len() == r.points().len()
+}

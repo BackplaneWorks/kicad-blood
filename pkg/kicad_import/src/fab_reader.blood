@@ -1,0 +1,676 @@
+namespace kicad_import
+
+// The tables of a Fabmaster (Allegro) text file: rows of words between `!`, each table under a row of column names.
+// KiCad's reader is followed row by row, and says the same of rows it cannot use.
+
+const FAB_NAMES: [str; 11] = ["REFDES", "COMPCLASS", "NETNAME", "SUBCLASS", "GRAPHICDATANAME", "SYMNAME", "PINNAME", "VIAX", "PADSHAPENAME", "PADNAME", "LAYERSORT"]
+
+/// Whether KiCad takes a file for Fabmaster's: one of its first hundred lines has two `!` and a column's name.
+pub fn is_fabmaster(data: [u8]) -> bool {
+    let at: u64 = 0
+    for _ in 0..100u64 {
+        if at >= data.len() { return false }
+        let end = at
+        let bars: u64 = 0
+        while end < data.len() && data[end] != '\n' { if data[end] == '!' { bars += 1 }; end += 1 }
+        if bars >= 2 {
+            let line = upper(std.text.from_utf8_lossy(data[at..end]))
+            if FAB_NAMES.any({ n => line.contains(n) }) { return true }
+        }
+        at = end + 1
+    }
+    false
+}
+
+/// `rows` have each their first cell and how many they are, `cells` where each starts and ends in `text`.
+struct FabRows { text: str, cells: Vec<(u64, u64)>, rows: Vec<(u64, u64)> }
+
+fn read_fab_rows(data: [u8]) -> FabRows fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let cells: Vec<(u64, u64)> = []
+    let rows: Vec<(u64, u64)> = []
+    let (start, first): (u64, u64) = (0, 0)
+    let quoted = false
+    for c in data {
+        if c == '\r' { continue }
+        if c == '\n' {
+            if out.len() > start { cells.push((start, out.len())) }
+            start = out.len()
+            rows.push((first, cells.len() - first))
+            first = cells.len()
+            quoted = false
+            continue
+        }
+        if c == '!' && !quoted { cells.push((start, out.len())); start = out.len(); continue }
+        if c == '"' && (out.len() == start || out.view_of()[start] == '"') { quoted = !quoted }
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    if out.len() > start || cells.len() > first { cells.push((start, out.len())); rows.push((first, cells.len() - first)) }
+    // What is no UTF-8 KiCad turns into nothing, one word at a time.
+    if (try std.text.from_utf8_slice(out.view_of())).ok() is .Some(text) { return FabRows { text, cells, rows } }
+    let raw = out.into_vec()
+    for i in 0..cells.len() {
+        let c = cells[i]
+        if (try std.text.from_utf8_slice(raw[c.0..c.1])).ok().is_none() { for k in c.0..c.1 { raw[k] = ' ' }; cells[i] = (c.0, c.0) }
+    }
+    FabRows { text: (try std.text.from_utf8_slice(raw[0..raw.len()])).ok() ?? fail broken(""), cells, rows }
+}
+
+fn FabRows.width(f: FabRows, row: u64) -> u64 { f.rows[row].1 }
+
+/// A word; one past the row's end is empty.
+fn FabRows.at(f: FabRows, row: u64, k: u64) -> str {
+    if k >= f.rows[row].1 { return "" }
+    let c = f.cells[f.rows[row].0 + k]
+    f.text[c.0..c.1].clone()
+}
+
+fn FabRows.is_data(f: FabRows, row: u64) -> bool { row < f.rows.len() && f.width(row) > 0 && f.at(row, 0) == "S" }
+
+/// A real number as C++ reads one from the front of a word, and 0 when there is none.
+fn fab_real(s: str) -> f64 {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { if s.byte(i) == '-' { out.push_byte('-') }; i += 1 }
+    let (digit, dot, power) = (false, false, false)
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' { digit = true; out.push_byte(c) }
+        else if c == '.' && !dot && !power { dot = true; out.push_byte(c) }
+        else if c == 'E' && digit && !power {
+            power = true
+            out.push_byte('e')
+            if i + 1 < s.len() && (s.byte(i + 1) == '-' || s.byte(i + 1) == '+') { i += 1; out.push_byte(s.byte(i)) }
+        } else { break }
+        i += 1
+    }
+    if !digit { return 0.0 }
+    (try std.num.parse_f64(out.into_str_lossy())).ok() ?? 0.0
+}
+
+/// The whole numbers at the front of `s`, as sscanf finds them. .None for one that is too great for KiCad.
+fn fab_wholes(s: str, most: u64) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    while out.len() < most {
+        while i < s.len() && gap(s.byte(i)) { i += 1 }
+        let below = i < s.len() && s.byte(i) == '-'
+        if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        let first = i
+        let v: i64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { if i - first > 8 { return .None }; v = v * 10 + (s.byte(i) - '0').to_i64(); i += 1 }
+        if i == first { break }
+        out.push(if below { -v } else { v })
+    }
+    .Some(out)
+}
+
+struct FabLayer { id: i64 = 0, copper: bool = false, to: i64 = 0 }
+
+/// One layer's shape in a stack.
+@derive(Copy, Eq)
+struct FabSide { look: Look, custom: u64, wide: i64, high: i64, dx: i64, dy: i64, eight: bool }
+
+struct FabPad {
+    front: bool = false, back: bool = false, drill: bool = false, plated: bool = false, bore: kicad_plot.P, main: FabSide, dx: i64 = 0, dy: i64 = 0
+    copper: Vec<str> = [], sides: Vec<(str, FabSide)> = []
+}
+
+@derive(Copy, Eq)
+enum Fab { Line, Text, Box, Arc, Circle, Oblong, Cross, Poly }
+
+/// The number KiCad has for a kind of graphic.
+fn Fab.number(f: Fab) -> u64 { match f { .Line => 0, .Text => 1, .Box => 2, .Arc => 3, .Circle => 4, .Oblong => 5, .Cross => 6, .Poly => 7 } }
+
+/// Something drawn. `a` is its start or middle, `b` its end or size, `m` the middle of an arc and `c` that arc's centre.
+struct FabItem {
+    kind: Fab, a: kicad_plot.P, b: kicad_plot.P, m: kicad_plot.P, c: kicad_plot.P, radius: i64 = 0, width: i64 = 0, filled: bool = false, lying: bool = false
+    turn: f64 = 0.0, mirror: bool = false, across: i64 = 0, high: i64 = 0, pen: i64 = 0, italic: bool = false, text: str = "", points: Vec<kicad_plot.P> = []
+    layer: str = "", part: str = "", seq: i64 = 0, sub: i64 = 0
+}
+
+fn FabItem.after(q: FabItem, o: FabItem) -> i64 {
+    if q.part != o.part { return if q.part > o.part { 1 } else { -1 } }
+    if q.layer != o.layer { return if q.layer > o.layer { 1 } else { -1 } }
+    q.seq - o.seq
+}
+
+/// Puts an item where it belongs; false when there is one for its place.
+fn fab_insert(mut all: Vec<FabItem>, move q: FabItem) -> bool {
+    let (low, high): (u64, u64) = (0, all.len())
+    if high > 0 && q.after(all[high - 1]) > 0 { low = high }
+    while low < high {
+        let k = (low + high) / 2
+        let d = q.after(all[k])
+        if d == 0 { return false }
+        if d > 0 { low = k + 1 } else { high = k }
+    }
+    if low == all.len() { all.push(move q); return true }
+    all.insert(low, move q) catch { _ => return false }
+    true
+}
+
+/// Things of one record. `name` is the part's or symbol's, `kind` the class.
+struct FabTrace { id: i64, layer: str, net: str, kind: str, items: Vec<FabItem> }
+
+struct FabPart { refdes: str, name: str, mirror: bool, turn: f64, at: kicad_plot.P, value: str }
+struct FabPin { name: str, mirror: bool, number: str, at: kicad_plot.P, stack: str, refdes: str, turn: f64 }
+struct FabVia { at: kicad_plot.P, stack: str, net: str }
+
+struct FabBoard {
+    f: FabRows, b: Board, file: str, layers: Map<str, FabLayer>, pads: Map<str, FabPad>, customs: Map<str, u64>
+    shapes: Map<str, Vec<(i64, Vec<FabItem>)>>, loose: Vec<FabTrace>, held: Map<str, Vec<FabTrace>>, vias: Vec<FabVia>
+    traces: Vec<FabTrace>, zones: Vec<FabTrace>, refs: Vec<FabTrace>, trace_at: Map<i64, u64>, zone_at: Map<i64, u64>, ref_at: Map<i64, u64>
+    parts: Map<str, Vec<FabPart>>, pins: Map<str, Vec<FabPin>>, pin_nets: Map<(str, str), str>, nets: Set<str>
+}
+
+fn sorted_names<T>(m: Map<str, T>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in m.keys_view() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+/// The place of the group of that number, made when there is none.
+fn fab_group(mut rows: Vec<FabTrace>, id: i64, layer: str) -> u64 {
+    for i in 0..rows.len() { if rows[i].id == id { return i } }
+    rows.push(FabTrace { id, layer: layer.clone(), net: "", kind: "", items: [] })
+    rows.len() - 1
+}
+
+fn no_lines(s: str) -> str { s.replace("_", "") }
+
+/// The kind of table that starts at a row, 0 for none.
+fn FabBoard.table(mut o: FabBoard, row: u64) -> u64 {
+    if o.f.width(row) < 3 || !o.f.at(row, 0).ends_with("A") { return 0 }
+    let (a, b, c) = (no_lines(o.f.at(row, 1)), no_lines(o.f.at(row, 2)), no_lines(o.f.at(row, 3)))
+    if a == "REFDES" && b == "COMPCLASS" { return 1 }
+    if a == "NETNAME" && b == "REFDES" { return 2 }
+    if a == "CLASS" && b == "SUBCLASS" && c.is_empty() { return 3 }
+    if a == "GRAPHICDATANAME" && b == "GRAPHICDATANUMBER" { return 4 }
+    if a == "CLASS" && b == "SUBCLASS" && c == "GRAPHICDATANAME" { return 5 }
+    if a == "SYMNAME" && b == "PINNAME" { return 0 }
+    if a == "SYMNAME" && b == "SYMMIRROR" && c == "PINNAME" { return 6 }
+    if a == "VIAX" && b == "VIAY" { return 7 }
+    if a == "SUBCLASS" && b == "PADSHAPENAME" { return 8 }
+    if a == "PADNAME" { return 9 }
+    if a == "LAYERSORT" { return 10 }
+    o.b.tell(2, "Unknown FABMASTER section $a:$b at row $row.")
+    0
+}
+
+/// The nanometres in the unit of the table at `row`, .None when it has no row for that.
+fn FabBoard.unit(mut o: FabBoard, row: u64) -> Option<f64> {
+    if row >= o.f.rows.len() { return .None }
+    if o.f.width(row) < 11 { o.b.tell(2, "Invalid row size in J row $row. Expecting 11 elements but found ${o.f.width(row)}."); return .None }
+    for i in 7..10u64 {
+        let k: f64 = match o.f.at(row, i) { "MILS" => 25400.0, "MILLIMETERS" => 1000000.0, "MICRONS" => 10000000.0, "INCHES" => 25400000.0, _ => 0.0 }
+        if k > 0.0 { return .Some(k) }
+    }
+    o.b.tell(2, "Could not find units value, defaulting to mils.")
+    .Some(25400.0)
+}
+
+/// Where the columns of a table are.
+fn FabBoard.columns(o: FabBoard, row: u64, names: [str]) -> Vec<u64> fails { Broken } {
+    let have: Vec<str> = []
+    for i in 0..o.f.width(row) { have.push(no_lines(o.f.at(row, i))) }
+    let out: Vec<u64> = []
+    for n in names {
+        let i: u64 = 0
+        while i < have.len() && have[i] != n { i += 1 }
+        if i == have.len() { fail broken("Could not find column label $n.") }
+        out.push(i)
+    }
+    out
+}
+
+/// Whether a row has as many words as its table's head.
+fn FabBoard.whole_row(mut o: FabBoard, head: u64, row: u64, more: str = "") -> bool {
+    if o.f.width(row) == o.f.width(head) { return true }
+    o.b.tell(2, "Invalid row size in row $row. ${more}Expecting ${o.f.width(head)} elements but found ${o.f.width(row)}.")
+    false
+}
+
+/// A length to the nearest nanometre. One KiCad has no room for is left to it.
+fn fab_length(s: str, unit: f64) -> i64 fails { Broken } {
+    let v = fab_real(s) * unit
+    if !(std.f64.abs(v) < 1000000000.0) { fail broken("") }
+    nearest(v)
+}
+fn fab_spot(x: str, y: str, unit: f64) -> kicad_plot.P fails { Broken } { pt(fab_length(x, unit)?, -fab_length(y, unit)?) }
+
+fn FabBoard.layer(o: FabBoard, name: str) -> i64 { if o.layers.lookup(name) is .Some(l) { l.to } else { LOST } }
+
+/// The copper layers, which only the pad stacks tell of.
+fn FabBoard.stack_layers(mut o: FabBoard, head: u64) fails { Broken } {
+    if head + 2 >= o.f.rows.len() { return }
+    let at = o.columns(head, ["RECNUMBER", "LAYER"])?
+    let row = head + 2
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let name = o.f.at(k, at[1])
+        if name == "INTERNAL_PAD_DEF" { continue }
+        if name.starts_with("~") { break }
+        let l = o.layers.lookup(name) ?? FabLayer {}
+        if l.id == 0 {
+            let n = fab_wholes(o.f.at(k, at[0]), 1) ?? fail broken("")
+            l.id = if n.is_empty() { 0 } else { n[0] }
+            l.copper = true
+        }
+        o.layers.insert(name.clone(), l.clone())
+    }
+}
+
+fn FabBoard.assign_layers(mut o: FabBoard) fails { Broken } {
+    let copper: Vec<(i64, str)> = []
+    let next = USER_1
+    for name in sorted_names(o.layers) {
+        let l = o.layers.lookup(name) ?? continue
+        let back = name.contains("B")
+        l.to = -2
+        if l.copper { copper.push((l.id, name.clone())) }
+        else if (name.contains("SILK") && !name.contains("AUTOSILK")) || name.contains("DISPLAY") { l.to = if back { B_SILK } else { F_SILK } }
+        else if name.contains("MASK") || name.contains("MSK") { l.to = if back { B_MASK } else { F_MASK } }
+        else if name.contains("PAST") { l.to = if back { B_PASTE } else { F_PASTE } }
+        else if name.contains("NCLEGEND") { l.to = DWGS }
+        else if !name.contains("AUTOSILK") {
+            if next <= 55 { l.to = next; next += 2 } else { o.b.tell(1, "No user layer to put layer $name") }
+        }
+        o.layers.insert(name.clone(), l.clone())
+    }
+    let rows: Vec<[i64; 3]> = []
+    for c in copper { rows.push([c.0, 0, 0]) }
+    if copper.len() > 32 { fail broken("") }
+    let order = kicad_plot.std_sorted(copper.len(), kicad_plot.SortBy.Rows { rows })
+    for i in 0..order.len() {
+        let name = copper[order[i]].1.clone()
+        let l = o.layers.lookup(name) ?? continue
+        l.to = if i == 0 { F_CU } else if i + 1 == order.len() { B_CU } else { i.to_i64() * 2 + 2 }
+        o.layers.insert(name, l)
+    }
+    let fixed: [(str, i64); 4] = [("ASSEMBLY_TOP", F_FAB), ("ASSEMBLY_BOTTOM", B_FAB), ("PLACE_BOUND_TOP", F_YARD), ("PLACE_BOUND_BOTTOM", B_YARD)]
+    for x in fixed { let l = o.layers.lookup(x.0) ?? FabLayer {}; l.to = x.1; o.layers.insert(x.0.clone(), l) }
+}
+
+/// A number for the name of a shape that a pad borrows.
+fn FabBoard.custom(mut o: FabBoard, name: str) -> u64 {
+    if o.customs.lookup(name) is .Some(n) { return n }
+    let n = o.customs.len() + 1
+    o.customs.insert(name.clone(), n)
+    n
+}
+
+fn FabBoard.read_stacks(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["PADNAME", "RECNUMBER", "LAYER", "VIAFLAG", "PADSHAPE1", "PADWIDTH", "PADHGHT", "PADXOFF", "PADYOFF", "PADSHAPENAME"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let layer = o.f.at(k, at[2])
+        if layer == "INTERNAL_PAD_DEF" { continue }
+        let name = o.f.at(k, at[0])
+        let first = nearest(fab_real(o.f.at(k, at[1]))) == 1
+        let p = o.pads.lookup(name) ?? FabPad { bore: pt(0, 0), main: FabSide { look: Look.Circle, custom: 0, wide: 0, high: 0, dx: 0, dy: 0, eight: false } }
+        o.stack_row(mut p, k, at, unit, layer, first)?
+        o.pads.insert(name, p)
+    }
+    row - head
+}
+
+fn FabBoard.stack_row(mut o: FabBoard, mut p: FabPad, k: u64, at: [u64], unit: f64, layer: str, first: bool) fails { Broken } {
+    let (shape, wide, high, name) = (o.f.at(k, at[4]), o.f.at(k, at[5]), o.f.at(k, at[6]), o.f.at(k, at[9]))
+    if layer == "~DRILL" {
+        let (hit, x, y) = (size_of(fab_length(shape, unit)?), size_of(fab_length(wide, unit)?), size_of(fab_length(high, unit)?))
+        p.drill = hit != 0
+        if hit == 0 { return }
+        p.bore = if x == y { pt(hit, hit) } else { pt(x, y) }
+        if name.starts_with("P") { p.plated = true }
+        return
+    }
+    if shape.is_empty() { return }
+    let (w, h) = (fab_real(wide) * unit, fab_real(high) * unit)
+    if !(w > 0.0) { return }
+    if o.layers.lookup(layer) is .Some(l) {
+        if l.copper && !p.copper.contains(layer) { p.copper.push(layer.clone()) }
+        if l.to == F_CU { p.front = true } else if l.to == B_CU { p.back = true }
+    }
+    if w > 2147483647.0 || h > 2147483647.0 { o.b.tell(2, "Invalid pad size in row $k."); return }
+    // The openings of the masks are not used, and nothing else of a stack's other layers.
+    if layer.starts_with("~") { return }
+    let (dx, dy) = (fab_length(o.f.at(k, at[7]), unit)?, -fab_length(o.f.at(k, at[8]), unit)?)
+    if first { p.dx = dx; p.dy = dy }
+    if !(h > 0.0) { return }
+    let s = FabSide { look: Look.Circle, custom: 0, wide: nearest(w), high: nearest(h), dx, dy, eight: false }
+    match shape {
+        "CIRCLE" => { s.high = s.wide }
+        "RECTANGLE" => { s.look = Look.Box }
+        "ROUNDED_RECT" => { s.look = Look.Soft }
+        "SQUARE" => { s.look = Look.Box; s.high = s.wide }
+        "OBLONG" | "OBLONG_X" | "OBLONG_Y" => { s.look = Look.Oval }
+        "OCTAGON" => { s.look = Look.Box; s.eight = true }
+        "SHAPE" => { s.look = Look.Custom; s.custom = o.custom(name) }
+        _ => { o.b.tell(2, "Unknown pad shape name '$shape' on layer '$layer' in row $k."); return }
+    }
+    for i in 0..p.sides.len() { if p.sides[i].0 == layer { p.sides[i].1 = s; return } }
+    p.sides.push((layer.clone(), s))
+    if first {
+        // The name of a borrowed shape stays when another shape follows.
+        if s.look != Look.Custom { s.custom = p.main.custom }
+        p.main = s
+    }
+}
+
+fn FabBoard.read_layers(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let _ = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["CLASS", "SUBCLASS"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let (kind, name) = (o.f.at(k, at[0]), o.f.at(k, at[1]))
+        let l = o.layers.lookup(name) ?? FabLayer {}
+        l.copper = kind == "ANTI ETCH" || kind == "ETCH"
+        o.layers.insert(name, l)
+    }
+    row - head
+}
+
+/// A full table of layers. KiCad does not fill in all of what it makes from one, so such files are left to it.
+fn FabBoard.read_full_layers(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let _ = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["LAYERSORT", "LAYERSUBCLASS", "LAYERARTWORK", "LAYERUSE", "LAYERCONDUCTOR", "LAYERDIELECTRICCONSTANT", "LAYERELECTRICALCONDUCTIVITY", "LAYERMATERIAL"])?
+    while o.f.is_data(row) {
+        if o.whole_row(head, row) && o.f.at(row, at[7]) != "AIR" { fail broken("") }
+        row += 1
+    }
+    row - head
+}
+
+/// The graphic in the words after `at`: its kind, a number, nine words of data.
+fn FabBoard.graphic(mut o: FabBoard, k: u64, at: [u64], unit: f64) -> Option<FabItem> fails { Broken } {
+    let kind = o.f.at(k, at[0])
+    let d: Vec<str> = []
+    for i in 2..11u64 { d.push(o.f.at(k, at[i])) }
+    let zero = pt(0, 0)
+    match kind {
+        "LINE" => { let a = fab_spot(d[0], d[1], unit)?; .Some(FabItem { kind: Fab.Line, a, b: fab_spot(d[2], d[3], unit)?, m: a, c: a, width: fab_length(d[4], unit)? }) }
+        "ARC" => {
+            let (a, b, c) = (fab_spot(d[0], d[1], unit)?, fab_spot(d[2], d[3], unit)?, fab_spot(d[4], d[5], unit)?)
+            let turn = bearing_of(minus(b, c)) - bearing_of(minus(a, c))
+            let with = d[8] != "COUNTERCLOCKWISE"
+            if with && turn < 0.0 { turn += 360.0 }
+            if !with && turn > 0.0 { turn -= 360.0 }
+            let whole = alike(a, b)
+            if whole { turn = -360.0 }
+            .Some(FabItem { kind: if whole { Fab.Circle } else { Fab.Arc }, a, b, m: kicad_plot.spin_about(a, c, -turn / 2.0), c, radius: fab_length(d[6], unit)?, width: fab_length(d[7], unit)? })
+        }
+        "CIRCLE" => {
+            let (c, x, y) = (fab_spot(d[0], d[1], unit)?, fab_length(d[2], unit)?, fab_length(d[3], unit)?)
+            if x != y { o.b.tell(2, "Circle with unequal x and y radii (x=$x, y=$y)"); return .None }
+            let r = x / 2
+            .Some(FabItem { kind: Fab.Circle, a: pt(c.x - r, c.y), b: pt(c.x - r, c.y), m: pt(c.x + r, c.y), c, radius: r, width: fab_length(d[4], unit)? })
+        }
+        "RECTANGLE" => { let a = fab_spot(d[0], d[1], unit)?; .Some(FabItem { kind: Fab.Box, a, b: fab_spot(d[2], d[3], unit)?, m: a, c: a, filled: d[4] == "1" }) }
+        "FIG_RECTANGLE" | "SQUARE" => {
+            let (c, x, y) = (fab_spot(d[0], d[1], unit)?, fab_length(d[2], unit)?, fab_length(d[3], unit)?)
+            .Some(FabItem { kind: Fab.Box, a: pt(c.x - x / 2, c.y + y / 2), b: pt(c.x + x / 2, c.y - y / 2), m: c, c, filled: d[4] == "1" })
+        }
+        "OBLONG_X" | "OBLONG_Y" | "CROSS" => {
+            let c = fab_spot(d[0], d[1], unit)?
+            .Some(FabItem { kind: if kind == "CROSS" { Fab.Cross } else { Fab.Oblong }, a: c, b: pt(fab_length(d[2], unit)?, fab_length(d[3], unit)?), m: c, c, lying: kind == "OBLONG_X", width: fab_length(d[4], unit)? })
+        }
+        "TRIANGLE_1" | "DIAMOND" | "HEXAGON_X" | "HEXAGON_Y" | "OCTAGON" => {
+            let _ = fab_length(d[2], unit)?
+            let radius = (fab_real(d[2]) * unit / 2.0).to_i64()
+            // KiCad cuts the middle off to whole nanometres.
+            let _ = fab_spot(d[0], d[1], unit)?
+            let c = pt((fab_real(d[0]) * unit).to_i64(), (-fab_real(d[1]) * unit).to_i64())
+            let (n, from): (u64, f64) = match kind { "TRIANGLE_1" => (3, 90.0), "DIAMOND" => (4, 90.0), "HEXAGON_X" => (6, 0.0), "HEXAGON_Y" => (6, 90.0), _ => (8, 22.5) }
+            if n == 8 { radius = (radius.to_f64() / kicad_plot.sin_cos_deg(22.5).1).to_i64() }
+            let v = kicad_plot.spin_about(pt(radius, 0), zero, from)
+            let points: Vec<kicad_plot.P> = []
+            for i in 0..n {
+                let w = kicad_plot.spin(kicad_plot.PF { x: v.x.to_f64(), y: v.y.to_f64() }, 360.0 / n.to_f64() * i.to_f64())
+                points.push(pt(nearest(w.x + c.x.to_f64()), nearest(w.y + c.y.to_f64())))
+            }
+            .Some(FabItem { kind: Fab.Poly, a: c, b: c, m: c, c, points, width: fab_length(d[4], unit)? })
+        }
+        "TEXT" => {
+            let a = fab_spot(d[0], d[1], unit)?
+            let turn = fab_real(d[2])
+            if !(std.f64.abs(turn) < 1000000.0) { fail broken("") }
+            let w = FabItem { kind: Fab.Text, a, b: a, m: a, c: a, turn: nearest(turn).to_f64(), mirror: d[3] == "YES", across: match d[4] { "RIGHT" => 1, "CENTER" => 0, _ => -1 }, text: d[6].clone() }
+            let words: Vec<str> = []
+            for x in d[5].replace("\t", " ").split(" ") { if !x.is_empty() { words.push(x.clone()) } }
+            if words.len() < 8 { o.b.tell(2, "Invalid token count. Expected 8 but found ${words.len()}.") } else {
+                w.high = fab_length(words[2], unit)?
+                w.width = fab_length(words[3], unit)?
+                w.italic = fab_real(words[4]) != 0.0
+                w.pen = fab_length(words[7], unit)?
+            }
+            .Some(w)
+        }
+        _ => .None
+    }
+}
+
+const FAB_DATA: [str; 11] = ["GRAPHICDATANAME", "GRAPHICDATANUMBER", "GRAPHICDATA1", "GRAPHICDATA2", "GRAPHICDATA3", "GRAPHICDATA4", "GRAPHICDATA5", "GRAPHICDATA6", "GRAPHICDATA7", "GRAPHICDATA8", "GRAPHICDATA9"]
+
+/// Where the columns `before`, those of a graphic and `after` are; the graphic's come first. The first missing one in KiCad's order is told.
+fn FabBoard.graphic_columns(o: FabBoard, head: u64, before: [str], tag: str, after: [str]) -> (Vec<u64>, Vec<u64>) fails { Broken } {
+    let names: Vec<str> = []
+    for n in before { names.push(n.clone()) }
+    for i in 0..11u64 { names.push(FAB_DATA[i].clone()); if i == 1 { names.push(tag.clone()) } }
+    for n in after { names.push(n.clone()) }
+    let all = o.columns(head, names)?
+    let (data, rest): (Vec<u64>, Vec<u64>) = ([], [])
+    let first = before.len()
+    for i in 0..all.len() { if i >= first && i < first + 12 && i != first + 2 { data.push(all[i]) } else { rest.push(all[i]) } }
+    (data, rest)
+}
+
+fn FabBoard.read_shapes(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let (data, at) = o.graphic_columns(head, ["SUBCLASS", "PADSHAPENAME"], "RECORDTAG", ["PADSTACKNAME", "REFDES", "PINNUMBER"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let name = o.f.at(k, at[1])
+        if name.len() <= 10 || !name.starts_with("FIG_SHAPE ") { continue }
+        let tag = o.f.at(k, at[2])
+        let ids = fab_wholes(tag, 2) ?? fail broken("")
+        if ids.len() != 2 { o.b.tell(2, "Invalid format for id string '$tag' in custom pad row $k."); continue }
+        let part = o.f.at(k, at[4])
+        let key = "${name[10..name.len()]}_${part}_${o.f.at(k, at[5])}"
+        let all = o.shapes.lookup(key) ?? []
+        if o.graphic(k, data, unit)? is .Some(q) {
+            q.layer = o.f.at(k, at[0])
+            q.part = part.clone()
+            q.seq = ids[1]
+            let i: u64 = 0
+            while i < all.len() && all[i].0 != ids[0] { i += 1 }
+            if i == all.len() { all.push((ids[0], [])) }
+            if !fab_insert(mut all[i].1, q) { o.b.tell(2, "Could not insert graphical item ${ids[1]} into padstack '${o.f.at(k, at[3])}'.") }
+        } else { o.b.tell(2, "Unrecognized pad shape primitive '${o.f.at(k, data[0])}' in row $k.") }
+        o.shapes.insert(key, all)
+    }
+    row - head
+}
+
+fn FabBoard.read_graphics(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let (data, at) = o.graphic_columns(head, [], "RECORDTAG", ["SUBCLASS", "SYMNAME", "REFDES"])?
+    // The last part asked for, for its rows come together.
+    let (mine, rows): (str, Vec<FabTrace>) = ("", [])
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let tag = o.f.at(k, at[0])
+        let ids = fab_wholes(tag, 3) ?? fail broken("")
+        if ids.len() < 2 { o.b.tell(2, "Invalid format for record_tag string '$tag' in row $k."); continue }
+        let q = o.graphic(k, data, unit)? ?? continue
+        let (layer, part) = (o.f.at(k, at[1]), o.f.at(k, at[3]))
+        q.layer = layer.clone()
+        q.seq = ids[1]
+        q.sub = if ids.len() > 2 { ids[2] } else { 0 }
+        if part.is_empty() {
+            let n = o.loose.len()
+            if n == 0 || o.loose[n - 1].id != ids[0] { o.loose.push(FabTrace { id: ids[0], layer, net: "", kind: "", items: [] }); n += 1 }
+            let _ = fab_insert(mut o.loose[n - 1].items, q)
+            continue
+        }
+        if part != mine {
+            if !mine.is_empty() { o.held.insert(mine.clone(), std.mem.take(mut rows)) }
+            rows = o.held.lookup(part) ?? []
+            mine = part
+        }
+        let i = if !rows.is_empty() && rows[rows.len() - 1].id == ids[0] { rows.len() - 1 } else { fab_group(mut rows, ids[0], layer) }
+        let _ = fab_insert(mut rows[i].items, q)
+    }
+    if !mine.is_empty() { o.held.insert(mine, rows) }
+    row - head
+}
+
+fn FabBoard.read_vias(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["VIAX", "VIAY", "PADSTACKNAME", "NETNAME", "TESTPOINT"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if o.whole_row(head, k) { o.vias.push(FabVia { at: fab_spot(o.f.at(k, at[0]), o.f.at(k, at[1]), unit)?, stack: o.f.at(k, at[2]), net: o.f.at(k, at[3]) }) }
+    }
+    row - head
+}
+
+/// Puts an item with those of its number; false when its place is taken. The first item's row says what they all are.
+fn fab_gather(mut all: Vec<FabTrace>, mut places: Map<i64, u64>, move t: FabTrace, move q: FabItem) -> bool {
+    let i = places.lookup(t.id) ?? { places.insert(t.id, all.len()); all.push(move t); all.len() - 1 }
+    fab_insert(mut all[i].items, move q)
+}
+
+fn FabBoard.read_traces(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let (data, at) = o.graphic_columns(head, ["CLASS", "SUBCLASS"], "RECORDTAG", ["NETNAME"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k, " ") { continue }
+        let tag = o.f.at(k, at[2])
+        let ids = fab_wholes(tag, 3) ?? fail broken("")
+        if ids.len() < 2 { o.b.tell(2, "Invalid format for record_tag string '$tag' in row $k."); continue }
+        let q = o.graphic(k, data, unit)? ?? continue
+        let layer = o.f.at(k, at[1])
+        let t = FabTrace { id: ids[0], layer: layer.clone(), net: o.f.at(k, at[3]), kind: o.f.at(k, at[0]), items: [] }
+        q.layer = layer
+        q.seq = ids[1]
+        q.sub = if ids.len() > 2 { ids[2] } else { 0 }
+        if t.kind == "REF DES" { let _ = fab_gather(mut o.refs, mut o.ref_at, t, q); continue }
+        if t.kind == "DEVICE TYPE" || t.kind == "COMPONENT VALUE" || t.kind == "TOLERANCE" { continue }
+        let done = if q.width == 0 { fab_gather(mut o.zones, mut o.zone_at, t, q) } else { fab_gather(mut o.traces, mut o.trace_at, t, q) }
+        if !done { o.b.tell(2, "Duplicate item for ID ${ids[0]} and sequence ${ids[1]} in row $k.") }
+    }
+    row - head
+}
+
+fn fab_turn(s: str) -> f64 fails { Broken } { let v = fab_real(s); if !(std.f64.abs(v) < 100000.0) { fail broken("") }; v }
+
+fn FabBoard.read_parts(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["REFDES", "COMPCLASS", "COMPPARTNUMBER", "COMPHEIGHT", "COMPDEVICELABEL", "COMPINSERTIONCODE", "SYMTYPE", "SYMNAME", "SYMMIRROR", "SYMROTATE", "SYMX", "SYMY", "COMPVALUE", "COMPTOL", "COMPVOLTAGE"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let refdes = o.f.at(k, at[0])
+        let (x, y, turn) = (o.f.at(k, at[10]), o.f.at(k, at[11]), o.f.at(k, at[9]))
+        if x.is_empty() || y.is_empty() || turn.is_empty() { o.b.tell(2, "Missing X, Y, or rotation data in row $k for refdes $refdes. This may be an unplaced component."); continue }
+        let p = FabPart { refdes: refdes.clone(), name: o.f.at(k, at[7]), mirror: o.f.at(k, at[8]) == "YES", turn: fab_turn(turn)?, at: fab_spot(x, y, unit)?, value: o.f.at(k, at[12]) }
+        let all = o.parts.lookup(refdes) ?? []
+        all.push(p)
+        o.parts.insert(refdes, all)
+    }
+    row - head
+}
+
+fn FabBoard.read_pins(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let unit = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["SYMNAME", "SYMMIRROR", "PINNAME", "PINNUMBER", "PINX", "PINY", "PADSTACKNAME", "REFDES", "PINROTATION", "TESTPOINT"])?
+    let met: Set<(str, str)> = Set.new()
+    for key in sorted_names(o.pins) { for p in o.pins.lookup(key) ?? [] { met.insert((key.clone(), p.number.clone())) } }
+    let fresh: Map<str, Vec<FabPin>> = std.mem.replace(mut o.pins, Map.new())
+    let (mine, rows): (Option<str>, Vec<FabPin>) = (.None, [])
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let p = FabPin {
+            name: o.f.at(k, at[0]), mirror: o.f.at(k, at[1]) == "YES", number: o.f.at(k, at[3]), at: fab_spot(o.f.at(k, at[4]), o.f.at(k, at[5]), unit)?
+            stack: o.f.at(k, at[6]), refdes: o.f.at(k, at[7]), turn: fab_turn(o.f.at(k, at[8]))?
+        }
+        let key = if p.refdes.is_empty() { p.name.clone() } else { p.refdes.clone() }
+        if !met.insert((key.clone(), p.number.clone())) { continue }
+        if mine != .Some(key.clone()) {
+            if mine is .Some(m) { fresh.insert(m.clone(), std.mem.take(mut rows)) }
+            rows = fresh.lookup(key) ?? []
+            mine = .Some(key)
+        }
+        rows.push(p)
+    }
+    if mine is .Some(m) { fresh.insert(m.clone(), rows) }
+    o.pins = fresh
+    row - head
+}
+
+fn FabBoard.read_nets(mut o: FabBoard, head: u64) -> u64 fails { Broken } {
+    let row = head + 2
+    if row >= o.f.rows.len() { return 1 }
+    let _ = o.unit(head + 1) ?? return 1
+    let at = o.columns(head, ["NETNAME", "REFDES", "PINNUMBER", "PINNAME", "PINGROUND", "PINPOWER"])?
+    while o.f.is_data(row) {
+        let k = row
+        row += 1
+        if !o.whole_row(head, k) { continue }
+        let (net, pin) = (o.f.at(k, at[0]), (o.f.at(k, at[1]), o.f.at(k, at[2])))
+        if !o.pin_nets.contains(pin) { o.pin_nets.insert(pin, net.clone()) }
+        o.nets.insert(net)
+    }
+    row - head
+}
+
+fn FabBoard.read(mut o: FabBoard) fails { Broken } {
+    let i: u64 = 0
+    while i < o.f.rows.len() {
+        let kind = o.table(i)
+        i += match kind {
+            1 => o.read_parts(i)?, 2 => o.read_nets(i)?, 3 => o.read_layers(i)?, 4 => o.read_graphics(i)?, 5 => o.read_traces(i)?
+            6 => o.read_pins(i)?, 7 => o.read_vias(i)?, 8 => o.read_shapes(i)?
+            9 => { o.stack_layers(i)?; o.assign_layers()?; o.read_stacks(i)? }
+            10 => o.read_full_layers(i)?, _ => 1
+        }
+    }
+}
