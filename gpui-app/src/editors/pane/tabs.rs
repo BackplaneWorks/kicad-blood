@@ -656,6 +656,29 @@ impl KicadBloodPane {
         });
         cx.notify();
     }
+    /// A symbol library or footprint was saved in this pane: sync any peer panes holding the same
+    /// file (currently shown or parked). Clean idle peers reload in place; dirty peers keep their
+    /// edits and show a non-destructive notice.
+    pub(super) fn library_saved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let peers = self.other_panes();
+        cx.defer(move |cx| {
+            for peer in peers {
+                let path = path.clone();
+                peer.update(cx, |p, cx| {
+                    let matching: Vec<Entity<LibraryEditor>> = p
+                        .open_libraries()
+                        .filter(|l| is_file(&l.read(cx).doc.path, &path))
+                        .cloned()
+                        .collect();
+                    for lib in matching {
+                        lib.update(cx, |l, cx| l.reload_from_peer_save(cx));
+                    }
+                    p.title(cx);
+                    cx.notify();
+                });
+            }
+        });
+    }
     /// Something was changed or saved in another pane, or by an agent.
     pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
         let (mut errors, mut anew) = (vec![], false);

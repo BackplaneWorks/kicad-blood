@@ -91,6 +91,8 @@ pub enum LibraryEvent {
     Changed,
     /// A new footprint, to be opened beside this one.
     Created(std::path::PathBuf),
+    /// The open symbol library or footprint was written to disk.
+    Saved(std::path::PathBuf),
 }
 
 /// The symbol or footprint editor. Mount it as a view; it handles its own keys while focused.
@@ -218,6 +220,57 @@ impl LibraryEditor {
     pub(crate) fn show_split_part(&mut self, name: &str, unit: Unit, cx: &mut Context<Self>) {
         let Some((cell, _)) = self.doc.parts().into_iter().find(|(_, n)| n == name) else { return };
         self.show_part(cell, unit, cx);
+    }
+
+    /// True when this library view has no unsaved edits, pending field text, active drag,
+    /// in-progress drawing, or open modal form, so it can safely reload from disk after a peer save.
+    fn can_reload_silently(&self) -> bool {
+        !self.dirty()
+            && self.pad.is_none()
+            && self.drag.is_none()
+            && self.points.is_empty()
+            && self.editing.is_none()
+            && self.array.is_none()
+            && self.outset.is_none()
+            && self.import.is_none()
+    }
+
+    /// Syncs this library view after another split pane saved the same file.
+    /// Clean idle views reload from disk while preserving the active part, unit, and camera;
+    /// views with unsaved or in-progress edits keep their state untouched and show a notice.
+    pub(crate) fn reload_from_peer_save(&mut self, cx: &mut Context<Self>) {
+        if !self.doc.written_elsewhere() {
+            return;
+        }
+        if !self.can_reload_silently() {
+            self.message = Some("Saved in another pane; save or discard your edits here first".into());
+            cx.notify();
+            return;
+        }
+        let prev_part = self.split_part();
+        match LibDoc::open(&self.doc.path) {
+            Ok(fresh) => {
+                self.doc = fresh;
+                self.conflict = None;
+                self.menu = None;
+                let (cell, unit, kept) = resolve_reloaded_part(&self.doc, prev_part);
+                self.current = cell;
+                self.unit = unit;
+                if kept {
+                    self.refresh(cx);
+                } else {
+                    self.selected.clear();
+                    self.refresh(cx);
+                    self.view.fit(self.scene.bounds());
+                }
+                self.message = Some("Updated from another pane".into());
+                cx.notify();
+            }
+            Err(e) => {
+                self.message = Some(format!("Reload failed: {e}"));
+                cx.notify();
+            }
+        }
     }
 
     /// Show one symbol of the library, by the index `LibDoc::parts` gives.
@@ -642,6 +695,9 @@ impl LibraryEditor {
         self.conflict = None;
         let done = self.doc.save(&mut None).map_err(|e| named(e, &self.doc.path));
         self.attempt(cx, done.clone());
+        if done.is_ok() {
+            cx.emit(LibraryEvent::Saved(self.doc.path.clone()));
+        }
         done
     }
 
@@ -677,6 +733,7 @@ impl LibraryEditor {
         let ok = self.attempt(cx, r).is_some();
         if ok {
             self.message = Some(format!("Saved {}", self.doc.path.display()));
+            cx.emit(LibraryEvent::Saved(self.doc.path.clone()));
         }
         ok
     }
@@ -2170,5 +2227,86 @@ impl Render for LibraryEditor {
             .child(div().flex().flex_1().min_h_0().children(parts).child(rail).child(centre).child(fields))
             .child(div().px_2().py_1().bg(t.panel()).border_t_1().border_color(t.line()).text_color(t.dim()).child(self.status()))
             .children(menu)
+    }
+}
+
+fn resolve_reloaded_part(doc: &LibDoc, prev: Option<(String, Unit)>) -> (usize, Unit, bool) {
+    if let Some((name, unit)) = prev
+        && let Some((cell, _)) = doc.parts().into_iter().find(|(_, n)| *n == name)
+    {
+        return (cell, unit, true);
+    }
+    let first = doc.parts().first().map_or(0, |p| p.0);
+    (first, Unit { number: 1, style: 1 }, false)
+}
+
+#[cfg(test)]
+mod peer_sync_tests {
+    use super::*;
+
+    #[test]
+    fn peer_reload_preserves_selected_part_and_detects_peer_save_conflict() {
+        let tmp = tempfile::Builder::new().prefix("kb-lib-sync-").tempdir().unwrap();
+        let sym_path = tmp.path().join("PeerSync.kicad_sym");
+        let initial = r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")
+  (symbol "R" (in_bom yes) (on_board yes)
+    (property "Reference" "R" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "R" (at 0 -2 0) (effects (font (size 1.27 1.27))))
+    (symbol "R_1_1" (rectangle (start -1 -2) (end 1 2) (stroke (width 0.254) (type default)) (fill (type none))))
+  )
+  (symbol "D" (in_bom yes) (on_board yes)
+    (property "Reference" "D" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "D" (at 0 -2 0) (effects (font (size 1.27 1.27))))
+    (symbol "D_1_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0.254) (type default)) (fill (type none))))
+  )
+)
+"#;
+        std::fs::write(&sym_path, initial).unwrap();
+
+        let mut pane_a = LibDoc::open(&sym_path).unwrap();
+        let mut pane_b = LibDoc::open(&sym_path).unwrap();
+        assert!(!pane_b.written_elsewhere());
+
+        // Pane A edits R's Value and saves.
+        let r_idx = pane_a.parts().into_iter().find(|(_, n)| n == "R").unwrap().0;
+        pane_a.edit(&SymbolKind, r_idx, |cell| {
+            if let Some(val) = cell.items_mut().iter_mut().find(|n| n.key() == "property" && n.arg(0) == "Value") {
+                val.items_mut()[2] = quote("R_UPDATED");
+            }
+            Ok(())
+        }).unwrap();
+        let mut conflict_a = None;
+        pane_a.save(&mut conflict_a).unwrap();
+
+        // Pane B immediately sees the peer save on disk.
+        assert!(pane_b.written_elsewhere());
+
+        // Clean reload preserves Pane B's selected part ("D", unit 2) and reads the updated R.
+        let fresh = LibDoc::open(&sym_path).unwrap();
+        let (cell, unit, kept) = resolve_reloaded_part(&fresh, Some(("D".into(), Unit { number: 2, style: 1 })));
+        assert!(kept);
+        assert_eq!(fresh.cell(cell).unwrap().arg(0), "D");
+        assert_eq!(unit, Unit { number: 2, style: 1 });
+        let r_after = fresh.parts().into_iter().find(|(_, n)| n == "R").unwrap().0;
+        let r_val = fresh.cell(r_after).unwrap().items().iter().find(|n| n.key() == "property" && n.arg(0) == "Value").unwrap().arg(1);
+        assert_eq!(r_val, "R_UPDATED");
+
+        // If the previously selected part was deleted in Pane A, reload falls back to first part + unit 1.
+        let (fallback_cell, fallback_unit, kept_missing) = resolve_reloaded_part(&fresh, Some(("Deleted".into(), Unit { number: 3, style: 2 })));
+        assert!(!kept_missing);
+        assert_eq!(fresh.cell(fallback_cell).unwrap().arg(0), "R");
+        assert_eq!(fallback_unit, Unit { number: 1, style: 1 });
+
+        // If Pane B was dirty (not reloaded), saving Pane B refuses to silently clobber Pane A's save.
+        let d_idx = pane_b.parts().into_iter().find(|(_, n)| n == "D").unwrap().0;
+        pane_b.edit(&SymbolKind, d_idx, |cell| {
+            if let Some(val) = cell.items_mut().iter_mut().find(|n| n.key() == "property" && n.arg(0) == "Value") {
+                val.items_mut()[2] = quote("D_LOCAL");
+            }
+            Ok(())
+        }).unwrap();
+        let mut conflict_b = None;
+        assert!(pane_b.save(&mut conflict_b).is_err());
+        assert!(conflict_b.is_some());
     }
 }

@@ -1683,8 +1683,10 @@ impl KicadBloodPane {
                             let theme = this.theme;
                             editor.update(cx, |l, cx| l.set_theme(theme, cx));
                             cx.subscribe(&editor, |this, _, event: &LibraryEvent, cx| {
-                                if let LibraryEvent::Created(path) = event {
-                                    this.open(path.clone(), None, cx);
+                                match event {
+                                    LibraryEvent::Created(path) => this.open(path.clone(), None, cx),
+                                    LibraryEvent::Saved(path) => this.library_saved(path.clone(), cx),
+                                    LibraryEvent::Changed => {}
                                 }
                                 this.title(cx);
                                 cx.notify();
