@@ -709,7 +709,7 @@ impl WksEditorView {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.commit_edit();
+        self.commit_edit()?;
         self.end_drag();
         self.doc.save()?;
         self.message = Some("Saved".into());
@@ -787,7 +787,10 @@ impl WksEditorView {
     }
 
     fn import_bitmap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_edit();
+        if self.commit_edit().is_err() {
+            cx.notify();
+            return;
+        }
         let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -823,46 +826,54 @@ impl WksEditorView {
         cx.notify();
     }
 
-    fn commit_edit(&mut self) {
-        let Some((field, orig, raw)) = self.editing.take() else {
-            return;
+    fn commit_edit(&mut self) -> Result<(), String> {
+        let Some((field, orig, raw)) = self.editing.clone() else {
+            return Ok(());
         };
         if field == PropField::Variables {
+            self.editing = None;
             self.variables = raw;
             self.refresh_scene();
-            return;
+            return Ok(());
         }
         if orig == raw {
-            return;
+            self.editing = None;
+            return Ok(());
         }
         let Some(idx) = self.selected else {
-            return;
+            self.editing = None;
+            return Ok(());
         };
         let Some(item) = self.doc.items().into_iter().find(|it| it.root_idx == idx) else {
-            return;
+            self.editing = None;
+            return Ok(());
         };
         let changed = match field {
             PropField::Variables => unreachable!(),
-            PropField::Scale | PropField::Rotation => {
-                let scale = field == PropField::Scale;
-                if let Ok(value) = raw.trim().parse::<f64>()
-                    && value.is_finite()
-                    && (!scale || (0.000001..=1000.).contains(&value))
-                {
-                    self.doc.checkpoint();
-                    self.doc.root.items_mut()[idx].set(list(
-                        if scale { "scale" } else { "rotate" },
-                        vec![num(value)],
-                    ));
-                    true
-                } else {
-                    self.message =
-                        Some("Enter a valid angle or a scale between 0.000001 and 1000".into());
-                    false
-                }
-            }
             PropField::Text => self.doc.set_item_text(idx, &raw),
-            PropField::PosX => raw.trim().parse::<f64>().ok().is_some_and(|x| {
+            PropField::Scale | PropField::Rotation => {
+                let value = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
+                self.doc.checkpoint();
+                self.doc.root.items_mut()[idx].set(list(
+                    if field == PropField::Scale { "scale" } else { "rotate" },
+                    vec![num(value)],
+                ));
+                true
+            }
+            PropField::PosX => {
+                let x = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
                 self.doc.set_item_xy(
                     idx,
                     false,
@@ -870,8 +881,15 @@ impl WksEditorView {
                     item.pos_y.unwrap_or(0.0),
                     item.pos_corner.as_deref(),
                 )
-            }),
-            PropField::PosY => raw.trim().parse::<f64>().ok().is_some_and(|y| {
+            }
+            PropField::PosY => {
+                let y = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
                 self.doc.set_item_xy(
                     idx,
                     false,
@@ -879,8 +897,15 @@ impl WksEditorView {
                     y,
                     item.pos_corner.as_deref(),
                 )
-            }),
-            PropField::EndX => raw.trim().parse::<f64>().ok().is_some_and(|x| {
+            }
+            PropField::EndX => {
+                let x = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
                 self.doc.set_item_xy(
                     idx,
                     true,
@@ -888,8 +913,15 @@ impl WksEditorView {
                     item.end_y.unwrap_or(0.0),
                     item.end_corner.as_deref(),
                 )
-            }),
-            PropField::EndY => raw.trim().parse::<f64>().ok().is_some_and(|y| {
+            }
+            PropField::EndY => {
+                let y = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
                 self.doc.set_item_xy(
                     idx,
                     true,
@@ -897,16 +929,24 @@ impl WksEditorView {
                     y,
                     item.end_corner.as_deref(),
                 )
-            }),
-            PropField::LineWidth => raw
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|w| self.doc.set_item_linewidth(idx, w)),
+            }
+            PropField::LineWidth => {
+                let w = match parse_wks_prop_f64(field, &raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.message = Some(msg.clone());
+                        return Err(msg);
+                    }
+                };
+                self.doc.set_item_linewidth(idx, w)
+            }
         };
+        self.editing = None;
+        self.message = None;
         if changed {
             self.refresh_scene();
         }
+        Ok(())
     }
 
     fn insert_text(&mut self, text: &str) -> bool {
@@ -942,7 +982,7 @@ impl WksEditorView {
                 }
                 "enter" => {
                     self.ime_marked_utf16 = 0;
-                    self.commit_edit();
+                    let _ = self.commit_edit();
                 }
                 "s" if ctrl => {
                     self.ime_marked_utf16 = 0;
@@ -1012,6 +1052,22 @@ impl WksEditorView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+}
+
+fn parse_wks_prop_f64(field: PropField, raw: &str) -> Result<f64, String> {
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("Invalid numeric value: {}", raw.trim()))?;
+    match field {
+        PropField::Scale if !(0.000001..=1000.0).contains(&value) => {
+            Err("Enter a scale between 0.000001 and 1000".into())
+        }
+        PropField::LineWidth if value < 0.0 => Err("Line width must be non-negative".into()),
+        _ => Ok(value),
     }
 }
 
@@ -1178,7 +1234,10 @@ impl Render for WksEditorView {
                     .hover(move |s| s.bg(t.hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus.focus(window);
-                        this.commit_edit();
+                        if this.commit_edit().is_err() {
+                            cx.notify();
+                            return;
+                        }
                         this.selected = Some(idx);
                         cx.notify();
                     }))
@@ -1256,9 +1315,10 @@ impl Render for WksEditorView {
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus.focus(window);
-                            this.commit_edit();
-                            this.editing = Some((field, val.clone(), val.clone()));
-                            this.ime_marked_utf16 = 0;
+                            if this.commit_edit().is_ok() {
+                                this.editing = Some((field, val.clone(), val.clone()));
+                                this.ime_marked_utf16 = 0;
+                            }
                             cx.notify();
                         })),
                 )
@@ -1314,7 +1374,10 @@ impl Render for WksEditorView {
                             "Add drawing sheet line",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.commit_edit();
+                            if this.commit_edit().is_err() {
+                                cx.notify();
+                                return;
+                            }
                             if let Ok(idx) = this.doc.add_item("line") {
                                 this.selected = Some(idx);
                                 this.refresh_scene();
@@ -1330,7 +1393,10 @@ impl Render for WksEditorView {
                             "Add drawing sheet rectangle",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.commit_edit();
+                            if this.commit_edit().is_err() {
+                                cx.notify();
+                                return;
+                            }
                             if let Ok(idx) = this.doc.add_item("rect") {
                                 this.selected = Some(idx);
                                 this.refresh_scene();
@@ -1341,7 +1407,10 @@ impl Render for WksEditorView {
                     .child(
                         tool_btn("wks-add-text", Icon::Text, "+Text", "Add title block text")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_edit();
+                                if this.commit_edit().is_err() {
+                                    cx.notify();
+                                    return;
+                                }
                                 if let Ok(idx) = this.doc.add_item("tbtext") {
                                     this.selected = Some(idx);
                                     this.refresh_scene();
@@ -1357,7 +1426,10 @@ impl Render for WksEditorView {
                             "Drag orange points to shape the polygon",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.commit_edit();
+                            if this.commit_edit().is_err() {
+                                cx.notify();
+                                return;
+                            }
                             if let Ok(i) = this.doc.add_item("polygon") {
                                 this.selected = Some(i);
                                 this.refresh_scene();
@@ -1418,7 +1490,10 @@ impl Render for WksEditorView {
                                 MouseButton::Left,
                                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                                     this.focus.focus(window);
-                                    this.commit_edit();
+                                    if this.commit_edit().is_err() {
+                                        cx.notify();
+                                        return;
+                                    }
                                     let at = this.viewport.pointer(e.position);
                                     if let Some(i) = this.selected
                                         && let Some(grip) = this.closest_grip(at)
@@ -1550,7 +1625,10 @@ impl Render for WksEditorView {
                                                             .child("Dup")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    this.commit_edit();
+                                                                    if this.commit_edit().is_err() {
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
                                                                     if let Some(new_idx) =
                                                                         this.doc.duplicate_item(idx)
                                                                     {
@@ -1811,5 +1889,13 @@ mod tests {
     fn wks_ime_input_filter_strips_controls_and_preserves_unicode() {
         assert_eq!(filter_wks_input("Rev 1.0\r\n\t日本語"), "Rev 1.0日本語");
         assert_eq!(filter_wks_input("\x08\x1b"), "");
+        // Invalid numeric drafts (like "1e" or out-of-range scale) must be rejected before commit/save.
+        assert!(parse_wks_prop_f64(PropField::PosX, "1e").is_err());
+        assert!(parse_wks_prop_f64(PropField::PosX, "NaN").is_err());
+        assert!(parse_wks_prop_f64(PropField::Scale, "0").is_err());
+        assert!(parse_wks_prop_f64(PropField::Scale, "2000").is_err());
+        assert!(parse_wks_prop_f64(PropField::LineWidth, "-0.1").is_err());
+        assert_eq!(parse_wks_prop_f64(PropField::PosX, "12.5").unwrap(), 12.5);
+        assert_eq!(parse_wks_prop_f64(PropField::Scale, "1.5").unwrap(), 1.5);
     }
 }
