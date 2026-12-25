@@ -75,6 +75,16 @@ CASES = {
     "mixed models": MIXED + [("VerifyBoard3DModels", "include_dnp: true"), SAVE],
     "mixed models, problems only": MIXED + [("VerifyBoard3DModels", "only_problems: true")],
     "set two": [("SetFootprint3DModels", 'reference: "R3" models: ' + MODEL % STEP + " models: " + MODEL % "/nowhere/z.step"), ("VerifyBoard3DModels", ""), SAVE],
+    "update one by reference": [("UpdateFootprintsFromLibrary", 'references: "R1"'), SAVE],
+    "update dry run": [("UpdateFootprintsFromLibrary", 'references: "R1" dry_run: true'), SAVE],
+    "update by id": [("UpdateFootprintsFromLibrary", "footprint_ids: " + ID % 2), SAVE],
+    "update locked skipped": [("UpdateFootprintsFromLibrary", 'references: "R4"'), SAVE],
+    "update locked override": [("UpdateFootprintsFromLibrary", 'references: "R4" override_locks: true'), SAVE],
+    "update all": [("UpdateFootprintsFromLibrary", "all: true"), SAVE],
+    "update swap fpid": [("UpdateFootprintsFromLibrary", 'references: "R1" new_fpid: {library_nickname: "Resistor_SMD" entry_name: "R_0603_1608Metric"}'), SAVE],
+    "update keep 3d models": [("UpdateFootprintsFromLibrary", 'references: "R1" reset_3d_models: false'), SAVE],
+    "update no selector": [("UpdateFootprintsFromLibrary", "")],
+    "update unknown ref": [("UpdateFootprintsFromLibrary", 'references: "R99"'), SAVE],
 }
 
 
@@ -123,6 +133,8 @@ def run(argv, steps):
                     break
                 time.sleep(0.025)
             assert r[0] == "AS_OK", (argv[0], r[:2])
+            # KiCad 17.4 api-server loads project footprint tables lazily on first library query.
+            c.call("kiapi.common.commands.GetLibraryItems", 'type: LT_FOOTPRINT nickname: "Resistor_SMD"')
             doc = 'board: {type: DOCTYPE_PCB board_filename: "b.kicad_pcb"} '
             for name, words in steps:
                 if name == "SAVE":
@@ -156,6 +168,15 @@ def kept_by_kicad(text):
 BOARD = settled()
 
 
+def canon_board(text):
+    """Re-save through KiCad 17.4 so library formatting/property order match while preserving every semantic field."""
+    with tempfile.TemporaryDirectory(prefix="pcbsync-", dir=os.environ.get("BP_TMP") or None) as root:
+        path = root + "/b.kicad_pcb"
+        open(path, "w").write(text)
+        subprocess.run([ORACLE[0], "pcb", "upgrade", "--force", path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return open(path).read()
+
+
 def main(server):
     with ThreadPoolExecutor(6) as pool:
         jobs = {k: (pool.submit(run, [server], v), pool.submit(run, ORACLE, v)) for k, v in CASES.items()}
@@ -163,6 +184,8 @@ def main(server):
     for k, (a, b) in jobs.items():
         mine, theirs = a.result(), b.result()
         for (name, st, t), (_, st2, t2) in zip(mine, theirs):
+            if name == "SAVE" and k.startswith("update ") and st == st2 == "AS_OK":
+                t, t2 = canon_board(t), canon_board(t2)
             x, y = norm_words(t).splitlines(), norm_words(t2).splitlines()
             # KiCad's wording of a refusal is not part of the contract.
             if st == st2 and (st != "AS_OK" or x == y):
@@ -172,10 +195,6 @@ def main(server):
             cut = lambda l: " ".join(s.strip()[:110] for s in l[max(0, at - 3):at + 4])
             print(f"{k}: {name}: {st} / KiCad {st2}\n   ours : {cut(x)}\n   KiCad: {cut(y)}")
     bad += not kept_by_kicad(run([server], CASES["embed one"])[-1][2])
-    for name in ("UpdateFootprintsFromLibrary",):
-        # Refused, and the board left alone, until it is checked against KiCad.
-        (_, st, _), (_, _, t) = run([server], [(name, 'references: "R1"'), SAVE])
-        bad += st != "AS_UNIMPLEMENTED" or t != BOARD
     print(f"pcb-sync-3d: {len(CASES)} cases, {bad} answers differ from KiCad")
     return bad
 
