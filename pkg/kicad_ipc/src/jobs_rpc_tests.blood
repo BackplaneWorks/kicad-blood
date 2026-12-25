@@ -1,0 +1,55 @@
+namespace kicad_ipc
+
+test "IPC jobs isolate same-named boards and schematic roots by project" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = server("human")
+        for dir in ["/one", "/two"] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/demo.kicad_pcb", r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#)?
+            std.sys.write_text("$dir/demo.kicad_sch", r#"(kicad_sch (version 20250114) (uuid "10000000-0000-4000-8000-000000000001"))"#)?
+            assert preload(mut s, "$dir/demo.kicad_pcb").is_none()
+            assert preload(mut s, "$dir/demo.kicad_sch").is_none()
+        }
+        for kind in [DOC_PCB, DOC_SCH] {
+            let file = if kind == DOC_PCB { "demo.kicad_pcb" } else { "demo.kicad_sch" }
+            for dir in ["/two/", "/closed/"] {
+                let doc = std.bytes.Bytes.new()
+                put_uint(mut doc, 1, kind)
+                if kind == DOC_PCB { put_text(mut doc, 4, file) }
+                put_message(mut doc, 5, make_proj_spec("demo", dir))
+                let settings = std.bytes.Bytes.new()
+                put_message(mut settings, 1, doc)
+                if dir == "/two/" {
+                    assert job_doc_path(s, settings.view_of(), kind) == .Some("/two/$file")
+                    let index: u64 = if kind == DOC_PCB { 2 } else { 3 }
+                    assert job_doc_index(s, doc.view_of(), kind) == .Some(index)
+                } else {
+                    assert job_doc_path(s, settings.view_of(), kind).is_none()
+                    for op in ["kiapi.board.commands.ImportSpecctraSession", "kiapi.board.tasks.StartRefillZonesTask",
+                               "kiapi.board.tasks.StartDrcTask", "kiapi.schematic.tasks.StartErcTask"] {
+                        if op.starts_with("kiapi.board.") != (kind == DOC_PCB) { continue }
+                        let c = Call { kind: op.clone(), client: "c", actor: "a", arrived: 0, now: 1 }
+                        let .Some(reply) = dispatch_jobs_tasks(mut s, c, settings.view_of()) else { assert false; return }
+                        assert reply.code == unhandled(op).code
+                    }
+                }
+            }
+        }
+        let ambiguous = std.bytes.Bytes.new()
+        put_uint(mut ambiguous, 1, DOC_PCB)
+        put_text(mut ambiguous, 4, "demo.kicad_pcb")
+        let job = std.bytes.Bytes.new()
+        put_message(mut job, 1, ambiguous)
+        assert job_doc_path(s, job.view_of(), DOC_PCB).is_none()
+        assert job_doc_path(s, job.view_of(), DOC_SCH).is_none()
+        let check = pdoc_call("kiapi.backplane.embed.RunChecks")
+        for frame in [1u64, 2] {
+            let req = std.bytes.Bytes.new()
+            put_uint(mut req, 1, frame)
+            let .Some(reply) = dispatch_jobs_tasks(mut s, check, req.view_of()) else { assert false; return }
+            assert reply.code == unhandled(check.kind).code
+        }
+        assert s.tasks.is_empty()
+        for d in s.docs { assert !modified(d) }
+    }
+}

@@ -56,6 +56,7 @@ pub struct TrackSegment {
     /// The mask layer it opens, if any, and how much wider than itself on each side.
     pub mask: str = ""
     pub mask_margin: i64 = 0
+    pub seq: u64 = 0
 }
 
 pub struct TrackArc {
@@ -70,6 +71,7 @@ pub struct TrackArc {
     pub net: str
     pub mask: str = ""
     pub mask_margin: i64 = 0
+    pub seq: u64 = 0
 }
 
 @derive(Copy)
@@ -105,6 +107,8 @@ fn redrills(src: str, nodes: [kicad_sexpr.Node], item: u64) -> Vec<(i64, str, st
 }
 
 pub struct Via {
+    /// Its place in the file.
+    pub seq: u64 = 0
     /// Copper layers where it has no ring.
     pub bare: Vec<str> = []
     pub front_cut: Machining = Machining {}
@@ -224,6 +228,13 @@ pub struct GrPoly {
     pub fill: bool
 }
 
+pub struct DrawnTable {
+    pub seq: u64
+    pub layer: str
+    pub cells: Vec<GrText>
+    pub lines: Vec<GrLine>
+}
+
 pub struct GrText {
     pub seq: u64 = 0
     // A text box: its corners, given one by one or not, and its border's width if it has one.
@@ -336,6 +347,8 @@ pub struct Footprint {
     // What `${REFERENCE}` reads, where an export had to rename the part.
     pub shown_ref: str = ""
     pub uuid: str = ""
+    /// The same, or what files from before KiCad 6 have in its place.
+    pub id: str = ""
     pub tie_groups: Vec<str> = []
     pub lib_id: str
     pub layer: str
@@ -353,6 +366,8 @@ pub struct Footprint {
     pub exclude_from_pos: bool
     pub smd: bool
     pub through_hole: bool
+    /// Whether the file has a reference for it, be it hidden or empty.
+    pub has_reference: bool = false
     pub pads: Vec<Pad>
     pub lines: Vec<GrLine>
     pub arcs: Vec<GrArc>
@@ -404,6 +419,7 @@ pub struct BoardModel {
     pub finish: str = ""
     pub impedance: bool = false
     pub edge_plating: bool = false
+    pub edge_connector: bool = false
     pub zone_outer: i64 = -1
     pub zone_inner: i64 = -1
     pub revision: str = ""
@@ -435,6 +451,8 @@ pub struct BoardModel {
     pub footprints: Vec<Footprint>
     pub zones: Vec<ZoneFill>
     pub zone_planes: Vec<ZonePlane> = []
+    /// Only where an export asks for them.
+    pub tables: Vec<DrawnTable> = []
 }
 
 pub struct Prop {
@@ -1221,7 +1239,7 @@ priv fn board_text(mut board: BoardModel, src: str, nodes: [kicad_sexpr.Node], c
         let ty = mm_to_nm(child_arg(src, nodes, item, "at", 1))
         let tang = deg_to_mdeg(child_arg(src, nodes, item, "at", 2))
         let sz = parse_font_size(src, nodes, item)
-        if !txt.is_empty() && !lay.is_empty() {
+        if (h == "dimension" || !txt.is_empty()) && !lay.is_empty() {
             let text = GrText {
                 knockout: child_arg(src, nodes, cur, "layer", 1) == "knockout",
                 family: font_family(src, nodes, item),
@@ -1293,6 +1311,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 if find_child(src, nodes, cur, "stackup") is .Some(stack) {
                     board.finish = child_arg(src, nodes, stack, "copper_finish", 0)
                     board.impedance = child_arg(src, nodes, stack, "dielectric_constraints", 0) == "yes"
+                    let edge = child_arg(src, nodes, stack, "edge_connector", 0)
+                    board.edge_connector = edge == "yes" || edge == "bevelled"
                     board.edge_plating = child_arg(src, nodes, stack, "edge_plating", 0) == "yes"
                     let j = stack + 2
                     while j < nodes[stack].after {
@@ -1370,7 +1390,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let (lay, mask) = track_layers(src, nodes, cur)
                 let mask_margin = margins(src, nodes, cur, defaults).mask
                 let net = settled.nets.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
-                board.segments.push(TrackSegment { x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin })
+                board.segments.push(TrackSegment { x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin, seq: cur })
             } else if h == "arc" {
                 let x1 = mm_to_nm(child_arg(src, nodes, cur, "start", 0))
                 let y1 = mm_to_nm(child_arg(src, nodes, cur, "start", 1))
@@ -1382,7 +1402,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let (lay, mask) = track_layers(src, nodes, cur)
                 let mask_margin = margins(src, nodes, cur, defaults).mask
                 let net = settled.nets.lookup(cur) ?? net_name(src, nodes, cur, board.nets)
-                board.arcs.push(TrackArc { x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin })
+                board.arcs.push(TrackArc { x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay, net: net, mask, mask_margin, seq: cur })
             } else if h == "via" {
                 let vx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
                 let vy = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
@@ -1404,6 +1424,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 let fill = child_arg(src,nodes,cur,"filling",0)
                 let cap = child_arg(src,nodes,cur,"capping",0)
                 board.vias.push(Via {
+                    seq: cur,
                     redrills: redrills(src, nodes, cur),
                     lands: layer_lands(src, nodes, cur, true),
                     bare: settled.bare.lookup(cur) ?? [],
@@ -1936,6 +1957,7 @@ priv fn part_id(src: str, nodes: [kicad_sexpr.Node], item: u64) -> str {
 
 fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled, version: i64, home: bool = false) -> Footprint {
     let inherited = margins(src, nodes, fp_idx, defaults)
+    let said_kind = false
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
     let lay = child_arg(src, nodes, fp_idx, "layer", 0)
     let fx: i64 = 0
@@ -1958,6 +1980,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
     if home { fx = 0; fy = 0; fang = 0 }
     let fp = Footprint {
         // Only IPC-2581 sorts by the filled-up id. 3D models are looked up by the one in the file.
+        id: part_id(src, nodes, fp_idx),
         uuid: if settled.homes { part_id(src, nodes, fp_idx) } else { child_arg(src, nodes, fp_idx, "uuid", 0) },
         lib_id: lib_id,
         layer: lay,
@@ -2009,7 +2032,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
             } else if h == "property" {
                 let k = nth_arg(src, nodes, cur, 0)
                 let v = nth_arg(src, nodes, cur, 1)
-                if k == "Reference" { fp.refdes = v.clone() }
+                if k == "Reference" { fp.refdes = v.clone(); fp.has_reference = true }
                 else if k == "Value" { fp.value = v.clone() }
                 else if k == "Description" || k == "ki_description" && fp.descr.is_empty() { fp.descr = v.clone() }
                 else if k == "MPN" || k == "Mfr. No." || k == "Manufacturer_Part_Number" {
@@ -2042,6 +2065,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
             } else if h == "fp_text" {
                 let k = nth_arg(src, nodes, cur, 0)
                 let v = nth_arg(src, nodes, cur, 1)
+                if k == "reference" { fp.has_reference = true }
                 if k == "reference" && fp.refdes.is_empty() { fp.refdes = v.clone() }
                 else if k == "value" && fp.value.is_empty() { fp.value = v.clone() }
                 else if k == "user" && is_text_hidden(src, nodes, cur) {
@@ -2090,6 +2114,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 while ac < aend {
                     if !nodes[ac].list {
                         let a = atom_str(src, nodes, ac)
+                        if ["smd", "through_hole", "virtual", "dnp", "board_only", "exclude_from_bom", "exclude_from_pos_files", "allow_missing_courtyard", "allow_soldermask_bridges"].to_vec().contains(a) { said_kind = true }
                         if a == "smd" { fp.smd = true }
                         else if a == "through_hole" { fp.through_hole = true }
                         else if a == "dnp" { fp.dnp = true }
@@ -2280,6 +2305,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
         }
         cur = nodes[cur].after
     }
+    // Files from before KiCad 6 said nothing of parts with through holes.
+    if version < 20200826 && !said_kind { fp.through_hole = true }
     fp
 }
 

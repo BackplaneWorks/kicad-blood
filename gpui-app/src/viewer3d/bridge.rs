@@ -208,18 +208,78 @@ fn materialize_assembly_text(text: &str, base_dir: &Path) -> String {
 }
 
 /// Extract `[size_x, size_z]`, `[center_x, center_z]`, and `[y_bot, y_top]` in mm from a binary
-/// glTF 2.0 (`.glb`, metres, Y-up) file's `POSITION` accessors.
-fn glb_bounds_mm(glb_path: &Path) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
-    let bytes = fs::read(glb_path).ok()?;
-    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return None;
+/// glTF 2.0 (`.glb`) file's `POSITION` accessors, normalizing `backplane-step2glb`'s
+/// `asset.extras` (`unit: "mm"`, `up: "Z"`) into SexyRendr's metres Y-up convention by wrapping
+/// the scene root nodes with a transform node while preserving the BIN chunk byte-for-byte.
+/// Idempotent on GLBs already wrapped by this function; returns an error on truncated/invalid GLBs
+/// or failed rewrites.
+fn normalize_glb_and_bounds_mm(glb_path: &Path) -> Result<([f64; 2], [f64; 2], [f64; 2])> {
+    let bytes = fs::read(glb_path).with_context(|| format!("Reading GLB {}", glb_path.display()))?;
+    ensure!(
+        bytes.len() >= 20 && &bytes[0..4] == b"glTF",
+        "Invalid or truncated GLB header in {}",
+        glb_path.display()
+    );
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let declared_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    ensure!(
+        version == 2
+            && &bytes[16..20] == b"JSON"
+            && declared_len <= bytes.len()
+            && 20 + json_len <= declared_len,
+        "Truncated or malformed GLB in {}",
+        glb_path.display()
+    );
+    let bin_tail = &bytes[20 + json_len..declared_len];
+    if !bin_tail.is_empty() {
+        ensure!(
+            bin_tail.len() >= 8 && &bin_tail[4..8] == b"BIN\0",
+            "Malformed GLB BIN chunk in {}",
+            glb_path.display()
+        );
+        let bin_len = u32::from_le_bytes(bin_tail[0..4].try_into().unwrap()) as usize;
+        ensure!(
+            8 + bin_len <= bin_tail.len(),
+            "Truncated GLB BIN chunk in {}",
+            glb_path.display()
+        );
     }
-    let json_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-    if &bytes[16..20] != b"JSON" || 20 + json_len > bytes.len() {
-        return None;
-    }
-    let doc: Value = serde_json::from_slice(&bytes[20..20 + json_len]).ok()?;
-    let accessors = doc["accessors"].as_array()?;
+    let mut doc: Value = serde_json::from_slice(&bytes[20..20 + json_len])
+        .with_context(|| format!("Parsing GLB JSON in {}", glb_path.display()))?;
+    let scene_idx = doc["scene"].as_u64().unwrap_or(0) as usize;
+    let root_children = doc["scenes"]
+        .as_array()
+        .and_then(|s| s.get(scene_idx))
+        .and_then(|s| s["nodes"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let existing_wrapper = root_children
+        .first()
+        .filter(|_| root_children.len() == 1)
+        .and_then(Value::as_u64)
+        .and_then(|idx| doc["nodes"].as_array()?.get(idx as usize))
+        .filter(|n| n["name"].as_str() == Some("sexcrandr_unit_root"));
+    let (is_mm, is_z_up, already_wrapped) = if let Some(wrapper) = existing_wrapper {
+        (
+            wrapper.get("scale").is_some(),
+            wrapper.get("rotation").is_some(),
+            true,
+        )
+    } else {
+        (
+            doc["asset"]["extras"]["unit"]
+                .as_str()
+                .is_some_and(|u| u.eq_ignore_ascii_case("mm")),
+            doc["asset"]["extras"]["up"]
+                .as_str()
+                .is_some_and(|u| u.eq_ignore_ascii_case("z")),
+            false,
+        )
+    };
+    let accessors = doc["accessors"]
+        .as_array()
+        .context("GLB has no accessors")?;
     let mut indices = Vec::new();
     if let Some(meshes) = doc["meshes"].as_array() {
         for mesh in meshes {
@@ -254,18 +314,82 @@ fn glb_bounds_mm(glb_path: &Path) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
             let (Some(a), Some(b)) = (min[axis].as_f64(), max[axis].as_f64()) else {
                 continue;
             };
-            lo[axis] = lo[axis].min(a * 1000.0);
-            hi[axis] = hi[axis].max(b * 1000.0);
+            lo[axis] = lo[axis].min(a);
+            hi[axis] = hi[axis].max(b);
             any = true;
         }
     }
-    if !any || lo.iter().chain(hi.iter()).any(|v| !v.is_finite()) {
-        return None;
+    ensure!(
+        any && lo.iter().chain(hi.iter()).all(|v| v.is_finite()),
+        "GLB contains no valid POSITION bounds in {}",
+        glb_path.display()
+    );
+    let to_mm = if is_mm { 1.0 } else { 1000.0 };
+    let (min_x, max_x, min_y, max_y, min_z, max_z) = if is_z_up {
+        // Z-up (STEP/step2glb) -> Y-up (glTF/SexyRendr): (x, y, z) -> (x, z, -y).
+        (
+            lo[0] * to_mm,
+            hi[0] * to_mm,
+            lo[2] * to_mm,
+            hi[2] * to_mm,
+            -hi[1] * to_mm,
+            -lo[1] * to_mm,
+        )
+    } else {
+        (
+            lo[0] * to_mm,
+            hi[0] * to_mm,
+            lo[1] * to_mm,
+            hi[1] * to_mm,
+            lo[2] * to_mm,
+            hi[2] * to_mm,
+        )
+    };
+    if !already_wrapped && (is_mm || is_z_up) && !root_children.is_empty() {
+        let mut wrapper = serde_json::Map::new();
+        wrapper.insert("name".into(), Value::String("sexcrandr_unit_root".into()));
+        wrapper.insert("children".into(), Value::Array(root_children));
+        if is_z_up {
+            let s = std::f64::consts::FRAC_1_SQRT_2;
+            wrapper.insert("rotation".into(), serde_json::json!([-s, 0.0, 0.0, s]));
+        }
+        if is_mm {
+            wrapper.insert("scale".into(), serde_json::json!([0.001, 0.001, 0.001]));
+        }
+        let nodes = doc["nodes"]
+            .as_array_mut()
+            .context("GLB has no nodes array")?;
+        let wrapper_idx = nodes.len();
+        nodes.push(Value::Object(wrapper));
+        if let Some(scene) = doc["scenes"].as_array_mut().and_then(|s| s.get_mut(scene_idx)) {
+            scene["nodes"] = serde_json::json!([wrapper_idx]);
+        }
+        if let Some(extras) = doc["asset"]["extras"].as_object_mut() {
+            extras.insert("unit".into(), Value::String("m".into()));
+            extras.insert("up".into(), Value::String("Y".into()));
+        }
+        let mut new_json = serde_json::to_vec(&doc)?;
+        while new_json.len() % 4 != 0 {
+            new_json.push(b' ');
+        }
+        let total = (20 + new_json.len() + bin_tail.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(new_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&new_json);
+        out.extend_from_slice(bin_tail);
+        let tmp = glb_path.with_extension("glb.tmp");
+        fs::write(&tmp, out).with_context(|| format!("Writing normalized GLB {}", tmp.display()))?;
+        fs::rename(&tmp, glb_path)
+            .with_context(|| format!("Replacing GLB {}", glb_path.display()))?;
     }
-    let size = [(hi[0] - lo[0]).max(1.0), (hi[2] - lo[2]).max(1.0)];
-    let center = [(lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5];
-    let y = [lo[1], hi[1]];
-    Some((size, center, y))
+    let size = [(max_x - min_x).max(1.0), (max_z - min_z).max(1.0)];
+    let center = [(min_x + max_x) * 0.5, (min_z + max_z) * 0.5];
+    let y = [min_y, max_y];
+    Ok((size, center, y))
 }
 
 fn write_neutral_textures(dir: &Path) -> Result<()> {
@@ -834,9 +958,8 @@ impl Scene {
         );
 
         progress("3 of 3 · Building 3D scene manifest…");
+        let (size, center, y) = normalize_glb_and_bounds_mm(&glb_path)?;
         write_neutral_textures(dir.path())?;
-        let (size, center, y) =
-            glb_bounds_mm(&glb_path).unwrap_or(([100.0, 80.0], [0.0, 0.0], [0.0, 10.0]));
         let manifest = dir.path().join("scene.json");
         let doc = serde_json::json!({
             "schema_version": 1,
@@ -1096,40 +1219,97 @@ mod tests {
     }
 
     #[test]
-    fn glb_bounds_mm_extracts_position_accessor_extents_in_mm() {
+    fn glb_bounds_mm_handles_standard_metres_and_step2glb_mm_z_up() {
         let dir = tempfile::tempdir().unwrap();
-        let glb = dir.path().join("test.glb");
-        let json = serde_json::json!({
-            "asset": {"version": "2.0"},
-            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-            "accessors": [{
-                "type": "VEC3",
-                "min": [-0.04, 0.0, -0.025],
-                "max": [0.06, 0.012, 0.025]
-            }]
-        })
-        .to_string();
-        let mut json_bytes = json.into_bytes();
-        while json_bytes.len() % 4 != 0 {
-            json_bytes.push(b' ');
-        }
-        let total = (20 + json_bytes.len()) as u32;
-        let mut out = Vec::with_capacity(total as usize);
-        out.extend_from_slice(b"glTF");
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&total.to_le_bytes());
-        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"JSON");
-        out.extend_from_slice(&json_bytes);
-        fs::write(&glb, out).unwrap();
+        let write_glb = |path: &Path, doc: Value| {
+            let mut json_bytes = doc.to_string().into_bytes();
+            while json_bytes.len() % 4 != 0 {
+                json_bytes.push(b' ');
+            }
+            let total = (20 + json_bytes.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"JSON");
+            out.extend_from_slice(&json_bytes);
+            fs::write(path, out).unwrap();
+        };
 
-        let (size, center, y) = glb_bounds_mm(&glb).unwrap();
+        // 1. Standard glTF (metres, Y-up)
+        let std_glb = dir.path().join("std.glb");
+        write_glb(
+            &std_glb,
+            serde_json::json!({
+                "asset": {"version": "2.0"},
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "accessors": [{
+                    "type": "VEC3",
+                    "min": [-0.04, 0.0, -0.025],
+                    "max": [0.06, 0.012, 0.025]
+                }],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0
+            }),
+        );
+        let (size, center, y) = normalize_glb_and_bounds_mm(&std_glb).unwrap();
         assert!((size[0] - 100.0).abs() < 1e-6);
         assert!((size[1] - 50.0).abs() < 1e-6);
         assert!((center[0] - 10.0).abs() < 1e-6);
         assert!((center[1] - 0.0).abs() < 1e-6);
         assert!((y[0] - 0.0).abs() < 1e-6);
         assert!((y[1] - 12.0).abs() < 1e-6);
+
+        // 2. backplane-step2glb output (raw mm, Z-up with asset.extras)
+        let mm_glb = dir.path().join("step2glb.glb");
+        write_glb(
+            &mm_glb,
+            serde_json::json!({
+                "asset": {"version": "2.0", "extras": {"unit": "mm", "up": "Z"}},
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "accessors": [{
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [100.0, 80.0, 1.6]
+                }],
+                "nodes": [{"name": "plate", "mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0
+            }),
+        );
+        let (size, center, y) = normalize_glb_and_bounds_mm(&mm_glb).unwrap();
+        assert!((size[0] - 100.0).abs() < 1e-6);
+        assert!((size[1] - 80.0).abs() < 1e-6);
+        assert!((center[0] - 50.0).abs() < 1e-6);
+        assert!((center[1] - (-40.0)).abs() < 1e-6);
+        assert!((y[0] - 0.0).abs() < 1e-6);
+        assert!((y[1] - 1.6).abs() < 1e-6);
+
+        // Verify GLB root node was wrapped with -90 deg X rotation and 0.001 scale.
+        let bytes = fs::read(&mm_glb).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let patched: Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+        assert_eq!(patched["scenes"][0]["nodes"], serde_json::json!([1]));
+        assert_eq!(patched["nodes"][1]["children"], serde_json::json!([0]));
+        assert_eq!(patched["nodes"][1]["scale"], serde_json::json!([0.001, 0.001, 0.001]));
+        assert_eq!(patched["asset"]["extras"]["unit"], "m");
+        assert_eq!(patched["asset"]["extras"]["up"], "Y");
+
+        // Re-running on an already-normalized GLB is idempotent (same mm bounds, no second wrapper).
+        let (size2, center2, y2) = normalize_glb_and_bounds_mm(&mm_glb).unwrap();
+        assert!((size2[0] - 100.0).abs() < 1e-6);
+        assert!((size2[1] - 80.0).abs() < 1e-6);
+        assert!((center2[0] - 50.0).abs() < 1e-6);
+        assert!((center2[1] - (-40.0)).abs() < 1e-6);
+        assert!((y2[0] - 0.0).abs() < 1e-6);
+        assert!((y2[1] - 1.6).abs() < 1e-6);
+        let bytes2 = fs::read(&mm_glb).unwrap();
+        let json_len2 = u32::from_le_bytes(bytes2[12..16].try_into().unwrap()) as usize;
+        let patched2: Value = serde_json::from_slice(&bytes2[20..20 + json_len2]).unwrap();
+        assert_eq!(patched2["scenes"][0]["nodes"], serde_json::json!([1]));
+        assert_eq!(patched2["nodes"].as_array().unwrap().len(), 2);
     }
 
     #[cfg(unix)]
@@ -1165,7 +1345,7 @@ exit 2
             r#"#!/bin/sh
 python3 - "$2" <<'PY'
 import json, struct, sys
-j = json.dumps({"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"type":"VEC3","min":[-0.02,0.0,-0.01],"max":[0.03,0.008,0.015]}]}).encode()
+j = json.dumps({"asset":{"version":"2.0","extras":{"unit":"mm","up":"Z"}},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"type":"VEC3","min":[-20.0,-10.0,0.0],"max":[30.0,15.0,8.0]}],"nodes":[{"name":"asm","mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}).encode()
 j += b' ' * ((4 - len(j) % 4) % 4)
 open(sys.argv[1], "wb").write(b"glTF" + struct.pack("<III", 2, 20 + len(j), len(j)) + b"JSON" + j)
 PY
@@ -1193,6 +1373,7 @@ PY
         assert!(scene.manifest.with_file_name("components.glb").is_file());
         assert!(scene.manifest.with_file_name("top_basecolor.png").is_file());
         assert!((manifest["board_size_mm"][0].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert!((manifest["board_size_mm"][1].as_f64().unwrap() - 25.0).abs() < 1e-6);
         assert!((manifest["board_y_mm"][1].as_f64().unwrap() - 8.0).abs() < 1e-6);
 
         let report = check_assembly_collisions_with(&summary, &exporter).unwrap();
@@ -1202,6 +1383,25 @@ PY
         assert_eq!(
             report.pin_alignment.as_deref(),
             Some("3D Mated Pin Alignment: 8/8 pins aligned (max lateral error=0.05 mm)")
+        );
+
+        // Truncated GLB from a mesher that exits 0 must fail before creating scene.json.
+        let bad_mesher = dir.path().join("bad-step2glb");
+        fs::write(&bad_mesher, "#!/bin/sh\nprintf 'glTF\\x02\\x00\\x00\\x00\\x99\\x00\\x00\\x00' > \"$2\"\nexit 0\n").unwrap();
+        fs::set_permissions(&bad_mesher, fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_bridge = SexcrandrBridge { binary: Some(dir.path().join("backplane-sexcrandr")) };
+        let err = Scene::prepare_multiboard_assembly_with(
+            &summary,
+            bad_bridge,
+            &exporter,
+            &bad_mesher,
+            |_| {},
+        )
+        .err()
+        .expect("truncated GLB must fail scene preparation");
+        assert!(
+            err.to_string().contains("Invalid or truncated GLB") || err.to_string().contains("Truncated"),
+            "unexpected error: {err:#}"
         );
     }
 

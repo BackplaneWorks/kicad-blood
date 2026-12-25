@@ -371,7 +371,6 @@ mod tests {
     #[ignore = "Blood EvaluateText dispatch"]
     fn expressions_use_the_visible_sheet_number() {
         let mut doc = super::Doc::default();
-        doc.borrowed = true; // No live document handle in this test.
         doc.kind = super::KB_DOC_SCHEMATIC;
         doc.place.page = "3".into();
         let vars = std::cell::OnceCell::new();
@@ -414,7 +413,6 @@ mod tests {
     #[test]
     fn a_schematic_outside_a_project_has_no_project_name() {
         let mut doc = super::Doc::default();
-        doc.borrowed = true;
         doc.kind = super::KB_DOC_SCHEMATIC;
         let vars = std::cell::OnceCell::from(super::Vars {
             names: [("PROJECTNAME".into(), "demo".into())].into(),
@@ -457,7 +455,6 @@ mod tests {
         .unwrap();
 
         let mut doc = super::Doc::default();
-        doc.borrowed = true;
         doc.kind = super::KB_DOC_SCHEMATIC;
         doc.folder = sub;
         doc.project = "demo".into();

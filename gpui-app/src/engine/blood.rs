@@ -276,8 +276,8 @@ struct Doc {
     fonts: board_text::Fonts,
     looks: look::Looks,
     legacy_dots: Option<bool>,
-    /// The handle belongs to another `Doc`.
-    borrowed: bool,
+    /// Closes the handle after the last view of it. A reader has none.
+    open: Option<std::sync::Arc<Open>>,
     locked: HashMap<u64, bool>,
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
@@ -332,11 +332,12 @@ struct Doc {
     airwires: ratsnest::Known,
     sheet_nets: sheet_nets::SheetNets,
 }
-impl Drop for Doc {
+/// An open document, for as long as anything shows it.
+struct Open {
+    h: u64,
+}
+impl Drop for Open {
     fn drop(&mut self) {
-        if self.borrowed {
-            return;
-        }
         agents::withdraw(self.h);
         // An agent's request may have the document; closing it then would do nothing.
         let _turn = agents::person();
@@ -445,6 +446,7 @@ fn open_doc(path: &Path) -> R<Doc> {
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
+    doc.open = Some(std::sync::Arc::new(Open { h }));
     status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
     doc.project = path
         .file_stem()
@@ -1669,10 +1671,24 @@ impl Session for Doc {
         }
         Ok(changes)
     }
+    fn beside(&self) -> R<Box<dyn Session + Send>> {
+        let mut doc = Doc::default();
+        doc.h = self.h;
+        doc.open = Some(self.open.clone().ok_or("A reader has no views")?);
+        doc.project = self.project.clone();
+        doc.folder = self.folder.clone();
+        doc.stacks = self.stacks.beside();
+        doc.fonts = self.fonts.clone();
+        doc.stable = self.stable.clone();
+        doc.refresh()?;
+        Ok(Box::new(doc))
+    }
+    fn views(&self) -> usize {
+        self.open.as_ref().map_or(0, std::sync::Arc::strong_count)
+    }
     fn reader(&self) -> Reader {
         let mut doc = Doc::default();
         doc.h = self.h;
-        doc.borrowed = true;
         doc.rev = self.rev;
         doc.stable = self.stable.clone();
         doc.pieces = self.pieces.clone();

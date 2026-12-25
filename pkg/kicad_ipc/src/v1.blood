@@ -105,7 +105,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if row.0 != c.kind { continue }
         let doc = if c.kind.ends_with("PlaceFootprintFromLibrary") { part(part(body,1),1) } else { part(body,1) }
         if uint(doc,1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, text(doc,4)) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
         if dispatch_board_ops(mut s.docs[index], c, body) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
@@ -115,7 +115,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         let loose = c.kind.ends_with(".GetNetClassForNets")
         let doc = part(body, 1)
         if !loose && uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, if loose { "" } else { text(doc, 4) }) else {
+        let target = if loose { find_doc(s, DOC_PCB, "") } else { find_doc_spec(s, doc) }
+        let .Some(index) = target else {
             return if s.docs.any({ d => d.kind == DOC_PCB }) { refuse(BAD, "the requested document ${text(doc, 4)} is not open") } else { unhandled(c.kind) }
         }
         return board_fact(s.docs[index], c, body)
@@ -124,7 +125,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if row.0 != c.kind { continue }
         let doc = query_document(c.kind, body)
         if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
         return item_query(mut s.docs[index], c, body)
     }
     for row in ITEM_MEASURES {
@@ -132,7 +133,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         // The board's own command names it, the common ones in a header.
         let doc = if c.kind.starts_with("kiapi.board.") { part(body, 1) } else { part(part(body, 1), 1) }
         if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
         return item_measure(mut s.docs[index], c, body)
     }
     if dispatch_jobs_rpc(s, c, body) is .Some(reply) { return reply }
@@ -144,7 +145,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if !sync_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         let doc = part(body, 1)
         if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, doc) else { return unhandled(c.kind) }
         return dispatch_pcb_sync(mut s.docs[index], c, body) ?? unhandled(c.kind)
     }
     for row in OPENEMS_SIM_COMMANDS {
@@ -162,7 +163,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         }
         let spec = part(body, 1)
         if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(i) = find_doc(s, DOC_PCB, text(spec, 4)) else { return unhandled(c.kind) }
+        let .Some(i) = find_doc_spec(s, spec) else { return unhandled(c.kind) }
         let fp_home: Option<eeschema.erc.LibraryHome> = if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { .Some(libops_home(s)) } else { .None }
         if dispatch_replicate_lib(mut s.docs[i], c, body, fp_home) is .Some(reply) { return reply }
         return unhandled(c.kind)
@@ -174,7 +175,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if c.kind.starts_with("kiapi.backplane.assembly.") {
             let spec = part(body, 1)
             if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
-            let .Some(index) = find_doc(s, DOC_PCB, text(spec, 4)) else { return unhandled(c.kind) }
+            let .Some(index) = find_doc_spec(s, spec) else { return unhandled(c.kind) }
             if cut_dots(c.kind) == "ApplyMultiBoardEco" && uint(body, 4) != 0 {
                 return mb_push(mut s.docs[index], c, body)
             }
@@ -183,7 +184,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             }
         }
         if c.kind == "kiapi.backplane.plan.RoutePlan" {
-            let .Some(index) = find_doc(s, DOC_PCB, text(part(body, 1), 4)) else { return unhandled(c.kind) }
+            let .Some(index) = find_doc_spec(s, part(body, 1)) else { return unhandled(c.kind) }
             return route_live_plan(mut s.docs[index], c, body)
         }
         if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
@@ -260,8 +261,6 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let at = if spec.len() == 0 && c.kind.ends_with("Commit") {
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
-    } else if uint(spec, 1) == DOC_SCH {
-        match find_doc_spec(s, spec) { .Some(idx) => Option.Some(idx), .None => schematic_root_index(mut s, text(spec, 4)) }
     } else { find_doc_spec(s, spec) }
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
@@ -366,8 +365,8 @@ priv fn dir_matches(doc_dir: str, want_dir: str) -> bool {
     trim_trailing_slash(doc_dir) == trim_trailing_slash(want_dir)
 }
 
-/// Resolves a DocumentSpecifier across multiple open boards and schematics using
-/// filename/path and optional project specifier before falling back to `find_doc`.
+/// A supplied project is part of the document identity. After close, a stale
+/// request must never fall through to a different project's board or sheet.
 priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
     let kind = uint(spec, 1)
     let file = text(spec, 4)
@@ -382,6 +381,7 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
             if !dir_matches(s.docs[i].dir, proj_dir) { continue }
             return .Some(i)
         }
+        return .None
     }
     find_doc(s, kind, file)
 }
@@ -1505,9 +1505,14 @@ priv fn delete_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.
 priv fn changes_since(s: Server, since: u64, doc: str) -> Reply {
     let o = std.bytes.Bytes.new()
     let first = s.total - s.journal.len()
+    let by_kind = doc == "pcb" || doc == "sch"
+    let want_path = if doc.is_empty() || by_kind { "" } else { normalize_path(doc) }
     for i in 0..s.journal.len() {
         if first + i + 1 <= since { continue }
-        if !doc.is_empty() && doc != doc_word(s.journal[i].kind) { continue }
+        if !doc.is_empty() {
+            if by_kind { if doc != doc_word(s.journal[i].kind) { continue } }
+            else if s.journal[i].path != want_path { continue }
+        }
         put_part(mut o, 1, s.journal[i].bytes)
     }
     put_uint(mut o, 2, s.total)
@@ -1559,7 +1564,8 @@ priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs
     let o = std.bytes.Bytes.new()
     let first = s.total - s.journal.len()
     let problem = ""
-    if seq <= first || seq > s.total || s.journal[seq - first - 1].kind != s.docs[i].kind {
+    let want_path = normalize_path(s.docs[i].path)
+    if seq <= first || seq > s.total || s.journal[seq - first - 1].kind != s.docs[i].kind || s.journal[seq - first - 1].path != want_path {
         problem = "there is no change $seq in this document"
     } else {
         let actor = s.journal[seq - first - 1].actor.clone()
@@ -1746,7 +1752,12 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         put_text(mut spec_root, 4, "root.kicad_sch")
         put_message(mut close_root, 1, spec_root)
         let close_call = Call { kind: "kiapi.common.commands.CloseDocument", client: "c", actor: "a", arrived: 0, now: 2 }
+        let stale_root = std.bytes.Bytes.new()
+        put_message(mut stale_root, 1, specifier(s.docs[2], 2))
+        let stale_board = std.bytes.Bytes.new()
+        put_message(mut stale_board, 1, specifier(s.docs[0], 2))
         assert run_v1(mut s, close_call, close_root.view_of()).code == OK
+        assert run_v1(mut s, close_call, stale_root.view_of()).code == unhandled(close_call.kind).code
         let schs_after = open_documents(s, call, DOC_SCH)
         assert schs_after.code == OK && every(schs_after.body.view_of(), 1).len() == 1
         assert open_documents(s, call, DOC_PCB).code == OK
@@ -1758,5 +1769,69 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         assert every(open_documents(s, call, DOC_PCB).body.view_of(), 1).len() == 1
         assert find_doc_spec(s, spec_b.view_of()).is_some()
         assert find_doc_spec(s, spec_a.view_of()).is_none()
+        std.sys.Fs.make_dir_all("/second")?
+        std.sys.write_text("/second/board_a.kicad_pcb", pcb_b)?
+        assert preload(mut s, "/second/board_a.kicad_pcb").is_none()
+        assert run_v1(mut s, close_call, stale_board.view_of()).code == unhandled(close_call.kind).code
+        // A stale project must not reach a newly opened PCB with the same name.
+        for kind in ["kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.ApplyMultiBoardEco", "kiapi.backplane.ReplicateLayout"] {
+            let request = Call { kind: kind.clone(), client: "c", actor: "a", arrived: 0, now: 3 }
+            assert run_v1(mut s, request, stale_board.view_of()).code == unhandled(kind).code
+        }
+        assert find_doc(s, DOC_PCB, "/second/board_a.kicad_pcb").is_some()
+        assert s.docs.len() == 3
+    }
+}
+
+test "GetChanges path filter and UndoAgentChange isolate concurrent open PCBs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let pcb_a = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000001"))
+)"#
+        let pcb_b = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (segment (start 0 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000002"))
+)"#
+        std.sys.Fs.write("/board_a.kicad_pcb", std.bytes.of_str(pcb_a))?
+        std.sys.Fs.write("/board_b.kicad_pcb", std.bytes.of_str(pcb_b))?
+        let s = server("")
+        for p in ["/board_a.kicad_pcb", "/board_b.kicad_pcb"] {
+            let req = std.bytes.Bytes.new()
+            put_uint(mut req, 1, DOC_PCB)
+            put_text(mut req, 2, p)
+            assert open_document(mut s, req.view_of()).code == OK
+        }
+        // Agent edits board_a (journal seq 1) and board_b (journal seq 2).
+        let bot = Call { kind: "kiapi.common.commands.UpdateItems", client: "bot-client", actor: "bot", arrived: 0, now: 1 }
+        let edit_a = r#"(segment (start 0 0) (end 15 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000001"))"#
+        let edit_b = r#"(segment (start 0 0) (end 25 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000002"))"#
+        assert apply_edits(mut s.docs[0], bot, "extend a", [edit(s.docs[0], "e0000000-0000-4000-8000-000000000001", .Some(edit_a))]).is_none()
+        journal(mut s, 0)
+        assert apply_edits(mut s.docs[1], bot, "extend b", [edit(s.docs[1], "e0000000-0000-4000-8000-000000000002", .Some(edit_b))]).is_none()
+        journal(mut s, 1)
+        // GetChanges filters by kind ("pcb") or exact document path.
+        let all_pcb = changes_since(s, 0, "pcb")
+        assert all_pcb.code == OK && every(all_pcb.body.view_of(), 1).len() == 2
+        let only_a = changes_since(s, 0, "/board_a.kicad_pcb")
+        assert only_a.code == OK && every(only_a.body.view_of(), 1).len() == 1
+        assert uint(part(only_a.body.view_of(), 1), 1) == 1
+        let only_b = changes_since(s, 0, "/board_b.kicad_pcb")
+        assert only_b.code == OK && every(only_b.body.view_of(), 1).len() == 1
+        assert uint(part(only_b.body.view_of(), 1), 1) == 2
+        // UndoAgentChange on board_b with board_a's journal seq=1 must be refused and leave board_b untouched.
+        let wrong = undo_change(mut s, 1, 1)
+        assert wrong.code == OK && uint(wrong.body.view_of(), 1) == 0
+        assert text(wrong.body.view_of(), 2).contains("no change 1 in this document")
+        assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")
+        // UndoAgentChange on board_a with seq=1 succeeds and leaves board_b untouched.
+        let right = undo_change(mut s, 0, 1)
+        assert right.code == OK && uint(right.body.view_of(), 1) == 1
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 10 0)")
+        assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")
     }
 }

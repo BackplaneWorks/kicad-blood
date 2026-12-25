@@ -1,0 +1,156 @@
+/// The layers and zones of a board that is flexible in places: what covers it, what stiffens it, and where it bends.
+namespace kicad_cli.odb
+
+priv fn has_structure(s: pcbnew.structure.Structure) -> bool { !pcbnew.structure.is_empty(s) }
+
+priv fn area_of(p: pcbnew.shapes.Poly) -> kicad_plot.PolySet {
+    let out = kicad_plot.PolySet.new()
+    if p.outline.len() < 3 { return out }
+    let ring: Vec<kicad_plot.P> = []
+    for q in p.outline { ring.push(kicad_plot.P { x: q.x, y: q.y }) }
+    out.add(ring)
+    for h in p.holes {
+        let gone: Vec<kicad_plot.P> = []
+        for q in h { gone.push(kicad_plot.P { x: q.x, y: q.y }) }
+        out.polys[0].push(move gone)
+    }
+    move out
+}
+
+/// Whether a stack that bends has this region.
+priv fn bends_at(s: pcbnew.structure.Structure, r: pcbnew.structure.Region) -> Option<bool> {
+    if pcbnew.structure.stack_at(s, r) is .Some(k) { .Some(s.stacks[k].flex) } else { .None }
+}
+
+/// The outlines of one of these layers.
+priv fn flex_areas(s: pcbnew.structure.Structure, key: str) -> kicad_plot.PolySet {
+    let all: Vec<pcbnew.shapes.Poly> = []
+    let top = key.ends_with(":top")
+    if key.starts_with("coverlay:") {
+        // As with solder mask, what is drawn is left open.
+        for c in s.coverlays { if c.top == top { for o in c.openings { all.push(o.clone()) } } }
+    } else if key.starts_with("stiffener:") {
+        for x in s.stiffeners { if x.top == top { all.push(x.shape.clone()) } }
+    } else if key.starts_with("psa:") || key.starts_with("emi:") {
+        for f in s.films { if f.shield == key.starts_with("emi:") && f.top == top { all.push(f.shape.clone()) } }
+    } else if key == "area:bend" {
+        for b in s.bends { if b.angle != 0.0 { if pcbnew.structure.strip(s, b) is .Some(area) { all.push(area) } } }
+    } else {
+        for r in s.regions { if bends_at(s, r) is .Some(flex) { if flex == (key == "area:flex") { all.push(r.shape.clone()) } } }
+    }
+    let out = kicad_plot.PolySet.new()
+    for p in all { out = out.with(.Union, area_of(p)) }
+    out.simplified()
+}
+
+/// The plies on one side, in the order they lie.
+priv fn flex_plies(s: pcbnew.structure.Structure, top: bool) -> Vec<Row> {
+    let (film, shield, cover, stiff) = (false, false, false, false)
+    for x in s.coverlays { if x.top == top { cover = true } }
+    for x in s.stiffeners { if x.top == top { stiff = true } }
+    for x in s.films { if x.top == top { if x.shield { shield = true } else { film = true } } }
+    let end = if top { "top" } else { "bot" }
+    let side = if top { "top" } else { "bottom" }
+    let all: Vec<(bool, str, str, str, str)> = [
+        (stiff, "stiffener", "stiffener_$end", "MASK", "STIFFENER"), (film, "psa", "psa_$end", "MASK", "PSA"),
+        (shield, "emi", "emi_shield_$end", "MASK", ""), (cover, "coverlay", "coverlay_$end", "SOLDER_MASK", "COVERLAY"),
+    ]
+    let rows: Vec<Row> = []
+    for i in 0..all.len() {
+        let x = all[if top { i } else { all.len() - 1 - i }].clone()
+        if x.0 { rows.push(Row { kind: x.3.clone(), name: x.2.clone(), sub: x.4.clone(), what: .Flex, lay: "${x.1}:$side" }) }
+    }
+    move rows
+}
+
+/// Where the board is stiff, where it is not, and where it bends.
+priv fn flex_zones(s: pcbnew.structure.Structure) -> Vec<Row> {
+    let (rigid, flex) = (false, false)
+    for r in s.regions { if bends_at(s, r) is .Some(soft) { if soft { flex = true } else { rigid = true } } }
+    let rows: Vec<Row> = []
+    if rigid { rows.push(Row { kind: "MASK", name: "rigid_area", sub: "RIGID_AREA", what: .Flex, lay: "area:rigid" }) }
+    if flex { rows.push(Row { kind: "MASK", name: "flex_area", sub: "FLEX_AREA", what: .Flex, lay: "area:flex" }) }
+    if !s.regions.is_empty() && !s.bends.is_empty() { rows.push(Row { kind: "MASK", name: "bend_area", sub: "BEND_AREA", what: .Flex, lay: "area:bend" }) }
+    move rows
+}
+
+/// Marks the copper layers that run through a part that bends.
+priv fn mark_flex(mut rows: Vec<Row>, s: pcbnew.structure.Structure, count: i64) {
+    let at: i64 = 0
+    for i in 0..rows.len() {
+        if !(rows[i].what is .Drawn) || !rows[i].lay.ends_with(".Cu") { continue }
+        at += 1
+        rows[i].copper = copper_number(at, count)
+        for k in s.stacks {
+            if !k.flex || !k.copper.contains(rows[i].copper) { continue }
+            rows[i].sub = if rows[i].kind == "POWER_GROUND" { "PG_FLEX" } else if rows[i].kind == "MIXED" { "MIXED_FLEX" } else { "SIGNAL_FLEX" }
+        }
+    }
+}
+
+priv fn surface_with_holes(mut out: std.bytes.Bytes, rings: [Vec<kicad_plot.P>]) {
+    for i in 0..rings.len() {
+        let pts: Vec<kicad_cli.model.Pt> = []
+        for p in rings[i] { pts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+        push_contour(mut out, pts, i > 0)
+    }
+    out.push_str("SE\n")
+}
+
+priv fn flex_sheet(s: pcbnew.structure.Structure, key: str) -> Sheet {
+    let out = sheet_new()
+    for poly in flex_areas(s, key).polys {
+        out.body.push_str("S P 0 ;;\n")
+        surface_with_holes(mut out.body, poly.view_of())
+        out.count += 1
+    }
+    move out
+}
+
+/// The `zones` file: which layers each part of the board has. Takes numbers after `uid`.
+priv fn zones_text(s: pcbnew.structure.Structure, rows: [Row], mut uid: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    uid += 1
+    b.push_str("UNITS=MM\nID=$uid\n")
+    let named: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { if rows[i].what is .Flex { named.insert(rows[i].lay.clone(), i + 2) } }
+    for r in s.regions {
+        let .Some(k) = pcbnew.structure.stack_at(s, r) else { continue }
+        let stack = s.stacks[k].clone()
+        let shape = area_of(r.shape)
+        if shape.polys.is_empty() { continue }
+        let ids: Vec<u64> = []
+        let above: i64 = -1
+        for i in 0..rows.len() {
+            if rows[i].copper >= 0 {
+                above = rows[i].copper
+                if stack.copper.contains(above) { ids.push(i + 2) }
+            } else if rows[i].kind == "DIELECTRIC" && stack.copper.contains(above) {
+                for j in i + 1..rows.len() {
+                    if rows[j].copper < 0 { continue }
+                    if stack.copper.contains(rows[j].copper) { ids.push(i + 2) }
+                    break
+                }
+            }
+        }
+        for top in [true, false] {
+            let side = if top { "top" } else { "bottom" }
+            for c in s.coverlays { if c.top == top && area_of(c.coverage).with(.Intersect, shape).size() > 1.0 { note_ply(mut ids, named, "coverlay:$side") } }
+            for x in s.stiffeners { if x.top == top && x.owner == r.id { note_ply(mut ids, named, "stiffener:$side") } }
+            for f in s.films { if f.top == top && f.owner == r.id { note_ply(mut ids, named, if f.shield { "emi:$side" } else { "psa:$side" }) } }
+        }
+        note_ply(mut ids, named, if stack.flex { "area:flex" } else { "area:rigid" })
+        if ids.is_empty() { continue }
+        ids.sort()
+        uid += 1
+        let name = legal_entity(if r.name.is_empty() { r.id } else { r.name })
+        b.push_str("#\n# ${if stack.flex { "Flex" } else { "Rigid" }} zone, sub-stack ${legal_entity(stack.name)}\n#\nZONE $name;UID=$uid\nLYR")
+        for i in 0..ids.len() { if i == 0 || ids[i] != ids[i - 1] { b.push_byte(32); b.push_u64(ids[i]) } }
+        uid += 1
+        b.push_str("\nS P 0;;ID=$uid\n")
+        surface_with_holes(mut b, shape.polys[0].view_of())
+    }
+    b.to_str() ?? ""
+}
+
+priv fn note_ply(mut ids: Vec<u64>, named: Map<str, u64>, key: str) { if named.lookup(key) is .Some(id) { ids.push(id) } }

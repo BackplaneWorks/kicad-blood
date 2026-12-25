@@ -64,14 +64,44 @@ priv fn job_from_rc(rc: u8, out_path: str, err_msg: str) -> Reply {
     else { job_err("export failed with exit code $rc") }
 }
 
-priv fn job_doc_path(s: Server, settings: [u8], want_kind: u64) -> Option<str> {
-    let spec = part(settings, 1)
+// Older jobs omit the document type. The command still fixes the expected
+// kind, and no job may guess between two equally matching live documents.
+priv fn job_doc_index(s: Server, spec: [u8], kind: u64) -> Option<u64> needs { std.sys.Fs } {
+    if uint(spec, 1) != 0 && uint(spec, 1) != kind { return .None }
     let file = text(spec, 4)
-    if find_doc(s, want_kind, file) is .Some(idx) {
-        return .Some(s.docs[idx].path.clone())
+    let project = part(spec, 5)
+    let name = text(project, 1)
+    let dir = text(project, 2)
+    let found: Vec<u64> = []
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind != kind { continue }
+        if !file.is_empty() && file != s.docs[i].file && file != s.docs[i].path { continue }
+        if !name.is_empty() && name != s.docs[i].project { continue }
+        if !dir_matches(s.docs[i].dir, dir) { continue }
+        found.push(i)
     }
-    if !file.is_empty() { return .Some(file) }
-    .None
+    if found.is_empty() { return .None }
+    if found.len() == 1 { return .Some(found[0]) }
+    if kind != DOC_SCH { return .None }
+    // Open sheets of one design are one schematic, spoken for by its root sheet when that is open.
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(_) => return .None }
+    let root = design_root(s.docs[found[0]], texts)
+    let at = found[0]
+    for i in found {
+        if design_root(s.docs[i], texts) != root { return .None }
+        if normalize_path(s.docs[i].path) == root { at = i }
+    }
+    .Some(at)
+}
+
+priv fn job_doc_path(s: Server, settings: [u8], want_kind: u64) -> Option<str> needs { std.sys.Fs } {
+    let spec = part(settings, 1)
+    if job_doc_index(s, spec, want_kind) is .Some(idx) { return .Some(s.docs[idx].path.clone()) }
+    // Preserve standalone file exports only for unqualified, unopened files.
+    let file = text(spec, 4)
+    if file.is_empty() || has(spec, 5) || find_doc(s, want_kind, file).is_some() { return .None }
+    if uint(spec, 1) != 0 && uint(spec, 1) != want_kind { return .None }
+    .Some(file)
 }
 
 priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str) {
@@ -238,7 +268,7 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let settings = part(body, 1)
         let out_path = text(settings, 2)
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
-        if find_doc(s, DOC_PCB, text(part(settings, 1), 4)) is .Some(idx) {
+        if job_doc_index(s, part(settings, 1), DOC_PCB) is .Some(idx) {
             if run_board_job(s.docs[idx], c.kind["kiapi.board.jobs.RunBoardJobExport".len()..c.kind.len()], body) is .Some(reply) { return .Some(reply) }
         }
         return .Some(run_board_fab_job(c.kind, bp, out_path, body))
@@ -248,7 +278,7 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let out_path = text(settings, 2)
         let .Some(sp) = job_doc_path(s, settings, DOC_SCH) else { return .Some(job_err("no open schematic document")) }
         // KiCad's window exports the design as it is in the editor, on every sheet.
-        if find_doc(s, DOC_SCH, text(part(settings, 1), 4)) is .Some(idx) {
+        if job_doc_index(s, part(settings, 1), DOC_SCH) is .Some(idx) {
             let texts: Map<str, str> = Map.new()
             for d in s.docs {
                 if d.kind != DOC_SCH || !modified(d) { continue }
@@ -564,7 +594,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
     if c.kind == "kiapi.board.commands.ImportSpecctraSession" {
         let doc = part(body, 1)
-        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(unhandled(c.kind)) }
         return .Some(handle_import_specctra_session(mut s.docs[idx], c, body))
     }
     if c.kind == "kiapi.common.tasks.GetTaskStatus" {
@@ -586,7 +616,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
     if c.kind == "kiapi.board.tasks.StartRefillZonesTask" {
         let doc = part(body, 1)
-        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(unhandled(c.kind)) }
         s.jobs += 1
         let tok = "refill-${s.jobs}"
         let rep = refill_zones(mut s.docs[idx], c, body)
@@ -602,20 +632,20 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
     if c.kind == "kiapi.board.tasks.StartDrcTask" {
         let doc = part(body, 1)
-        let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(unhandled(c.kind)) }
         let done = run_drc_for_doc(s, idx, uint(body, 2) != 0, uint(body, 3) != 0, uint(body, 4) != 0)
         return .Some(checked_task(mut s, "drc", "kiapi.board.tasks.DrcTaskResult", done))
     }
     if c.kind == "kiapi.schematic.tasks.StartErcTask" {
         let doc = part(body, 1)
-        let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_SCH) else { return .Some(unhandled(c.kind)) }
         let done = run_erc_for_doc(s, idx)
         return .Some(checked_task(mut s, "erc", "kiapi.schematic.tasks.ErcTaskResult", done))
     }
     if c.kind == "kiapi.backplane.embed.RunChecks" {
         let fkind = uint(body, 1)
         if fkind == 1 {
-            let .Some(idx) = find_doc(s, DOC_PCB, "") else { return .Some(unhandled(c.kind)) }
+            let .Some(idx) = job_doc_index(s, [], DOC_PCB) else { return .Some(unhandled(c.kind)) }
             if uint(body, 2) != 0 {
                 let _ = refill_zones(mut s.docs[idx], c, [])
             }
@@ -624,7 +654,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
             return .Some(encode_run_checks_response(s.jobs))
         }
         if fkind == 2 {
-            let .Some(idx) = find_doc(s, DOC_SCH, "") else { return .Some(unhandled(c.kind)) }
+            let .Some(idx) = job_doc_index(s, [], DOC_SCH) else { return .Some(unhandled(c.kind)) }
             let _ = run_erc_for_doc(s, idx)
             s.jobs += 1
             return .Some(encode_run_checks_response(s.jobs))
