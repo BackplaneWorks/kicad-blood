@@ -14,6 +14,23 @@ fn library_path() -> Result<PathBuf, String> {
     let name = libloading::library_filename("kicad_blood");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let adjacent = exe.with_file_name(&name);
+    // A program that embeds the editor names its runtime folder, or has it
+    // beside itself. Never the user's PATH.
+    if let Some(root) = std::env::var_os("BACKPLANE_KICAD_BLOOD")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        for dir in ["build", "bin", "lib", ""] {
+            let candidate = root.join(dir).join(&name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let packaged = exe.with_file_name("kicad-blood").join(&name);
+    if packaged.is_file() {
+        return Ok(packaged);
+    }
     if adjacent.is_file() {
         return Ok(adjacent);
     }
