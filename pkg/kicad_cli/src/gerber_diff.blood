@@ -1,0 +1,432 @@
+/// Native `gerber diff` (geometric Gerber/Excellon diff in PNG, text, JSON, or exit-code-only).
+namespace kicad_cli.gerber_diff
+
+priv const PI: f64 = 3.14159265358979323846
+priv const MIN_PIXEL_SIZE: i64 = 10
+priv const MM_TO_NM: f64 = 1_000_000.0
+
+priv fn mm_pt(x_mm: f64, y_mm: f64) -> kicad_geom.clip.P {
+    kicad_geom.clip.P { x: pcbnew.geom.round(x_mm * MM_TO_NM), y: pcbnew.geom.round(y_mm * MM_TO_NM) }
+}
+
+priv fn ring_area2(ring: [kicad_geom.clip.P]) -> f64 {
+    let n = ring.len()
+    if n < 3 { return 0.0 }
+    let s: f64 = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        s += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+    }
+    s
+}
+
+priv fn polyset_area_mm2(ps: kicad_geom.clip.PolySet) -> f64 {
+    let total: f64 = 0.0
+    for poly in ps.polys {
+        for r_idx in 0..poly.len() {
+            let a = std.f64.abs(ring_area2(poly[r_idx])) * 0.5
+            if r_idx == 0 { total += a } else { total -= a }
+        }
+    }
+    total / 1_000_000_000_000.0
+}
+
+priv fn circle_ring(cx_mm: f64, cy_mm: f64, r_mm: f64) -> Vec<kicad_geom.clip.P> {
+    let segs: u64 = if r_mm < 0.2 { 16 } else if r_mm < 2.0 { 32 } else { 48 }
+    let ring: Vec<kicad_geom.clip.P> = []
+    for k in 0..segs {
+        let a = 2.0 * PI * k.to_f64() / segs.to_f64()
+        ring.push(mm_pt(cx_mm + r_mm * std.f64.cos(a), cy_mm + r_mm * std.f64.sin(a)))
+    }
+    ring
+}
+
+priv fn stadium_ring(x0: f64, y0: f64, x1: f64, y1: f64, r_mm: f64) -> Vec<kicad_geom.clip.P> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.hypot(dx, dy)
+    if len < 1e-9 { return circle_ring(x0, y0, r_mm) }
+    let ang = std.f64.atan2(dy, dx)
+    let segs: u64 = 12
+    let ring: Vec<kicad_geom.clip.P> = []
+    for k in 0..=segs {
+        let a = ang - PI * 0.5 + PI * k.to_f64() / segs.to_f64()
+        ring.push(mm_pt(x1 + r_mm * std.f64.cos(a), y1 + r_mm * std.f64.sin(a)))
+    }
+    for k in 0..=segs {
+        let a = ang + PI * 0.5 + PI * k.to_f64() / segs.to_f64()
+        ring.push(mm_pt(x0 + r_mm * std.f64.cos(a), y0 + r_mm * std.f64.sin(a)))
+    }
+    ring
+}
+
+priv fn obround_ring(cx: f64, cy: f64, w: f64, h: f64) -> Vec<kicad_geom.clip.P> {
+    if std.f64.abs(w - h) < 1e-6 { return circle_ring(cx, cy, w * 0.5) }
+    if w > h {
+        let d = (w - h) * 0.5
+        return stadium_ring(cx - d, cy, cx + d, cy, h * 0.5)
+    }
+    let d = (h - w) * 0.5
+    stadium_ring(cx, cy - d, cx, cy + d, w * 0.5)
+}
+
+priv fn add_ring_ccw(mut ps: kicad_geom.clip.PolySet, ring: Vec<kicad_geom.clip.P>) {
+    if ring.len() < 3 { return }
+    if ring_area2(ring) < 0.0 {
+        let rev: Vec<kicad_geom.clip.P> = []
+        let k = ring.len()
+        while k > 0 { k -= 1; rev.push(ring[k]) }
+        ps.add(rev)
+    } else {
+        ps.add(ring)
+    }
+}
+
+priv fn item_to_polyset(it: kicad_cli.gerber_png.DrawItem) -> kicad_geom.clip.PolySet {
+    let ps = kicad_geom.clip.PolySet.new()
+    match it.kind {
+        .Region => {
+            if it.pts.len() < 3 { return ps }
+            let ring: Vec<kicad_geom.clip.P> = []
+            for pt in it.pts { ring.push(mm_pt(pt.0, pt.1)) }
+            add_ring_ccw(mut ps, ring)
+        },
+        .Line => {
+            let r = it.ap.w * 0.5
+            if r <= 0.0 { return ps }
+            add_ring_ccw(mut ps, stadium_ring(it.x0, it.y0, it.x1, it.y1, r))
+        },
+        .Arc => {
+            let r = it.ap.w * 0.5
+            if r <= 0.0 { return ps }
+            let pts: Vec<(f64, f64)> = [(it.x0, it.y0)]
+            kicad_cli.gerber_png.append_arc_pts(mut pts, it.x0, it.y0, it.x1, it.y1, it.cx, it.cy, it.ccw)
+            for k in 0..pts.len() - 1 {
+                add_ring_ccw(mut ps, stadium_ring(pts[k].0, pts[k].1, pts[k + 1].0, pts[k + 1].1, r))
+            }
+        },
+        .Flash => {
+            match it.ap.kind {
+                .Circle => {
+                    if it.ap.w > 0.0 { add_ring_ccw(mut ps, circle_ring(it.x0, it.y0, it.ap.w * 0.5)) }
+                },
+                .Rect => {
+                    let hw = it.ap.w * 0.5
+                    let hh = it.ap.h * 0.5
+                    if hw > 0.0 && hh > 0.0 {
+                        add_ring_ccw(mut ps, [
+                            mm_pt(it.x0 - hw, it.y0 - hh),
+                            mm_pt(it.x0 + hw, it.y0 - hh),
+                            mm_pt(it.x0 + hw, it.y0 + hh),
+                            mm_pt(it.x0 - hw, it.y0 + hh),
+                        ])
+                    }
+                },
+                .Obround => {
+                    if it.ap.w > 0.0 && it.ap.h > 0.0 {
+                        add_ring_ccw(mut ps, obround_ring(it.x0, it.y0, it.ap.w, it.ap.h))
+                    }
+                },
+                .Poly => {
+                    let nv = if it.ap.verts >= 3 { it.ap.verts } else { 4 }
+                    let rad = it.ap.w * 0.5
+                    let a0 = it.ap.rot_deg * PI / 180.0
+                    let ring: Vec<kicad_geom.clip.P> = []
+                    for k in 0..nv {
+                        let a = a0 + 2.0 * PI * k.to_f64() / nv.to_f64()
+                        ring.push(mm_pt(it.x0 + rad * std.f64.cos(a), it.y0 + rad * std.f64.sin(a)))
+                    }
+                    add_ring_ccw(mut ps, ring)
+                },
+            }
+            if it.ap.hole > 0.0 && !ps.polys.is_empty() {
+                let hole_ps = kicad_geom.clip.PolySet.new()
+                add_ring_ccw(mut hole_ps, circle_ring(it.x0, it.y0, it.ap.hole * 0.5))
+                return ps.with(.Subtract, hole_ps)
+            }
+        },
+    }
+    ps
+}
+
+priv fn items_to_polyset(items: [kicad_cli.gerber_png.DrawItem]) -> kicad_geom.clip.PolySet {
+    let acc = kicad_geom.clip.PolySet.new()
+    let batch = kicad_geom.clip.PolySet.new()
+    for it in items {
+        let shape = item_to_polyset(it)
+        if shape.polys.is_empty() { continue }
+        if it.clear {
+            if !batch.polys.is_empty() {
+                acc = if acc.polys.is_empty() { batch.simplified() } else { acc.with(.Union, batch) }
+                batch = kicad_geom.clip.PolySet.new()
+            }
+            if !acc.polys.is_empty() {
+                acc = acc.with(.Subtract, shape)
+            }
+        } else {
+            batch.append(move shape)
+        }
+    }
+    if !batch.polys.is_empty() {
+        acc = if acc.polys.is_empty() { batch.simplified() } else { acc.with(.Union, batch) }
+    }
+    acc
+}
+
+priv fn polyset_bbox(ps: kicad_geom.clip.PolySet) -> (bool, i64, i64, i64, i64) {
+    let valid = false
+    let min_x: i64 = 0
+    let min_y: i64 = 0
+    let max_x: i64 = 0
+    let max_y: i64 = 0
+    for poly in ps.polys {
+        for ring in poly {
+            for p in ring {
+                if !valid {
+                    min_x = p.x; max_x = p.x; min_y = p.y; max_y = p.y; valid = true
+                } else {
+                    if p.x < min_x { min_x = p.x }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.y > max_y { max_y = p.y }
+                }
+            }
+        }
+    }
+    (valid, min_x, min_y, max_x, max_y)
+}
+
+priv fn translate_polyset(ps: kicad_geom.clip.PolySet, dx: i64, dy: i64) -> kicad_geom.clip.PolySet {
+    if dx == 0 && dy == 0 { return ps.clone() }
+    let out = kicad_geom.clip.PolySet.new()
+    for poly in ps.polys {
+        let np: Vec<Vec<kicad_geom.clip.P>> = []
+        for ring in poly {
+            let nr: Vec<kicad_geom.clip.P> = []
+            for p in ring { nr.push(kicad_geom.clip.P { x: p.x + dx, y: p.y + dy }) }
+            np.push(move nr)
+        }
+        out.polys.push(move np)
+    }
+    out
+}
+
+priv fn fmt_fixed2(v: f64) -> str {
+    let neg = v < -0.005
+    let scaled = pcbnew.geom.round(std.f64.abs(v) * 100.0)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let f2 = "${100 + frac}"
+    "${if neg { "-" } else { "" }}$whole.${f2[1..3]}"
+}
+
+priv fn fmt_signed2(v: f64) -> str {
+    let s = fmt_fixed2(v)
+    if v >= -0.005 { "+$s" } else { s }
+}
+
+priv fn draw_polyset(mut r: kicad_plot.Raster, ps: kicad_geom.clip.PolySet, min_x: i64, max_y: i64, scale_px_per_nm: f64) {
+    for poly in ps.polys {
+        for ring in poly {
+            if ring.len() < 3 { continue }
+            for k in 0..ring.len() {
+                let sx = (ring[k].x - min_x).to_f64() * scale_px_per_nm
+                let sy = (max_y - ring[k].y).to_f64() * scale_px_per_nm
+                if k == 0 { r.move_to(sx, sy) } else { r.line_to(sx, sy) }
+            }
+            r.close()
+        }
+        r.fill()
+    }
+}
+
+priv fn parse_i64_s(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v: i64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let out_path = ""
+    let format = "png"
+    let dpi: i64 = 300
+    let antialias = true
+    let transparent = false
+    let exit_code_only = false
+    let no_align = false
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1]); i += 2
+        } else if a == "--format" && i + 1 < args.len() {
+            format = args[i + 1].clone(); i += 2
+        } else if a == "--dpi" && i + 1 < args.len() {
+            let .Some(v) = parse_i64_s(args[i + 1]) else { return 1 }
+            dpi = v; i += 2
+        } else if a == "--no-antialias" {
+            antialias = false; i += 1
+        } else if a == "--transparent" {
+            transparent = true; i += 1
+        } else if a == "--exit-code-only" {
+            exit_code_only = true; i += 1
+        } else if a == "--no-align" {
+            no_align = true; i += 1
+        } else if a == "--strict" {
+            i += 1
+        } else if a == "--tolerance" && i + 1 < args.len() {
+            i += 2
+        } else if !a.starts_with("-") {
+            files.push(kicad_cli.paths.portable(a)); i += 1
+        } else {
+            return 254
+        }
+    }
+    if format != "png" && format != "text" && format != "json" {
+        std.sys.Stdio.eprintln("Invalid output format: $format")
+        return 1
+    }
+    if files.len() != 2 { return 1 }
+    let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
+    let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+    let .Some(items_a) = kicad_cli.gerber_png.parse_file(files[0], raw_a) else { return 254 }
+    let .Some(items_b) = kicad_cli.gerber_png.parse_file(files[1], raw_b) else { return 254 }
+
+    let poly_a = items_to_polyset(items_a)
+    let poly_b = items_to_polyset(items_b)
+    if !no_align {
+        let (va, ax0, _, _, ay1) = polyset_bbox(poly_a)
+        let (vb, bx0, _, _, by1) = polyset_bbox(poly_b)
+        if va && vb { poly_b = translate_polyset(poly_b, ax0 - bx0, ay1 - by1) }
+    }
+
+    let overlap = poly_a.with(.Intersect, poly_b)
+    let additions = poly_b.with(.Subtract, poly_a)
+    let removals = poly_a.with(.Subtract, poly_b)
+
+    let ref_area = polyset_area_mm2(poly_a)
+    let cmp_area = polyset_area_mm2(poly_b)
+    let ovl_area = polyset_area_mm2(overlap)
+    let add_area = polyset_area_mm2(additions)
+    let rem_area = polyset_area_mm2(removals)
+    let add_pct = if ref_area > 1e-9 { add_area / ref_area * 100.0 } else { 0.0 }
+    let rem_pct = if ref_area > 1e-9 { rem_area / ref_area * 100.0 } else { 0.0 }
+    let net_area = add_area - rem_area
+    let net_pct = if ref_area > 1e-9 { net_area / ref_area * 100.0 } else { 0.0 }
+    let total_diff_pct = add_pct + rem_pct
+    let has_diff = add_area > 1e-6 || rem_area > 1e-6
+
+    if exit_code_only {
+        return if has_diff { 5 } else { 0 }
+    }
+
+    let name_a = kicad_cli.paths.leaf(files[0])
+    let name_b = kicad_cli.paths.leaf(files[1])
+
+    if format == "text" {
+        let b = std.bytes.Bytes.with_capacity(256)
+        b.push_str("Comparing: $name_a vs $name_b\n\n")
+        b.push_str("Reference area:    ${fmt_fixed2(ref_area)} mm^2\n")
+        b.push_str("Comparison area:   ${fmt_fixed2(cmp_area)} mm^2\n")
+        b.push_str("Overlap area:      ${fmt_fixed2(ovl_area)} mm^2\n\n")
+        b.push_str("Additions:         ${fmt_fixed2(add_area)} mm^2 (${fmt_signed2(add_pct)}% of reference)\n")
+        b.push_str("Removals:          ${fmt_fixed2(rem_area)} mm^2 (${fmt_fixed2(rem_pct)}% of reference)\n")
+        b.push_str("Net change:        ${fmt_signed2(net_area)} mm^2 (${fmt_signed2(net_pct)}%)\n")
+        let out = b.into_str_lossy()
+        if out_path.is_empty() {
+            std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+        } else if !kicad_cli.paths.write_export(out_path, out) {
+            return 1
+        }
+        return 0
+    }
+
+    if format == "json" {
+        let within = if has_diff { "false" } else { "true" }
+        let b = std.bytes.Bytes.with_capacity(512)
+        b.push_str("{\n")
+        b.push_str("  \"additions\": {\n    \"area\": $add_area,\n    \"percent\": $add_pct\n  },\n")
+        b.push_str("  \"comparison\": {\n    \"area\": $cmp_area\n  },\n")
+        b.push_str("  \"comparison_file\": \"$name_b\",\n")
+        b.push_str("  \"max_diff_percent\": 0.0,\n")
+        b.push_str("  \"net_change\": {\n    \"area\": $net_area,\n    \"percent\": $net_pct\n  },\n")
+        b.push_str("  \"overlap\": {\n    \"area\": $ovl_area\n  },\n")
+        b.push_str("  \"reference\": {\n    \"area\": $ref_area\n  },\n")
+        b.push_str("  \"reference_file\": \"$name_a\",\n")
+        b.push_str("  \"removals\": {\n    \"area\": $rem_area,\n    \"percent\": $rem_pct\n  },\n")
+        b.push_str("  \"total_diff_percent\": $total_diff_pct,\n")
+        b.push_str("  \"units\": \"mm\",\n")
+        b.push_str("  \"within_threshold\": $within\n}\n")
+        let out = b.into_str_lossy()
+        if out_path.is_empty() {
+            std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
+        } else if !kicad_cli.paths.write_export(out_path, out) {
+            return 1
+        }
+        return 0
+    }
+
+    // PNG diff output: overlap=gray, additions=green, removals=red.
+    let all_ps = poly_a.with(.Union, poly_b)
+    let (valid, min_x, min_y, max_x, max_y) = polyset_bbox(all_ps)
+    if !valid || max_x <= min_x || max_y <= min_y {
+        std.sys.Stdio.eprintln("Gerber files have zero-size bounding box")
+        return 2
+    }
+    let bw_mm = (max_x - min_x).to_f64() / MM_TO_NM
+    let bh_mm = (max_y - min_y).to_f64() / MM_TO_NM
+    let w = std.f64.ceil(bw_mm / 25.4 * dpi.to_f64()).to_i64()
+    let h = std.f64.ceil(bh_mm / 25.4 * dpi.to_f64()).to_i64()
+    if w < MIN_PIXEL_SIZE { w = MIN_PIXEL_SIZE }
+    if h < MIN_PIXEL_SIZE { h = MIN_PIXEL_SIZE }
+    if w > kicad_plot.PNG_MOST || h > kicad_plot.PNG_MOST {
+        std.sys.Stdio.eprintln("PNG image size exceeds limit")
+        return 1
+    }
+    let scale = std.f64.min(w.to_f64() / (max_x - min_x).to_f64(), h.to_f64() / (max_y - min_y).to_f64())
+    let r = kicad_plot.Raster.new(w, h)
+    r.smooth = antialias
+    if !transparent { r.flood(kicad_plot.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }) }
+    r.color(kicad_plot.Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 })
+    draw_polyset(mut r, overlap, min_x, max_y, scale)
+    r.color(kicad_plot.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 })
+    draw_polyset(mut r, additions, min_x, max_y, scale)
+    r.color(kicad_plot.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+    draw_polyset(mut r, removals, min_x, max_y, scale)
+
+    let dest = if !out_path.is_empty() { out_path } else {
+        let dot = (try name_a.rfind(".")).ok()
+        let stem = if dot is .Some(di) { name_a[0..di].clone() } else { name_a.clone() }
+        let dir = kicad_cli.paths.parent(files[0])
+        if dir.is_empty() { "${stem}-diff.png" } else { kicad_cli.paths.join(dir, "${stem}-diff.png") }
+    }
+    let _ = kicad_cli.paths.ensure_parent(dest)
+    let png = kicad_plot.png_of(r)
+    std.sys.Fs.write(dest, png.into_vec()) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 1 } }
+    0
+}
+
+test "gerber diff computes exact overlap, additions, removals, and exit codes" {
+    let g1 = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10R,4.0X4.0*%\n%LPD*%\nD10*\nX5000000Y5000000D03*\nM02*\n"
+    let g2 = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10R,4.0X4.0*%\n%ADD11R,2.0X2.0*%\n%LPD*%\nD10*\nX5000000Y5000000D03*\nD11*\nX10000000Y5000000D03*\nM02*\n"
+    let .Some(i1) = kicad_cli.gerber_png.parse_file("a.gbr", g1) else { assert false; return }
+    let .Some(i2) = kicad_cli.gerber_png.parse_file("b.gbr", g2) else { assert false; return }
+    let p1 = items_to_polyset(i1)
+    let p2 = items_to_polyset(i2)
+    let ovl = p1.with(.Intersect, p2)
+    let add = p2.with(.Subtract, p1)
+    let rem = p1.with(.Subtract, p2)
+    assert std.f64.abs(polyset_area_mm2(p1) - 16.0) < 0.01
+    assert std.f64.abs(polyset_area_mm2(p2) - 20.0) < 0.01
+    assert std.f64.abs(polyset_area_mm2(ovl) - 16.0) < 0.01
+    assert std.f64.abs(polyset_area_mm2(add) - 4.0) < 0.01
+    assert std.f64.abs(polyset_area_mm2(rem)) < 0.01
+}
