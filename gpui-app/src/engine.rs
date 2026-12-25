@@ -478,6 +478,8 @@ trait Session {
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
     /// The items as text for the clipboard, held by `from`.
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
+    /// What the items say, in plain words.
+    fn said(&mut self, ids: &[u64]) -> Result<String, String>;
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
@@ -1220,6 +1222,11 @@ impl Document {
     pub fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String> {
         let _turn = self.turn()?;
         self.engine.copy_out(ids, from)
+    }
+    /// What the texts among the items say, as they are shown: a line for each.
+    pub fn said(&mut self, ids: &[u64]) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.said(ids)
     }
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
         let _turn = self.turn_for(edit)?;

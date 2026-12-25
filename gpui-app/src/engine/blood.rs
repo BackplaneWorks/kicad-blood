@@ -1941,6 +1941,9 @@ impl Session for Doc {
     fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         Doc::copy_out(self, ids, from)
     }
+    fn said(&mut self, ids: &[u64]) -> R<String> {
+        Doc::said(self, ids)
+    }
     fn render(&mut self) -> R<Vec<u8>> {
         self.written_out()
     }

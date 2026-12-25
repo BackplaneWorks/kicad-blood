@@ -2996,6 +2996,7 @@ impl KicadBloodPane {
                 }
                 self.copy(command == Cut, cx)?;
             }
+            CopyText => self.copy_text(cx)?,
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
@@ -4455,6 +4456,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,
+        "edit.copy_text" => Command::CopyText,
         "edit.paste" => Command::Paste,
         "select.group" => Command::SelectGroup,
         "select.connection" => Command::SelectConnection,

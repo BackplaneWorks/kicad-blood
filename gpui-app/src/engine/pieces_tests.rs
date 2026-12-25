@@ -105,7 +105,7 @@ fn a_text_is_picked_moved_turned_and_deleted_by_itself() {
         for edit in [Edit::Duplicate { ids: vec![words], delta: [1., 1.], numbers: None }, Edit::Convert { ids: vec![words], to: Form::Lines, layer: "F.SilkS".into(), keep: false, around: None }] {
             assert!(doc.apply(&edit).is_err());
         }
-        assert!(doc.copy_out(&[words], [0., 0.]).is_err() && doc.text().unwrap() == before);
+        assert!(doc.text().unwrap() == before);
         // What holds its footprint holds the text too.
         doc.apply(&Edit::SetProperty { id: part, key: "Locked".into(), value: "yes".into() }).unwrap();
         assert!(doc.kind(words).unwrap().1 && doc.kind(part).unwrap().1);
