@@ -124,6 +124,48 @@ def statuses(ask):
     assert (2, "NoSuchLibrary") not in rows
 
 
+def create_by_id(ask, docs, item, distance):
+    """No drawing in the request. Check a dropped trial and two committed instances."""
+    nick, name = item.split(":")
+    lib = ld(1, nick) + ld(2, name)
+    url = ld(1, "type.googleapis.com/kiapi.schematic.types.SchematicSymbolInstance")
+    header = ld(1, docs[1])
+
+    def request(identifier, index):
+        point = b"\x08" + varint(40000000 + index * 10000000) + b"\x10" + varint(20000000)
+        field = ld(2, "Reference") + ld(3, ld(5, "R80" + str(index)))
+        return ld(2, url + ld(2, ld(3, point) + identifier + ld(7, field) + ld(13, b"\x08\x01")))
+
+    def submit():
+        body = header + request(ld(6, ld(1, lib)), 1) + request(ld(22, lib), 2)
+        rows = [row for n, _, row in fields(ask(COMMON + "CreateItems", body)) if n == 3]
+        assert len(rows) == 2
+        ids = []
+        for row in rows:
+            assert one(one(row, 1), 1) == 1, one(row, 1)
+            instance = one(one(row, 2), 2)
+            verify_pins(instance, item, distance)
+            assert any(n == 9 and one(one(v, 1), 1).endswith(b".SchematicGraphicShape")
+                       for n, _, v in fields(one(instance, 6))), item
+            ids.append(one(one(instance, 1), 1))
+        assert all(ids) and ids[0] != ids[1]
+        return ids
+
+    before = one(ask(COMMON + "SaveDocumentToString", docs[1]), 2)
+    token = one(ask(COMMON + "BeginCommit", header), 1)
+    submit()
+    ask(COMMON + "EndCommit", ld(1, token) + b"\x10\x02" + ld(4, docs[1]))
+    bad = request(ld(6, ld(1, ld(1, nick) + ld(2, "NoSuchPart"))), 3)
+    refusal = one(one(ask(COMMON + "CreateItems", header + bad), 3), 1)
+    assert one(refusal, 1) != 1 and b"NoSuchPart" in one(refusal, 2), refusal
+    assert before == one(ask(COMMON + "SaveDocumentToString", docs[1]), 2)
+    ids = submit()
+    for uid in ids:
+        read_pins(ask, docs, uid, item, distance)
+    print("CreateItems by definition.id and lib_id passed", item)
+    return ids
+
+
 def project_pins(server, source, demos):
     for demo, library, item, distance in [
         ("ecc83", "ecc83-pp.kicad_sym", "ecc83-pp:R", 3810000),
@@ -138,11 +180,14 @@ def project_pins(server, source, demos):
             for f in ("sym-lib-table", library):
                 shutil.copyfile(demos / demo / f, project.parent / f)
             with session(server, root, project) as (ask, docs):
+                created = create_by_id(ask, docs, item, distance)
                 uid = place(ask, docs, item, 20, distance=distance)
                 read_pins(ask, docs, uid, item, distance)
                 ask(COMMON + "SaveDocument", docs[1])
             with session(server, root, project) as (ask, docs):
                 read_pins(ask, docs, uid, item, distance)
+                for key in created:
+                    read_pins(ask, docs, key, item, distance)
             print(item, "template, placement and live/reopened pins passed")
 
 
@@ -158,6 +203,7 @@ def run(server, source):
                 return one(ask(COMMON + "SaveDocumentToString", docs[kind]), 2)
 
             before = {k: snapshot(k) for k in docs}
+            created = create_by_id(ask, docs, SYMBOL, 2540000)
             stock_id = place(ask, docs, SYMBOL, 20, distance=2540000)
             read_pins(ask, docs, stock_id, SYMBOL, 2540000)
             for x, item in enumerate([RESISTOR, HOLE], 2):
@@ -169,10 +215,12 @@ def run(server, source):
                 ask(COMMON + "SaveDocument", doc)
         with session(server, root, project) as (ask, docs):
             read_pins(ask, docs, stock_id, SYMBOL, 2540000)
+            for key in created:
+                read_pins(ask, docs, key, SYMBOL, 2540000)
             for k, item in [(1, SYMBOL), (3, RESISTOR), (3, HOLE)]:
                 saved = one(ask(COMMON + "SaveDocumentToString", docs[k]), 2)
                 token = ('(lib_id "' if k == 1 else '(footprint "') + item + '"'
-                assert saved.count(token.encode()) == before[k].count(token.encode()) + 1, item
+                assert saved.count(token.encode()) == before[k].count(token.encode()) + (3 if k == 1 else 1), item
                 ids = rb'\((?:lib_id|footprint)\s+"([^"]+)"'
                 added = set(re.findall(ids, saved)) - set(re.findall(ids, before[k]))
                 for lib_id in added:
