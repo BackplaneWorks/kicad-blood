@@ -23,19 +23,17 @@ priv fn trim_trailing_slash(s: str) -> str {
     s[0..n].clone()
 }
 
-priv fn expand_kiprjmod(uri: str, proj_dir: str) -> str {
-    let base = trim_trailing_slash(proj_dir)
-    if uri.starts_with(r#"${KIPRJMOD}/"#) {
-        let rest = uri[12..uri.len()]
-        return "$base/$rest"
-    }
-    if uri == r#"${KIPRJMOD}"# { return base }
-    uri.clone()
+priv fn fp_library_path(uri: str, dir: str) -> str {
+    let path = kicad_cli.paths.portable(uri)
+    let prefix = r#"${KIPRJMOD}/"#
+    if path.starts_with(prefix) { return file_from(dir, path[prefix.len()..path.len()].clone()) }
+    if path == r#"${KIPRJMOD}"# { return normalize_path(dir) }
+    file_from(dir, path)
 }
 
-/// Look up a footprint library nickname in `<proj_dir>/fp-lib-table`.
-priv fn lookup_fp_lib_table(proj_dir: str, nickname: str) -> Option<str> needs { std.sys.Fs } {
-    if proj_dir.is_empty() || nickname.is_empty() { return .None }
+/// An explicit path can still identify a registered library for relinking.
+priv fn lookup_fp_lib_table(proj_dir: str, nickname: str, path: str) -> Option<(str, str, bool)> needs { std.sys.Fs } {
+    if proj_dir.is_empty() { return .None }
     let table_path = "${trim_trailing_slash(proj_dir)}/fp-lib-table"
     let raw = std.sys.Fs.read_text(table_path) catch { _ => return .None }
     let nodes = kicad_sexpr.parse(raw) catch { _ => return .None }
@@ -45,17 +43,22 @@ priv fn lookup_fp_lib_table(proj_dir: str, nickname: str) -> Option<str> needs {
         if nodes[j].list && head(raw, nodes, j) == "lib" {
             let lib_name = ""
             let lib_uri = ""
+            let disabled = false
             let k = j + 2
             while k < nodes[j].after {
                 if nodes[k].list {
                     let h = head(raw, nodes, k)
-                    if h == "name" && k + 2 < nodes[k].after { lib_name = atom(raw, nodes, k + 2) }
+                    if h == "disabled" { disabled = true }
+                    else if h == "name" && k + 2 < nodes[k].after { lib_name = atom(raw, nodes, k + 2) }
                     else if h == "uri" && k + 2 < nodes[k].after { lib_uri = atom(raw, nodes, k + 2) }
                 }
                 k = nodes[k].after
             }
-            if lib_name == nickname && !lib_uri.is_empty() {
-                return .Some(expand_kiprjmod(lib_uri, proj_dir))
+            if !lib_name.is_empty() && !lib_uri.is_empty() {
+                let resolved = fp_library_path(lib_uri, proj_dir)
+                if (!nickname.is_empty() && lib_name == nickname) || (!disabled && resolved == path) {
+                    return .Some((lib_name, resolved, disabled))
+                }
             }
         }
         j = nodes[j].after
@@ -89,12 +92,13 @@ priv fn strip_footprint_to_mod(fp_sexpr: str, entry_name: str) -> Option<str> {
                 j = nodes[j].after
                 continue
             }
-            if h == "property" && j + 3 < nodes[j].after && atom(fp_sexpr, nodes, j + 2) == "Reference" {
-                // Reset Reference designator value to "REF**"
+            let field = if h == "property" && j + 3 < nodes[j].after { atom(fp_sexpr, nodes, j + 2) } else { "" }
+            if field == "Reference" || field == "Value" || field == "Footprint" {
+                let value = if field == "Reference" { "REF**" } else if field == "Value" { entry_name.clone() } else { "" }
                 let val_node = nodes[j + 3]
                 o.push_str("\t")
                 o.push_str(fp_sexpr[nodes[j].start..val_node.start])
-                o.push_str("\"REF**\"")
+                o.push_str(quoted(value))
                 o.push_str(fp_sexpr[val_node.end..nodes[j].end])
                 o.push_str("\n")
                 j = nodes[j].after
@@ -137,8 +141,9 @@ priv fn fp_default_name(fp_sexpr: str) -> str {
     if 2 < nodes[0].after && !nodes[2].list {
         let fpid = atom(fp_sexpr, nodes, 2)
         if !fpid.is_empty() {
-            if last_at(fpid, ":") is .Some(i) { return fpid[i + 1..fpid.len()].clone() }
-            return move fpid
+            if last_at(fpid, ":") is .Some(i) {
+                if i + 1 < fpid.len() { return fpid[i + 1..fpid.len()].clone() }
+            } else { return move fpid }
         }
     }
     // Fall back to Value property
@@ -177,40 +182,40 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply need
     if d.kind != DOC_PCB { return refuse(BAD, "SaveFootprintToLibrary requires a PCB document") }
     let fp_id = text(part(body, 2), 1).lower()
     if fp_id.is_empty() { return refuse(BAD, "SaveFootprintToLibrary requires footprint_id") }
-    let lib_arg = text(body, 3)
-    if lib_arg.is_empty() { return refuse(BAD, "SaveFootprintToLibrary requires library") }
-    let req_name = text(body, 4)
+    let lib_arg = text(body, 3).trim().clone()
+    if lib_arg.is_empty() { return refuse(BAD, "library nickname or path is required") }
+    let req_name = text(body, 4).trim().clone()
     let overwrite = uint(body, 5) != 0
     let create_if_missing = uint(body, 6) != 0
     let relink = uint(body, 7) != 0
 
-    let .Some(item) = kicad_doc.item(d.src.doc, fp_id) else {
+    let .Some(fp_sexpr) = seen_by(d, c.actor, fp_id) else {
         return refuse(BAD, "footprint not found on board: $fp_id")
     }
-    let .Some(fp_sexpr) = item.fields.lookup("sexpr") else {
-        return refuse(INTERNAL, "footprint has no s-expression")
-    }
     let entry_name = if req_name.is_empty() { fp_default_name(fp_sexpr) } else { req_name.clone() }
-    if entry_name.is_empty() || entry_name.contains("/") || entry_name.contains("..") {
-        return refuse(BAD, "invalid footprint entry name: $entry_name")
+    if entry_name.is_empty() { return refuse(BAD, "footprint name is required") }
+    if entry_name == "." || entry_name.contains("/") || entry_name.contains("\\") ||
+       entry_name.contains(":") || entry_name.contains("..") {
+        return refuse(BAD, "invalid footprint name '$entry_name'")
     }
 
-    // Resolve library nickname via fp-lib-table or treat as filesystem path.
-    let nick = ""
-    let lib_dir = ""
-    if lookup_fp_lib_table(d.dir, lib_arg) is .Some(resolved) {
-        nick = lib_arg.clone()
-        lib_dir = move resolved
-    } else {
-        let expanded = file_path(expand_kiprjmod(lib_arg, d.dir))
-        lib_dir = if is_abs_path(expanded) || d.dir.is_empty() {
-            move expanded
-        } else {
-            "${trim_trailing_slash(d.dir)}/$expanded"
-        }
+    let explicit = lib_arg.contains("/") || lib_arg.contains("\\") ||
+                   lib_arg.contains(r#"${"#) || lib_arg.lower().ends_with(".pretty")
+    let nick = if explicit { "" } else { lib_arg.clone() }
+    let lib_dir = if explicit { fp_library_path(lib_arg, d.dir) } else { "" }
+    if lookup_fp_lib_table(d.dir, nick, lib_dir) is .Some((name, resolved, disabled)) {
+        if disabled { return refuse(BAD, "footprint library '$lib_arg' is disabled") }
+        nick = name
+        lib_dir = resolved
+    } else if !explicit {
+        return refuse(BAD, "footprint library '$lib_arg' not found in library tables (add it with AddLibraryTableEntry or pass a .pretty path)")
     }
-    lib_dir = trim_trailing_slash(lib_dir)
+    if lib_dir.contains(r#"${"#) { return refuse(BAD, "unresolved footprint library path '$lib_dir'") }
+    if lib_dir.lower().ends_with(".mod") { return refuse(BAD, "legacy footprint library '$lib_arg' is read-only") }
 
+    let .Some(mod_text) = strip_footprint_to_mod(fp_sexpr, entry_name) else {
+        return refuse(BAD, "item $fp_id is not a valid footprint")
+    }
     let dir_exists = std.sys.Fs.exists(lib_dir) ?? false
     if !dir_exists {
         if !create_if_missing {
@@ -231,9 +236,6 @@ pub fn save_footprint_to_library(mut d: Open, c: Call, body: [u8]) -> Reply need
         return good("kiapi.backplane.SaveFootprintToLibraryResponse", move o)
     }
 
-    let .Some(mod_text) = strip_footprint_to_mod(fp_sexpr, entry_name) else {
-        return refuse(BAD, "item $fp_id is not a valid footprint")
-    }
     let wrote = try { std.sys.write_text(file_path, mod_text)?; true } catch { _ => false }
     if !wrote { return refuse(INTERNAL, "failed to write $file_path") }
 

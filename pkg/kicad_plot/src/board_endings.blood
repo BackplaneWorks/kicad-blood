@@ -1,0 +1,109 @@
+/// Arrows, dots and squares at the ends of lines on a board. The shapes themselves are those of a schematic.
+namespace kicad_plot
+
+priv const NO_ENDING: u64 = 18446744073709551615
+
+/// An ending where it lies: an open one is a line of width `pen`, others are filled and have `pen` around them.
+struct LineTip { pts: Vec<P>, open: bool, pen: i64 }
+
+/// An arc as KiCad keeps it, which is the way its angles grow, whatever way the file has it.
+struct Bow { start: P, m: P, end: P, center: P, radius: i64, from: f64, sweep: f64 }
+
+fn BoardPlot.ending(b: BoardPlot, i: u64, name: str) -> Ending fails { Unsupported } {
+    let k = b.d.kid(i, name)
+    if k == NO_ENDING { return Ending {} }
+    let word = b.d.word(k, 0)
+    let kind: u8 = if word == "arrow" { 'a' } else if word == "arrow_open" { 'o' } else if word == "circle" { 'c' } else if word == "square" { 's' } else { 'n' }
+    if kind == 'n' && word != "none" { fail Unsupported { what: "line ending $word" } }
+    let stroke = b.d.kid(k, "stroke")
+    Ending { kind, length: b.d.length(k, "length"), width: b.d.length(k, "width"), pen: if stroke == NO_ENDING { 0 } else { b.d.length(stroke, "width") } }
+}
+
+/// What stands at the start and at the end of a graphic. Only lines, arcs, curves and polygons have that.
+fn BoardPlot.endings(b: BoardPlot, i: u64, form: str) -> (Ending, Ending) fails { Unsupported } {
+    if form != "line" && form != "arc" && form != "curve" && form != "poly" { return (Ending {}, Ending {}) }
+    (b.ending(i, "start_shape")?, b.ending(i, "end_shape")?)
+}
+
+fn BoardPlot.has_endings(b: BoardPlot, i: u64) -> bool { b.d.kid(i, "start_shape") != NO_ENDING || b.d.kid(i, "end_shape") != NO_ENDING }
+
+fn BoardPlot.bow(b: BoardPlot, i: u64, part: u64) -> Bow {
+    let (a, m, e, z) = b.arc_of(i, part)
+    if (e.x - a.x).to_f64() * (m.y - a.y).to_f64() - (e.y - a.y).to_f64() * (m.x - a.x).to_f64() > 0.0 {
+        let t = a
+        a = e
+        e = t
+    }
+    let from = bearing((a.x - z.x).to_f64(), (a.y - z.y).to_f64())
+    let to = bearing((e.x - z.x).to_f64(), (e.y - z.y).to_f64())
+    if to == from { to = from + 360.0 }
+    while to < from { to += 360.0 }
+    Bow { start: a, m, end: e, center: z, radius: high(1, near(distance(z, a))), from, sweep: to - from }
+}
+
+/// EDA_SHAPE::ShortenArcForEndings: nothing when the endings take all of it.
+fn Bow.shorter(move w: Bow, first: i64, last: i64) -> Option<Bow> {
+    if first + last <= 0 { return .Some(w) }
+    let r = w.radius.to_f64()
+    if (first + last).to_f64() >= std.f64.abs(r * (w.sweep * RADIANS)) { return .None }
+    let more = first.to_f64() / r / RADIANS
+    w.from += more
+    w.sweep -= (first + last).to_f64() / r / RADIANS
+    w.start = spin_about(w.start, w.center, -more)
+    w.m = spin_about(w.start, w.center, -w.sweep / 2.0)
+    w.end = spin_about(w.start, w.center, -w.sweep)
+    .Some(w)
+}
+
+/// The endings of a graphic with a line of width `line`, where they lie.
+fn BoardPlot.tips(b: BoardPlot, i: u64, form: str, part: u64, line: i64) -> Vec<LineTip> fails { Unsupported } {
+    let out: Vec<LineTip> = []
+    let (first, last) = b.endings(i, form)?
+    if first.kind == 'n' && last.kind == 'n' { return out }
+    let pts: Vec<P> = []
+    let ways: (f64, f64) = (0.0, 0.0)
+    if form == "arc" {
+        let w = b.bow(i, part)
+        let (_, _, from, sweep) = shape_arc(w.start, w.m, w.end)
+        pts = [w.start, w.end]
+        ways = if sweep < 0.0 { (from + 90.0, from + sweep - 90.0) } else { (from - 90.0, from + sweep + 90.0) }
+    } else if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { return out }
+        pts = [q.0, q.1, q.2, q.3]
+        let short = cubic_of(pts).shorter(first.depth(line), last.depth(line))
+        ways = (curve_way(pts, first, true, short, line), curve_way(pts, last, false, short, line))
+    } else {
+        let given: Vec<P> = if form == "line" { [b.d.spot(i, "start"), b.d.spot(i, "end")].to_vec() } else { b.d.outline(i) }
+        for p in given {
+            let q = b.placed(part, p)
+            if form == "line" || pts.is_empty() || !is_at(pts[pts.len() - 1], q) { pts.push(q) }
+        }
+        if pts.len() < 2 { return out }
+        ways = if form == "line" { (bearing_of(pts[0], pts[1]) + 180.0, bearing_of(pts[0], pts[1])) } else { (bearing_of(pts[1], pts[0]), bearing_of(pts[pts.len() - 2], pts[pts.len() - 1])) }
+    }
+    for (e, at, way) in [(first, pts[0], ways.0), (last, pts[pts.len() - 1], ways.1)] {
+        if e.kind == 'n' { continue }
+        let open = e.kind == 'o'
+        out.push(LineTip { pts: e.outline(at, way, line), open, pen: if open && e.pen <= 0 { line } else { high(0, e.pen) } })
+    }
+    out
+}
+
+fn LineTip.draw(t: LineTip, mut c: Canvas) {
+    if !c.gerber {
+        c.poly(t.pts.clone(), !t.open, t.pen)
+        return
+    }
+    if !t.open {
+        // Only its line says what it is for.
+        let before = c.tag
+        c.mark(Tag { plain: true, ..c.tags[before].clone() })
+        c.poly(t.pts.clone(), true, 0)
+        c.tag = before
+        if t.pen <= 0 { return }
+    }
+    c.pen.width = t.pen
+    c.path(t.pts.clone())
+}
+
+fn LineTip.box(t: LineTip) -> Box { box_around(t.pts).grown(t.pen / 2) }

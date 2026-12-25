@@ -255,6 +255,8 @@ pub struct BoardPlot {
     least_mask: i64
     margin_rules: bool
     error: i64
+    /// The line width of the graphic drawn last, as its endings go by it.
+    last_width: i64 = 0
     fab_pen: i64
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
@@ -465,6 +467,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
             }
         }
     }
+    if pro.is_empty() { project_words((try std.sys.Fs.read_text("$stem.pro")).ok() ?? "", mut vars) }
     if !options.sheet.is_empty() { sheet = options.sheet.clone() }
     for k in options.defined.keys() { vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
     let (seen, values_seen, refs_seen) = shown_things((try std.sys.Fs.read_text("$stem.kicad_prl")).ok() ?? "")
@@ -745,18 +748,30 @@ pub fn BoardPlot.heading(b: BoardPlot) -> Heading fails { Unsupported } {
     h
 }
 
+/// The variables of a project from before KiCad 6: `1=NAME:what it reads` under their heading.
+fn project_words(text: str, mut vars: Map<str, str>) {
+    let inside = false
+    for row in text.split("\n") {
+        let line = row.trim()
+        if line.starts_with("[") { inside = line == "[text_variables]"; continue }
+        let eq = line.find("=") ?? line.len()
+        let cut = line.find(":") ?? 0
+        if inside && cut > eq { vars.insert(line[eq + 1..cut].clone(), line[cut + 1..line.len()].clone()) }
+    }
+}
+
 /// The text variables of the project.
 pub fn BoardPlot.variables(b: BoardPlot) -> Map<str, str> { b.vars.clone() }
 
 fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64) -> Option<str> fails { Unsupported } {
+    // Warnings and errors written on a board show in its checks alone, and are left out here.
+    for told in ["ERC_WARNING", "ERC_ERROR", "DRC_WARNING", "DRC_ERROR"] { if key.starts_with(told) { return .Some("") } }
     if key == "LAYER" { return .Some(b.titles[layer].clone()) }
-    if part != NOWHERE {
-        let p = b.parts[part]
-        if key == "REFERENCE" { return .Some(p.reference.clone()) }
-        if key == "VALUE" { return .Some(b.fill(p.value, part, layer, depth + 1)?) }
-        if key.starts_with("FOOTPRINT_") || key.ends_with(")") || key == "DNP" || key.starts_with("EXCLUDE_") { fail Unsupported { what: "variable $key" } }
-        for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
-    }
+    if part != NOWHERE { if b.variable_of(key, part, layer, depth)? is .Some(v) { return .Some(v) } }
+    if key.contains(":") { return b.other_part(key, depth)? }
+    if key == "FILENAME" { return .Some(base_name(b.file)) }
+    if key == "FILEPATH" && b.file.starts_with("/") { return .Some(b.file.clone()) }
+    if key == "PROJECTNAME" { return .Some(base_name(b.file).replace(".kicad_pcb", "")) }
     if key == "VARIANT" { return .Some(b.o.variant.clone()) }
     if key == "VARIANT_DESC" { return .Some(b.o.variant_about.clone()) }
     if key == "CURRENT_DATE" && b.o.world.now != 0 {
@@ -764,14 +779,80 @@ fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64)
         for z in b.o.world.zone { if b.o.world.now >= z.0 { ahead = z.1 } }
         return .Some(show_date((b.o.world.now + ahead) / 86400, "ISO"))
     }
-    if key.contains(":") || key.starts_with("CURRENT_") || key.starts_with("DRC_") || key.starts_with("ERC_") {
-        fail Unsupported { what: "variable $key" }
+    for other in ["CURRENT_DATE", "CURRENT_TIME_HH_MM_SS", "CURRENT_TIME_LOCALE", "VCSHASH", "VCSSHORTHASH", "DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS"] {
+        if key == other { fail Unsupported { what: "variable $key" } }
     }
     if b.title.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
     if b.vars.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
-    if key == "FILENAME" { return .Some(base_name(b.file)) }
-    if key == "PROJECTNAME" || key == "FILEPATH" || key == "PAPER" || key == "#" || key == "##" { fail Unsupported { what: "variable $key" } }
+    if key == "FILEPATH" { fail Unsupported { what: "variable $key" } }
     .None
+}
+
+// What a part itself says of `key`.
+fn BoardPlot.variable_of(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64) -> Option<str> fails { Unsupported } {
+    if key == "LAYER" { return .Some(b.titles[layer].clone()) }
+    let p = b.parts[part]
+    if key == "EXCLUDE_FROM_BOARD" { return .Some("") }
+    if key == "FOOTPRINT_LIBRARY" || key == "FOOTPRINT_NAME" {
+        let id = b.d.word(p.node, 0)
+        let k = (try id.find(":")).ok()
+        if key == "FOOTPRINT_LIBRARY" { return .Some(if k is .Some(k) { id[0..k].clone() } else { "" }) }
+        return .Some(if k is .Some(k) { id[k + 1..id.len()].clone() } else { id })
+    }
+    if key == "REFERENCE" { return .Some(p.reference.clone()) }
+    if key == "VALUE" { return .Some(b.fill(p.value, part, layer, depth + 1)?) }
+    for x in [("DNP", "dnp", "DNP"), ("EXCLUDE_FROM_BOM", "exclude_from_bom", "Excluded from BOM")
+            ("EXCLUDE_FROM_SIM", "exclude_from_sim", "Excluded from simulation")
+            ("EXCLUDE_FROM_POS_FILES", "exclude_from_pos_files", "Excluded from position files")] {
+        if key != x.0 { continue }
+        if !b.o.variant.is_empty() { fail Unsupported { what: "variable $key of a variant" } }
+        return .Some(if b.d.flag(b.d.kid(p.node, "attr"), x.1) { x.2.clone() } else { "" })
+    }
+    for ask in ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME("] {
+        if !key.starts_with(ask) { continue }
+        let end = key.len()
+        while end > ask.len() && key.byte(end - 1) != ')' { end -= 1 }
+        let number = if end > ask.len() { key[ask.len()..end - 1].clone() } else { "" }
+        for pad in p.pads {
+            if b.d.word(pad.node, 0) != number { continue }
+            if ask == "NET_CLASS(" { fail Unsupported { what: "variable $key" } }
+            if ask == "PIN_NAME(" { return .Some(b.d.string(pad.node, "pinfunction")) }
+            let net = b.d.kid(pad.node, "net")
+            if net == NOWHERE { return .Some("") }
+            // Files from before 2025 give its number first.
+            let name = b.d.word(net, 1)
+            if name.is_empty() { name = b.d.word(net, 0) }
+            return .Some(if ask == "NET_NAME(" { name } else { base_name(name) })
+        }
+        return .None
+    }
+    for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
+    if key.starts_with("PROPERTY.") { fail Unsupported { what: "variable $key" } }
+    .None
+}
+
+// Something of another part, named by its id or its reference.
+fn BoardPlot.other_part(b: BoardPlot, key: str, depth: u64) -> Option<str> fails { Unsupported } {
+    let .Some(k) = (try key.find(":")).ok() else { return .None }
+    let (name, rest) = (key[0..k].clone(), key[k + 1..key.len()].clone())
+    let small = eeschema.erc.lower(name)
+    let is_id = name.len() == 36 && name.byte(8) == '-' && name.byte(13) == '-'
+    for i in 0..b.parts.len() {
+        let p = b.parts[i]
+        if is_id {
+            let id = b.d.string(p.node, "uuid")
+            if id.is_empty() { id = b.d.string(p.node, "tstamp") }
+            if eeschema.erc.lower(id) != small { continue }
+        } else if eeschema.erc.lower(p.reference) != small { continue }
+        // Its layer is the side it is on.
+        let side = if p.back { B_CU } else { F_CU }
+        if b.variable_of(rest, i, side, depth + 1)? is .Some(v) { return .Some(v) }
+        if b.variable(rest, NOWHERE, side, depth + 1)? is .Some(v) { return .Some(v) }
+        return .Some("<Unresolved: ${if is_id { p.reference } else { name }}:$rest>")
+    }
+    // An id may be that of something else, which is no reason to say so.
+    if is_id { fail Unsupported { what: "variable $key" } }
+    .Some("<Unresolved: $name:$rest>")
 }
 
 priv const ESCAPES: [(str, str); 14] = [
@@ -787,24 +868,58 @@ fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -
     let i: u64 = 0
     while i < s.len() {
         let c = s.byte(i)
+        // `\$${..}` is shown as it is written: a mark keeps it until the end.
+        if c == '\\' && i + 2 < s.len() && (s.byte(i + 1) == '$' || s.byte(i + 1) == '@') && s.byte(i + 2) == '{' {
+            let e = brace_end(s, i + 3)
+            out.push_str(if s.byte(i + 1) == '$' { AS_DOLLAR } else { AS_AT })
+            out.push_str(s[i + 3..e])
+            i = e
+            continue
+        }
         let dollar = c == '$' && i + 1 < s.len() && s.byte(i + 1) == '{'
         let plain = c == '{' && (i == 0 || s.byte(i - 1) != '~' && s.byte(i - 1) != '_' && s.byte(i - 1) != '^' && s.byte(i - 1) != '@')
         let from = if dollar { i + 2 } else { i + 1 }
         let e = from
-        while e < s.len() && s.byte(e) != '}' { e += 1 }
-        if !dollar && !plain || e == s.len() {
+        if dollar {
+            let past = brace_end(s, from)
+            // The last one may be open, and an empty one is nothing.
+            e = if past > from && s.byte(past - 1) == '}' { past - 1 } else { past }
+            if e == from {
+                i = past
+                continue
+            }
+        } else { while e < s.len() && s.byte(e) != '}' { e += 1 } }
+        if !dollar && (!plain || e == s.len()) {
             out.push_byte(c)
             i += 1
             continue
         }
         let key = s[from..e].clone()
         let got: Option<str> = .None
-        if dollar { got = b.variable(key, part, layer, depth)? } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
-        if got is .Some(v) { out.push_str(v) } else { out.push_str(s[i..e + 1]) }
+        if dollar && key.contains("$${") {
+            key = b.fill(key, part, layer, depth + 1)?
+            got = .Some("$${$key}")
+        }
+        if dollar { if b.variable(key, part, layer, depth)? is .Some(v) { got = .Some(v) } } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
+        if got is .Some(v) { out.push_str(v) } else if dollar { out.push_str("$${$key}") } else { out.push_str(s[i..e + 1]) }
         i = e + 1
     }
     let full = out.into_str_lossy()
-    if depth == 0 { b.o.world.work(full)? } else { full }
+    if depth == 0 { b.o.world.work(full)?.replace(AS_DOLLAR, "$${").replace(AS_AT, "@{") } else { full }
+}
+
+priv const AS_DOLLAR: str = "<<<ESC_DOLLAR:"
+priv const AS_AT: str = "<<<ESC_AT:"
+
+// Just past the brace that closes the one before `i`, or the end.
+fn brace_end(s: str, i: u64) -> u64 {
+    let deep: i64 = 1
+    let e = i
+    while e < s.len() && deep > 0 {
+        if s.byte(e) == '{' { deep += 1 } else if s.byte(e) == '}' { deep -= 1 }
+        e += 1
+    }
+    e
 }
 
 // A name or text with its bars as they are written since version 6.
@@ -1006,6 +1121,8 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         }
     }
     let (t, pen) = b.label(i, shown, at, angle)?
+    // KiCad works out what is left as it draws a line of letters, `\@{1+2}` too, but not where it takes their outlines.
+    t.text = b.o.world.work(t.text)?
     if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
 }
 
@@ -1152,6 +1269,11 @@ fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64
 
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     b.outlined_shape(mut c, i, on, part, layer)?
+    let form = b.d.name(i).to_owned()
+    if form.len() > 3 && b.has_endings(i) {
+        // What the graphic was drawn with stays set.
+        for t in b.tips(i, form[3..form.len()], part, b.last_width)? { t.draw(mut c) }
+    }
     // The mask over hatched copper opens as a whole, and a sketched part has no fills.
     if b.hatch_kind(i) is .None || !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) { return }
     if part != NOWHERE && b.o.sketch_dnp && is_fab(layer) && b.parts[part].dnp { return }
@@ -1197,7 +1319,6 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         if v.contains("hatch") { solid = !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) }
     } else { solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on.has(EDGE_CUTS) }
     if width <= 0 && !solid { width = 100000 }
-    if b.d.kid(i, "start_shape") != NOWHERE || b.d.kid(i, "end_shape") != NOWHERE { fail Unsupported { what: "line ending" } }
     let home = layer
     if !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) {
         home = if on.has(F_CU) { F_CU } else { B_CU }
@@ -1212,12 +1333,26 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         width = SKETCH
         solid = false
     }
+    b.last_width = width
+    let (first, last) = b.endings(i, form)?
+    let cuts = (first.depth(width), last.depth(width))
     if is_dashed(style) {
-        for s in b.dashes(i, form, part, style)? { c.segment(s.a, s.b, width) }
+        for s in b.dashes(i, form, part, style, cuts)? { c.segment(s.a, s.b, width) }
         return
     }
     if form == "curve" {
         let .Some(q) = b.curve_of(i, part) else { return }
+        if cuts.0 + cuts.1 > 0 {
+            let .Some(left) = cubic_of([q.0, q.1, q.2, q.3]).shorter(cuts.0, cuts.1) else { return }
+            if c.gerber || b.o.pdf || b.o.post || c.as_given {
+                let pts = cut_curve(left, high(1, b.error).to_f64())
+                for k in 1..pts.len() { c.segment(cut_short(pts[k - 1]), cut_short(pts[k]), width) }
+            } else {
+                c.pen.width = width
+                c.push(false, .Bezier(cut_short(left.a), cut_short(left.b), cut_short(left.c), cut_short(left.d)))
+            }
+            return
+        }
         if c.gerber || b.o.pdf || b.o.post {
             let pts = curve_points(q.0, q.1, q.2, q.3, b.error)
             for k in 1..pts.len() {
@@ -1240,7 +1375,9 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
             e = b.parts[part].world(e)
         }
     }
-    if form == "line" { c.segment(a, e, width) } else if form == "circle" {
+    if form == "line" {
+        if shorter_segment(a, e, cuts.0, cuts.1) is .Some(s) { c.segment(s.0, s.1, width) }
+    } else if form == "circle" {
         let o = b.d.spot(i, "center")
         if part != NOWHERE { o = b.parts[part].world(o) }
         let r = high(1, near(distance(o, e)))
@@ -1265,7 +1402,9 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         if to == from { to = from + 360.0 }
         while to < from { to += 360.0 }
         let r = high(1, near(distance(z, if det > 0.0 { e } else { a })))
-        if to - from == 360.0 { c.circle(z, 2 * r, false, width) } else { c.arc(real(z), r.to_f64(), from, to - from, false, width) }
+        if to - from == 360.0 { c.circle(z, 2 * r, false, width) } else if cuts.0 + cuts.1 > 0 {
+            if b.bow(i, part).shorter(cuts.0, cuts.1) is .Some(w) { c.arc(real(z), w.radius.to_f64(), w.from, w.sweep, false, width) }
+        } else { c.arc(real(z), r.to_f64(), from, to - from, false, width) }
     } else if form == "rect" && level {
         let radius = b.d.length(i, "radius")
         let l = low(a.x, e.x)
@@ -2322,5 +2461,26 @@ test "layers named after each other are found by the name that was asked for" {
         assert b.layer_of("In1.Cu") == .Some(4) && b.layer_of("In2.Cu") == .Some(6)
         // What a person writes means the board's own names first, and those of a layer it lacks last.
         assert (b.pick("In2.Cu") ?? [])[0] == 4 && (b.pick("In3.Cu") ?? [])[0] == 8 && (b.pick("In1.Cu") ?? [])[0] == 4
+    }
+}
+
+test "variables of board texts, parts and old projects" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/x.pro", std.bytes.of_str("[general]\nversion=1\n[text_variables]\n1=WHERE:here: there\n[pcbnew]\n2=NOT:this\n"))?
+        let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (paper "A4") (title_block (title "Name"))
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (footprint "Some:Part" (layer "F.Cu") (uuid "11111111-2222-3333-4444-555555555555") (at 10 10)
+                (property "Reference" "R1" (at 0 0) (layer "F.Cu")) (property "Value" "10k" (at 0 0) (layer "F.Cu"))
+                (attr exclude_from_bom dnp)
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/power/VCC") (pinfunction "A"))))"#
+        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        for x in [
+            ("$${WHERE}, $${NOT}", "here: there, $${NOT}"), ("a$${DRC_ERROR no}b$${}c", "abc"), ("\\$${TITLE} $${TITLE}", "$${TITLE} Name")
+            ("$${$${TITLE}} $${open", "$${Name} $${open}"), ("$${FILENAME} $${PROJECTNAME} $${FILEPATH}", "x.kicad_pcb x /x.kicad_pcb")
+            ("$${r1:DNP}, $${R1:EXCLUDE_FROM_BOM}, $${R1:EXCLUDE_FROM_POS_FILES}.", "DNP, Excluded from BOM, .")
+            ("$${11111111-2222-3333-4444-555555555555:NET_NAME(1)} $${R1:SHORT_NET_NAME(1)} $${R1:PIN_NAME(1)}", "/power/VCC VCC A")
+            ("$${R1:TITLE} $${R1:NET_NAME(2)} $${R2:VALUE}", "Name <Unresolved: R1:NET_NAME(2)> <Unresolved: R2:VALUE>")
+        ] { assert b.fill(x.0, NOWHERE, F_CU, 0)? == x.1 }
+        assert (try b.fill("$${VCSHASH}", NOWHERE, F_CU, 0)).is_err()
     }
 }
