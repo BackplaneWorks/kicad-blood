@@ -470,3 +470,46 @@ test "netlist and BOM inherit schematic rule_area flags on symbols, partial over
     let bom = eeschema.netlist.build_bom_rows(nl, eeschema.netlist.BomOptions {})
     assert bom.len() == 1 && bom[0].refs.len() == 1 && bom[0].refs[0] == "R3"
 }
+
+test "sheet suffixes distinguish reused parts and combine units across sheets" {
+    let root = eeschema.schematic.parse_schematic_str(r#"
+(kicad_sch (uuid "root")
+  (sheet (uuid "a") (property "Sheetname" "A") (property "Sheetfile" "sub.kicad_sch")
+    (property "Channel" "Z") (property "Reference Suffix" "_${Channel}"))
+  (sheet (uuid "b") (property "Sheetname" "B") (property "Sheetfile" "sub.kicad_sch")
+    (property "Reference Suffix" "_B")))
+"#, "root.kicad_sch")?
+    let sub = eeschema.schematic.parse_schematic_str("""
+(kicad_sch (uuid "sub")
+  (lib_symbols (symbol "X:Pair"
+    (symbol "Pair_1_1" (pin passive line (at 0 0 0) (length 1) (name "P") (number "1")))
+    (symbol "Pair_2_1" (pin passive line (at 0 0 0) (length 1) (name "P") (number "2")))))
+  (symbol (lib_id "X:Pair") (at 10 10 0) (unit 1) (uuid "first")
+    (property "Reference" "U1")
+    (instances (project "p" (path "/root/a" (reference "U1") (unit 1))
+                            (path "/root/b" (reference "U1") (unit 1)))))
+  (symbol (lib_id "X:Pair") (at 20 20 0) (unit 1) (uuid "second")
+    (property "Reference" "U2")
+    (instances (project "p" (path "/root/a" (reference "U2") (unit 1))
+                            (path "/root/b" (reference "U2") (unit 2))))))
+""", "sub.kicad_sch")?
+    let files: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+    files.insert("root.kicad_sch", root)
+    files.insert("sub.kicad_sch", sub)
+    let proj = eeschema.schematic.SchematicProject {
+        root_path: "root.kicad_sch", project_name: "p", root_uuid: "root",
+        sheets_by_file: move files, erc_settings: eeschema.schematic.default_erc_settings(),
+    }
+    let nl = eeschema.netlist.extract_project_netlist(proj, true)
+    assert nl.components.len() == 3
+    assert nl.components[0].ref_des == "U1_Z"
+    assert nl.components[1].ref_des == "U2_B"
+    assert nl.components[2].ref_des == "U1_B"
+    let pins: Set<str> = Set.new()
+    for net in nl.nets {
+        for node in net.nodes { let _ = pins.insert("${node.ref_des}.${node.pin}") }
+    }
+    assert pins.len() == 4
+    assert pins.contains("U1_Z.1") && pins.contains("U1_B.1")
+    assert pins.contains("U2_B.1") && pins.contains("U2_B.2")
+}
