@@ -25,10 +25,11 @@ enum Choice {
     Attributes,
     Fields,
     Units,
+    Pins,
 }
 use Choice::*;
 
-const CHOICES: [(Choice, &str); 8] = [
+const CHOICES: [(Choice, &str); 9] = [
     (References, "References"),
     (Values, "Values"),
     (Footprints, "Footprint assignments"),
@@ -36,6 +37,7 @@ const CHOICES: [(Choice, &str); 8] = [
     (Fields, "Other fields"),
     (Nets, "Net names, on labels"),
     (Units, "Exchange units before changing labels"),
+    (Pins, "Exchange pins before changing labels, where they do the same"),
     (Relink, "Link footprints to symbols again by their references"),
 ];
 
@@ -49,6 +51,7 @@ fn chosen(o: &mut BackOptions, choice: Choice) -> &mut bool {
         Attributes => &mut o.attributes,
         Fields => &mut o.fields,
         Units => &mut o.units,
+        Pins => &mut o.pins,
     }
 }
 
@@ -57,6 +60,7 @@ fn kind(kind: BackKind) -> &'static str {
         BackKind::Link => "Link",
         BackKind::Reference => "Reference",
         BackKind::Unit => "Unit",
+        BackKind::Pin => "Pin",
         BackKind::Footprint => "Footprint",
         BackKind::Value => "Value",
         BackKind::Attribute => "Attribute",

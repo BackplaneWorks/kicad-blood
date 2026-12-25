@@ -228,7 +228,7 @@ impl Doc {
     pub(super) fn made(&mut self, edit: &Edit) -> R<(Vec<Sexpr>, Option<(Sexpr, (u64, u64))>)> {
         let mut definition = None;
         let nodes = match edit {
-            Edit::PlaceUnit { like, unit, at, angle } if self.kind == KB_DOC_SCHEMATIC => vec![self.next_unit(*like, *unit, *at, *angle)?],
+            Edit::PlaceUnit { like, unit, at, angle, over } if self.kind == KB_DOC_SCHEMATIC => vec![self.next_unit(*like, *unit, *at, *angle, *over)?],
             Edit::PlaceSymbol { lib_id, at, angle, numbers, part } if self.kind == KB_DOC_SCHEMATIC => {
                 let (placed, import) = self.symbol(lib_id, *at, *angle, numbers.as_ref(), part)?;
                 if let Some(def) = import {
@@ -427,6 +427,7 @@ impl Doc {
                 .ok_or("Use an existing front-side footprint ID or a .kicad_mod path")?;
             self.expression(*t)?
         };
+        board_edits::by_uuid(&mut node);
         let prev = node
             .at(&["transform", "rotate"])
             .and_then(|n| n.num(0))

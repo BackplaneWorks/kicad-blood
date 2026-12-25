@@ -156,6 +156,44 @@ fn a_part_with_groups_is_placed_and_updated() {
     doc.save().unwrap();
 }
 
+/// Four copies, two of them on the back, get an old library's nested groups and a pad that is new.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn copies_share_no_ids() {
+    let folder = std::env::temp_dir().join(format!("copies-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("T.pretty")).unwrap();
+    std::fs::write(folder.join("fp-lib-table"), r#"(fp_lib_table (version 7) (lib (name "T")(type "KiCad")(uri "${KIPRJMOD}/T.pretty")(options "")(descr "")))"#).unwrap();
+    let pad = |n: u32, x: u32| format!(r#"(pad "{n}" smd rect (at {x} 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (tstamp "0000000{n}-0000-4000-8000-000000000000"))"#);
+    let lib = |more: &str| std::fs::write(folder.join("T.pretty/P.kicad_mod"), format!(r#"(footprint "P" (version 20221018) (generator pcbnew) (layer "F.Cu") (attr smd) (fp_text reference "REF**" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))) {}{more})"#, pad(1, 0))).unwrap();
+    lib("");
+    let at = folder.join("x.kicad_pcb");
+    std::fs::write(&at, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (13 "F.Paste" user) (15 "B.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#).unwrap();
+    let mut doc = Document::open(&at).unwrap();
+    let ids: Vec<u64> = (0..4).flat_map(|i| doc.apply(&Edit::PlaceFootprint { lib_id: "T:P".into(), at: [10. * f64::from(i), 10.], angle: 0. }).unwrap()).collect();
+    doc.apply(&Edit::Flip { ids: ids[2..].to_vec(), center: [25., 10.], mirror: crate::editors::tools::Mirror::Horizontal }).unwrap();
+    let group = |id: &str, name: &str, members: &str| format!(r#"(group "{name}" (id "{id}") (members {members}))"#);
+    let ones = ["10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-000000000002"];
+    let pads = r#""00000001-0000-4000-8000-000000000000" "00000002-0000-4000-8000-000000000000""#;
+    lib(&(pad(2, 2) + &group(ones[0], "in", pads) + &group(ones[1], "out", &format!("\"{}\"", ones[0]))));
+    assert_eq!(doc.plan_footprints(&[]).unwrap().lines.len(), 4);
+    doc.apply(&Edit::UpdateFootprints { ids: vec![] }).unwrap();
+    // One more, straight from the library.
+    doc.apply(&Edit::PlaceFootprint { lib_id: "T:P".into(), at: [60., 10.], angle: 0. }).unwrap();
+    let board = parse(&doc.text().unwrap()).unwrap();
+    let mut seen = BTreeSet::new();
+    for fp in board.all("footprint") {
+        let own: BTreeSet<String> = fp.items()[2..].iter().filter(|c| !matches!(c.key(), "uuid" | "tstamp") && c.get("uuid").is_some()).map(|c| word(c, "uuid")).collect();
+        let group = |name: &str| fp.all("group").find(|g| g.arg(0) == name).unwrap();
+        let members = |name: &str| group(name).get("members").unwrap().items()[1..].iter().map(Sexpr::text).collect::<BTreeSet<_>>();
+        assert_eq!(members("in"), fp.all("pad").map(|p| word(p, "uuid")).collect(), "{}", fp.compact());
+        assert_eq!(members("out"), BTreeSet::from([word(group("in"), "uuid")]));
+        assert!(own.iter().all(|u| seen.insert(u.clone())), "an id twice");
+    }
+    assert_eq!(board.all("footprint").count(), 5);
+    assert!(doc.plan_footprints(&[]).unwrap().lines.is_empty());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// `edits:` lines for what KiCad would call out of date. With KICAD_TEST_OUT the updated board is saved.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD beside its libraries, and the real Blood library"]

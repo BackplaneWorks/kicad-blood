@@ -263,7 +263,8 @@ pub enum Edit {
         part: Part,
     },
     /// Another unit of the part that `like` is one of, with the same number and fields.
-    PlaceUnit { like: u64, unit: u32, at: XY, angle: f64 },
+    /// `over` turns it over from left to right after the angle, as a sheet file says it.
+    PlaceUnit { like: u64, unit: u32, at: XY, angle: f64, over: bool },
     /// The fields of these symbols where there is room for them.
     Autoplace { ids: Vec<u64> },
     /// The box of another sheet. Its page is one that is not among `pages`.
@@ -739,6 +740,8 @@ pub struct Tools {
     pub keeps_wires: bool,
     /// How what is carried or pasted is held, once `R` or `F` changed that.
     twist: Option<Twist>,
+    /// What is in the hand on a sheet as the engine draws it with this twist.
+    pub laid: Option<(Twist, Vec<Item>)>,
     /// What a paste stands at, on a board.
     clip_angle: Option<f64>,
     /// By layer, the colour of the one on the other side.
@@ -782,6 +785,8 @@ pub struct Tools {
     pub zone: ZoneSpec,
     /// Angle for the next placed part.
     pub angle: f64,
+    /// It is turned over before that, from left to right.
+    over: bool,
     /// Unit and footprint for the next placed symbol.
     pub part: Part,
     /// Go on to the other units of a part once one is placed.
@@ -843,7 +848,9 @@ impl Default for Tools {
             part: Part::default(),
             all_units: true,
             ghost: vec![],
+            over: false,
             twist: None,
+            laid: None,
             clip_angle: None,
             far: HashMap::new(),
             straight_first: true,
@@ -996,6 +1003,13 @@ pub fn simplify(points: &[XY]) -> Vec<XY> {
     out
 }
 
+impl Mode {
+    /// Parts from a library, which can be turned over before they are put down.
+    fn puts_parts(&self) -> bool {
+        matches!(self, Self::PlaceSymbol(_) | Self::PlaceUnit { .. } | Self::PlaceFootprint(_))
+    }
+}
+
 impl Tools {
     pub fn mode(&self) -> &Mode {
         &self.mode
@@ -1040,8 +1054,10 @@ impl Tools {
             Mode::BusEntry => 2,
             _ => 0,
         };
-        if sort(&mode) != sort(&self.mode) {
-            self.angle = 0.;
+        // The next unit lies as the one before; else a part that was turned over leaves nothing of it behind.
+        let forget = self.over && !(self.mode.puts_parts() && mode.puts_parts());
+        if forget || sort(&mode) != sort(&self.mode) {
+            (self.over, self.angle) = (false, 0.);
         }
         self.mode = mode;
     }
@@ -1231,6 +1247,10 @@ impl Tools {
         };
         Hand::Holds(self.twist.get_or_insert(Twist::new(about)))
     }
+    /// How the next part lies at `at`.
+    fn lies(&self, at: XY) -> Twist {
+        Twist { about: at, over: self.over, turn: super::rotation::half(self.angle) }
+    }
     /// Where a point of what is carried would be put down.
     pub fn lands(&self, p: XY) -> XY {
         let p = self.twist.map_or(p, |t| t.point(p));
@@ -1238,7 +1258,9 @@ impl Tools {
     }
     /// Shapes in the hand, `d` from where they were.
     fn held_shapes<'a>(&'a self, items: impl Iterator<Item = &'a Item> + 'a, d: XY) -> impl Iterator<Item = Item> + 'a {
-        items.map(move |i| {
+        let laid = self.laid.as_ref().filter(|l| Some(l.0) == self.twist);
+        let drawn = laid.into_iter().flat_map(|l| &l.1).map(move |i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i });
+        drawn.chain(items.filter(move |_| laid.is_none()).map(move |i| {
             let color = if self.twist.is_some_and(|t| t.over) { *self.far.get(&i.layer).unwrap_or(&i.color) } else { i.color };
             let shape = match (&self.twist, &i.shape) {
                 (None, shape) => shifted(shape, d),
@@ -1250,7 +1272,15 @@ impl Tools {
                 (Some(t), shape) => shifted(&t.shape(shape), d),
             };
             Item { id: 0, shape, color: (color & !0xff) | 0xb0, ..*i }
-        })
+        }))
+    }
+    /// How it is held, when that is on a sheet.
+    pub fn on_sheet_twist(&self) -> Option<Twist> {
+        self.twist.filter(|_| self.keeps_wires && matches!(self.phase, Phase::Paste { .. } | Phase::Carry { .. }))
+    }
+    /// What `R`, `X` and `Y` came to so far, where it was picked up.
+    pub fn turns_in_hand(&self) -> Vec<Edit> {
+        Self::untwist(self.twist, &[], [0.; 2]).collect()
     }
     /// The same for the document, once it is `d` away.
     fn untwist(twist: Option<Twist>, ids: &[u64], d: XY) -> impl Iterator<Item = Edit> + use<> {
@@ -1272,6 +1302,12 @@ impl Tools {
                 twist.flip(mirror);
                 return vec![];
             }
+        }
+        if self.mode.puts_parts() {
+            let mut lies = self.lies([0.; 2]);
+            lies.flip(mirror);
+            (self.over, self.angle) = (lies.over, lies.turn.rem_euclid(360.));
+            return vec![];
         }
         if self.holding() || !self.ensure_selection(doc) {
             return vec![];
@@ -2037,11 +2073,21 @@ impl Tools {
             | Mode::Inside { .. }
             | Mode::PlaceSymbol(_)
             | Mode::PlaceUnit { .. }
-            | Mode::PlaceFootprint(_) => self.placing(at).into_iter().collect(),
+            | Mode::PlaceFootprint(_) => self.placed(at),
         }
     }
     /// What a click at `at` puts there, when the tool in hand is one that places something whole.
-    pub fn placing(&self, at: XY) -> Option<Edit> {
+    /// A new part that is turned over is put there as it comes, and turned then.
+    pub fn placed(&self, at: XY) -> Vec<Edit> {
+        let over = (self.over && matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceFootprint(_))).then(|| self.lies([0.; 2]));
+        self.placing(at).into_iter().chain(Self::untwist(over, &[], at)).collect()
+    }
+    /// The next part is to lie as this one does.
+    pub fn lie_like(&mut self, part: &crate::engine::Unit) {
+        (self.over, self.angle) = (part.over, if part.over { (-part.angle).rem_euclid(360.) } else { part.angle });
+    }
+    fn placing(&self, at: XY) -> Option<Edit> {
+        let angle = if self.over && self.mode.puts_parts() { 0. } else { self.angle };
         Some(match self.mode.clone() {
             Mode::Junction => Edit::Junction { at },
             Mode::NoConnect => Edit::NoConnect { at },
@@ -2053,9 +2099,13 @@ impl Tools {
                 Edit::Label { at, text, kind: LabelKind::Hier, turn: self.angle, shape }
             }
             Mode::Unfold { net, .. } => Edit::Label { at, text: net, kind: LabelKind::Local, turn: self.angle, shape: String::new() },
-            Mode::PlaceSymbol(lib_id) => Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None, part: self.part.clone() },
-            Mode::PlaceUnit { like, unit, .. } => Edit::PlaceUnit { like, unit, at, angle: self.angle },
-            Mode::PlaceFootprint(lib_id) => Edit::PlaceFootprint { lib_id, at, angle: self.angle },
+            Mode::PlaceSymbol(lib_id) => Edit::PlaceSymbol { lib_id, at, angle, numbers: None, part: self.part.clone() },
+            Mode::PlaceUnit { like, unit, .. } => {
+                // A flip after a turn is the same as the turn the other way after the flip.
+                let angle = if self.over { (-self.angle).rem_euclid(360.) } else { self.angle };
+                Edit::PlaceUnit { like, unit, at, angle, over: self.over }
+            }
+            Mode::PlaceFootprint(lib_id) => Edit::PlaceFootprint { lib_id, at, angle },
             _ => return None,
         })
     }
@@ -3273,6 +3323,30 @@ mod tests {
         t.rotate(90., Some([8., 10.]), None, &mut Fake);
         let done = t.down([10., 10.], [10., 10.], 1, none, &mut Fake);
         assert!(matches!(&done[..], [Edit::Rotate { center: [10., 10.], degrees: 90., .. }]), "{done:?}");
+        // A new part is turned over before it is put down, and the next one too. Another tool forgets it.
+        t.set_mode(Mode::PlaceFootprint("L:P".into()));
+        t.rotate(90., None, None, &mut Fake);
+        t.flip(None, Mirror::Horizontal, &mut Fake);
+        for _ in 0..2 {
+            let done = t.down([5., 5.], [5., 5.], 1, none, &mut Fake);
+            assert!(matches!(&done[..], [Edit::PlaceFootprint { angle: 0., .. }, Edit::Flip { center: [5., 5.], mirror: Mirror::Horizontal, .. }, Edit::Rotate { center: [5., 5.], degrees: -90., .. }]), "{done:?}");
+        }
+        t.rotate(90., None, None, &mut Fake);
+        assert!(matches!(&t.down([5., 5.], [5., 5.], 1, none, &mut Fake)[..], [Edit::PlaceFootprint { .. }, Edit::Flip { .. }]));
+        t.flip(None, Mirror::Horizontal, &mut Fake);
+        assert!(matches!(&t.down([5., 5.], [5., 5.], 1, none, &mut Fake)[..], [Edit::PlaceFootprint { angle: 0., .. }]));
+        t.flip(None, Mirror::Vertical, &mut Fake);
+        t.set_mode(Mode::Select);
+        t.set_mode(Mode::PlaceFootprint("L:P".into()));
+        assert!(matches!(t.down([5., 5.], [5., 5.], 1, none, &mut Fake)[..], [Edit::PlaceFootprint { angle: 0., .. }]));
+        // The next unit takes how it lies from the edit itself, and can be turned on its own.
+        t.set_mode(Mode::PlaceSymbol("L:S".into()));
+        t.rotate(90., None, None, &mut Fake);
+        t.flip(None, Mirror::Horizontal, &mut Fake);
+        t.set_mode(Mode::PlaceUnit { like: 1, unit: 2, then: None });
+        assert!(matches!(t.placed([5., 5.])[..], [Edit::PlaceUnit { angle: 90., over: true, .. }]), "{:?}", t.placed([5., 5.]));
+        t.flip(None, Mirror::Horizontal, &mut Fake);
+        assert!(matches!(t.placed([5., 5.])[..], [Edit::PlaceUnit { angle: 90., over: false, .. }]));
         // A paste stands as what is on the clipboard does.
         t.hold(r#"(kicad_pcb (footprint "a" (at 1 1 30)))"#.into(), vec![], [1., 1.]);
         t.rotate(90., None, None, &mut Fake);

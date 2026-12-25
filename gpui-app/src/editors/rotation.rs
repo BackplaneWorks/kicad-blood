@@ -4,7 +4,7 @@ use super::{library::spin, tools::Mirror};
 use crate::canvas::{Shape, XY};
 
 /// From above -180 up to 180.
-fn half(a: f64) -> f64 {
+pub fn half(a: f64) -> f64 {
     let a = a.rem_euclid(360.);
     if a > 180. { a - 360. } else { a }
 }

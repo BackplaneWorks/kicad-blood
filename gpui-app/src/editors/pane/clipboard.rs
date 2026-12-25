@@ -126,11 +126,14 @@ impl KicadBloodPane {
             _ => [0.; 2],
         };
         let mut shapes = clip.shapes;
+        sheet.pasting = None;
         if !board {
             // Numbered as they will be, as in KiCad. Whatever stands in the way is told when it is put down.
             let edit = Edit::Paste { text: text.clone(), from, to: from, numbers: None };
             if let Ok([edit]) = self.numbered(&[edit]).as_deref() {
-                shapes = self.sheet()?.doc.ghost(edit).unwrap_or(shapes);
+                let sheet = self.sheet()?;
+                shapes = sheet.doc.ghost(std::slice::from_ref(edit)).unwrap_or(shapes);
+                sheet.pasting = Some(edit.clone());
             }
         }
         self.sheet()?.tools.hold(text, shapes, from);
