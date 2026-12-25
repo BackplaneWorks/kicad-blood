@@ -24,10 +24,7 @@ priv fn lib_table_head(typ: u64) -> str {
 }
 
 priv fn lib_manage_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
-    let home = kicad_cli.erc.library_home()
-    if std.sys.Env.var("KICAD_CONFIG_HOME") is .Some(config) {
-        home.config = kicad_cli.paths.join(config, "10.99")
-    }
+    let home = kicad_cli.erc.user_library_home()
     let bundled = kicad_cli.paths.join(home.stock, "backplane-library")
     if std.sys.Fs.exists(bundled) ?? false {
         home.vars.insert("BACKPLANE_KICAD_LIBRARY", bundled)
@@ -58,7 +55,7 @@ priv fn lib_format_table(typ: u64, rows: [RpcLibRow]) -> str {
     out.push_str("(${lib_table_head(typ)}\n  (version 7)\n")
     for r in rows {
         let plugin = if r.plugin.is_empty() { "KiCad" } else { r.plugin.clone() }
-        out.push_str("  (lib (name ${lib_quote(r.name)})(type ${lib_quote(plugin)})(uri ${lib_quote(r.uri)})(options \"\")(descr ${lib_quote(r.descr)})")
+        out.push_str("  (lib (name ${lib_quote(r.name)})(type ${lib_quote(plugin)})(uri ${lib_quote(r.uri)})(options ${lib_quote(r.options)})(descr ${lib_quote(r.descr)})")
         if r.disabled { out.push_str("(disabled)") }
         if r.hidden { out.push_str("(hidden)") }
         out.push_str(")\n")
@@ -88,6 +85,7 @@ priv fn lib_read_direct_rows(path: str, scope: u64) -> Option<Vec<RpcLibRow>> ne
                     "uri" => row.uri = v,
                     "type" => row.plugin = v,
                     "descr" => row.descr = v,
+                    "options" => row.options = v,
                     "disabled" => row.disabled = true,
                     "hidden" => row.hidden = true,
                     _ => (),
@@ -177,7 +175,8 @@ priv fn lib_add_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -
     } else {
         kicad_cli.paths.join(dir, lib_table_filename(typ))
     }
-    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+    let source = if scope == 1 { kicad_cli.erc.global_table(home, lib_table_filename(typ)) } else { tbl_path.clone() }
+    let .Some(rows) = lib_read_direct_rows(source, scope) else {
         return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
     }
     for r in rows {
@@ -208,9 +207,13 @@ priv fn lib_add_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -
         disabled: uint(entry, 7) != 0,
         hidden: uint(entry, 8) != 0,
     })
+    lib_write_table(tbl_path, typ, rows.view_of())
+}
+
+priv fn lib_write_table(tbl_path: str, typ: u64, rows: [RpcLibRow]) -> Reply needs { std.sys.Fs } {
     let tparent = std.path.parent(tbl_path) catch { _ => "" }
     if !tparent.is_empty() { let _ = try std.sys.Fs.make_dir_all(tparent) }
-    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, rows.view_of()))) catch {
+    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, rows))) catch {
         _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
     }
     lib_cmd_status(LCS_OK)
@@ -237,7 +240,8 @@ priv fn lib_update_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]
     } else {
         kicad_cli.paths.join(dir, lib_table_filename(typ))
     }
-    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+    let source = if scope == 1 { kicad_cli.erc.global_table(home, lib_table_filename(typ)) } else { tbl_path.clone() }
+    let .Some(rows) = lib_read_direct_rows(source, scope) else {
         return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
     }
     let found = false
@@ -255,10 +259,7 @@ priv fn lib_update_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]
         }
     }
     if !found { return lib_cmd_status(LCS_NOT_FOUND, "Library '$nickname' not found") }
-    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, rows.view_of()))) catch {
-        _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
-    }
-    lib_cmd_status(LCS_OK)
+    lib_write_table(tbl_path, typ, rows.view_of())
 }
 
 priv fn lib_delete_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
@@ -278,7 +279,8 @@ priv fn lib_delete_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]
     } else {
         kicad_cli.paths.join(dir, lib_table_filename(typ))
     }
-    let .Some(rows) = lib_read_direct_rows(tbl_path, scope) else {
+    let source = if scope == 1 { kicad_cli.erc.global_table(home, lib_table_filename(typ)) } else { tbl_path.clone() }
+    let .Some(rows) = lib_read_direct_rows(source, scope) else {
         return lib_cmd_status(LCS_ERROR, "Failed to read library table '$tbl_path'")
     }
     let kept: Vec<RpcLibRow> = []
@@ -287,10 +289,7 @@ priv fn lib_delete_entry_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]
         if r.name == nickname && !removed { removed = true } else { kept.push(r.clone()) }
     }
     if !removed { return lib_cmd_status(LCS_NOT_FOUND, "Library '$nickname' not found") }
-    std.sys.Fs.write_atomic(tbl_path, std.bytes.of_str(lib_format_table(typ, kept.view_of()))) catch {
-        _ => return lib_cmd_status(LCS_ERROR, "Failed to save library table '$tbl_path'")
-    }
-    lib_cmd_status(LCS_OK)
+    lib_write_table(tbl_path, typ, kept.view_of())
 }
 
 priv fn lib_reload_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
@@ -485,5 +484,29 @@ test "lib_manage Add/Update/Delete, Reload, LoadAll, and SearchLibraries match K
         put_uint(mut del_req, 3, 2)
         assert uint(lib_delete_entry_in(home, "/prj", del_req.view_of()).body.view_of(), 1) == LCS_OK
         assert uint(lib_delete_entry_in(home, "/prj", del_req.view_of()).body.view_of(), 1) == LCS_NOT_FOUND
+    }
+}
+
+test "lib_manage first global mutation copies stock rows into user settings" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let base = kicad_cli.erc.user_library_home()
+        let stock = "${base.stock}/template"
+        std.sys.Fs.make_dir_all(stock) ?? ()
+        let original = r#"(fp_lib_table (lib (name A)(type KiCad)(uri a.pretty)(options "key=value")))"#
+        std.sys.write_text("$stock/fp-lib-table", original) ?? ()
+        let home = lib_manage_home()
+        assert home.config != stock
+        let entry = std.bytes.Bytes.new()
+        put_text(mut entry, 1, "B")
+        put_text(mut entry, 2, "/other.pretty")
+        put_uint(mut entry, 3, 2)
+        let add = std.bytes.Bytes.new()
+        put_message(mut add, 1, entry)
+        put_uint(mut add, 2, 1)
+        let reply = lib_add_entry_in(home, "", add.view_of())
+        assert uint(reply.body.view_of(), 1) == LCS_OK
+        assert (std.sys.Fs.read_text("$stock/fp-lib-table") ?? "") == original
+        let .Some(rows) = lib_read_direct_rows("${home.config}/fp-lib-table", 1) else { assert false; return }
+        assert rows.len() == 2 && rows[0].name == "A" && rows[0].options == "key=value" && rows[1].name == "B"
     }
 }
