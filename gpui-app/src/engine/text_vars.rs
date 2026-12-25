@@ -107,6 +107,7 @@ pub struct Place {
     pub path: String,
     pub file: String,
     pub projectless: bool,
+    pub project_file: Option<PathBuf>,
     /// The sheets drawn on it: id, page, name and file.
     pub inner: Vec<(String, String, String, String)>,
 }
@@ -265,13 +266,22 @@ impl Doc {
     pub(super) fn layer_name(&self, id: i32) -> &str {
         self.layers.iter().find(|l| l.id == id).map_or("", |l| l.name.as_str())
     }
+    pub(super) fn project_file(&self) -> PathBuf {
+        if let Some((_, file)) = &self.assembly {
+            return file.clone();
+        }
+        if let Some(file) = &self.place.project_file {
+            return file.clone();
+        }
+        let project = self.copy().0;
+        self.folder.join(format!("{project}.kicad_pro"))
+    }
     pub(super) fn vars(&self) -> Vars {
         let mut names: HashMap<String, String> = HashMap::new();
         let project = self.copy().0.to_owned();
-        let default_file = self.folder.join(format!("{project}.kicad_pro"));
-        let (variant, file) = self.assembly.as_ref()
-            .map_or(("", &default_file), |(name, file)| (name.as_str(), file));
-        let config: Value = fs::read(file).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        let variant = self.assembly.as_ref().map_or("", |(name, _)| name.as_str());
+        let file = self.project_file();
+        let config: Value = fs::read(&file).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         names.extend(of_project(&config));
         assembly_vars(&mut names, self.kind == KB_DOC_SCHEMATIC, &config, variant);
         names.insert("PROJECTNAME".into(), project.clone());
@@ -421,7 +431,7 @@ mod tests {
 
     #[test]
     fn sheets_say_where_they_are() {
-        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), file: "in.kicad_sch".into(), projectless: false, inner: vec![("x".into(), "4".into(), "Fuse".into(), "sub/fuse.kicad_sch".into())] };
+        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), file: "in.kicad_sch".into(), projectless: false, project_file: None, inner: vec![("x".into(), "4".into(), "Fuse".into(), "sub/fuse.kicad_sch".into())] };
         assert_eq!(place.says("SHEETFILE", None).unwrap(), "in.kicad_sch");
         assert_eq!(place.says("SHEETFILE", Some("x")).unwrap(), "sub/fuse.kicad_sch");
         let says = |inner| ["#", "##", "SHEETNAME", "SHEETPATH"].map(|n| place.says(n, inner).unwrap());
@@ -429,6 +439,90 @@ mod tests {
         assert_eq!(says(Some("x")), ["4", "5", "Fuse", "/Power/In/Fuse/"]);
         assert_eq!(place.says("#", Some("y")), None);
     }
+    #[test]
+    fn subfolder_child_resolves_project_vars_and_worksheet_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pro = dir.path().join("demo.kicad_pro");
+        std::fs::write(
+            &pro,
+            r#"{"meta":{"filename":"demo.kicad_pro","version":3},"text_variables":{"REV_TAG":"R9"},"schematic":{"page_layout_descr_file":"${KIPRJMOD}/custom.kicad_wks"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("custom.kicad_wks"),
+            r#"(kicad_wks (tbtext "${REV_TAG}" (pos 10 5)))"#,
+        )
+        .unwrap();
+
+        let mut doc = super::Doc::default();
+        doc.borrowed = true;
+        doc.kind = super::KB_DOC_SCHEMATIC;
+        doc.folder = sub;
+        doc.project = "demo".into();
+
+        // Without Place.project_file, a same-stem child under sub/ looks in sub/ and misses both.
+        assert!(doc.load_layout(true).template.is_none());
+        assert_eq!(doc.vars().names.get("REV_TAG"), None);
+
+        // With Place.project_file set to the parent project, both resolve from demo.kicad_pro's dir.
+        doc.place.project_file = Some(pro);
+        let layout = doc.load_layout(true);
+        assert!(layout.template.is_some());
+        assert_eq!(layout.variables.get("REV_TAG").map(String::as_str), Some("R9"));
+        assert_eq!(doc.vars().names.get("REV_TAG").map(String::as_str), Some("R9"));
+    }
+
+    #[test]
+    #[ignore = "Blood engine"]
+    fn subfolder_child_reloads_custom_worksheet_via_show_place() {
+        use crate::engine::Session;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pro = dir.path().join("demo.kicad_pro");
+        let child = sub.join("demo.kicad_sch");
+        std::fs::write(
+            &pro,
+            r#"{"meta":{"filename":"demo.kicad_pro","version":3},"text_variables":{"STAMP":"S42"},"schematic":{"page_layout_descr_file":"${KIPRJMOD}/custom.kicad_wks"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("custom.kicad_wks"),
+            r#"(kicad_wks (tbtext "WKS:${STAMP}" (pos 10 5)))"#,
+        )
+        .unwrap();
+        // No text variables on the child sheet itself, so self.placed stays false.
+        std::fs::write(
+            &child,
+            r#"(kicad_sch (version 20260306) (uuid "00000000-0000-4000-8000-000000000003"))"#,
+        )
+        .unwrap();
+
+        let mut doc = super::open_doc(&child).unwrap();
+        let _ = doc.scene().unwrap();
+        assert!(doc.layout.as_ref().unwrap().template.is_none());
+        assert!(!doc.placed.get());
+
+        let _ = doc.show_copy("demo", "/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002").unwrap();
+        let child_place = super::Place {
+            page: "2".into(),
+            count: "2".into(),
+            name: "Sub".into(),
+            path: "/Sub/".into(),
+            file: "sub/demo.kicad_sch".into(),
+            projectless: false,
+            project_file: Some(pro),
+            inner: vec![],
+        };
+        assert!(doc.show_place(child_place.clone()).unwrap());
+        let layout = doc.layout.as_ref().unwrap();
+        assert!(layout.template.is_some());
+        assert_eq!(layout.variables.get("STAMP").map(String::as_str), Some("S42"));
+        assert!(!doc.show_place(child_place).unwrap());
+    }
+
     #[test]
     fn days_are_dates() {
         assert_eq!([0, 59, 19782, 20811].map(date), [[1970, 1, 1], [1970, 3, 1], [2024, 2, 29], [2026, 12, 24]]);

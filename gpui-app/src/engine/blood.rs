@@ -962,9 +962,11 @@ impl Doc {
         }
     }
 
-    fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
+    pub(super) fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
         let project = self.copy().0.to_owned();
-        let config: Value = fs::read(self.folder.join(format!("{project}.kicad_pro"))).ok()
+        let pro_file = self.project_file();
+        let pro_dir = pro_file.parent().unwrap_or(&self.folder);
+        let config: Value = fs::read(&pro_file).ok()
             .and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         let key = if schematic { "schematic" } else { "pcbnew" };
         let name = config[key]["page_layout_descr_file"].as_str().unwrap_or_default();
@@ -977,7 +979,7 @@ impl Doc {
                 Some(reply["worksheet"].as_str()?.to_string())
             })
         } else {
-            let path = self.folder.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
+            let path = pro_dir.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
             path.extension().is_some_and(|x| x=="kicad_wks").then(||fs::read_to_string(path).ok()).flatten()
         };
         let template = source.and_then(|src| sexpr::parse(&src).ok())
@@ -1434,8 +1436,12 @@ impl Session for Doc {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
             return Ok(false);
         }
+        let project_changed = self.place.project_file != place.project_file;
         self.place = place;
-        if !self.placed.get() {
+        if project_changed {
+            self.layout = None;
+        }
+        if !project_changed && !self.placed.get() {
             return Ok(false);
         }
         self.refresh().map(|()| true)
