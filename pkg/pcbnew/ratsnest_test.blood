@@ -214,6 +214,88 @@ test "update_from_sch forward annotation and geographic back annotation" {
     assert renames[0].new_ref == "R1"
 }
 
+test "update_from_sch matches sheet_path before ref_des and geographic renumber skips locked refs" {
+    // New symbol R1 at /new precedes existing symbol renamed R1 -> R2 at /old.
+    // Path matching must bind /old to R2 first so /new does not steal /old by ref_des.
+    let sch = pcbnew.update_from_sch.SchNetlistInput {
+        symbols: [
+            pcbnew.update_from_sch.SchSymbol {
+                ref_des: "R1",
+                uuid: "uuid-new",
+                sheet_path: "/new",
+                value: "1k",
+                footprint: "Resistor_SMD:R_0402",
+            },
+            pcbnew.update_from_sch.SchSymbol {
+                ref_des: "R2",
+                uuid: "uuid-old",
+                sheet_path: "/old",
+                value: "10k",
+                footprint: "Resistor_SMD:R_0402",
+            },
+        ],
+        pin_nets: [],
+    }
+    let pcb: Vec<pcbnew.update_from_sch.PcbFootprint> = [
+        pcbnew.update_from_sch.PcbFootprint {
+            ref_des: "R1",
+            uuid: "uuid-old",
+            sheet_path: "/old",
+            value: "10k",
+            footprint: "Resistor_SMD:R_0402",
+            x_nm: 10000000,
+            y_nm: 10000000,
+            pads: [],
+        },
+    ]
+    let plan = pcbnew.update_from_sch.apply_update_pcb(sch, mut pcb, pcbnew.update_from_sch.UpdateOptions {})
+    assert plan.added == 1
+    assert plan.ref_updated == 1
+    assert pcb.len() == 2
+    assert pcb[0].uuid == "uuid-old" && pcb[0].ref_des == "R2"
+    assert pcb[1].uuid == "uuid-new" && pcb[1].ref_des == "R1"
+
+    // Locked R1 must be reserved so geographic back-annotation does not create duplicate R1.
+    pcb[1].locked = true
+    pcb[0].ref_des = "R9"
+    let renames = pcbnew.update_from_sch.back_annotate_geographic(mut pcb, true, 1000000)
+    assert renames.len() == 1
+    assert renames[0].old_ref == "R9" && renames[0].new_ref == "R2"
+    assert pcb[0].ref_des == "R2" && pcb[1].ref_des == "R1"
+}
+
+test "coedit update_pcb restores temporary lock by uuid after earlier deletion" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    assert reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "other-editing-r2",
+        actor_id: "other-actor",
+        bbox: pcbnew.coedit.BBoxNm.from_point(50000000, 50000000, 2000000),
+        kind: .ItemHold,
+        held_uuids: ["uuid-leased"],
+    })
+    let sch = pcbnew.update_from_sch.SchNetlistInput { symbols: [], pin_nets: [] }
+    let pcb: Vec<pcbnew.update_from_sch.PcbFootprint> = [
+        pcbnew.update_from_sch.PcbFootprint {
+            ref_des: "R1", uuid: "uuid-del", sheet_path: "/del", value: "1k", footprint: "R", locked: false, pads: [],
+        },
+        pcbnew.update_from_sch.PcbFootprint {
+            ref_des: "R2", uuid: "uuid-leased", sheet_path: "/leased", value: "2k", footprint: "R", locked: false, pads: [],
+        },
+    ]
+    let res = pcbnew.coedit.apply_update_pcb_coedit(
+        sch,
+        mut pcb,
+        pcbnew.update_from_sch.UpdateOptions { delete_extra_footprints: true },
+        "me",
+        1,
+        reg,
+    )
+    assert res.plan.removed == 1
+    assert pcb.len() == 1
+    assert pcb[0].uuid == "uuid-leased"
+    assert !pcb[0].locked
+}
+
 test "pcbnew.stackup.dispatch serves stackup, impedance, and netclass IPC queries" {
     provide { std.sys.Host } {
         let root = board_root()
