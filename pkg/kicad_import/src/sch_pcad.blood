@@ -1,0 +1,531 @@
+namespace kicad_import
+
+// P-CAD stores drawings in mils, upwards from the bottom of each sheet.
+// Keep lengths fractional until the Y inversion, then truncate to whole mils.
+struct PcSch {
+    t: PcadTree
+    unit: str
+    height: f64 = 11000.0
+    defs: Map<str,u64>
+    fields: Map<str,str>
+}
+
+fn PcSch.child(o: PcSch, i: u64, name: str) -> u64 { o.t.find(i,name) ?? 0 }
+fn PcSch.word(o: PcSch, i: u64) -> str { trimmed(o.t.all[i].word ?? "") }
+fn PcSch.val(o: PcSch, i: u64, name: str) -> str { o.t.word_in(i,name) ?? "" }
+fn PcSch.angle(o: PcSch, i: u64) -> i64 {
+    let v = std.num.parse_f64(o.t.says(i,"rotation")) ?? 0.0
+    ((nearest(v / 90.0) % 4 + 4) % 4) * 90
+}
+fn PcSch.mils(o: PcSch, i: u64, name: str, fallback: f64) -> f64 fails { Broken } {
+    let k = o.t.find(i,name) ?? return fallback
+    let pos: u64 = 0
+    pcad_length(pcad_measure(o.t.all[k].text,mut pos,o.unit))? / 25400.0
+}
+fn PcSch.pair(o: PcSch, i: u64) -> (f64,f64) fails { Broken } {
+    let pos: u64 = 0
+    let x = pcad_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
+    let y = pcad_length(pcad_measure(o.t.all[i].text,mut pos,o.unit))?
+    (x / 25400.0, y / 25400.0)
+}
+fn PcSch.points(o: PcSch, i: u64, lib: bool) -> Vec<kicad_plot.P> fails { Broken } {
+    let ps: Vec<kicad_plot.P> = []
+    for k in o.t.all[i].kids {
+        if called(o.t.all[k].name,"pt") {
+            let (x,y) = o.pair(k)?
+            let ordinate = if lib { y } else { o.height - y }
+            ps.push(pt(x.to_i64()*25400,ordinate.to_i64()*25400))
+        }
+    }
+    move ps
+}
+fn PcSch.at(o: PcSch, i: u64, lib: bool) -> kicad_plot.P fails { Broken } {
+    let ps = o.points(i,lib)?
+    if ps.is_empty() { pt(0,0) } else { ps[0] }
+}
+fn pc_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
+    kicad_sexpr.tree(s) catch { _ => fail broken("") }
+}
+
+fn PcSch.effects(o: PcSch, i: u64, pin: bool) -> str fails { Broken } {
+    let name = o.t.word_in(i,"textStyleRef") ?? "(Default)"
+    let style = o.defs.lookup("textStyleDef:$name") ?? 0
+    let tt = o.t.yes(style,"textStyleDisplayTType")
+    let f = o.child(style,"font")
+    for k in o.t.all[style].kids {
+        if called(o.t.all[k].name,"font") && called(o.t.says(k,"fontType"),"TrueType") == tt { f = k; break }
+    }
+    let h = o.mils(f,"fontHeight",100.0)? * (if tt { 0.585 } else { 0.656 })
+    let size = if pin && (i == 0 || f == 0) { "1.27" } else { mm(h.to_i64()*25400) }
+    if pin { return "(effects (font (size $size $size)))" }
+    let font = ""
+    if (pcad_whole(o.t.says(f,"fontWeight")) ?? 0) >= 700 { font.push(" (bold yes)") }
+    else { font.push(" (thickness ${mm(o.mils(f,"strokeWidth",10.0)?.to_i64()*25400)})") }
+    if o.t.yes(f,"fontItalic") { font.push(" (italic yes)") }
+    let j = o.t.says(i,"justify")
+    let rev = o.angle(i) >= 180
+    let align = ""
+    if j.is_empty() || j.contains("Left") || j.contains("Right") {
+        align.push(if (j.contains("Right") != rev) != o.t.yes(i,"isFlipped") { " right" } else { " left" })
+    }
+    if j.is_empty() || j.contains("Upper") || j.contains("Lower") {
+        align.push(if j.contains("Upper") != rev { " top" } else { " bottom" })
+    }
+    let how = if align.is_empty() { "" } else { "(justify$align)" }
+    "(effects (font (size $size $size)$font) $how)"
+}
+
+fn pc_radial(c: kicad_plot.P, r: f64, a: f64, lib: bool) -> kicad_plot.P {
+    let y = nearest(std.f64.sin(a)*r/100.0)*100
+    pt(c.x + nearest(std.f64.cos(a)*r/100.0)*100,c.y + (if lib { y } else { -y }))
+}
+
+fn PcSch.graphic(o: PcSch, i: u64, lib: bool) -> str fails { Broken } {
+    let tag = o.t.all[i].name
+    let ps = o.points(i,lib)?
+    if ps.is_empty() { return "" }
+    let c = ps[0]
+    if tag == "text" || tag == "field" {
+        let v = if tag == "field" { o.fields.lookup(o.word(i)) ?? "" } else { o.word(i) }
+        if v.is_empty() { return "" }
+        return "(text ${quoted(v)} (at ${mm2(c)} ${o.angle(i)%180}) ${o.effects(i,false)?})"
+    }
+    let w = mm(o.mils(i,"width",10.0)?.to_i64()*25400)
+    let style = match o.t.says(i,"style") { "DashedLine" => "dash", "DottedLine" => "dot", _ => "solid" }
+    let fill = if tag == "poly" { "outline" } else { "none" }
+    let pen = "(stroke (width $w) (type $style)) (fill (type $fill))"
+    if tag == "arc" || tag == "triplePointArc" {
+        let a = (std.num.parse_f64(o.t.says(i,"startAngle")) ?? 0.0)*PI/180.0
+        let sweep = (std.num.parse_f64(o.t.says(i,"sweepAngle")) ?? 360.0)*PI/180.0
+        let r = o.mils(i,"radius",0.0)?.to_i64()*25400
+        let start = pc_radial(c,r.to_f64(),a,lib)
+        let end = pc_radial(c,r.to_f64(),a+sweep,lib)
+        if tag == "triplePointArc" {
+            if ps.len() < 3 { fail broken("") }
+            start = ps[1]; end = ps[2]
+            let sign = if lib { 1.0 } else { -1.0 }
+            let dx = (start.x-c.x).to_f64()
+            let dy = (start.y-c.y).to_f64()*sign
+            r = nearest(std.f64.sqrt(dx*dx+dy*dy))
+            a = std.f64.atan2(dy,dx)
+            sweep = std.f64.atan2((end.y-c.y).to_f64()*sign,(end.x-c.x).to_f64())-a
+            if sweep <= 0.0 { sweep += 2.0*PI }
+        }
+        if std.f64.abs(sweep) >= 2.0*PI { return "(circle (center ${mm2(c)}) (radius ${mm(r)}) $pen)" }
+        let mid = pc_radial(c,r.to_f64(),a+sweep/2.0-PI,lib)
+        return "(arc (start ${mm2(start)}) (mid ${mm2(mid)}) (end ${mm2(end)}) $pen)"
+    }
+    if tag == "ieeeSymbol" { return o.ieee(i,lib,pen)? }
+    if tag == "poly" { ps.push(c) }
+    else if tag != "line" { return "" }
+    let points = ""
+    for p in ps { points.push(" (xy ${mm2(p)})") }
+    "(polyline (pts$points) $pen)"
+}
+
+// IEEE marks are a sequence of separate strokes in a square of side h.
+// Twelfths represent the quarter and third steps without rounding.
+fn PcSch.ieee(o: PcSch, i: u64, lib: bool, pen: str) -> str fails { Broken } {
+    let strokes: Vec<Vec<(i64,i64)>> = match trimmed(o.t.all[i].text) {
+        "Adder" => [[(12,9),(12,12),(0,12),(6,6),(0,0),(12,0),(12,3)]],
+        "Amplifier" => [[(0,0),(12,6),(0,12),(0,0)]],
+        "Astable" => [[(0,0),(6,0),(6,12),(12,12),(12,0),(18,0),(18,12),(24,12),(24,0),(30,0)]],
+        "Complex" => [[(0,0),(12,0)],[(6,0),(6,12)],[(0,12),(12,12)]],
+        "Generator" => [[(0,0),(6,0),(6,12),(12,12),(12,0),(18,0)]],
+        "Hysteresis" => [[(0,0),(18,0),(18,12),(6,12),(6,0)],[(18,12),(24,12)]],
+        "Multiplier" => [[(0,12),(12,12)],[(4,0),(4,12)],[(8,0),(8,12)]],
+        _ => return "",
+    }
+    let (x,y) = o.pair(o.child(i,"pt"))?
+    let scale = o.mils(i,"height",0.0)? / 12.0
+    let a = (std.num.parse_f64(o.t.says(i,"rotation")) ?? 0.0)*PI/180.0
+    let co = std.f64.cos(a)*scale
+    let si = std.f64.sin(a)*scale
+    let flip = o.t.yes(i,"isFlipped")
+    let out = ""
+    for stroke in strokes {
+        out.push("(polyline (pts")
+        for (u,v) in stroke {
+            let dx = u.to_f64()*co-v.to_f64()*si
+            let py = y+u.to_f64()*si+v.to_f64()*co
+            let px = if flip { x-dx } else { x+dx }
+            if !lib { py = o.height-py }
+            out.push(" (xy ${mm(px.to_i64()*25400)} ${mm(py.to_i64()*25400)})")
+        }
+        out.push(") $pen)")
+    }
+    move out
+}
+
+fn pc_pin_type(s: str) -> str {
+    match s {
+        "Passive" | "Pasive" => "passive", "Input" => "input", "Output" => "output",
+        "Bidirectional" => "bidirectional", "Power" => "power_in", "ThreeState" => "tri_state",
+        "OpenH" => "open_emitter", "OpenL" => "open_collector", _ => "unspecified",
+    }
+}
+
+fn PcSch.pin(o: PcSch, i: u64, mapping: u64, power: bool) -> (str,str) fails { Broken } {
+    let number = o.word(mapping)
+    let nameText = o.child(o.child(i,"pinName"),"text")
+    let numberText = o.child(o.child(i,"pinDes"),"text")
+    if number.is_empty() { number = o.val(i,"defaultPinDes") }
+    if number.is_empty() { number = o.word(numberText) }
+    if number.is_empty() { number = o.t.says(i,"pinNum") }
+    let name = o.val(mapping,"pinName")
+    if name.is_empty() { name = o.word(nameText) }
+    let kind = if power { "power_in" } else { pc_pin_type(o.t.says(mapping,"pinType")) }
+    let hide = if power { "(hide yes)" } else { "" }
+    let outside = o.t.says(i,"outsideEdgeStyle")
+    let clock = o.t.says(i,"insideEdgeStyle") == "Clock" || outside == "Clock"
+    let style = if outside == "Dot" { if clock { "inverted_clock" } else { "inverted" } }
+                else if clock { "clock" } else { "line" }
+    let p = o.at(i,true)?
+    let length = o.mils(i,"pinLength",300.0)?.to_i64()*25400
+    let angle = o.angle(i)
+    match angle {
+        90 => { p.y += length }, 180 => { p.x -= length },
+        270 => { p.y -= length }, _ => { p.x += length },
+    }
+    let text = "(pin $kind $style (at ${mm2(p)} ${(angle+180)%360}) (length ${mm(length)}) $hide (name ${quoted(name)} ${o.effects(nameText,true)?}) (number ${quoted(number)} ${o.effects(numberText,true)?}))"
+    (text,number)
+}
+
+fn PcSch.attr(o: PcSch, i: u64, key: str) -> u64 {
+    for k in o.t.all[i].kids {
+        if o.t.all[k].name == "attr" {
+            let s = o.word(k)
+            if s == key || s.starts_with("$key ") { return k }
+        }
+    }
+    0
+}
+
+// Library field offsets are local to the first gate. A placed attribute
+// carries an absolute position instead, even for a rotated gate.
+fn PcSch.property(o: PcSch, def: u64, placed: u64, key: str, name: str, value: str, hidden: bool) -> str fails { Broken } {
+    let k = if placed == 0 || key.is_empty() { 0 } else { o.attr(placed,key) }
+    let base = if key.is_empty() { 0 } else { o.attr(def,key) }
+    if key == "Type" {
+        if k == 0 && placed != 0 { k = o.attr(placed,"Value") }
+        if base == 0 { base = o.attr(def,"Value") }
+    }
+    let source = if k == 0 { base } else { k }
+    let p = o.at(base,true)?
+    if k != 0 { p = o.at(k,false)? }
+    else if placed != 0 {
+        let origin = o.at(placed,false)?
+        if o.t.yes(placed,"isFlipped") { p.x = -p.x }
+        p = match o.angle(placed) {
+            90 => pt(-p.y,-p.x), 180 => pt(-p.x,p.y), 270 => pt(p.y,p.x), _ => pt(p.x,-p.y),
+        }
+        p.x += origin.x; p.y += origin.y
+    }
+    let hide = if hidden || called(o.t.says(source,"isVisible"),"False") { "(hide yes)" } else { "" }
+    let effects = if source == 0 { "(effects (font (size 1.27 1.27)))" } else { o.effects(source,false)? }
+    "(property ${quoted(name)} ${quoted(value)} (at ${mm2(p)} ${o.angle(source)%180}) $hide $effects)"
+}
+
+struct PcGate {
+    first: u64
+    pins: str
+    parts: Map<str,bool>
+    footprint: str
+    power: bool
+}
+
+fn PcSch.library_part(o: PcSch, c: u64, name: str, id: str, mut d: SchDesign) -> PcGate fails { Broken } {
+    let header = o.child(c,"compHeader")
+    let power = o.t.says(header,"compType") == "Power"
+    let prefix = if power { "#PWR" } else { o.val(header,"refDesPrefix") }
+    let fp = o.val(o.child(c,"attachedPattern"),"patternName")
+    let mapping: Map<str,u64> = Map.new()
+    let parts: Map<str,bool> = Map.new()
+    let pins = ""
+    let body = ""
+    let showNames = false
+    let showNumbers = false
+    let raw = o.t.all[c].name == "symbolDef"
+    let first: u64 = 0
+    for k in o.t.all[c].kids {
+        if o.t.all[k].name == "compPin" {
+            mapping.insert("${o.t.says(k,"partNum")}:${o.t.says(k,"symPinNum")}",k)
+        }
+    }
+    let attached: Vec<u64> = []
+    if raw { attached.push(c) }
+    else { for k in o.t.all[c].kids { if o.t.all[k].name == "attachedSymbol" { attached.push(k) } } }
+    for k in attached {
+        let alt = o.t.says(k,"altType")
+        if !alt.is_empty() && alt != "Normal" { continue }
+        let part = if raw { "1" } else { o.t.says(k,"partNum") }
+        let def = if raw { c } else { o.defs.lookup("symbolDef:${o.val(k,"symbolName")}") ?? fail broken("") }
+        if first == 0 || part == "1" { first = def }
+        body.push("(symbol ${quoted("${name}_${part}_0")}")
+        for child in o.t.all[def].kids {
+            if o.t.all[child].name == "pin" {
+                let m = mapping.lookup("$part:${o.t.says(child,"pinNum")}") ?? 0
+                let (text,number) = o.pin(child,m,power)?
+                body.push(text)
+                pins.push("(pin ${quoted(number)})")
+                if !called(o.t.says(o.child(child,"pinDisplay"),"dispPinDes"),"False") { showNumbers = true }
+                if o.t.yes(o.child(child,"pinDisplay"),"dispPinName") { showNames = true }
+            } else { body.push(o.graphic(child,true)?) }
+        }
+        body.push(")(symbol ${quoted("${name}_${part}_1")})")
+        parts.insert(part,true)
+    }
+    if first == 0 { fail broken("") }
+    let desc = o.word(o.attr(c,"Description"))
+    if desc.starts_with("Description ") { desc = desc[12..desc.len()].clone() }
+    let look = "(symbol ${quoted(name)}"
+    if power { look.push("(power global)") }
+    if !showNumbers { look.push("(pin_numbers (hide yes))") }
+    if !showNames { look.push("(pin_names (hide yes))") }
+    look.push(o.property(first,0,"RefDes","Reference",prefix,power)?)
+    look.push(o.property(first,0,"Type","Value","",false)?)
+    look.push(o.property(first,0,"","Footprint",fp,true)?)
+    look.push(o.property(first,0,"","Datasheet","",true)?)
+    look.push(o.property(first,0,"","Description",desc,true)?)
+    look.push("$body)")
+    d.looks.insert(id.clone(),pc_tree(look)?)
+    PcGate { first, pins, parts, footprint: fp, power }
+}
+
+fn PcSch.place(o: PcSch, i: u64, stem: str, mut gates: Map<str,PcGate>, mut d: SchDesign) -> str fails { Broken } {
+    let reference = o.val(i,"refDesRef")
+    let inst = o.defs.lookup("compInst:$reference") ?? 0
+    let c = o.defs.lookup("compDef:${o.val(inst,"compRef")}") ?? 0
+    if c == 0 {
+        let symbol = o.val(i,"symbolRef")
+        c = o.defs.lookup("symbolDef:$symbol") ?? 0
+        if c == 0 {
+            d.warnings.push("Symbol definition '$symbol' for '$reference' not found.")
+            return ""
+        }
+    }
+    let original = o.t.word_in(c,"originalName") ?? o.word(c)
+    let name = original.replace(" ","_").replace(":","_")
+    let id = "$stem-import-syms:$name"
+    if !gates.contains(id) { gates.insert(id.clone(),o.library_part(c,name,id,mut d)?) }
+    let gate = gates.lookup(id) ?? fail broken("")
+    let part = o.t.says(i,"partNum")
+    if part.is_empty() { part = "1" }
+    if !gate.parts.contains(part) { fail broken("") }
+    let value = o.val(inst,"compValue")
+    if value.is_empty() { value = o.val(inst,"originalName") }
+    let fp = gate.footprint
+    let mirror = if o.t.yes(i,"isFlipped") { "(mirror y)" } else { "" }
+    let text = "(symbol (lib_id ${quoted(id)}) (at ${mm2(o.at(i,false)?)} ${o.angle(i)}) $mirror (unit $part)"
+    text.push(o.property(gate.first,i,"RefDes","Reference",reference,gate.power)?)
+    text.push(o.property(gate.first,i,"Type","Value",value,false)?)
+    text.push(o.property(gate.first,i,"","Footprint",fp,true)?)
+    text.push(o.property(gate.first,i,"","Datasheet","",true)?)
+    text.push(o.property(gate.first,i,"","Description","",true)?)
+    text.push("${gate.pins})")
+    move text
+}
+
+fn pc_generated(s: str, prefix: str) -> bool {
+    let i: u64 = 0
+    if s.len() >= prefix.len() && called(s[0..prefix.len()],prefix) { i = prefix.len() }
+    else if prefix == "BUS" { return false }
+    if i == s.len() { return false }
+    while i < s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+fn PcSch.wire(o: PcSch, i: u64, bus: bool, mut sh: SchSheet, mut labels: Map<str,bool>) fails { Broken } {
+    let line = if bus { i } else { o.child(i,"line") }
+    let tag = if bus { "bus" } else { "wire" }
+    let ps = o.points(line,false)?
+    if ps.len() < 2 { return }
+    let n: u64 = 1
+    while n < ps.len() {
+        sh.items.push(pc_tree("($tag (pts (xy ${mm2(ps[n-1])}) (xy ${mm2(ps[n])})))")?)
+        n += 1
+    }
+    let name = if bus { o.word(i) } else { o.val(line,"netNameRef") }
+    if !name.is_empty() && (o.t.yes(i,"dispName") || (bus && !pc_generated(name,"BUS"))) {
+        let text = o.child(i,"text")
+        let pos = if o.child(text,"pt") != 0 { o.at(text,false)? } else { ps[0] }
+        sh.items.push(pc_tree("(label ${quoted(name)} (at ${mm2(pos)} ${o.angle(text)}) ${o.effects(text,false)?})")?)
+        labels.insert(name,true)
+    }
+}
+
+fn PcSch.entry(o: PcSch, i: u64, sheet: u64) -> str fails { Broken } {
+    let p = o.at(i,false)?
+    let dir = o.t.says(i,"orient")
+    let dx: i64 = if dir == "Left" { -2540000 } else { 2540000 }
+    let dy: i64 = if dir == "Up" { -2540000 } else { 2540000 }
+    let vertical = dir == "Up" || dir == "Down"
+    let alt = if vertical { pt(-dx,dy) } else { pt(dx,-dy) }
+    let name = o.val(i,"busNameRef")
+    let hit = false
+    let other = false
+    for b in o.t.all[sheet].kids {
+        if o.t.all[b].name != "bus" || o.word(b) != name { continue }
+        let ps = o.points(b,false)?
+        let n: u64 = 1
+        while n < ps.len() {
+            let a = ps[n-1]; let z = ps[n]
+            for delta in [pt(dx,dy),alt] {
+                let x = p.x+delta.x; let y = p.y+delta.y
+                if (a.x == z.x || a.y == z.y) && (x-a.x)*(x-z.x) <= 0 && (y-a.y)*(y-z.y) <= 0 {
+                    if delta.x == dx && delta.y == dy { hit = true } else { other = true }
+                }
+            }
+            n += 1
+        }
+    }
+    let size = if !hit && other { alt } else { pt(dx,dy) }
+    "(bus_entry (at ${mm2(p)}) (size ${mm2(size)}))"
+}
+
+fn PcSch.port(o: PcSch, i: u64) -> str fails { Broken } {
+    let kind = o.t.says(i,"portType")
+    let shape = if kind.contains("Dbl") { "bidirectional" }
+                else if kind.starts_with("LeftAngle") || kind.starts_with("RightAngle") { "input" } else { "passive" }
+    let a = o.angle(i)
+    if a == 0 && kind.ends_with("_Vert") { a = 90 }
+    if o.t.yes(i,"isFlipped") && a%180 == 0 { a = 180-a }
+    let xy = mm2(o.at(i,false)?)
+    let side = if a == 180 || a == 270 { "right" } else { "left" }
+    let prop = "(property \"Intersheetrefs\" \"$${INTERSHEET_REFS}\" (at $xy 0) (hide yes) (effects (font (size 1.27 1.27))))"
+    "(global_label ${quoted(o.val(i,"netNameRef"))} (shape $shape) (at $xy $a) (effects (font (size 1.27 1.27)) (justify $side)) $prop)"
+}
+
+fn PcSch.draw(o: PcSch, sheet: u64, stem: str, mut sh: SchSheet, mut gates: Map<str,PcGate>, mut d: SchDesign) fails { Broken } {
+    let labels: Map<str,bool> = Map.new()
+    for i in o.t.all[sheet].kids {
+        let tag = o.t.all[i].name
+        let item = match tag {
+            "wire" | "bus" => { o.wire(i,tag == "bus",mut sh,mut labels)?; continue },
+            "busEntry" => o.entry(i,sheet)?,
+            "port" => o.port(i)?,
+            "ieeeSymbol" => {
+                let marks = pc_tree("(${o.graphic(i,false)?})")?
+                for mark in marks.parts() { sh.items.push(mark.clone()) }
+                continue
+            },
+            "symbol" => o.place(i,stem,mut gates,mut d)?,
+            "sheetNum" | "fieldSetRef" | "titleSheet" | "junction" => continue,
+            _ => o.graphic(i,false)?,
+        }
+        if !item.is_empty() { sh.items.push(pc_tree(item)?) }
+    }
+    for i in o.t.all[sheet].kids {
+        if o.t.all[i].name != "junction" { continue }
+        let xy = mm2(o.at(i,false)?)
+        sh.items.push(pc_tree("(junction (at $xy))")?)
+        let name = o.val(i,"netNameRef")
+        if !name.is_empty() && !pc_generated(name,"NET") && !labels.contains(name) {
+            sh.items.push(pc_tree("(label ${quoted(name)} (at $xy 0) (effects (font (size 1.27 1.27))))")?)
+            labels.insert(name,true)
+        }
+    }
+}
+
+fn PcSch.title(mut o: PcSch, header: u64) -> str {
+    let info = o.child(header,"designInfo")
+    let set = o.child(info,"fieldSet")
+    let title = ""
+    let n: u64 = 0
+    for k in o.t.all[set].kids {
+        if o.t.all[k].name != "fieldDef" { continue }
+        let s = o.word(k)
+        for key in ["Title","Date","Revision","Company Name","Organization","Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
+            if s.starts_with("$key ") { o.fields.insert(key.clone(),trimmed(s[key.len()..s.len()])); break }
+        }
+    }
+    for (name,tag) in [("Title","title"),("Date","date"),("Revision","rev"),("Company Name","company"),("Organization","company")] {
+        if name == "Organization" && o.fields.contains("Company Name") { continue }
+        if o.fields.lookup(name) is .Some(v) { title.push(" ($tag ${quoted(v)})") }
+    }
+    for key in ["Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
+        if o.fields.lookup(key) is .Some(v) { n += 1; title.push(" (comment $n ${quoted("$key: $v")})") }
+    }
+    if title.is_empty() { "" } else { "(title_block$title)" }
+}
+
+fn pc_subsheet(name: str, file: str, n: u64) -> str {
+    let y = 25400000 + n.to_i64()*38100000
+    let font = "(font (size 1.27 1.27))"
+    let a = "(property \"Sheetname\" ${quoted(name)} (at 25.4 ${mm(y-711600)} 0) (effects $font (justify left bottom)))"
+    let b = "(property \"Sheetfile\" ${quoted(file)} (at 25.4 ${mm(y+4394600)} 0) (effects $font (justify left top)))"
+    "(sheet (at 25.4 ${mm(y)}) (size 25.4 12.7) (fields_autoplaced yes) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) $a $b (page \"${n+1}\"))"
+}
+
+pub fn read_pcad_sch(data: [u8], file: str, stem: str) -> SchDesign fails { Broken } {
+    let t = read_pcad_tree(data,file)?
+    let unit = t.says(t.find(0,"asciiHeader") ?? 0,"fileUnits")
+    let o = PcSch { t, unit, defs: Map.new(), fields: Map.new() }
+    let design = o.child(0,"schematicDesign")
+    if design == 0 { fail broken("") }
+    let header = o.child(design,"schDesignHeader")
+    let title = o.title(header)
+    let paper = "(paper \"B\")"
+    if o.t.find(header,"workspaceSize") is .Some(space) {
+        let (w,h) = o.pair(space)?
+        o.height = std.f64.round(h)
+        if std.f64.abs(w-11000.0)<500.0 && std.f64.abs(h-8500.0)<500.0 { o.height = 8500.0; paper = "(paper \"A\")" }
+        else if std.f64.abs(w-17000.0)<500.0 && std.f64.abs(h-11000.0)<500.0 { o.height = 11000.0 }
+        else {
+            paper = "(paper \"User\" ${mm(nearest(w)*25400)} ${mm(nearest(h)*25400)})"
+        }
+    }
+    let library = o.child(0,"library")
+    for parent in [library,o.child(0,"netlist")] {
+        for k in o.t.all[parent].kids { o.defs.insert("${o.t.all[k].name}:${o.word(k)}",k) }
+    }
+    for k in o.t.all[library].kids {
+        if o.t.all[k].name != "compAlias" { continue }
+        let s = o.word(k)
+        let n: u64 = 0
+        while n < s.len() && s.byte(n) != ' ' { n += 1 }
+        if n < s.len() {
+            if o.defs.lookup("compDef:${trimmed(s[n..s.len()])}") is .Some(c) { o.defs.insert("compDef:${s[0..n]}",c) }
+        }
+    }
+    let d = SchDesign.new()
+    let gates: Map<str,PcGate> = Map.new()
+    let files: Map<str,bool> = Map.new()
+    for s in o.t.all[design].kids {
+        if o.t.all[s].name != "sheet" { continue }
+        let n = d.sheets.len()
+        let sh = SchSheet { file: "", page: "${n+1}", items: [] }
+        if n != 0 {
+            let name = o.word(s)
+            if name.is_empty() { name = "Sheet${n+1}" }
+            let safe = std.bytes.Bytes.new()
+            for at in 0..name.len() {
+                let b = name.byte(at)
+                let letter = b >= 128 || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                safe.push_byte(if letter { b } else { '_' })
+            }
+            let leaf = safe.into_str_lossy()
+            sh.file = "$stem-$leaf.kicad_sch"
+            let suffix: u64 = 2
+            while files.contains(sh.file) {
+                sh.file = "$stem-${leaf}_$suffix.kicad_sch"
+                suffix += 1
+            }
+            files.insert(sh.file.clone(),true)
+            d.sheets[0].items.push(pc_tree(pc_subsheet(name,sh.file,n))?)
+        }
+        sh.items.push(pc_tree(paper)?)
+        if !title.is_empty() { sh.items.push(pc_tree(title)?) }
+        o.draw(s,stem,mut sh,mut gates,mut d)?
+        d.sheets.push(move sh)
+    }
+    if d.sheets.is_empty() {
+        let root = SchSheet { file: "", page: "1", items: [pc_tree(paper)?] }
+        if !title.is_empty() { root.items.push(pc_tree(title)?) }
+        d.sheets.push(move root)
+    }
+    move d
+}
