@@ -76,6 +76,28 @@ fn env_text(name: str) -> str needs { std.sys.Env } { (try std.os.env(name)).ok(
 
 fn on_windows() -> bool { std.path.host_flavor() is .Windows }
 
+/// Windows PATH entries can be enclosed in quotes, including a semicolon in the folder name.
+fn simulator_paths(list: str, windows: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !windows {
+        for f in list.split(":") { if !f.is_empty() { out.push(f.clone()) } }
+        return out
+    }
+    let start: u64 = 0
+    let quoted = false
+    for i in 0..list.len() {
+        if list.byte(i) == '"' { quoted = !quoted }
+        if list.byte(i) == ';' && !quoted {
+            let f = list[start..i].clone().replace("\"", "").replace("\\", "/")
+            if !f.is_empty() { out.push(f) }
+            start = i + 1
+        }
+    }
+    let last = list[start..list.len()].clone().replace("\"", "").replace("\\", "/")
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
 /// Folders ngspice may be in, the app's own first.
 fn program_folders() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
     let out: Vec<str> = []
@@ -84,7 +106,7 @@ fn program_folders() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
         for f in [here.clone(), "$here/ngspice", "$here/ngspice/bin", "$here/../Resources/ngspice/bin", "$here/../lib/ngspice/bin", "$here/../libexec"] { out.push(f.clone()) }
     }
     let list = env_text("PATH")
-    for f in list.split(if on_windows() { ";" } else { ":" }) { if !f.is_empty() { out.push(slashed(f)) } }
+    for f in simulator_paths(list, on_windows()) { out.push(f.clone()) }
     if on_windows() {
         for v in ["ProgramFiles", "ProgramFiles(x86)", "SystemDrive"] {
             let root = slashed(env_text(v))
@@ -130,7 +152,7 @@ struct Plan {
     circuit: Circuit, names: Names, deck: str, raw: bool = false, command: str, posts: Vec<str>, signals: Vec<str>, measures: Vec<str>,
     max_points: u64, every_nth: bool, max_values: u64, timeout_ms: u64, include_netlist: bool, saved_only: bool = false,
     events: bool = true, broken: Vec<BrokenPin>, topology: Vec<Problem>, notes: Vec<Problem>, program: str = "", code_models: str = "",
-    load_models: bool = false, scratch: str = "", started: u64, written: u64 = 0,
+    load_models: bool = false, model_files: Vec<str> = [], scratch: str = "", started: u64, written: u64 = 0,
 }
 
 @derive(Copy, Eq)
@@ -227,9 +249,7 @@ fn Job.send(mut j: Job, mut c: std.sys.IoChild, lines: Vec<str>) -> bool {
 fn opening(p: Plan) -> Vec<str> needs { std.sys.Fs } {
     // An interactive ngspice asks whether to go on after a bad parameter, and would take our next line for the answer.
     let out: Vec<str> = ["set noaskquit", "unset interactive", "set nomoremode", "version -s"]
-    if p.load_models {
-        for e in (try std.sys.Fs.list(p.code_models)).ok() ?? [] { if e.name.ends_with(".cm") { out.push("codemodel ${p.code_models}/${e.name}") } }
-    }
+    for i in 0..p.model_files.len() { out.push(model_command(i)) }
     out.push("echo @@open")
     // A project without a workbook simulates as LTspice and PSpice do, whatever its setting.
     let mode = mode_command(if p.circuit.settings.workbook.is_empty() { 4 } else { p.circuit.settings.mode })
@@ -240,9 +260,24 @@ fn opening(p: Plan) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+fn model_command(i: u64) -> str { "codemodel $$BLOOD_CM_$i" }
+
+fn model_environment(base: [str], files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in base { if !eeschema.erc.upper(e).starts_with("BLOOD_CM_") { out.push(e.clone()) } }
+    for i in 0..files.len() { out.push("BLOOD_CM_$i=${files[i]}") }
+    out
+}
+
 fn spawn(p: Plan, folder: str, log: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    // ngspice splits raw paths on spaces and retains double quotes in codemodel.
+    // Its variable expansion passes each path as a single argument.
+    let child = child_env(folder, p.circuit.shelf.folder)
+    if !p.model_files.is_empty() {
+        child = model_environment(child, p.model_files)
+    }
     let cmd = std.sys.Command {
-        program: p.program.clone(), args: ["-p"], cwd: folder.clone(), env: .Some(child_env(folder, p.circuit.shelf.folder)),
+        program: p.program.clone(), args: ["-p"], cwd: folder.clone(), env: .Some(child),
         stdout: .Null, stderr: .Null, timeout_ns: 0,
     }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -287,11 +322,17 @@ fn Runner.launch(mut r: Runner, p: Plan) -> Option<str> needs { std.sys.Clock, s
     if !why.is_empty() { return .Some(why) }
     copy_startup(folder)
     let job = Job { plan: p.clone(), folder: folder.clone(), sent: Set.new(), launched: std.sys.Clock.now() }
-    let made = try spawn(p, folder, "log")
+    // Keep one list for the initial process and any restarted measurement process.
+    if p.load_models {
+        for e in (try std.sys.Fs.list(p.code_models)).ok() ?? [] {
+            if e.name.ends_with(".cm") { job.plan.model_files.push("${p.code_models}/${e.name}") }
+        }
+    }
+    let made = try spawn(job.plan, folder, "log")
     match move made {
         .Ok(c) => {
             std.sys.write_text("$folder/pid", "${std.sys.IoChild.pid(c)}") ?? ()
-            let lines = opening(p)
+            let lines = opening(job.plan)
             for l in ["set filetype=binary", "run out.raw", "echo @@ran"] { lines.push(l.clone()) }
             job.send(mut c, lines)
             r.hold(move c)
@@ -898,4 +939,15 @@ test "marks and measures" {
     let m = measure_words(".meas f3 WHEN vdb(/out)=-3", "AC")
     assert m.0 == "ac f3 WHEN vdb(/out)=-3" && m.1 == "f3"
     assert is_sparam("s_1_2") && !is_sparam("s_1_") && !is_sparam("x_1_2")
+}
+
+test "ngspice search keeps quoted Windows folders and literal Unix names" {
+    assert simulator_paths("\"C:\\Program Files\\Spice;64\\bin\";;D:\\bin;", true) == ["C:/Program Files/Spice;64/bin", "D:/bin"]
+    assert simulator_paths(":/opt/Home Brew/bin::/usr/bin", false) == ["/opt/Home Brew/bin", "/usr/bin"]
+}
+
+test "ngspice receives each code model as one environment value" {
+    assert model_command(2) == r"codemodel $BLOOD_CM_2"
+    assert model_environment(["HOME=work", "blood_cm_0=old"], ["C:/User's Models/analog.cm", "a b.cm"]) ==
+        ["HOME=work", "BLOOD_CM_0=C:/User's Models/analog.cm", "BLOOD_CM_1=a b.cm"]
 }
