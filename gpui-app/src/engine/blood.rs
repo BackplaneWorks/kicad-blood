@@ -25,6 +25,8 @@ mod fill;
 mod drag_shapes;
 #[path = "exposed.rs"]
 mod exposed;
+#[path = "new_ids.rs"]
+mod new_ids;
 #[path = "routing.rs"]
 mod routing;
 #[path = "arc_drag.rs"]
@@ -473,37 +475,55 @@ fn open_doc(path: &Path) -> R<Doc> {
     profile.mark("engine_load");
     // From before the file is read, so that a change during the read is noticed.
     let stamp = Stamp::of(path);
-    let mut h = 0;
     let routable = path.extension().is_some_and(|e| e == "kicad_pcb");
-    let code = if let Some(name) = path.to_str() {
-        if name.contains('\0') {
-            return Err("Invalid path".into());
-        }
-        if routable {
-            unsafe { api().kb_doc_open_routable(name.as_ptr(), name.len(), &mut h) }
-        } else {
-            unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
-        }
-    } else {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if routable {
+    let from_bytes = |bytes: &[u8]| {
+        let mut h = 0;
+        let code = if routable {
             unsafe { api().kb_doc_open_bytes_routable(bytes.as_ptr(), bytes.len(), &mut h) }
         } else {
             unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
-        }
+        };
+        status("open", code).map_err(|e| format!("{}: {e}", path.display())).map(|_| h)
     };
-    status("open", code).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = if let Some(name) = path.to_str() {
+        if name.contains('\0') {
+            return Err("Invalid path".into());
+        }
+        let mut h = 0;
+        let code = if routable {
+            unsafe { api().kb_doc_open_routable(name.as_ptr(), name.len(), &mut h) }
+        } else {
+            unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+        };
+        status("open", code).map_err(|e| format!("{}: {e}", path.display()))?;
+        h
+    } else {
+        from_bytes(&fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)?
+    };
     profile.mark("blood_open");
-    let mut doc = Doc::default();
-    doc.h = h;
-    status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
-    doc.show(std::sync::Arc::new(Open {
-        h,
-        views: Default::default(),
-        project: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-        folder: path.parent().unwrap_or(Path::new("")).to_owned(),
-        kept: std::sync::Mutex::new(if routable { (via_stacks::Stacks::of_file(path), board_text::Fonts::of_board(path)) } else { Default::default() }),
-    }))?;
+    let shown = |h: u64| {
+        let mut doc = Doc::default();
+        doc.h = h;
+        status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
+        doc.show(std::sync::Arc::new(Open {
+            h,
+            views: Default::default(),
+            project: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            folder: path.parent().unwrap_or(Path::new("")).to_owned(),
+            kept: std::sync::Mutex::new(if routable { (via_stacks::Stacks::of_file(path), board_text::Fonts::of_board(path)) } else { Default::default() }),
+        }))?;
+        R::Ok(doc)
+    };
+    let mut doc = shown(h)?;
+    // An item is edited by its id. Files out of scripts have items without.
+    let nameless = |t: &Raw| (t.uuid_hi, t.uuid_lo) == (0, 0) && !matches!(t.kind, KB_ITEM_ZONE | KB_ITEM_PIN | KB_ITEM_FIELD);
+    if doc.items.iter().any(nameless)
+        && let Some(text) = fs::read_to_string(path).ok().as_deref().and_then(new_ids::filled)
+        && Stamp::of(path) == stamp
+    {
+        h = from_bytes(text.as_bytes())?;
+        doc = shown(h)?;
+    }
     agents::offer(h, path, stamp);
     Ok(doc)
 }
