@@ -1,6 +1,7 @@
 namespace kicad_cli.step
 
 /// What a 3D model file holds. KiCad looks at the first lines, not at the ending, except for VRML and packed files.
+/// An IGES file that can be read is told as STEP; of another one `Iges` says why not.
 pub enum ModelText { Step(str), Iges(str), Vrml, Unknown, Unpackable(str) }
 
 /// `packed` files stand at their own size: KiCad drops the scale of the part for them.
@@ -13,17 +14,19 @@ pub fn model_file(path: str, raw: [u8]) -> ModelFile {
     let dot = path.rfind(".") ?? path.len()
     let slash = path.rfind("/") ?? 0
     let ending = if dot > slash && dot < path.len() { path[dot + 1..path.len()].lower() } else { "" }
+    let start = if path.contains("/") { slash + 1 } else { 0 }
+    let name = path[start..std.num.max(start, if dot > slash { dot } else { path.len() })].clone()
     if ending == "wrl" || ending == "wrz" { return ModelFile { holds: .Vrml, packed: false } }
     if ending == "idf" || ending == "emn" { return ModelFile { holds: .Unknown, packed: false } }
     if ending == "stpz" || ending == "gz" {
         let plain = unpacked(raw) catch { Unpacked { why } => return ModelFile { holds: .Unpackable(why), packed: true } }
-        return ModelFile { holds: model_text(plain.view_of()), packed: true }
+        return ModelFile { holds: model_text(plain.view_of(), name), packed: true }
     }
-    ModelFile { holds: model_text(raw), packed: false }
+    ModelFile { holds: model_text(raw, name), packed: false }
 }
 
 /// Some older exporters used local code pages in product labels.
-priv fn model_text(raw: [u8]) -> ModelText {
+priv fn model_text(raw: [u8], name: str) -> ModelText {
     let at: u64 = 0
     // The header may follow up to two lines of comment.
     for _ in 0..3u64 {
@@ -31,11 +34,16 @@ priv fn model_text(raw: [u8]) -> ModelText {
         while end < raw.len() && raw[end] != '\n' && end - at < 81 { end += 1 }
         let line = std.text.from_utf8_lossy(raw[at..end])
         if line.starts_with("ISO-10303-21;") || line.contains("urn:oid:1.0.10303.") { return .Step(std.text.from_utf8_lossy(raw)) }
-        if end - at > 72 && raw[at + 72] == 'S' && (end - at == 80 || (end - at == 81 && raw[at + 80] == '\r')) { return .Iges(std.text.from_utf8_lossy(raw)) }
+        if end - at > 72 && raw[at + 72] == 'S' && (end - at == 80 || (end - at == 81 && raw[at + 80] == '\r')) { return iges_text(raw, name) }
         if !line.starts_with("/*") || end >= raw.len() || raw[end] != '\n' { break }
         at = end + 1
     }
     .Unknown
+}
+
+priv fn iges_text(raw: [u8], name: str) -> ModelText {
+    let told = iges_step(std.text.from_utf8_lossy(raw), name) catch { NotIges { why } => return .Iges(why) }
+    .Step(told)
 }
 
 /// The files to try for a part, best first: the one the board names, or those that stand in for a VRML model.
@@ -58,7 +66,7 @@ pub fn pressed_flat(p: pcbnew.models3d.Model3DPlacement) -> bool {
 /// Adds what KiCad says about a file it finds no model in.
 pub fn why_unread(file: ModelFile, path: str, mut said: Vec<str>) {
     if file.holds is .Unknown { said.push("Cannot identify actual file type for '$path'.") }
-    if file.holds is .Iges(_) { said.push("Cannot import $path: IGES models are not supported so far.") }
+    if file.holds is .Iges(why) { said.push("Cannot import $path: an IGES model with $why.") }
     if file.holds is .Unpackable(why) {
         if !why.is_empty() { said.push(why.clone()) }
         said.push("failed to decompress '$path'.")
