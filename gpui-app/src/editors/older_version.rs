@@ -522,12 +522,18 @@ impl OlderVersion {
 impl gpui::EntityInputHandler for OlderVersion {
     fn text_for_range(
         &mut self,
-        _: std::ops::Range<usize>,
-        _: &mut Option<std::ops::Range<usize>>,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        if !matches!(self.step, Step::Choose) || self.busy {
+            return None;
+        }
+        let field = if self.editing_variant { &self.variant } else { &self.folder };
+        let (text, adj) = field.text_for_utf16_range(range_utf16);
+        *adjusted_range = Some(adj);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -536,8 +542,11 @@ impl gpui::EntityInputHandler for OlderVersion {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<gpui::UTF16Selection> {
-        (matches!(self.step, Step::Choose) && !self.busy)
-            .then_some(gpui::UTF16Selection { range: 0..0, reversed: false })
+        if !matches!(self.step, Step::Choose) || self.busy {
+            return None;
+        }
+        let field = if self.editing_variant { &self.variant } else { &self.folder };
+        Some(field.utf16_selection())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
@@ -554,21 +563,28 @@ impl gpui::EntityInputHandler for OlderVersion {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<std::ops::Range<usize>>,
+        range_utf16: Option<std::ops::Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_mark = self.ime_marked_utf16 > 0;
         self.ime_marked_utf16 = 0;
         if !matches!(self.step, Step::Choose) || self.busy {
+            if had_mark {
+                cx.notify();
+            }
             return;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
+        if clean.is_empty() && range_utf16.is_none() {
+            if had_mark {
+                cx.notify();
+            }
             return;
         }
         let field = if self.editing_variant { &mut self.variant } else { &mut self.folder };
-        field.insert(&clean);
+        field.replace_utf16_range(range_utf16, &clean);
         if !self.editing_variant
             && self.picked_folder.as_ref().is_some_and(|p| p.to_string_lossy() != field.text)
         {

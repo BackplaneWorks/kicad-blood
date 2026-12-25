@@ -509,7 +509,7 @@ impl Manager {
         cx.notify();
     }
 
-    fn insert_ime_text(&mut self, raw: &str) -> bool {
+    fn insert_ime_text(&mut self, range_utf16: Option<std::ops::Range<usize>>, raw: &str) -> bool {
         let Some(&index) = self.table.indexes().get(self.selected) else {
             return false;
         };
@@ -517,11 +517,11 @@ impl Manager {
             return false;
         };
         let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
+        if clean.is_empty() && range_utf16.is_none() {
             return false;
         }
         self.reload.cancel(&mut self.message);
-        text.insert(&clean);
+        text.replace_utf16_range(range_utf16, &clean);
         put(&mut self.table.root.items_mut()[index], *i, &text.text);
         self.message = None;
         true
@@ -531,12 +531,15 @@ impl Manager {
 impl EntityInputHandler for Manager {
     fn text_for_range(
         &mut self,
-        _: std::ops::Range<usize>,
-        _: &mut Option<std::ops::Range<usize>>,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        let (_, text) = self.editing.as_ref()?;
+        let (sub, adj) = text.text_for_utf16_range(range_utf16);
+        *adjusted_range = Some(adj);
+        Some(sub)
     }
 
     fn selected_text_range(
@@ -545,9 +548,7 @@ impl EntityInputHandler for Manager {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        self.editing
-            .as_ref()
-            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+        self.editing.as_ref().map(|(_, text)| text.utf16_selection())
     }
 
     fn marked_text_range(
@@ -567,14 +568,14 @@ impl EntityInputHandler for Manager {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<std::ops::Range<usize>>,
+        range_utf16: Option<std::ops::Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let had_mark = self.ime_marked_utf16 != 0;
         self.ime_marked_utf16 = 0;
-        if self.insert_ime_text(text) || had_mark {
+        if self.insert_ime_text(range_utf16, text) || had_mark {
             cx.notify();
         }
     }

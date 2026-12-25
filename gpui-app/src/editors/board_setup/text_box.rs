@@ -58,6 +58,57 @@ impl TextBox {
         let new = if self.lines { new } else { new.replace('\n', " ").trim().to_owned() };
         self.put(&new, false);
     }
+    /// Converts a UTF-8 byte index in `self.text` to a UTF-16 code-unit offset.
+    pub fn byte_to_utf16(&self, byte_idx: usize) -> usize {
+        let clamped = byte_idx.min(self.text.len());
+        let mut utf16 = 0;
+        for (i, ch) in self.text.char_indices() {
+            if i >= clamped {
+                break;
+            }
+            utf16 += ch.len_utf16();
+        }
+        utf16
+    }
+    /// Converts a UTF-16 code-unit offset to a valid UTF-8 char boundary in `self.text`.
+    pub fn utf16_to_byte(&self, utf16_offset: usize) -> usize {
+        let mut utf16 = 0;
+        for (i, ch) in self.text.char_indices() {
+            if utf16 >= utf16_offset {
+                return i;
+            }
+            utf16 += ch.len_utf16();
+        }
+        self.text.len()
+    }
+    /// Current selection in UTF-16 code units, preserving reversed direction (`caret < anchor`).
+    pub fn utf16_selection(&self) -> gpui::UTF16Selection {
+        let a = self.byte_to_utf16(self.anchor);
+        let c = self.byte_to_utf16(self.caret);
+        gpui::UTF16Selection { range: a.min(c)..a.max(c), reversed: c < a }
+    }
+    /// Extracts the text for a UTF-16 range and returns the snapped UTF-16 range for IME reconversion.
+    pub fn text_for_utf16_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> (String, std::ops::Range<usize>) {
+        let start_b = self.utf16_to_byte(range.start);
+        let end_b = self.utf16_to_byte(range.end).max(start_b);
+        let adj = self.byte_to_utf16(start_b)..self.byte_to_utf16(end_b);
+        (self.text[start_b..end_b].to_owned(), adj)
+    }
+    /// Replaces either an explicit UTF-16 range or the current selection with `new`.
+    pub fn replace_utf16_range(&mut self, range: Option<std::ops::Range<usize>>, new: &str) {
+        if let Some(r) = range {
+            let start_b = self.utf16_to_byte(r.start);
+            let end_b = self.utf16_to_byte(r.end).max(start_b);
+            self.go(start_b, false);
+            self.go(end_b, true);
+        }
+        let new = new.replace("\r\n", "\n");
+        let new = if self.lines { new } else { new.replace('\n', " ") };
+        self.put(&new, true);
+    }
     fn put(&mut self, new: &str, typed: bool) {
         let range = self.selected();
         if range.is_empty() && new.is_empty() {
@@ -226,5 +277,36 @@ mod tests {
         assert_eq!(b.caret, 13);
         b.insert("1\r\n2");
         assert!(b.text.ends_with("abcd1\n2ef"));
+    }
+
+    #[test]
+    fn utf16_selection_reconversion_and_replace_handle_surrogate_pairs_and_reversed_selection() {
+        let mut b = TextBox::line("A😀B".into());
+        // Select '😀' backwards (byte 5 -> byte 1): UTF-16 range is 1..3, reversed = true.
+        b.go(5, false);
+        b.go(1, true);
+        let sel = b.utf16_selection();
+        assert_eq!(sel.range, 1..3);
+        assert!(sel.reversed);
+
+        // IME reconversion text_for_utf16_range returns the exact emoji and adjusted UTF-16 range.
+        let (sub, adj) = b.text_for_utf16_range(1..3);
+        assert_eq!(sub, "😀");
+        assert_eq!(adj, 1..3);
+
+        // Mid-surrogate UTF-16 index (2) snaps safely to a UTF-8 char boundary without panicking.
+        let (_, snapped) = b.text_for_utf16_range(2..4);
+        assert_eq!(snapped, 3..4);
+
+        // Committing "C" replaces the backwards selection and yields "ACB" with caret at UTF-16 2.
+        b.replace_utf16_range(None, "C");
+        assert_eq!(b.text, "ACB");
+        assert_eq!(b.utf16_selection().range, 2..2);
+        assert!(!b.utf16_selection().reversed);
+
+        // Explicit UTF-16 range replacement works for IME reconversion commits.
+        b.replace_utf16_range(Some(1..2), "XY");
+        assert_eq!(b.text, "AXYB");
+        assert_eq!(b.utf16_selection().range, 3..3);
     }
 }
