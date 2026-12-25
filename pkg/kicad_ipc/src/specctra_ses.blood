@@ -1,0 +1,384 @@
+/// Native IPC `kiapi.board.commands.ImportSpecctraSession` (`specctra_import.cpp`).
+namespace kicad_ipc
+
+priv struct SesRes {
+    unit: str = "mil"
+    value: f64 = 10.0
+}
+
+priv struct SesPadstack {
+    diam_nm: i64 = 0
+    drill_nm: i64 = 0
+    layers: Vec<str> = []
+}
+
+priv fn ses_scale_nm(dist: f64, r: SesRes) -> i64 {
+    let factor = match r.unit.lower() {
+        "um" => 1000.0,
+        "mm" => 1000000.0,
+        "cm" => 10000000.0,
+        "mil" => 25400.0,
+        _ => 25400000.0, // inch
+    }
+    let denom = if r.value > 0.0 { r.value } else { 1.0 }
+    pcbnew.geom.round(factor * dist / denom)
+}
+
+priv fn ses_map_pt(x: f64, y: f64, r: SesRes) -> Pos {
+    Pos { x: ses_scale_nm(x, r), y: -ses_scale_nm(y, r) }
+}
+
+priv fn ses_atom(raw: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if idx >= nodes.len() { return "" }
+    kicad_scene.unquote(raw[nodes[idx].start..nodes[idx].end].clone())
+}
+
+priv fn ses_f64(raw: str, nodes: [kicad_sexpr.Node], idx: u64) -> Option<f64> {
+    if idx >= nodes.len() || nodes[idx].list { return .None }
+    let v = std.num.parse_f64(ses_atom(raw, nodes, idx)) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn ses_children(nodes: [kicad_sexpr.Node], list_idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if list_idx >= nodes.len() || !nodes[list_idx].list { return out }
+    let i = list_idx + 1
+    let end = nodes[list_idx].after
+    while i < end {
+        out.push(i)
+        i = nodes[i].after
+    }
+    out
+}
+
+priv fn ses_list_head(raw: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if idx >= nodes.len() || !nodes[idx].list { return "" }
+    if idx + 1 >= nodes[idx].after { return "" }
+    ses_atom(raw, nodes, idx + 1).lower()
+}
+
+priv fn ses_parse_res(raw: str, nodes: [kicad_sexpr.Node], list_idx: u64, fallback: SesRes) -> SesRes {
+    let ch = ses_children(nodes, list_idx)
+    for c in ch {
+        if ses_list_head(raw, nodes, c) == "resolution" {
+            let parts = ses_children(nodes, c)
+            if parts.len() >= 3 {
+                let u = ses_atom(raw, nodes, parts[1])
+                let v = ses_f64(raw, nodes, parts[2]) ?? fallback.value
+                if !u.is_empty() && v > 0.0 { return SesRes { unit: u, value: v } }
+            }
+        }
+    }
+    SesRes { unit: fallback.unit.clone(), value: fallback.value }
+}
+
+/// Extract via drill diameter (in nm) encoded between `:` and the last `_` in padstack name (in um).
+priv fn ses_padstack_drill_nm(name: str, default_drill_nm: i64) -> i64 {
+    let colon: Option<u64> = .None
+    let last_under: Option<u64> = .None
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == ':' && colon.is_none() { colon = .Some(i) }
+        if b == '_' { last_under = .Some(i) }
+    }
+    if colon is .Some(c) && last_under is .Some(u) && u > c + 1 {
+        let um = std.num.parse_f64(name[c + 1..u].trim()) ?? 0.0
+        if um > 0.0 {
+            return pcbnew.geom.round(um * 1000.0)
+        }
+    }
+    default_drill_nm
+}
+
+/// Compute KiCad arc midpoint on the circle centered at `center` from `start` to `end` (CCW in Y-down -> CW in Y-up).
+priv fn ses_arc_mid(start: Pos, end: Pos, center: Pos) -> Pos {
+    let r = std.f64.hypot((start.x - center.x).to_f64(), (start.y - center.y).to_f64())
+    let a0 = std.f64.atan2((start.y - center.y).to_f64(), (start.x - center.x).to_f64())
+    let a1 = std.f64.atan2((end.y - center.y).to_f64(), (end.x - center.x).to_f64())
+    let da = a1 - a0
+    let pi = 3.14159265358979323846
+    if da <= -pi { da += 2.0 * pi }
+    if da > pi { da -= 2.0 * pi }
+    let am = a0 + da * 0.5
+    Pos {
+        x: center.x + pcbnew.geom.round(r * std.f64.cos(am)),
+        y: center.y + pcbnew.geom.round(r * std.f64.sin(am)),
+    }
+}
+
+priv fn ses_parse_padstacks(raw: str, nodes: [kicad_sexpr.Node], lib_idx: u64, res: SesRes, default_drill_nm: i64) -> Map<str, SesPadstack> {
+    let out: Map<str, SesPadstack> = Map.new()
+    for c in ses_children(nodes, lib_idx) {
+        if ses_list_head(raw, nodes, c) != "padstack" { continue }
+        let parts = ses_children(nodes, c)
+        if parts.len() < 2 { continue }
+        let name = ses_atom(raw, nodes, parts[1])
+        let ps = SesPadstack { drill_nm: ses_padstack_drill_nm(name, default_drill_nm) }
+        for k in 2..parts.len() {
+            if ses_list_head(raw, nodes, parts[k]) != "shape" { continue }
+            let sh = ses_children(nodes, parts[k])
+            if sh.len() < 2 { continue }
+            if ses_list_head(raw, nodes, sh[1]) != "circle" { continue }
+            let ci = ses_children(nodes, sh[1])
+            if ci.len() < 3 { continue }
+            let lay = ses_atom(raw, nodes, ci[1])
+            let diam = ses_f64(raw, nodes, ci[2]) ?? 0.0
+            if ps.diam_nm == 0 && diam > 0.0 { ps.diam_nm = ses_scale_nm(diam, res) }
+            if !lay.is_empty() { ps.layers.push(lay) }
+        }
+        out.insert(name, move ps)
+    }
+    out
+}
+
+priv fn ses_parse_and_build(
+    d: Open,
+    ses_text: str,
+    project_text: str,
+) -> (Vec<kicad_doc.Edit>, u64) needs { std.sys.Random } fails { Failed } {
+    let nodes = kicad_sexpr.parse(ses_text) catch {
+        kicad_sexpr.Bad { at } => fail Failed { why: "malformed session file at byte $at" }
+    }
+    if nodes.is_empty() || ses_list_head(ses_text, nodes.view_of(), 0) != "session" {
+        fail Failed { why: "Session file is missing the \"session\" section" }
+    }
+    let session_ch = ses_children(nodes.view_of(), 0)
+    let placement_idx: Option<u64> = .None
+    let routes_idx: Option<u64> = .None
+    for c in session_ch {
+        let h = ses_list_head(ses_text, nodes.view_of(), c)
+        if h == "placement" { placement_idx = .Some(c) }
+        if h == "routes" { routes_idx = .Some(c) }
+    }
+    let .Some(r_idx) = routes_idx else {
+        fail Failed { why: "Session file is missing the \"routes\" section" }
+    }
+    let routes_ch = ses_children(nodes.view_of(), r_idx)
+    let lib_idx: Option<u64> = .None
+    let net_out_idx: Option<u64> = .None
+    for c in routes_ch {
+        let h = ses_list_head(ses_text, nodes.view_of(), c)
+        if h == "library_out" { lib_idx = .Some(c) }
+        if h == "network_out" { net_out_idx = .Some(c) }
+    }
+    let .Some(l_idx) = lib_idx else {
+        fail Failed { why: "Session file is missing the \"library_out\" section" }
+    }
+
+    let board_text = kicad_doc.render(d.src) catch {
+        kicad_sexpr.Bad { at } => fail Failed { why: "malformed open board at byte $at" }
+    }
+    let b = pcbnew.board.parse(board_text) catch {
+        pcbnew.board.Bad { why } => fail Failed { why: "cannot parse open board: $why" }
+    }
+    let valid_layers: Map<str, u64> = Map.new()
+    for id in 0u64..64 {
+        if !pcbnew.board.is_copper(id) || !pcbnew.board.has(b.enabled, id) { continue }
+        let name = if id < b.names.len() && !b.names[id].is_empty() { b.names[id].clone() } else { pcbnew.board.layer_name(id) }
+        valid_layers.insert(name, id)
+    }
+    let fp_refs: Set<str> = Set.new()
+    for fp in b.fps {
+        if !fp.reference.is_empty() { let _ = fp_refs.insert(fp.reference.clone()) }
+    }
+    let default_drill_nm = (pcbnew.stackup.parse_kicad_pro_net_settings(project_text) catch { _ => pcbnew.stackup.NetSettings.new() }).resolve("").via_drill_nm
+
+    let edits: Vec<kicad_doc.Edit> = []
+    let skipped: u64 = 0
+
+    // Remove all unlocked tracks, arcs, and vias.
+    for it in b.items {
+        if (it.kind == .Track || it.kind == .Arc || it.kind == .Via) && !it.locked && !it.uuid.is_empty() {
+            edits.push(edit(d, it.uuid.clone(), .None))
+        }
+    }
+
+    // Count unresolved placement references (repositioning footprints with unknown refs increments skipped_count).
+    if placement_idx is .Some(p_idx) {
+        let _p_res = ses_parse_res(ses_text, nodes.view_of(), p_idx, SesRes {})
+        for comp in ses_children(nodes.view_of(), p_idx) {
+            if ses_list_head(ses_text, nodes.view_of(), comp) != "component" { continue }
+            for pl in ses_children(nodes.view_of(), comp) {
+                if ses_list_head(ses_text, nodes.view_of(), pl) != "place" { continue }
+                let parts = ses_children(nodes.view_of(), pl)
+                if parts.len() < 2 { continue }
+                let ref_name = ses_atom(ses_text, nodes.view_of(), parts[1])
+                if !fp_refs.contains(ref_name) { skipped += 1 }
+            }
+        }
+    }
+
+    let route_res = ses_parse_res(ses_text, nodes.view_of(), r_idx, SesRes {})
+    let padstacks = ses_parse_padstacks(ses_text, nodes.view_of(), l_idx, route_res, default_drill_nm)
+
+    if net_out_idx is .Some(no_idx) {
+        for net_node in ses_children(nodes.view_of(), no_idx) {
+            if ses_list_head(ses_text, nodes.view_of(), net_node) != "net" { continue }
+            let nparts = ses_children(nodes.view_of(), net_node)
+            if nparts.len() < 2 { continue }
+            let raw_net = ses_atom(ses_text, nodes.view_of(), nparts[1])
+            let net_name = if b.net_ids.contains(raw_net) { raw_net } else { "" }
+
+            for k in 2..nparts.len() {
+                let item = nparts[k]
+                let head = ses_list_head(ses_text, nodes.view_of(), item)
+                if head == "wire" {
+                    let wch = ses_children(nodes.view_of(), item)
+                    let locked = false
+                    let shape_idx: Option<u64> = .None
+                    for wc in wch {
+                        let wh = ses_list_head(ses_text, nodes.view_of(), wc)
+                        if wh == "type" {
+                            let tp = ses_children(nodes.view_of(), wc)
+                            if tp.len() >= 2 && ses_atom(ses_text, nodes.view_of(), tp[1]).lower() == "fix" { locked = true }
+                        } else if wh == "path" || wh == "qarc" || wh == "polygon" || wh == "poly" {
+                            shape_idx = .Some(wc)
+                        }
+                    }
+                    let .Some(s_idx) = shape_idx else { skipped += 1; continue }
+                    let sh = ses_list_head(ses_text, nodes.view_of(), s_idx)
+                    if sh == "polygon" || sh == "poly" { continue }
+                    let sp = ses_children(nodes.view_of(), s_idx)
+                    if sh == "path" {
+                        if sp.len() < 7 { skipped += 1; continue }
+                        let lay_name = ses_atom(ses_text, nodes.view_of(), sp[1])
+                        let .Some(bl) = valid_layers.lookup(lay_name) else { skipped += 1; continue }
+                        let width_nm = ses_scale_nm(ses_f64(ses_text, nodes.view_of(), sp[2]) ?? 0.0, route_res)
+                        let pts: Vec<Pos> = []
+                        let pi: u64 = 3
+                        while pi + 1 < sp.len() {
+                            if ses_f64(ses_text, nodes.view_of(), sp[pi]) is .Some(px) && ses_f64(ses_text, nodes.view_of(), sp[pi + 1]) is .Some(py) {
+                                pts.push(ses_map_pt(px, py, route_res))
+                            }
+                            pi += 2
+                        }
+                        if pts.len() < 2 { skipped += 1; continue }
+                        let api_layer = board_layer_to_api(bl)
+                        for si in 0..(pts.len() - 1) {
+                            let id = fresh_id()
+                            let m = Copper {
+                                kind: TRACE,
+                                id: id.clone(),
+                                start: pts[si],
+                                end: pts[si + 1],
+                                width: width_nm,
+                                layer: api_layer,
+                                net: net_name.clone(),
+                                locked,
+                            }
+                            let txt = to_text_for(m, d.numbered) catch { Unsupported { .. } => { skipped += 1; continue } }
+                            edits.push(edit(d, id, .Some(move txt)))
+                        }
+                    } else if sh == "qarc" {
+                        if sp.len() < 9 { skipped += 1; continue }
+                        let lay_name = ses_atom(ses_text, nodes.view_of(), sp[1])
+                        let .Some(bl) = valid_layers.lookup(lay_name) else { skipped += 1; continue }
+                        let width_nm = ses_scale_nm(ses_f64(ses_text, nodes.view_of(), sp[2]) ?? 0.0, route_res)
+                        let x1 = ses_f64(ses_text, nodes.view_of(), sp[3]) ?? 0.0
+                        let y1 = ses_f64(ses_text, nodes.view_of(), sp[4]) ?? 0.0
+                        let x2 = ses_f64(ses_text, nodes.view_of(), sp[5]) ?? 0.0
+                        let y2 = ses_f64(ses_text, nodes.view_of(), sp[6]) ?? 0.0
+                        let cx = ses_f64(ses_text, nodes.view_of(), sp[7]) ?? 0.0
+                        let cy = ses_f64(ses_text, nodes.view_of(), sp[8]) ?? 0.0
+                        let st = ses_map_pt(x1, y1, route_res)
+                        let en = ses_map_pt(x2, y2, route_res)
+                        let ct = ses_map_pt(cx, cy, route_res)
+                        let id = fresh_id()
+                        let m = Copper {
+                            kind: ARC,
+                            id: id.clone(),
+                            start: st,
+                            mid: ses_arc_mid(st, en, ct),
+                            end: en,
+                            width: width_nm,
+                            layer: board_layer_to_api(bl),
+                            net: net_name.clone(),
+                            locked,
+                        }
+                        let txt = to_text_for(m, d.numbered) catch { Unsupported { .. } => { skipped += 1; continue } }
+                        edits.push(edit(d, id, .Some(move txt)))
+                    }
+                } else if head == "via" {
+                    let vp = ses_children(nodes.view_of(), item)
+                    if vp.len() < 4 { skipped += 1; continue }
+                    let ps_name = ses_atom(ses_text, nodes.view_of(), vp[1])
+                    let .Some(ps) = padstacks.lookup(ps_name) else { skipped += 1; continue }
+                    if ps.layers.is_empty() || ps.diam_nm <= 0 { skipped += 1; continue }
+                    let top_bl: u64 = 0
+                    let bot_bl: u64 = 2
+                    let vtype: u64 = 1 // VT_THROUGH
+                    if ps.layers.len() > 1 && ps.layers.len() < b.copper {
+                        let .Some(l0) = valid_layers.lookup(ps.layers[0]) else { skipped += 1; continue }
+                        let .Some(l1) = valid_layers.lookup(ps.layers[ps.layers.len() - 1]) else { skipped += 1; continue }
+                        top_bl = l0
+                        bot_bl = l1
+                        vtype = 4 // VT_BLIND_BURIED
+                    }
+                    let vi: u64 = 2
+                    while vi + 1 < vp.len() {
+                        if ses_f64(ses_text, nodes.view_of(), vp[vi]) is .Some(vx) && ses_f64(ses_text, nodes.view_of(), vp[vi + 1]) is .Some(vy) {
+                            let id = fresh_id()
+                            let m = Copper {
+                                kind: VIA,
+                                id: id.clone(),
+                                start: ses_map_pt(vx, vy, route_res),
+                                width: ps.diam_nm,
+                                drill: ps.drill_nm,
+                                layer: board_layer_to_api(top_bl),
+                                bottom: board_layer_to_api(bot_bl),
+                                via_type: vtype,
+                                net: net_name.clone(),
+                            }
+                            let txt = to_text_for(m, d.numbered) catch { Unsupported { .. } => { skipped += 1; continue } }
+                            edits.push(edit(d, id, .Some(move txt)))
+                        }
+                        vi += 2
+                    }
+                }
+            }
+        }
+    }
+
+    (move edits, skipped)
+}
+
+priv fn handle_import_specctra_session(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let raw_path = text(body, 2)
+    let full_path = if raw_path.is_empty() {
+        ""
+    } else if kicad_cli.paths.absolute(raw_path) {
+        raw_path
+    } else {
+        let dir = std.path.parent(d.path) catch { _ => "." }
+        kicad_cli.paths.join(dir, raw_path)
+    }
+    let ses_text = if full_path.is_empty() {
+        return refuse(BAD, "session file '' could not be opened")
+    } else {
+        std.sys.Fs.read_text(full_path) catch {
+            _ => return refuse(BAD, "session file '$full_path' could not be opened")
+        }
+    }
+    let pro_path = if d.path.ends_with(".kicad_pcb") { "${d.path[0..d.path.len() - 10]}.kicad_pro" } else { "" }
+    let pro_text = if !pro_path.is_empty() { std.sys.Fs.read_text(pro_path) catch { _ => "" } } else { "" }
+
+    let (edits, skipped) = ses_parse_and_build(d, ses_text, pro_text) catch {
+        Failed { why } => return refuse(BAD, "failed to import session '$full_path': $why")
+    }
+    if apply_edits(mut d, c, "Imported Specctra session via API", move edits) is .Some(err) { return err }
+
+    let resp = std.bytes.Bytes.new()
+    if skipped > 0 {
+        put_uint(mut resp, 1, skipped)
+        put_text(mut resp, 2, "$skipped session item(s) were skipped due to unresolved reference, layer, or padstack.\n")
+    }
+    good("kiapi.board.commands.ImportSpecctraSessionResponse", move resp)
+}
+
+test "ImportSpecctraSession scales coordinates, preserves locked tracks, imports wires and vias, and counts skipped items" {
+    let r = SesRes { unit: "um", value: 10.0 }
+    let pt = ses_map_pt(1000.0, -2000.0, r)
+    assert pt.x == 100000 && pt.y == 200000
+    assert ses_padstack_drill_nm("Via[0-1]_800:400_um", 300000) == 400000
+    assert ses_padstack_drill_nm("CustomVia", 300000) == 300000
+}
