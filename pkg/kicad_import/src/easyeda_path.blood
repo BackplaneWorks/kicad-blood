@@ -1,0 +1,186 @@
+namespace kicad_import
+
+// The numbers and paths of EasyEDA's records.
+
+/// A number of a record. What is none is left to KiCad, which refuses the file for it.
+fn easy_number(s: str) -> f64 fails { Broken } {
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == ' ' { from += 1 }
+    if from == s.len() { fail broken("") }
+    for i in from..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { fail broken("") } }
+    std.num.parse_f64(s[from..s.len()]) ?? fail broken("")
+}
+
+/// The place all of a record's coordinates are counted from.
+@derive(Copy)
+struct Zero { x: f64, y: f64 }
+
+/// EasyEDA's unit is ten mils. KiCad keeps no more than 100 nm of it.
+fn easy_size(v: f64) -> f64 { (nearest(v * 254000.0 / 100.0) * 100).to_f64() }
+fn easy_length(s: str) -> f64 fails { Broken } { easy_size(easy_number(s)?) }
+
+fn Zero.at(z: Zero, x: f64, y: f64) -> kicad_plot.P { pt(easy_size(x - z.x).to_i64(), easy_size(y - z.y).to_i64()) }
+fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } { z.at(easy_number(x)?, easy_number(y)?) }
+
+/// The letters of a path's text, read one after the other.
+struct Path { text: str, at: u64 }
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn Path.skip(mut p: Path) { while p.at < p.text.len() && (p.text.byte(p.at) == ' ' || p.text.byte(p.at) == ',') { p.at += 1 } }
+
+fn Path.word(mut p: Path) -> str {
+    p.skip()
+    let from = p.at
+    while p.at < p.text.len() { let c = p.text.byte(p.at); if !digit(c) && c != '.' && c != '-' { break }; p.at += 1 }
+    p.text[from..p.at].clone()
+}
+
+fn Path.number(mut p: Path) -> f64 fails { Broken } { easy_number(p.word())? }
+
+/// Whether another set of numbers follows.
+fn Path.more(mut p: Path) -> bool {
+    p.skip()
+    p.at < p.text.len() && (digit(p.text.byte(p.at)) || p.text.byte(p.at) == '-')
+}
+
+/// What follows an `A`.
+struct Bend { from: kicad_plot.PF, to: kicad_plot.PF, center: kicad_plot.PF, clockwise: bool }
+
+fn Path.bend(mut p: Path, from: kicad_plot.PF) -> Bend fails { Broken } {
+    let radius = p.number()?
+    let _ = p.number()?
+    let _ = p.word()
+    let (large, sweep) = (p.word() == "1", p.word() == "1")
+    let to = kicad_plot.PF { x: p.number()?, y: p.number()? }
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    let h = std.f64.sqrt(std.num.max(0.0, radius * radius - d * d / 4.0))
+    let off = resized_real(kicad_plot.PF { x: -dy, y: dx }, if large != sweep { h } else { -h })
+    Bend { from, to, center: kicad_plot.PF { x: from.x + dx / 2.0 + off.x, y: from.y + dy / 2.0 + off.y }, clockwise: sweep }
+}
+
+fn resized_real(v: kicad_plot.PF, long: f64) -> kicad_plot.PF {
+    if (v.x == 0.0 && v.y == 0.0) || long == 0.0 { return kicad_plot.PF { x: 0.0, y: 0.0 } }
+    let sign = if long < 0.0 { -1.0 } else { 1.0 }
+    let (x, y) = (std.f64.abs(long) * 0.70710678118654752440, std.f64.abs(long) * 0.70710678118654752440)
+    if std.f64.abs(v.x) != std.f64.abs(v.y) {
+        let (a, b) = (v.x * v.x, v.y * v.y)
+        x = std.f64.sqrt(long * long * a / (a + b))
+        y = std.f64.sqrt(long * long * b / (a + b))
+    }
+    kicad_plot.PF { x: (if v.x < 0.0 { -x } else { x }) * sign, y: (if v.y < 0.0 { -y } else { y }) * sign }
+}
+
+/// The arc as KiCad makes it of its ends and its centre.
+fn Zero.arc(z: Zero, b: Bend) -> Node {
+    let (from, to, center) = (z.at(b.from.x, b.from.y), z.at(b.to.x, b.to.y), z.at(b.center.x, b.center.y))
+    let angle = turned(turned(bearing_of(minus(to, center))) - turned(bearing_of(minus(from, center))))
+    if !b.clockwise { angle -= 360.0 }
+    Node { p: from, m: kicad_plot.spin_about(from, center, -angle / 2.0), e: to, round: true }
+}
+
+/// How many points KiCad counts in an open outline.
+fn Ring.count(r: Ring) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.nodes.len() {
+        if i == 0 || !alike(r.nodes[i - 1].e, r.nodes[i].p) || !r.nodes[i].round { n += 1 }
+        if r.nodes[i].round { let way: Vec<kicad_plot.P> = []; kicad_plot.arc_points(mut way, r.nodes[i].p, r.nodes[i].m, r.nodes[i].e, r.error); n += way.len() }
+    }
+    n
+}
+
+/// The outlines a path draws. `closed` ones are joined up, which others are only by a `Z`.
+fn Zero.outlines(z: Zero, text: str, closed: bool, error: i64 = 5000) -> Vec<Ring> fails { Broken } {
+    let out: Vec<Ring> = []
+    let p = Path { text: text.clone(), at: 0 }
+    let ring = Ring { nodes: [], error: error.to_f64() }
+    let last = kicad_plot.PF { x: 0.0, y: 0.0 }
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        p.at += 1
+        if c == 'M' {
+            let to = kicad_plot.PF { x: p.number()?, y: p.number()? }
+            if ring.count() > 1 { if closed { ring.close() }; out.push(ring) }
+            ring = Ring { nodes: [], error: error.to_f64() }
+            ring.point(z.at(to.x, to.y))
+            last = to
+        } else if c == 'Z' {
+            if ring.count() > 2 { ring.close(); out.push(ring) }
+            ring = Ring { nodes: [], error: error.to_f64() }
+        } else if c == 'L' || digit(c) || c == '-' {
+            if c != 'L' { p.at -= 1 }
+            while p.more() {
+                last = kicad_plot.PF { x: p.number()?, y: p.number()? }
+                ring.point(z.at(last.x, last.y))
+            }
+        } else if c == 'A' {
+            while p.more() {
+                let b = p.bend(last)?
+                ring.arc(z.arc(b))
+                last = b.to
+            }
+        } else if c == 'C' {
+            let (a, b, to) = (kicad_plot.PF { x: p.number()?, y: p.number()? }, kicad_plot.PF { x: p.number()?, y: p.number()? }, kicad_plot.PF { x: p.number()?, y: p.number()? })
+            let first = true
+            for q in kicad_plot.curve_points(z.at(last.x, last.y), z.at(a.x, a.y), z.at(b.x, b.y), z.at(to.x, to.y), error) {
+                let at = pt(nearest(q.x), nearest(q.y))
+                // Only where it starts can the curve share a corner.
+                if first { ring.point(at) } else { ring.nodes.push(dot(at)) }
+                first = false
+            }
+            last = to
+        }
+    }
+    if ring.count() > 1 { if closed { ring.close() }; out.push(ring) }
+    out
+}
+
+/// Whether KiCad finds a point inside an outline.
+fn holds(ring: [kicad_plot.P], p: kicad_plot.P) -> bool {
+    if ring.len() < 3 { return false }
+    let into = false
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        if a.y == b.y { continue }
+        if (a.y > p.y) != (b.y > p.y) && p.x - a.x < kicad_plot.rescale(b.x - a.x, p.y - a.y, b.y - a.y) { into = !into }
+    }
+    into
+}
+
+/// Sorts outlines into shapes: each an outline with the holes right inside it. What lies in a hole is a shape again.
+fn nested(rings: [Ring]) -> Vec<Vec<Ring>> {
+    let paths: Vec<Vec<kicad_plot.P>> = []
+    for r in rings { paths.push(r.points()) }
+    let around: Vec<Vec<u64>> = []
+    for j in 0..rings.len() {
+        let over: Vec<u64> = []
+        for i in 0..rings.len() { if i != j && !paths[j].is_empty() && holds(paths[i], paths[j][0]) { over.push(i) } }
+        around.push(over)
+    }
+    let out: Vec<Vec<Ring>> = []
+    let stack: Vec<(u64, Vec<u64>, u64)> = []
+    for i in 0..rings.len() { let k = rings.len() - 1 - i; if around[k].is_empty() { stack.push((k, [], 0)) } }
+    while !stack.is_empty() {
+        let (me, path, home) = stack.pop() catch { _ => break }
+        let place = home
+        if path.len() % 2 == 0 { place = out.len(); out.push([rings[me].clone()]) } else { out[home].push(rings[me].clone()) }
+        path.push(me)
+        path.sort()
+        for i in 0..rings.len() { let k = rings.len() - 1 - i; if around[k] == path { stack.push((k, path.clone(), place)) } }
+    }
+    out
+}
+
+test "paths, with and without letters, and what they enclose" {
+    let z = Zero { x: 100.0, y: 200.0 }
+    let all = z.outlines("M 100 200 L 110 200 110 210,100 210 Z M102 202 104 202 104 204", true)?
+    assert all.len() == 2 && all[0].nodes.len() == 4 && all[1].nodes.len() == 3
+    assert all[0].nodes[2].p.x == 2540000 && all[1].nodes[0].p.y == 508000
+    let shapes = nested(all)
+    assert shapes.len() == 1 && shapes[0].len() == 2
+    let round = z.outlines("M 100 200 A 10 10 0 0 1 110 210", false)?
+    assert round.len() == 1 && round[0].nodes[0].round && round[0].nodes[0].m.x == 1796051
+    let bad = (try z.outlines("M 1 L", true)).is_err()
+    assert bad
+}
