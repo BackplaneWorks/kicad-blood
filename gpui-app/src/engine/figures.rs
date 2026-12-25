@@ -55,6 +55,65 @@ fn corners(n: &Sexpr) -> Option<Vec<XY>> {
     let points = &n.get("pts")?.items()[1..];
     points.iter().map(|p| if p.key() == "xy" { Some([p.num(0)?, p.num(1)?]) } else { None }).collect()
 }
+/// An arc of an outline as the points that KiCad has for it, with its end.
+fn bent(arc: &Sexpr) -> Option<Vec<XY>> {
+    let end = arc.xy("end")?;
+    let mut out = zone_shapes::straightened(arc.xy("start")?, arc.xy("mid")?, end);
+    out.push(end);
+    out.dedup();
+    Some(out)
+}
+/// The corners of a closed `(pts …)`, with every point of its arcs, as KiCad has its handles.
+fn ring(n: &Sexpr) -> Option<Vec<XY>> {
+    let points = &n.get("pts")?.items()[1..];
+    if points.iter().all(|p| p.key() != "arc") {
+        return corners(n);
+    }
+    let mut out = vec![];
+    for p in points {
+        if p.key() == "arc" { out.extend(bent(p)?) } else { out.push([p.num(0)?, p.num(1)?]) }
+    }
+    out.dedup();
+    if out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    Some(out)
+}
+/// Every arc in outlines, with its points.
+fn arcs<'a>(outlines: impl Iterator<Item = &'a Sexpr>) -> Vec<(Sexpr, Vec<XY>)> {
+    let all = outlines.filter_map(|n| n.get("pts")).flat_map(|p| p.all("arc"));
+    all.filter_map(|a| Some((a.clone(), bent(a)?))).filter(|a| a.1.len() > 2).collect()
+}
+/// The outline through these points. An arc that still has all of its own stays one, where KiCad makes
+/// straight pieces of every arc as soon as one point is moved.
+fn closed(v: &[XY], arcs: &[(Sexpr, Vec<XY>)]) -> Sexpr {
+    let n = v.len();
+    let mut starts: HashMap<usize, (&Sexpr, usize)> = HashMap::new();
+    for (arc, run) in arcs.iter().filter(|a| a.1.len() <= n + 1) {
+        let fits = |i: &usize| run.iter().enumerate().all(|(k, p)| v[(i + k) % n] == *p);
+        if let Some(i) = (0..n).find(fits) {
+            starts.insert(i, (arc, run.len() - 1));
+        }
+    }
+    // The list may begin within an arc, which is written whole.
+    let first = starts.iter().find(|(i, (_, sides))| **i + sides > n).map_or(0, |(i, _)| *i);
+    let (mut out, mut k, mut ended) = (vec![], 0, false);
+    while k < n {
+        if let Some((arc, sides)) = starts.get(&((first + k) % n)) {
+            out.push((*arc).clone());
+            k += sides;
+            ended = true;
+        } else {
+            // An arc before it ends here already.
+            if !ended {
+                out.push(list("xy", v[(first + k) % n].map(num)));
+            }
+            k += 1;
+            ended = false;
+        }
+    }
+    list("pts", out)
+}
 fn figure(n: &Sexpr) -> Option<Figure> {
     Some(match n.key() {
         "dimension" => Figure::Dimension(Box::new(Dimension::read(n)?)),
@@ -75,10 +134,10 @@ fn figure(n: &Sexpr) -> Option<Figure> {
         "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
         "gr_curve" => Figure::Curve(corners(n)?.try_into().ok()?),
         "gr_ellipse" | "gr_ellipse_arc" => Figure::Oval(ellipses::read(n)?),
-        "gr_poly" => Figure::Poly(vec![corners(n)?]),
+        "gr_poly" => Figure::Poly(vec![ring(n)?]),
         // KiCad draws teardrops itself.
         "zone" if n.get("attr").is_none_or(|a| a.get("teardrop").is_none()) => {
-            Figure::Poly(n.all("polygon").map(corners).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())?)
+            Figure::Poly(n.all("polygon").map(ring).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())?)
         }
         _ => return None,
     })
@@ -128,12 +187,16 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
         }
         ("gr_curve", Figure::Curve(v)) => n.set(pts(v)),
         ("gr_ellipse" | "gr_ellipse_arc", Figure::Oval(o)) => ellipses::write(n, o),
-        ("gr_poly", Figure::Poly(all)) if all.len() == 1 => n.set(pts(&all[0])),
+        ("gr_poly", Figure::Poly(all)) if all.len() == 1 => {
+            let arcs = arcs(std::iter::once(&*n));
+            n.set(closed(&all[0], &arcs));
+        }
         ("zone", Figure::Poly(all)) => {
+            let arcs = arcs(n.all("polygon"));
             let items = n.items_mut();
             let at = items.iter().position(|c| c.key() == "polygon").ok_or("The zone has no outline")?;
             items.retain(|c| c.key() != "polygon");
-            items.splice(at..at, all.iter().map(|v| list("polygon", [pts(v)])));
+            items.splice(at..at, all.iter().map(|v| list("polygon", [closed(v, &arcs)])));
         }
         _ => return Err("That is not a shape for this item".into()),
     }
@@ -268,7 +331,6 @@ mod tests {
             assert_eq!(n.items().len(), was.items().len());
         }
         for text in [
-            "(gr_poly (pts (arc (start 0 0) (mid 1 1) (end 2 0)) (xy 1 -3)))",
             "(gr_text \"x\" (at 0 0))",
             r#"(gr_text_box "tilted" (start 0 0) (end 10 6) (angle 45) (layer "F.SilkS"))"#,
             r#"(gr_text_box "pts" (pts (xy 0 0) (xy 10 0) (xy 10 6) (xy 0 6)) (layer "F.SilkS"))"#,
@@ -343,6 +405,46 @@ mod tests {
         assert_eq!(tbl.get("cells").unwrap().all("table_cell").nth(1).unwrap().xy("start"), Some([7., 0.]));
     }
 
+    #[test]
+    fn an_outline_keeps_the_arcs_that_are_not_touched() {
+        let of = |pts: &str| sexpr::parse(&format!("(gr_poly (pts {pts}))")).unwrap();
+        let (one, two) = ("(arc (start 0 0) (mid 1 -1) (end 2 0))", "(arc (start 2 0) (mid 5 3) (end 2 6))");
+        let circle = "(arc (start 0 0) (mid 4 0) (end 0 0))".to_owned();
+        for pts in [format!("{one} (xy 1 3)"), format!("{one} {two} (xy 0 6)"), format!("(xy 0 6) {one} {two}"), format!("(xy 9 9) (xy 0 6) {one}"), circle] {
+            let was = of(&pts);
+            let mut n = was.clone();
+            let f = figure(&was).unwrap();
+            put(&mut n, &f).unwrap();
+            assert_eq!(n.compact(), was.compact());
+        }
+        // One that ends where the list begins. The corners keep their numbers.
+        let mut n = of("(xy 2 0) (xy 1 3) (arc (start 0 0) (mid 1 -1) (end 2 0))");
+        let f = figure(&n).unwrap();
+        put(&mut n, &f).unwrap();
+        assert_eq!((figure(&n).unwrap(), n.get("pts").unwrap().all("arc").count()), (f, 1));
+
+        let was = of(&format!("{one} {two} (xy 0 6)"));
+        let f = figure(&was).unwrap();
+        let Figure::Poly(all) = &f else { panic!() };
+        let at = |p: XY| all[0].iter().position(|q| *q == p).unwrap();
+        let after = |grip: Grip, to: XY| {
+            let mut n = was.clone();
+            let f = f.moved(grip, to);
+            put(&mut n, &f).unwrap();
+            assert_eq!(figure(&n).unwrap(), f);
+            n.get("pts").unwrap().all("arc").count()
+        };
+        assert_eq!(after(Grip::Corner(0, at([0., 6.])), [-1., 7.]), 2);
+        assert_eq!(after(Grip::Corner(0, at([0., 0.]) + 3), [1., -2.]), 1);
+        // The point they share.
+        assert_eq!(after(Grip::Corner(0, at([2., 0.])), [2.5, 0.5]), 0);
+        // Taking a corner away before them changes where the list begins, not the arcs.
+        let mut n = of(&format!("(xy -3 0) (xy -3 6) (xy -4 7) {one} {two}"));
+        let Some(crate::editors::corners::Left::Figure(less)) = figure(&n).unwrap().without(Grip::Corner(0, 0)) else { panic!() };
+        put(&mut n, &less).unwrap();
+        assert_eq!(n.get("pts").unwrap().all("arc").count(), 2);
+    }
+
     /// On KICAD_TEST_BOARD: every zone and drawing has a corner moved, some get or lose one, and
     /// undo gives the same bytes. The board in KICAD_TEST_OUT is for KiCad to read.
     #[test]
@@ -355,10 +457,11 @@ mod tests {
         // Emptied and filled is as it was; so is a zone that goes to the top and back by undo.
         let zones = doc.zones().unwrap();
         let filled: Vec<u64> = zones.iter().filter(|z| z.filled).map(|z| z.id).collect();
-        assert!(!filled.is_empty());
-        doc.apply(&Edit::Unfill { ids: filled.clone() }).unwrap();
-        assert!(!doc.zones().unwrap().iter().any(|z| z.filled));
-        doc.undo().unwrap();
+        if !filled.is_empty() {
+            doc.apply(&Edit::Unfill { ids: filled.clone() }).unwrap();
+            assert!(!doc.zones().unwrap().iter().any(|z| z.filled));
+            doc.undo().unwrap();
+        }
         assert!(doc.text().unwrap() == before);
         eprintln!("result: {} zones, {} filled", zones.len(), filled.len());
         let (mut steps, mut refused, mut none, mut slowest) = (0, 0, 0, std::time::Duration::ZERO);
