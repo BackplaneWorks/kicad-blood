@@ -5,6 +5,7 @@ use super::corners::{Figure, Grip, Left, Oval};
 use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
+use crate::editors::rotation::{self, Rotation};
 use crate::editors::tune::{TuneSpec, Tuned};
 use crate::editors::via_stacks::Stack;
 use crate::engine::via_stacks::Footing;
@@ -709,6 +710,8 @@ enum Phase {
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
     /// Where wires come apart follows the cursor. `bends` are the corners made before it.
     Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, bends: Vec<XY>, slice: bool },
+    /// The selection turns with the pointer, or to the angle that is typed.
+    Turning(Box<Rotation>),
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY>, spans: Vec<Option<Span>> },
@@ -1142,8 +1145,13 @@ impl Tools {
         self.ensure_selection(doc);
         self.ids()
     }
-    /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
-    pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
+    /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor). What stands
+    /// at the angle `from` goes to the next multiple of `degrees`, as in KiCad.
+    pub fn rotate(&mut self, degrees: f64, center: Option<XY>, from: Option<f64>, doc: &mut dyn Picker) -> Vec<Edit> {
+        if let Phase::Turning(turn) = &mut self.phase {
+            turn.step(degrees);
+            return vec![];
+        }
         if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_) | Mode::Label { .. } | Mode::Inside { .. } | Mode::BusEntry | Mode::Unfold { .. }) {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
@@ -1151,7 +1159,28 @@ impl Tools {
         if self.holding() || !self.ensure_selection(doc) {
             return vec![];
         }
+        let degrees = from.map_or(degrees, |at| rotation::to_next(at, degrees));
         vec![Edit::Rotate { ids: self.ids(), center: center.unwrap_or(self.cursor), degrees }]
+    }
+    /// Turn the selection with the pointer. `at` is what it stands at, `pointer` where that is unless it is
+    /// at the pivot.
+    pub fn turn_freely(&mut self, pivot: XY, at: f64, pointer: Option<XY>) {
+        if self.mode == Mode::Select && !self.busy() && !self.selection.is_empty() {
+            self.phase = Phase::Turning(Box::new(Rotation::new(self.ids(), pivot, at, pointer)));
+        }
+    }
+    pub fn turning(&self) -> Option<&Rotation> {
+        if let Phase::Turning(turn) = &self.phase { Some(turn) } else { None }
+    }
+    pub fn turning_mut(&mut self) -> Option<&mut Rotation> {
+        if let Phase::Turning(turn) = &mut self.phase { Some(turn) } else { None }
+    }
+    /// It stays where it was turned to. Goes on when what is typed is no angle.
+    pub fn end_turn(&mut self) -> Vec<Edit> {
+        let Some(turn) = self.turning().filter(|t| t.valid()) else { return vec![] };
+        let edit = turn.turn().map(|degrees| Edit::Rotate { ids: turn.ids.clone(), center: turn.pivot, degrees });
+        self.phase = Phase::Idle;
+        edit.into_iter().collect()
     }
     pub fn flip(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> Vec<Edit> {
         if self.holding() || !self.ensure_selection(doc) {
@@ -1643,6 +1672,10 @@ impl Tools {
         self.grabbed = raw;
         self.point(at);
         self.in_order();
+        if let Phase::Turning(turn) = &mut self.phase {
+            turn.click(raw);
+            return self.end_turn();
+        }
         if let Phase::Carry { picked: true, .. } = self.phase {
             // The first click of the two put the one before down and took this one up.
             if clicks > 1 && self.each.as_ref().is_some_and(|e| e.next > 1) {
@@ -2271,6 +2304,29 @@ impl Tools {
                 );
                 out
             }
+            Phase::Turning(turn) => {
+                let (pivot, by) = (turn.pivot, turn.delta());
+                let mut out: Vec<Item> = items
+                    .iter()
+                    .filter(|i| self.selection.contains(&i.id))
+                    .map(|i| Item { id: 0, shape: rotation::turned(&i.shape, pivot, by), color: (i.color & !0xff) | 0xb0, ..*i })
+                    .collect();
+                let [from, to] = turn.rays();
+                let long = turn.reach().max(48. * hair);
+                let end = |angle: f64| super::library::spin([pivot[0] + long, pivot[1]], pivot, angle);
+                // Where it began is dashed.
+                let (first, n) = (end(from), (long / (12. * hair)).ceil().clamp(1., 400.));
+                let along = |t: f64| [0, 1].map(|i| pivot[i] + (first[i] - pivot[i]) * t);
+                out.extend((0..n as usize).map(|i| item(HINT, Shape::Line(along(i as f64 / n), along((i as f64 + 0.5) / n), hair))));
+                out.push(item(HINT, Shape::Line(pivot, end(to), hair)));
+                let arm = 7. * hair;
+                out.push(item(HINT, Shape::Line([pivot[0] - arm, pivot[1]], [pivot[0] + arm, pivot[1]], hair)));
+                out.push(item(HINT, Shape::Line([pivot[0], pivot[1] - arm], [pivot[0], pivot[1] + arm], hair)));
+                if by != 0. {
+                    out.push(item(HINT, Shape::Arc(pivot, 32. * hair, from, by, hair)));
+                }
+                out
+            }
             Phase::Paste { shapes, from, .. } => {
                 let d = sub(self.cursor, *from);
                 shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
@@ -2474,6 +2530,38 @@ mod tests {
 
     /// Item 1 at the origin, item 2 at (10, 0); wires and tracks connect at x = 20.
     struct Fake;
+    #[test]
+    fn a_selection_turns_by_steps_or_by_hand() {
+        let mut t = Tools { grid: 1., ..Tools::default() };
+        t.selection = [1].into();
+        let by = |edits: Vec<Edit>| match &edits[..] {
+            [Edit::Rotate { ids, center, degrees }] => Some((ids.clone(), *center, (degrees * 1e6).round() / 1e6)),
+            [] => None,
+            other => panic!("{other:?}"),
+        };
+        // From 30 degrees to 90, but on a sheet, where nothing says how it stands, by 90.
+        assert_eq!(by(t.rotate(90., Some([0.; 2]), Some(30.), &mut Fake)), Some((vec![1], [0.; 2], 60.)));
+        assert_eq!(by(t.rotate(-90., Some([0.; 2]), Some(30.), &mut Fake)), Some((vec![1], [0.; 2], -30.)));
+        assert_eq!(by(t.rotate(90., Some([0.; 2]), None, &mut Fake)), Some((vec![1], [0.; 2], 90.)));
+        // By hand: nothing is written until the click, and the click counts where it is.
+        t.turn_freely([0.; 2], 30., Some([5., 0.]));
+        assert!(t.turning().is_some() && t.busy());
+        t.turning_mut().unwrap().point([5., -5.]);
+        assert_eq!(t.turning().unwrap().readout(), "75");
+        assert_eq!(by(t.rotate(90., None, None, &mut Fake)), None);
+        assert_eq!(t.turning().unwrap().readout(), "90");
+        assert_eq!(by(t.down([0., -5.], [0., -5.], 1, Mods::default(), &mut Fake)), Some((vec![1], [0.; 2], 90.)));
+        assert!(t.turning().is_none() && t.up([0., -5.], &mut Fake).is_empty() && t.selection.contains(&1));
+        // Escape leaves it as it was and still selected.
+        t.turn_freely([0.; 2], 30., None);
+        t.cancel();
+        assert!(!t.busy() && t.selection.contains(&1));
+        // No angle, no end.
+        t.turn_freely([0.; 2], 30., None);
+        t.turning_mut().unwrap().key("-", false, false, Some("-"));
+        assert_eq!(by(t.end_turn()), None);
+        assert!(t.turning().is_some());
+    }
     #[test]
     fn wires_come_apart_and_labels_count_on() {
         let one = [[[0., 0.], [10., 0.]]];

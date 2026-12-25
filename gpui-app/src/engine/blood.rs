@@ -1812,6 +1812,9 @@ impl Session for Doc {
     fn pivot(&mut self, ids: &[u64], turn: bool) -> R<pivots::Pivot> {
         Doc::pivot(self, ids, turn)
     }
+    fn orientation(&mut self, ids: &[u64]) -> R<f64> {
+        Doc::orientation(self, ids)
+    }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)
     }

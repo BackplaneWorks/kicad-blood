@@ -5,6 +5,7 @@ use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::project::{self, ProjectManager};
+use super::rotation::Pressed;
 use super::schematic_dialogs::{
     self, AnnotateAction, AnnotateDialogState, SpiceSimAction,
     SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
@@ -2082,7 +2083,10 @@ impl KicadBloodPane {
                         Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
-                        _ => self.ui.toolbar.active_tool.status_hint().to_string(),
+                        _ => match sheet.tools.turning() {
+                            Some(t) => format!("θ {:.2}°  Δθ {:+.2}°  type an angle, R next 90°, click or Enter done, Esc cancel", t.orientation(), t.delta()),
+                            None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                        },
                     },
                 },
             },
@@ -2718,6 +2722,9 @@ impl KicadBloodPane {
             && cmd && !m.shift && !m.alt && k.key == "n" {
             return self.new_footprint(cx);
         }
+        if !m.alt && self.turn_key(&k.key, cmd, m.shift, typed.as_deref()) {
+            return;
+        }
         if !m.alt && self.plan_key(&k.key, cmd, m.shift, cx) {
             return;
         }
@@ -2736,6 +2743,22 @@ impl KicadBloodPane {
             Some(command) if drawing || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
             _ => cx.propagate(),
         }
+    }
+    /// Keys while something is turned by hand. False for those that mean what they always do.
+    fn turn_key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>) -> bool {
+        let Ok(sheet) = self.sheet() else { return false };
+        let Some(turn) = sheet.tools.turning_mut() else { return false };
+        match turn.key(key, cmd, shift, typed) {
+            Pressed::Pass => return false,
+            Pressed::Edit => {}
+            Pressed::Cancel => sheet.tools.cancel(),
+            Pressed::Accept => {
+                let edits = sheet.tools.end_turn();
+                self.commit(edits);
+            }
+        }
+        self.sync();
+        true
     }
     fn prompt_key(&mut self, key: &str, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = &mut self.prompt else { return };
@@ -2824,6 +2847,12 @@ impl KicadBloodPane {
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
         self.ui.status_bar.takeover_banner = None;
+        // Anything but a step or a look around gives up a turn by hand.
+        let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
+            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin);
+        if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
+            sheet.tools.cancel();
+        }
         let result = self.run_inner(command, window, cx);
         self.say(result);
         self.sync();
@@ -3000,7 +3029,7 @@ impl KicadBloodPane {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | Flip | FlipVertical) {
+                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | RotateFreely | Flip | FlipVertical) {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
@@ -3015,10 +3044,15 @@ impl KicadBloodPane {
         use Command::*;
         let schematic = self.mode() == EditorMode::Schematic;
         let (sheet, filter) = self.picked()?;
-        let turn = matches!(command, Rotate | RotateBack);
-        let center = if (turn || matches!(command, Flip | FlipVertical)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() {
+        let turn = matches!(command, Rotate | RotateBack | RotateFreely);
+        let mut stands = None;
+        let center = if (turn || matches!(command, Flip | FlipVertical)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
             let (tools, mut pick) = sheet.picking(filter);
             let ids = tools.chosen(&mut pick);
+            let ordered = tools.in_order();
+            if turn && !schematic && !ids.is_empty() {
+                stands = Some(sheet.doc.orientation(&ordered)?);
+            }
             if ids.is_empty() { None } else { sheet.pivot(&ids, turn)? }
         } else {
             None
@@ -3031,7 +3065,8 @@ impl KicadBloodPane {
             Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()),
             None => None,
         };
-        let cursor = sheet.view.cursor.unwrap_or_default();
+        let (seen, near) = (sheet.view.cursor, 3. / sheet.view.px_per_mm());
+        let cursor = seen.unwrap_or_default();
         let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
@@ -3046,8 +3081,14 @@ impl KicadBloodPane {
             Drag => tools.pick_up(true, false, &mut pick),
             DragFree => tools.pick_up_free(&mut pick),
             Duplicate => tools.pick_up(false, true, &mut pick),
-            Rotate => edits = tools.rotate(90., center, &mut pick),
-            RotateBack => edits = tools.rotate(-90., center, &mut pick),
+            Rotate => edits = tools.rotate(90., center, stands, &mut pick),
+            RotateBack => edits = tools.rotate(-90., center, stands, &mut pick),
+            RotateFreely => {
+                if let (Some(pivot), Some(at)) = (center, stands) {
+                    // Nearer than that a pixel would swing it wildly.
+                    tools.turn_freely(pivot, at, seen.filter(|p| (p[0] - pivot[0]).hypot(p[1] - pivot[1]) > near));
+                }
+            }
             Flip => edits = tools.flip(center, Mirror::Horizontal, &mut pick),
             FlipVertical => edits = tools.flip(center, Mirror::Vertical, &mut pick),
             Wire => tools.set_mode(Mode::Wire { bus: false }),
@@ -3423,6 +3464,10 @@ impl KicadBloodPane {
         self.focus.focus(window);
         cx.notify();
         if e.button != MouseButton::Left {
+            if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
+                sheet.tools.cancel();
+                return self.sync();
+            }
             self.panning = Some(e.position);
             return;
         }
@@ -3473,6 +3518,9 @@ impl KicadBloodPane {
         let Ok(sheet) = self.sheet() else { return };
         sheet.tools.keeps_wires = schematic;
         sheet.tools.moved(at, threshold);
+        if let Some(turn) = sheet.tools.turning_mut() {
+            turn.point(raw);
+        }
         if let Some(ids) = sheet.tools.dragged() {
             match sheet.doc.pulled(&ids) {
                 Ok(pulled) => sheet.tools.pull(pulled),
@@ -3514,6 +3562,60 @@ impl KicadBloodPane {
         self.commit(edits);
         self.sync();
         cx.notify();
+    }
+    /// The angle of what is turned by hand, beside it. A click marks it to type another.
+    fn angle_field(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let sheet = self.sheets.get(&self.mode())?;
+        let turn = sheet.tools.turning()?;
+        let theme = &self.theme;
+        let [w, h] = sheet.view.size_px()?;
+        let at = sheet.view.seen_at(turn.pivot);
+        // As far off as what turns reaches at any angle, so that the field stays where it is.
+        let far = sheet.scene.bounds_of(&turn.ids).map_or(0., |[x, y, r, b]| {
+            [[x, y], [r, y], [r, b], [x, b]].iter().map(|c| (c[0] - turn.pivot[0]).hypot(c[1] - turn.pivot[1])).fold(0., f64::max)
+        });
+        let off = (far * sheet.view.px_per_mm() / 2f64.sqrt() + 8.).clamp(32., 144.);
+        let place = |at: f64, wide: f64, all: f64| {
+            let most = (all - wide - 2.).max(2.);
+            let first = if at + off > most && at > all / 2. { at - off - wide } else { at + off };
+            first.round().clamp(2., most)
+        };
+        let text = div().flex().items_center().text_color(theme.text());
+        let text = match turn.parts() {
+            None => text.child(turn.readout()),
+            Some([before, marked, after]) => {
+                let caret = || div().w(px(1.)).h(px(16.)).bg(theme.accent());
+                text.child(before)
+                    .child(if marked.is_empty() { caret() } else { div().bg(theme.accent()).text_color(theme.canvas_bg()).child(marked) })
+                    .child(after)
+            }
+        };
+        Some(
+            div()
+                .id("angle-field")
+                .absolute()
+                .left(px(place(at[0], 88., w) as f32))
+                .top(px(place(at[1], 28., h) as f32))
+                .min_w(px(88.))
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .cursor_text()
+                .bg(theme.raise())
+                .border_1()
+                .border_color(if turn.valid() && !turn.typing() { theme.line() } else if turn.valid() { theme.accent() } else { theme.warn() })
+                .child(text.child("°"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Ok(sheet) = this.sheet() && let Some(turn) = sheet.tools.turning_mut() {
+                        turn.select_all();
+                    }
+                    cx.notify();
+                })),
+        )
     }
     /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -4187,6 +4289,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.drag" => Command::Drag,
         "tool.drag_free" => Command::DragFree,
         "tool.rotate" => Command::Rotate,
+        "tool.rotate_freely" => Command::RotateFreely,
         "tool.flip" => Command::Flip,
         "tool.delete" => Command::Delete,
         "tool.place" => Command::Place,
@@ -4431,6 +4534,7 @@ impl Render for KicadBloodPane {
         let options = self.sheets.get_mut(&mode).and_then(|s| {
             tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
         });
+        middle = middle.children(self.angle_field(cx));
         let mut top = div().absolute().top_0().left_0().right_0().children(options);
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));

@@ -1,7 +1,7 @@
 //! The point that items turn about and mirror at, by KiCad's rules: one item with a place of its
 //! own stays there, others go about the middle of what is selected, on the grid of that editor.
 use super::*;
-use crate::editors::sexpr::Sexpr;
+use crate::editors::{rotation::direction, sexpr::Sexpr};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pivot {
@@ -44,7 +44,67 @@ fn on_sheet(n: &Sexpr, id: u64, at: XY, turn: bool) -> Pivot {
     }
 }
 
+/// Which way a board item points, as KiCad 17.4 reads it. None for vias and what else has no direction.
+fn points_to(n: &Sexpr) -> Option<f64> {
+    let along = |a: &str, b: &str| Some(direction(n.xy(a)?, n.xy(b)?));
+    let own = |n: &Sexpr| n.get("at").map(|a| a.num(2).unwrap_or(0.));
+    // The first two corners. An arc of an outline counts by its ends.
+    let first_two = |n: &Sexpr| {
+        let ends: Vec<XY> = n.get("pts")?.items()[1..].iter().take(2).flat_map(|p| if p.key() == "arc" { vec![p.xy("start"), p.xy("end")] } else { vec![p.num(0).zip(p.num(1)).map(|(x, y)| [x, y])] }).flatten().collect();
+        Some(direction(*ends.first()?, *ends.get(1)?))
+    };
+    let angle = |n: &Sexpr, key: &str| n.get(key).and_then(|a| a.num(0)).unwrap_or(0.);
+    match n.key() {
+        "gr_text" | "barcode" => own(n),
+        "gr_text_box" => Some(angle(n, "angle")),
+        "dimension" => Some(n.get("gr_text").and_then(own).unwrap_or(0.)),
+        "table" | "drill_chart" | "stackup_table" => n.at(&["cells", "table_cell"]).map(|c| angle(c, "angle")),
+        "image" => Some(angle(n, "rotate")),
+        "segment" | "arc" => along("start", "end").filter(|_| n.xy("start") != n.xy("end")),
+        "gr_rect" => Some(0.),
+        "gr_poly" => first_two(n),
+        "gr_ellipse" | "gr_ellipse_arc" => Some(-angle(n, "rotation_angle")),
+        "gr_circle" => along("center", "end"),
+        "gr_curve" => {
+            let all = points(n);
+            Some(direction(*all.first()?, *all.last()?))
+        }
+        "gr_line" | "gr_arc" => along("start", "end"),
+        "zone" => first_two(n.get("polygon")?),
+        _ => None,
+    }
+}
+
 impl Doc {
+    /// One angle for all of these: that of the first footprint, else of the first that points somewhere,
+    /// else from the first to the next one that is elsewhere.
+    pub(super) fn orientation(&self, ids: &[u64]) -> R<f64> {
+        let all = ids.iter().map(|id| self.get(*id)).collect::<R<Vec<_>>>()?;
+        Ok(self.stance(&all, 0)?.unwrap_or(0.))
+    }
+    fn stance(&self, all: &[Raw], deep: usize) -> R<Option<f64>> {
+        if let Some(part) = all.iter().find(|t| t.kind == KB_ITEM_FOOTPRINT) {
+            let n = self.expression(*part)?;
+            return Ok(n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2)).or(Some(0.)));
+        }
+        for t in all.iter().filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)) {
+            let n = self.expression(*t)?;
+            if t.kind == KB_ITEM_GROUP && deep < 32 {
+                let mut names: Vec<String> = n.get("members").map(|m| m.items()[1..].iter().map(Sexpr::text).collect()).unwrap_or_default();
+                names.sort();
+                let inside: Vec<Raw> = names.iter().filter_map(|u| self.get(*self.stable.get(&uuid_words(u)?)?).ok()).collect();
+                if !inside.is_empty() {
+                    return self.stance(&inside, deep + 1).map(|a| a.or(Some(0.)));
+                }
+            }
+            if let Some(angle) = points_to(&n) {
+                return Ok(Some(angle));
+            }
+        }
+        let at = |t: &Raw| [mm(t.at_x) as f64, mm(t.at_y) as f64];
+        let Some(first) = all.first().map(at) else { return Ok(None) };
+        Ok(all.iter().map(at).find(|p| *p != first).map(|p| direction(first, p)))
+    }
     pub(super) fn pivot(&self, ids: &[u64], turn: bool) -> R<Pivot> {
         let board = self.kind == KB_DOC_BOARD;
         if let [id] = ids {
@@ -92,6 +152,21 @@ mod tests {
         assert_eq!(on_board(&arc, 7, [9., 9.], true), Pivot::At([0., 0.]));
         let poly = of("(gr_poly (pts (xy 1 1) (xy 5 1) (xy 5 9)))");
         assert_eq!((on_board(&poly, 7, [0.; 2], true), on_board(&poly, 7, [0.; 2], false)), (Pivot::Middle(vec![7], 0.), Pivot::At([1., 1.])));
+        for (text, angle) in [
+            (r#"(gr_text "a" (at 1 2 45))"#, Some(45.)),
+            (r#"(gr_text_box "a" (start 0 0) (end 4 4) (angle 20))"#, Some(20.)),
+            ("(segment (start 1 1) (end 5 -3))", Some(45.)),
+            ("(via (at 1 1))", None),
+            ("(gr_rect (start 0 0) (end 4 4))", Some(0.)),
+            ("(gr_poly (pts (xy 1 1) (xy 1 5) (xy 5 9)))", Some(-90.)),
+            ("(gr_circle (center 1 1) (end 1 -3))", Some(90.)),
+            ("(gr_ellipse (center 0 0) (rotation_angle 30))", Some(-30.)),
+            ("(zone (polygon (pts (xy 0 0) (xy -3 0) (xy 3 3))))", Some(180.)),
+            (r#"(table (cells (table_cell "A" (start 0 0) (end 1 1) (angle 30))))"#, Some(30.)),
+            (r#"(dimension (type aligned) (gr_text "7" (at 1 1 344)))"#, Some(344.)),
+        ] {
+            assert_eq!(points_to(&of(text)), angle, "{text}");
+        }
         let rect = of("(gr_rect (start 0 0) (end 4 4))");
         assert_eq!(on_board(&rect, 7, [0.; 2], false), Pivot::Middle(vec![7], 0.));
     }

@@ -167,6 +167,11 @@ impl Viewport {
             offset: [x + w * 0.5 - cx * scale, y + h * 0.5 - cy * scale],
         }
     }
+    /// Where a point of the document is drawn, from the top left of the view.
+    pub fn seen_at(&self, p: XY) -> XY {
+        let ([x, y, ..], q) = (self.frame.get(), self.transform().project(p));
+        [q[0] - x, q[1] - y]
+    }
     pub fn px_per_mm(&self) -> f64 {
         self.camera().1
     }

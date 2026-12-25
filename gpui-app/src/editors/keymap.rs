@@ -25,6 +25,8 @@ pub enum Command {
     Paste,
     Rotate,
     RotateBack,
+    /// To any angle, with the pointer or typed.
+    RotateFreely,
     Flip,
     FlipVertical,
     Properties,
@@ -170,6 +172,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "v") => Paste,
         (false, false, false, "r") => Rotate,
         (false, true, false, "r") => RotateBack,
+        (true, false, false, "r") if kind == Pcb && !cfg!(target_os = "macos") => RotateFreely,
+        (false, false, true, "r") if kind == Pcb && cfg!(target_os = "macos") => RotateFreely,
         (false, false, false, "x") if kind == Schematic => Flip,
         (false, false, false, "y") if kind == Schematic => FlipVertical,
         (false, false, false, "f") if kind == Pcb => Flip,
