@@ -499,7 +499,16 @@ impl Doc {
             let (lib, reference) = (old.arg(0), said(&old, "Reference"));
             out.parts += 1;
             let new = library.entry((lib.clone(), turn(&old).to_bits(), on_back(&old))).or_insert_with(|| self.stands(&lib, &old));
-            match new.as_ref().map_err(String::clone).and_then(|new| updated(&old, new, !ids.is_empty())) {
+            let made = new.as_ref().map_err(String::clone).and_then(|new| match updated(&old, new, !ids.is_empty())? {
+                // What is new in it gets ids of its own in each part.
+                Updated { part: Some(_), .. } => {
+                    let mut own = new.clone();
+                    placement::renew(&mut own);
+                    updated(&old, &own, !ids.is_empty())
+                }
+                same => Ok(same),
+            });
+            match made {
                 Ok(Updated { part: None, own_model, .. }) => out.own_models += usize::from(own_model),
                 Ok(Updated { part: Some(fp), pads, what, own_model }) => {
                     let id = *self.stable.get(&(t.uuid_hi, t.uuid_lo)).ok_or("The part has no id")?;

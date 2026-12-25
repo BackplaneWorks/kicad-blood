@@ -427,6 +427,7 @@ impl Doc {
                 .ok_or("Use an existing front-side footprint ID or a .kicad_mod path")?;
             self.expression(*t)?
         };
+        board_edits::by_uuid(&mut node);
         let prev = node
             .at(&["transform", "rotate"])
             .and_then(|n| n.num(0))
