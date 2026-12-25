@@ -6,6 +6,11 @@ const USAGE: &str = "kicad-blood [--ipc SOCKET] [--timings] [--exit-after SECOND
 
 fn main() {
     let started = Instant::now();
+    // SAFETY: nothing has started a thread yet.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        kicad_blood_gpui::gpus::narrow()
+    };
     env_logger::init();
     let mut options = Options { started, path: None, socket: None, timings: false };
     let mut exit_after = None;
