@@ -299,17 +299,21 @@ impl Doc {
         if self.owners.len() != scene.items().len() {
             return self.hits(at, 0.);
         }
-        let away = |q: XY| (at[0] - q[0]).hypot(at[1] - q[1]);
+        // In whole nanometres, as the engine has them: on a rim a rounding error in millimetres would decide.
+        let nm = |v: f64| (v * 1e6).round();
+        let at_nm = at.map(nm);
+        let away = |q: XY| ((at_nm[0] - q[0]).powi(2) + (at_nm[1] - q[1]).powi(2)).sqrt();
         let mut under = vec![];
         for (shape, owner) in scene.items().iter().zip(&self.owners).filter(|(_, o)| items.contains(o)) {
             let within = match &shape.shape {
                 Shape::Line(a, b, w) => {
+                    let (a, b) = (a.map(nm), b.map(nm));
                     let d = [b[0] - a[0], b[1] - a[1]];
                     let long = d[0] * d[0] + d[1] * d[1];
-                    let along = if long > 0. { (((at[0] - a[0]) * d[0] + (at[1] - a[1]) * d[1]) / long).clamp(0., 1.) } else { 0. };
-                    away([a[0] + d[0] * along, a[1] + d[1] * along]) <= w / 2.
+                    let along = if long > 0. { (((at_nm[0] - a[0]) * d[0] + (at_nm[1] - a[1]) * d[1]) / long).clamp(0., 1.) } else { 0. };
+                    away([a[0] + d[0] * along, a[1] + d[1] * along]) <= nm(*w) / 2.
                 }
-                Shape::Circle(c, r, w) => away(*c) <= r + w / 2.,
+                Shape::Circle(c, r, w) => away(c.map(nm)) <= nm(*r) + nm(*w) / 2.,
                 _ => return self.hits(at, 0.),
             };
             if within {

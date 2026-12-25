@@ -136,7 +136,13 @@ fn tracks_and_vias_cover_what_the_engine_says() {
     for (n, &i) in copper.iter().step_by((copper.len() / 300).max(1)).enumerate() {
         let t = doc.items[i];
         let (turn, off) = (n as f64 * 2.4, [0.05, 0.1, 0.2, 0.4][n % 4]);
-        let at = [mm(t.at_x) + off * turn.cos(), mm(t.at_y) + off * turn.sin()].map(|v| (v * 1e6).round() / 1e6);
+        let drawn = scene.items().iter().zip(&doc.owners).find(|(_, o)| **o == i as u32).map(|(s, _)| &s.shape);
+        let at = match drawn {
+            // On its very edge, a nanometre in and out of it, and between two of them.
+            Some(Shape::Circle(c, r, w)) if n % 2 == 1 => [c[0] + r + w / 2. + [0., -1e-6, 1e-6, 4e-7][n / 2 % 4], c[1]],
+            Some(Shape::Line(a, b, w)) if n % 2 == 1 && a[1] == b[1] => [(a[0] + b[0]) / 2., a[1] + w / 2. + [0., -1e-6, 1e-6, 4e-7][n / 2 % 4]],
+            _ => [mm(t.at_x) + off * turn.cos(), mm(t.at_y) + off * turn.sin()].map(|v| (v * 1e6).round() / 1e6),
+        };
         let began = std::time::Instant::now();
         let near = doc.hits(at, 0.5).unwrap();
         slowest = slowest.max(began.elapsed());
