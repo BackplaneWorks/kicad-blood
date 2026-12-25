@@ -63,16 +63,49 @@ pub(super) struct Choice {
     paper: usize,
     turn: Turn,
     scale: Scale,
+    /// Whose colours, by the name of its file. Empty for the one that KiCad is set to.
+    theme: String,
 }
 impl Default for Choice {
     fn default() -> Self {
-        Self { printer: None, copies: 1, colour: false, frame: [true, false], background: false, mirror: false, drill: 1, one_each: false, edges: true, paper: 0, turn: Turn::Auto, scale: Scale::Real }
+        Self { printer: None, copies: 1, colour: false, frame: [true, false], background: false, mirror: false, drill: 1, one_each: false, edges: true, paper: 0, turn: Turn::Auto, scale: Scale::Real, theme: String::new() }
     }
+}
+/// KiCad's colour themes: the name of the file, the name people see and what is behind a board.
+#[derive(Clone, PartialEq, Debug)]
+struct Colours {
+    key: String,
+    name: String,
+    ground: String,
+}
+const GROUND: &str = "rgb(0, 16, 35)";
+
+/// Those KiCad has itself, and those in its settings folder. The first is the one it is set to.
+fn themes(settings: Option<&Path>) -> Vec<Colours> {
+    let one = |key: &str, name: &str, ground: &str| Colours { key: key.into(), name: name.into(), ground: ground.into() };
+    let mut all = vec![one("_builtin_default", "KiCad Default", GROUND), one("_builtin_classic", "KiCad Classic", "rgb(0, 0, 0)")];
+    let read = |p: PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).ok()?).ok();
+    let files = settings.and_then(|s| std::fs::read_dir(s.join("colors")).ok()).into_iter().flatten().flatten().map(|e| e.path());
+    let mut own: Vec<Colours> = files.filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| {
+        let key = p.file_stem()?.to_str()?.to_owned();
+        let theme = read(p)?;
+        let name = if key == "user" { "User" } else { theme["meta"]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&key) };
+        Some(one(&key, name, theme["board"]["background"].as_str().unwrap_or(GROUND)))
+    }).collect();
+    own.sort_by(|a, b| a.key.cmp(&b.key));
+    all.extend(own);
+    let set = settings.and_then(|s| read(s.join("pcbnew.json"))).and_then(|c| Some(c["appearance"]["color_theme"].as_str()?.to_owned())).unwrap_or("user".into());
+    let ground = all.iter().find(|t| t.key == set).map_or(GROUND.to_owned(), |t| t.ground.clone());
+    all.insert(0, one("", "As in KiCad", &ground));
+    all
 }
 
 pub(super) struct Printing {
     board: bool,
     path: PathBuf,
+    /// Every file of a schematic, once.
+    files: Vec<PathBuf>,
+    themes: Vec<Colours>,
     /// Layers of a board, or pages of a schematic: the name it goes by, what is shown, and if it is printed.
     parts: Vec<(String, String, bool)>,
     shown: Vec<String>,
@@ -93,6 +126,7 @@ pub(super) enum Act {
     Colour(bool),
     Frame,
     Background,
+    Theme(usize),
     Mirror,
     Drill(u8),
     OneEach,
@@ -106,11 +140,12 @@ pub(super) enum Act {
 }
 
 /// The file the pages are drawn from. A board without its drawing sheet goes on the paper chosen, so
-/// it is drawn from a copy with that page, which also has what is not saved yet.
+/// it is drawn from a copy with that page. What is not saved yet is drawn from copies too, beside
+/// those of all other files that belong to it. Without copies the pages are drawn from the files.
 #[derive(Debug)]
 struct Job {
     args: Vec<OsString>,
-    copy: Option<String>,
+    copies: Vec<(PathBuf, Option<String>)>,
     media: &'static str,
     fit: bool,
 }
@@ -142,7 +177,8 @@ impl Printing {
             }
         }
     }
-    fn job(&self, choice: &Choice, text: impl FnOnce() -> Result<Option<String>, String>) -> Result<Job, String> {
+    /// `unsaved` is the text of each file with changes that are not saved.
+    fn job(&self, choice: &Choice, mut unsaved: Vec<(PathBuf, String)>) -> Result<Job, String> {
         let picked: Vec<&str> = self.parts.iter().filter(|p| p.2).map(|p| p.0.as_str()).collect();
         if picked.is_empty() {
             return Err(if self.board { "Choose at least one layer" } else { "Choose at least one sheet" }.into());
@@ -152,6 +188,8 @@ impl Printing {
         let mut add = |all: &[&str]| args.extend(all.iter().map(OsString::from));
         if !choice.colour {
             add(&["--black-and-white"]);
+        } else if !choice.theme.is_empty() {
+            add(&["--theme", &choice.theme]);
         }
         if !self.board {
             add(&["--exclude-pdf-property-popups", "--exclude-pdf-hierarchical-links"]);
@@ -168,10 +206,14 @@ impl Printing {
                 }
                 add(&["--pages", &picked.join(",")]);
             }
-            if text()?.is_some() {
-                return Err("Save before printing: the pages are drawn from the files".into());
+            let mut copies = vec![];
+            if !unsaved.is_empty() {
+                copies = self.files.iter().map(|f| (f.clone(), unsaved.iter().position(|u| u.0 == *f).map(|i| unsaved.swap_remove(i).1))).collect();
+                if let Some((one, _)) = unsaved.first() {
+                    return Err(format!("{} is not a sheet of this schematic. Save it, or open Print again.", one.display()));
+                }
             }
-            return Ok(Job { args, copy: None, media, fit: true });
+            return Ok(Job { args, copies, media, fit: true });
         }
         let mut layers = picked;
         if choice.one_each {
@@ -189,25 +231,27 @@ impl Printing {
         if choice.mirror {
             add(&["--mirror"]);
         }
+        if choice.background && choice.colour && let Some(t) = self.themes.iter().find(|t| t.key == choice.theme) {
+            add(&["--bg-color", &t.ground]);
+        }
         let scale = self.scale(choice)?;
+        let text = unsaved.pop().map(|u| u.1);
         if choice.frame[1] {
             add(&["--include-border-title", "--scale", &scale.to_string()]);
-            if text()?.is_some() {
-                return Err("Save before printing with the drawing sheet: it is drawn from the files".into());
-            }
-            return Ok(Job { args, copy: None, media, fit: choice.scale == Scale::Fit });
+            let copies = text.map(|t| (self.path.clone(), Some(t))).into_iter().collect();
+            return Ok(Job { args, copies, media, fit: choice.scale == Scale::Fit });
         }
         add(&["--scale", &if scale == 1. { TRUE_SIZE } else { scale }.to_string()]);
         let portrait = match choice.turn {
             Turn::Auto => !self.wide,
             turn => turn == Turn::Portrait,
         };
-        let copy = match text()? {
+        let copy = match text {
             Some(text) => text,
             None => std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?,
         };
         let copy = on_paper(&copy, paper, portrait).ok_or("This board has no page to print on")?;
-        Ok(Job { args, copy: Some(copy), media, fit: false })
+        Ok(Job { args, copies: vec![(self.path.clone(), Some(copy))], media, fit: false })
     }
     fn pick(&mut self, pick: Pick) {
         let (shown, copper) = (&self.shown, &self.copper);
@@ -254,20 +298,60 @@ fn send_args(printer: &str, choice: &Choice, job: &Job, title: &str) -> Vec<Stri
     args.push("--".into());
     args
 }
+/// The drawing sheets that the project names beside itself.
+fn frames(project: &Path) -> Vec<PathBuf> {
+    let set: serde_json::Value = std::fs::read_to_string(project).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let named = ["schematic", "pcbnew"].into_iter().filter_map(|k| set[k]["page_layout_descr_file"].as_str().map(|f| f.trim_start_matches("${KIPRJMOD}/")));
+    let mut all: Vec<PathBuf> = named.filter(|f| !f.is_empty() && Path::new(f).is_relative()).map(|f| project.with_file_name(f)).filter(|f| f.is_file()).collect();
+    all.dedup();
+    all
+}
+/// Copies all that a drawing is made of into `dir`, each where it is beside the others, and gives the place of `path`.
+fn copied(copies: &[(PathBuf, Option<String>)], path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut all: Vec<(PathBuf, Option<&str>)> = copies.iter().map(|c| (c.0.clone(), c.1.as_deref())).collect();
+    // The project has the text variables and names the first sheets.
+    let project = path.with_extension("kicad_pro");
+    if project.is_file() {
+        all.extend(frames(&project).into_iter().map(|f| (f, None)));
+        all.push((project, None));
+    }
+    let whole = |p: &Path| std::path::absolute(p).map(|p| settled(&p)).map_err(|e| shown(p, e));
+    let mut base = whole(path)?.parent().ok_or("This file is in no folder")?.to_owned();
+    for (p, _) in &all {
+        let p = whole(p)?;
+        while !p.starts_with(&base) {
+            base = base.parent().ok_or("Its sheets are on different drives. Save before printing.")?.to_owned();
+        }
+    }
+    let place = |p: &Path| Ok::<_, String>(dir.join("from").join(whole(p)?.strip_prefix(&base).map_err(|e| e.to_string())?));
+    for (p, text) in &all {
+        let to = place(p)?;
+        std::fs::create_dir_all(to.parent().unwrap_or(dir)).map_err(|e| shown(&to, e))?;
+        match text {
+            Some(text) => std::fs::write(&to, text).map_err(|e| shown(&to, e))?,
+            None => _ = std::fs::copy(p, &to).map_err(|e| shown(p, e))?,
+        }
+    }
+    place(path)
+}
+/// Without `..` on the way, which a sheet beside the project's folder has.
+fn settled(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => _ = out.pop(),
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 /// Draws the pages into `dir`.
 fn draw(cli: &Path, job: &Job, path: &Path, dir: &Path) -> Result<PathBuf, String> {
     let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let stem = path.file_stem().unwrap_or_default();
-    let mut from = path.to_owned();
-    if let Some(copy) = &job.copy {
-        from = dir.join(path.file_name().unwrap_or_default());
-        std::fs::write(&from, copy).map_err(|e| shown(&from, e))?;
-        // The project has the text variables.
-        let project = path.with_extension("kicad_pro");
-        if project.is_file() {
-            std::fs::copy(&project, from.with_extension("kicad_pro")).map_err(|e| shown(&project, e))?;
-        }
-    }
+    let from = if job.copies.is_empty() { path.to_owned() } else { copied(&job.copies, path, dir)? };
     let out = dir.join(stem).with_extension("pdf");
     let run = program(cli).args(&job.args).arg("-o").arg(&out).arg(&from).output().map_err(|e| shown(cli, e))?;
     let said = String::from_utf8_lossy(&run.stderr);
@@ -298,6 +382,7 @@ impl KicadBloodPane {
         let wide = sheet.scene.bounds_of(&outline).is_none_or(|b| b[2] - b[0] >= b[3] - b[1]);
         let (mut shown, mut copper) = (vec![], vec![]);
         let mut parts: Vec<(String, String, bool)> = vec![];
+        let mut files = vec![];
         if board {
             for l in &sheet.layers {
                 let on = !sheet.scene.hidden.contains(&l.id);
@@ -311,13 +396,25 @@ impl KicadBloodPane {
             }
         } else if let Some(tree) = &self.hierarchy.tree {
             path = tree.nodes.first().map_or(path, |n| n.file.clone());
+            for n in tree.nodes.iter().filter(|n| !n.missing) {
+                if !files.contains(&n.file) {
+                    files.push(n.file.clone());
+                }
+            }
             parts = tree.nodes.iter().filter(|n| !n.looped && !n.missing).map(|n| (n.page.clone(), format!("{}  {}", n.printed_page(), n.name), true)).collect();
         }
         if parts.is_empty() {
             parts.push((String::new(), "This sheet".into(), true));
         }
+        if files.is_empty() {
+            files.push(path.clone());
+        }
         let own_scale = TextBox::line("1".into());
-        self.printing = Some(Printing { board, path, parts, shown, copper, wide, own_scale, printers: None, busy: false, note: String::new(), scroll: ScrollHandle::new() });
+        let themes = themes(crate::engine::kicad_settings().as_deref());
+        if !themes.iter().any(|t| t.key == self.print_choice.theme) {
+            self.print_choice.theme.clear();
+        }
+        self.printing = Some(Printing { board, path, files, themes, parts, shown, copper, wide, own_scale, printers: None, busy: false, note: String::new(), scroll: ScrollHandle::new() });
         let ask = cx.background_executor().spawn(async { printers() });
         cx.spawn(async move |this, cx| {
             let found = ask.await;
@@ -363,6 +460,7 @@ impl KicadBloodPane {
             Act::Colour(on) => c.colour = on,
             Act::Frame => c.frame[usize::from(p.board)] ^= true,
             Act::Background => c.background = !c.background,
+            Act::Theme(i) => if let Some(t) = p.themes.get(i) { c.theme = t.key.clone() },
             Act::Mirror => c.mirror = !c.mirror,
             Act::Drill(n) => c.drill = n,
             Act::OneEach => c.one_each = !c.one_each,
@@ -388,17 +486,28 @@ impl KicadBloodPane {
         let p = self.printing.as_ref().ok_or("Nothing to print")?;
         let mode = if p.board { EditorMode::Pcb } else { EditorMode::Schematic };
         let (board, path) = (p.board, p.path.clone());
-        // What is not saved, or for a schematic whether something is not.
+        let files = p.files.clone();
+        // A schematic is drawn as it is on screen once any of its sheets has changes.
         let unsaved = if board {
             let doc = &mut self.sheets.get_mut(&mode).ok_or("Nothing is open to print")?.doc;
             if doc.path() != path {
                 return Err("Another board was opened. Open Print again.".into());
             }
-            if doc.dirty() { Some(doc.text()?) } else { None }
+            if doc.dirty() { vec![(path.clone(), doc.text()?)] } else { vec![] }
         } else {
-            self.sheets.get_mut(&mode).into_iter().chain(self.parked_schematics.values_mut()).any(|s| s.doc.dirty()).then(String::new)
+            let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+            let mut all = vec![];
+            for s in self.sheets.get_mut(&mode).into_iter().chain(self.parked_schematics.values_mut()) {
+                if !s.doc.dirty() {
+                    continue;
+                }
+                let own = real(s.doc.path());
+                let name = files.iter().find(|f| real(f) == own).cloned().unwrap_or(own);
+                all.push((name, s.doc.text()?));
+            }
+            all
         };
-        let job = p.job(&choice, || Ok(unsaved))?;
+        let job = self.printing.as_ref().ok_or("Nothing to print")?.job(&choice, unsaved)?;
         let cli = find_blood_cli().ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
         // The viewer reads its file later, so the folder of the last preview stays until the next one.
         let dir = tempfile::Builder::new().prefix("kicad-blood-print-").tempdir().map_err(|e| e.to_string())?;
@@ -471,12 +580,16 @@ pub(super) fn render(p: &Printing, c: &Choice, t: &Theme, cx: &mut Context<Kicad
         .child(row().child(choose(("print-colour", 0), "Black and white".into(), !c.colour, Act::Colour(false))).child(choose(("print-colour", 1), "Colour".into(), c.colour, Act::Colour(true))))
         .child(switch(("print-frame", 0), "Print drawing sheet".into(), c.frame[usize::from(p.board)], Act::Frame).mt_1p5());
     if p.board {
-        left = left.child(switch(("print-mirror", 0), "Mirrored".into(), c.mirror, Act::Mirror))
+        left = left.when(c.colour, |d| d.child(switch(("print-back", 0), "Print background colour".into(), c.background, Act::Background)))
+            .child(switch(("print-mirror", 0), "Mirrored".into(), c.mirror, Act::Mirror))
             .child(switch(("print-each", 0), "One page per layer".into(), c.one_each, Act::OneEach))
             .when(c.one_each, |d| d.child(switch(("print-edges", 0), "Board edges on all pages".into(), c.edges, Act::Edges).pl_4()))
             .child(row().mt_1p5().child(named("Drill marks")).children(["None", "Small", "Real size"].into_iter().enumerate().map(|(i, l)| choose(("print-drill", i), l.into(), usize::from(c.drill) == i, Act::Drill(i as u8)))));
     } else if c.colour {
         left = left.child(switch(("print-back", 0), "Print background colour".into(), c.background, Act::Background));
+    }
+    if c.colour {
+        left = left.child(head("Colours")).child(row().children(p.themes.iter().enumerate().map(|(i, theme)| choose(("print-theme", i), theme.name.clone(), c.theme == theme.key, Act::Theme(i)))));
     }
     left = left.child(head("Paper")).child(row().children(PAPERS.iter().enumerate().map(|(i, paper)| choose(("print-paper", i), paper.1.into(), c.paper == i, Act::Paper(i)))));
     if p.board {
@@ -517,7 +630,7 @@ pub(super) fn render(p: &Printing, c: &Choice, t: &Theme, cx: &mut Context<Kicad
             .child(button("print-go", Icon::Print, "Print", Some("Enter"), true, able, Act::Print));
     }
     div().absolute().inset_0().p(px(28.)).flex().items_center().justify_center().occlude().bg(t.overlay_backdrop()).child(
-        div().w(px(640.)).max_w_full().h(px(560.)).max_h_full().flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule()).text_size(px(11.)).text_color(t.text())
+        div().w(px(640.)).max_w_full().h(px(640.)).max_h_full().flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule()).text_size(px(11.)).text_color(t.text())
             .child(div().flex().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_b_1().border_color(t.line())
                 .child(icon(Icon::Print).size(px(15.)).text_color(t.accent()))
                 .child(div().text_size(px(12.)).child("Print"))

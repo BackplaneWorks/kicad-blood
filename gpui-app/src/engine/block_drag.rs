@@ -52,6 +52,10 @@ struct Drawn {
     revision: u64,
     all: std::rc::Rc<Prims>,
     near: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
+    /// Where each item with a UUID is, those inside of footprints too.
+    named: std::rc::Rc<HashMap<(u64, u64), u32>>,
+    /// The same shapes with the bores of plated holes.
+    bored: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
 }
 impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
@@ -97,6 +101,8 @@ struct Rigid {
     before: HashSet<(String, String)>,
     /// The portion that something was in the way of last time, which is asked about first.
     stuck: std::cell::Cell<usize>,
+    /// The project's settings and custom rules, as they were when it was picked up.
+    rules: [String; 2],
 }
 /// How many of them are asked about at a time: one that has no room ends the search.
 const PORTION: usize = 128;
@@ -121,7 +127,7 @@ impl Held {
     }
     #[cfg(test)]
     pub fn block_of(moved: Vec<u64>) -> Self {
-        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default() };
+        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
         Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
     }
@@ -385,6 +391,8 @@ impl Doc {
         let net = nets.first().cloned().unwrap_or_default();
         let board = self.folder.join(format!("{}.kicad_pcb", self.project));
         self.load_rules(&board, &net)?;
+        let (project, dru) = self.rules.texts();
+        let rules = [project.to_owned(), dru.to_owned()];
         // The engine gets a board ready for questions once for each state of it, 0.4 s on a big one.
         // Better now than in the middle of the drag. What it answers does not matter yet.
         if let Some(run) = runs.iter().find(|r| r.points.windows(2).any(|w| key(w[0]) != key(w[1]))) {
@@ -395,7 +403,7 @@ impl Doc {
         let named = |i: usize| Some(&self.items[i]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|t| uuid_text(t.uuid_hi, t.uuid_lo));
         let rigid: Option<Vec<String>> = (0..self.items.len()).filter(|i| all.contains(&self.ids[*i]) && matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
         let going = runs.iter().flat_map(|r| &r.from).map(|id| self.uuid(*id)).collect::<R<Vec<_>>>()?;
-        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default() });
+        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default(), rules: rules.clone() });
         rigid = match rigid {
             // An older engine does not know the question, and one that cannot read the project does not answer it.
             Some(r) => self.rigid_hits(&r, &r.moved, [0.; 2]).ok().flatten().map(|before| Rigid { before, ..r }),
@@ -407,7 +415,8 @@ impl Doc {
     fn drawn(&self) -> R<Drawn> {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
         let points = read(1 << 16, |p, n, want| unsafe { api().kb_scene_points(self.h, p, n, want) })?;
-        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default() })
+        let named = self.items.iter().enumerate().filter(|(_, t)| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(i, t)| ((t.uuid_hi, t.uuid_lo), i as u32)).collect();
+        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default(), named: std::rc::Rc::new(named), bored: RefCell::default() })
     }
     /// The copper of these items, taken apart, by its net.
     fn taken_apart(&self, drawn: &Drawn, ids: &HashSet<u64>, kinds: &[u32]) -> R<Vec<(String, Vec<Stroke>)>> {
@@ -417,7 +426,11 @@ impl Doc {
         }
         Ok(out.into_iter().map(|(n, s)| (n.to_owned(), s)).collect())
     }
-    fn apart_of(&self, (prims, points): &Prims, t: &Raw) -> R<Vec<Stroke>> {
+    fn apart_of(&self, all: &Prims, t: &Raw) -> R<Vec<Stroke>> {
+        self.shapes_of(all, t, false)
+    }
+    /// With `bores` the holes of plated pads and vias as well.
+    fn shapes_of(&self, (prims, points): &Prims, t: &Raw, bores: bool) -> R<Vec<Stroke>> {
         let bit = |id: i32| self.layers.iter().any(|l| l.copper && l.id == id && (0..64).contains(&id)).then(|| 1u64 << id);
         let every = || self.layers.iter().filter_map(|l| bit(l.id)).sum();
         let own = slice(prims, t.first_prim, t.prim_count)?;
@@ -428,7 +441,7 @@ impl Doc {
             let (layers, hole) = match bit(p.layer) {
                 Some(l) if p.flags & KB_FLAG_HOLE == 0 => (l, false),
                 // A bare hole keeps copper away on every layer, and so does the edge of the board.
-                None if !plated && (p.layer == KB_LAYER_HOLE as i32 || edge) => (every(), !edge),
+                None if (!plated || bores) && (p.layer == KB_LAYER_HOLE as i32 || edge) => (every(), !edge),
                 _ => continue,
             };
             let (a, b, width) = (xy(p.x0, p.y0), xy(p.x1, p.y1), mm(p.width));
@@ -457,7 +470,7 @@ impl Doc {
             };
             // The same shape on several layers is looked at once.
             for s in made {
-                match out.iter_mut().find(|o| (o.ends, o.width) == (s.ends, s.width)) {
+                match out.iter_mut().find(|o| (o.ends, o.width, o.hole) == (s.ends, s.width, s.hole)) {
                     Some(o) => o.layers |= s.layers,
                     None => out.push(s),
                 }
@@ -497,7 +510,7 @@ impl Doc {
     /// What comes too close to what when all of it is moved by this much, by their UUIDs. None where
     /// the engine cannot say: an older one, a project that it does not read, or pads without a UUID.
     fn rigid_hits(&mut self, rigid: &Rigid, some: &[String], by: XY) -> R<Option<HashSet<(String, String)>>> {
-        let (project, rules) = self.rules.texts();
+        let [project, rules] = &rigid.rules;
         if project.is_empty() || some.is_empty() {
             return Ok(None);
         }
@@ -516,10 +529,15 @@ impl Doc {
     /// break. One that cannot be measured, as a keepout, does not pass.
     fn no_closer(&self, block: &Block, by: XY, pairs: &HashSet<(String, String)>) -> R<bool> {
         for (ours, theirs) in pairs {
-            let of = |uuid: &str| -> R<Vec<Stroke>> {
-                let Some(id) = uuid_words(uuid).and_then(|k| self.stable.get(&k)) else { return Ok(vec![]) };
-                let t = self.get(*id)?;
-                if t.kind == KB_ITEM_ZONE { Ok(vec![]) } else { self.apart_of(&block.drawn.all, &t) }
+            let of = |uuid: &str| -> R<std::rc::Rc<Vec<Stroke>>> {
+                let Some(i) = uuid_words(uuid).and_then(|k| block.drawn.named.get(&k)) else { return Ok(Default::default()) };
+                if let Some(known) = block.drawn.bored.borrow().get(i) {
+                    return Ok(known.clone());
+                }
+                let t = self.items[*i as usize];
+                let made = std::rc::Rc::new(if t.kind == KB_ITEM_ZONE { vec![] } else { self.shapes_of(&block.drawn.all, &t, true)? });
+                block.drawn.bored.borrow_mut().insert(*i, made.clone());
+                Ok(made)
             };
             let (ours, theirs) = (of(ours)?, of(theirs)?);
             // Copper and holes each for themselves: which of them it is about is not said.
@@ -625,13 +643,18 @@ impl Doc {
         let fits = match &block.rigid {
             // It could say so where all was as it is.
             Some(r) => {
-                let portions: Vec<&[String]> = r.moved.chunks(PORTION).collect();
+                // First those that something was in the way of last time, then all others at once.
+                let first = r.stuck.get().min(r.moved.len() / PORTION) * PORTION;
+                let end = (first + PORTION).min(r.moved.len());
+                let rest = [&r.moved[..first], &r.moved[end..]].concat();
                 let mut fits = true;
-                for k in 0..portions.len() {
-                    let k = (r.stuck.get() + k) % portions.len();
-                    let hits = self.rigid_hits(r, portions[k], by)?.ok_or("What is dragged has changed meanwhile")?;
-                    if !(hits.is_subset(&r.before) && self.no_closer(block, by, &hits)?) {
-                        r.stuck.set(k);
+                for some in [&r.moved[first..end], &rest[..]].into_iter().filter(|s| !s.is_empty()) {
+                    let hits = self.rigid_hits(r, some, by)?.ok_or("What is dragged has changed meanwhile")?;
+                    let new = hits.difference(&r.before).next();
+                    if new.is_some() || !self.no_closer(block, by, &hits)? {
+                        if let Some(k) = new.and_then(|h| r.moved.iter().position(|m| *m == h.0)) {
+                            r.stuck.set(k / PORTION);
+                        }
                         fits = false;
                         break;
                     }

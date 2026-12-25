@@ -18,6 +18,8 @@ pub(super) struct Rules {
     clearance: f64,
     /// The engine could not use them, so only the net class's clearance is kept.
     refused: bool,
+    /// The least track width in nm. The engine does not answer for tracks below it.
+    least_width: i64,
     /// They have been used once, so a later refusal is about the route.
     pub(super) proven: bool,
     /// What sort of via is being asked about, when it is not one that goes through.
@@ -159,6 +161,8 @@ impl Doc {
         let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
         let mut class = Value::Null;
         if !rules.project.is_empty() {
+            let set: Value = serde_json::from_str(&rules.project).unwrap_or_default();
+            rules.least_width = set.pointer("/board/design_settings/rules/min_track_width").and_then(Value::as_f64).and_then(|w| units(w).ok()).unwrap_or(0);
             class = dispatch("pcb.query_netclass", &json!({ "project": path.with_extension("kicad_pro"), "net": net }))?;
             rules.clearance = class["clearance_nm"].as_i64().filter(|&v| v > 0).map_or(rules.clearance, mm);
         }
@@ -189,7 +193,9 @@ impl Doc {
     fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, push: Option<(&[Path], &[String])>, room: Option<(f64, u32)>) -> R<Value> {
         let shove = push.is_some();
         let rules = self.rules.clone();
-        let ruled = !rules.project.is_empty() && !rules.refused;
+        // Tracks that are thinner than the project allows are asked about by their net class, and only they.
+        let thin = |p: &[Value]| p.iter().any(|l| l["trace"]["width"].as_i64().is_some_and(|w| w < rules.least_width));
+        let ruled = !rules.project.is_empty() && !rules.refused && !thin(path) && !push.is_some_and(|p| p.0.iter().any(|h| thin(h.1)));
         let gap = if ruled { 0 } else { units(rules.clearance)? };
         let mut input = json!({
             "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
