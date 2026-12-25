@@ -11,6 +11,8 @@ pub struct Pixels {
 }
 
 priv const ODD: str = "PNG picture"
+/// From this many bytes of colour on a picture is packed on several cores.
+priv const MANY: u64 = 1000000
 
 fn be32(d: [u8], i: u64) -> u64 {
     if i + 4 > d.len() { return 0 }
@@ -27,6 +29,7 @@ fn paeth(a: u64, b: u64, c: u64) -> u64 {
 
 /// The length of a PNG file without what follows its last chunk.
 fn png_length(d: [u8]) -> u64 {
+    if is_jpeg(d) { return d.len() }
     let i: u64 = 8
     while i + 12 <= d.len() {
         let n = be32(d, i)
@@ -106,6 +109,7 @@ fn as_png(move d: Vec<u8>) -> Vec<u8> {
 
 /// The pixels of a PNG file without interlacing.
 pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
+    if is_jpeg(d) { return read_jpeg(d, false)? }
     if d.len() < 33 || be32(d, 12) != 0x49484452 { fail Unsupported { what: ODD } }
     let w = be32(d, 16)
     let h = be32(d, 20)
@@ -287,20 +291,61 @@ fn saved_already(d: [u8]) -> bool {
             if last == 0 && (n < 2 || d[i + 8] != 0x78 || d[i + 9] != 0x9c) || last != 0 && last != 8192 || n > 8192 { return false }
             last = n
         } else if name != 0x73424954 && name != 0x70485973 && name != 0x49454E44 { return false }
+        // Dots that are no whole number for a centimetre change.
+        if name == 0x70485973 && (n != 9 || be32(d, i + 8) % 100 != 0 || be32(d, i + 12) % 100 != 0) { return false }
         i += 12 + n
     }
     last != 0
 }
 
-// How far the bytes of a filtered row are from nothing, up to `most`.
-fn row_weight(row: [u8], most: u64) -> u64 {
-    let sum: u64 = 0
-    for v in row {
-        let k = v.to_u64()
-        sum += if k < 128 { k } else { 256 - k }
-        if sum >= most { return most }
+fn off_zero(v: u64) -> u64 { if v < 128 { v } else { 256 - v } }
+
+fn Pixels.row(k: Pixels, y: u64, step: u64) -> Vec<u8> {
+    if step == 3 { return k.rgb[(y * k.w * 3)..((y + 1) * k.w * 3)].to_vec() }
+    let row: Vec<u8> = Vec.with_capacity(k.w * 4)
+    for i in y * k.w..(y + 1) * k.w {
+        for c in 0..3 { row.push(k.rgb[i * 3 + c]) }
+        row.push(k.alpha[i])
     }
-    sum
+    row
+}
+
+/// `count` rows from `from` on, each with the filter libpng takes: the one whose bytes are nearest to nothing.
+fn filtered_rows(k: Pixels, step: u64, from: u64, count: u64) -> std.bytes.Bytes {
+    let line = k.w * step
+    let end = if from + count < k.h { from + count } else { k.h }
+    let out = std.bytes.Bytes.with_capacity((line + 1) * (end - from))
+    let prev = if from == 0 { Vec.filled(line, 0) } else { k.row(from - 1, step) }
+    for y in from..end {
+        let row = k.row(y, step)
+        let sums: [u64; 5] = [0; 5]
+        for x in 0..line {
+            let v = row[x].to_u64() + 256
+            let b = prev[x].to_u64()
+            let (a, c) = if x >= step { (row[x - step].to_u64(), prev[x - step].to_u64()) } else { (0u64, 0u64) }
+            sums[0] += off_zero(v - 256)
+            sums[1] += off_zero((v - a) & 255)
+            sums[2] += off_zero((v - b) & 255)
+            sums[3] += off_zero((v - (a + b) / 2) & 255)
+            sums[4] += off_zero((v - paeth(a, b, c)) & 255)
+        }
+        let kind: u64 = 0
+        for f in 1..5 {
+            if k.h == 1 && f != 1 || k.w == 1 && f != 2 { continue }
+            if sums[f] < sums[kind] { kind = f }
+        }
+        out.push_byte(kind.to_u8())
+        if kind == 0 { out.push_bytes(row) } else {
+            for x in 0..line {
+                let a = if x >= step { row[x - step].to_u64() } else { 0 }
+                let b = prev[x].to_u64()
+                let less = if kind == 1 { a } else if kind == 2 { b } else if kind == 3 { (a + b) / 2 } else { paeth(a, b, if x >= step { prev[x - step].to_u64() } else { 0 }) }
+                out.push_byte(((row[x].to_u64() + 256 - less) & 255).to_u8())
+            }
+        }
+        prev = row
+    }
+    out
 }
 
 /// The bytes a picture gets in an SVG file, where KiCad saves it anew. A picture this cannot read stays as it is.
@@ -310,51 +355,54 @@ fn saved_png(d: Vec<u8>, grey: bool) -> Vec<u8> {
     pixels_png(k, grey, d)
 }
 
-/// Pixels as KiCad saves them; `d` is the file they were read from, or nothing.
-fn pixels_png(k: Pixels, grey: bool, d: [u8]) -> Vec<u8> {
-    let k = k.clone()
-    if grey { for i in 0..k.w * k.h {
+/// Saves the pictures of a page before it is written, large ones on several cores.
+pub fn save_pictures(c: Canvas, mut font: Font) needs { std.tasks.Tasks } {
+    for op in c.ops {
+        if op.shape is .Image(_, _, file) {
+            let known = false
+            for s in font.saved { if s.1 == c.mono && s.0 == file { known = true; break } }
+            if known || !c.mono && saved_already(file) { continue }
+            let k = read_png(file) catch { _ => continue }
+            if k.w * k.h * 3 < MANY { continue }
+            let k = if c.mono { k.greyed() } else { k }
+            if listed(file) { continue }
+            let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
+            let line = k.w * step
+            // Every row is filtered from the pixels alone, so many can be done at a time.
+            let some: u64 = 32
+            let starts: Vec<u64> = []
+            for n in 0..(k.h + some - 1) / some { starts.push(n * some) }
+            let wide = WidePacker.new(line + 1, true)
+            let raw = std.bytes.Bytes.with_capacity((line + 1) * k.h)
+            for x in std.tasks.par_map_dynamic(starts, 1, |y: u64| -> std.bytes.Bytes { filtered_rows(k, step, y, some) }) { raw.push_bytes(x.view_of()) }
+            let z = wide.finish(raw.view_of()).view_of().to_vec()
+            let depth: Vec<u8> = Vec.filled(step, 8)
+            font.saved.push((file.clone(), c.mono, png_whole(k, if step == 4 { 6 } else { 2 }, depth, [], [], z, file)))
+        }
+    }
+}
+
+// Whether a file came with a list of colours.
+fn listed(d: [u8]) -> bool { !is_jpeg(d) && d.len() > 25 && d[25] == 3 }
+
+fn Pixels.greyed(move k: Pixels) -> Pixels {
+    for i in 0..k.w * k.h {
         // wxImage.ConvertToGreyscale
         let v = std.f64.round(k.rgb[i * 3].to_f64() * 0.299 + k.rgb[i * 3 + 1].to_f64() * 0.587 + k.rgb[i * 3 + 2].to_f64() * 0.114).to_i64().to_u8()
         for c in 0..3 { k.rgb[i * 3 + c] = v }
-    } }
-    if d.len() > 25 && d[25] == 3 {
+    }
+    k
+}
+
+/// Pixels as KiCad saves them; `d` is the file they were read from, or nothing.
+fn pixels_png(k: Pixels, grey: bool, d: [u8]) -> Vec<u8> {
+    let k = if grey { k.clone().greyed() } else { k.clone() }
+    if listed(d) {
         if listed_png(k, d) is .Some(out) { return out }
     }
     let step: u64 = if k.alpha.is_empty() { 3 } else { 4 }
     let line = k.w * step
-    let raw = std.bytes.Bytes.new()
-    let prev: Vec<u8> = Vec.filled(line, 0)
-    for y in 0..k.h {
-        let row: Vec<u8> = Vec.with_capacity(line)
-        for x in 0..k.w {
-            let at = (y * k.w + x) * 3
-            for c in 0..3 { row.push(k.rgb[at + c]) }
-            if step == 4 { row.push(k.alpha[y * k.w + x]) }
-        }
-        let best = row.clone()
-        let kind: u8 = 0
-        let least = row_weight(row, 0xffffffff)
-        for f in 1..5 {
-            if k.h == 1 && f != 1 || k.w == 1 && f != 2 { continue }
-            let made: Vec<u8> = Vec.with_capacity(line)
-            for x in 0..line {
-                let a = if x >= step { row[x - step].to_u64() } else { 0 }
-                let b = prev[x].to_u64()
-                let less = if f == 1 { a } else if f == 2 { b } else if f == 3 { (a + b) / 2 } else { paeth(a, b, if x >= step { prev[x - step].to_u64() } else { 0 }) }
-                made.push(((row[x].to_u64() + 256 - less) & 255).to_u8())
-            }
-            let sum = row_weight(made, least)
-            if sum < least {
-                least = sum
-                kind = f.to_u8()
-                best = made
-            }
-        }
-        raw.push_byte(kind)
-        raw.push_bytes(best)
-        prev = row
-    }
+    let raw = filtered_rows(k, step, 0, k.h)
     let depth: Vec<u8> = Vec.filled(step, 8)
     png_file(k, if step == 4 { 6 } else { 2 }, depth, [], [], raw.view_of(), line + 1, k.h > 1 || k.w > 1, d)
 }
@@ -427,7 +475,10 @@ fn push_rows(mut out: std.bytes.Bytes, z: [u8]) {
 
 // Puts a PNG file together from its rows, with the dots per metre of the file it was read from.
 fn png_file(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], raw: [u8], line: u64, filtered: bool, d: [u8]) -> Vec<u8> {
-    let z = packed_rows(raw, line, filtered)
+    png_whole(k, kind, depth, colors, clear, packed_rows(raw, line, filtered), d)
+}
+
+fn png_whole(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], z: [u8], d: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
     let head = std.bytes.Bytes.new()
@@ -445,6 +496,16 @@ fn png_file(k: Pixels, kind: u64, depth: [u8], colors: [u8], clear: [u8], raw: [
 
 // The dots per metre as KiCad keeps them: whole ones per centimetre.
 fn dots_of(d: [u8]) -> Option<std.bytes.Bytes> {
+    if is_jpeg(d) {
+        let f = jpeg_facts(d) ?? return .None
+        if f.dots.0 == 0 || f.dots.1 == 0 { return .None }
+        let each = if f.unit == 2 { 100.0 } else { 10000.0 / 254.0 }
+        let out = std.bytes.Bytes.new()
+        push_be32(mut out, (f.dots.0.to_f64() * each).to_u64())
+        push_be32(mut out, (f.dots.1.to_f64() * each).to_u64())
+        out.push_byte(1)
+        return .Some(out)
+    }
     let i: u64 = 8
     while i + 12 <= d.len() {
         let n = be32(d, i)
@@ -462,4 +523,21 @@ fn dots_of(d: [u8]) -> Option<std.bytes.Bytes> {
         i += 12 + n
     }
     .None
+}
+
+test "large pictures are packed on several cores to the same file" {
+    provide { std.tasks.PoolTasks } {
+        for grey in [false, true] {
+            let k = Pixels { w: 700, h: 501, rgb: noise_bytes(700 * 501 * 3, 7), alpha: [] }
+            let file = pixels_png(k, false, [])
+            let c = Canvas.new(1.0)
+            c.mono = grey
+            c.ops.push(Op { pen: c.pen, fill: false, shape: .Image(P { x: 0, y: 0 }, PF { x: 1.0, y: 1.0 }, file.clone()) })
+            let font = Font.new()
+            save_pictures(c, mut font)
+            // What is laid out as KiCad saves it stays as it is.
+            if !grey { assert font.saved.is_empty(); continue }
+            assert font.saved.len() == 1 && font.saved[0].2 == pixels_png(k, true, file)
+        }
+    }
 }

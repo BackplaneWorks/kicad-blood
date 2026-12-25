@@ -140,6 +140,19 @@ def picture(kind, w, h, dots=11811):
             + chunk(b"pHYs", struct.pack(">IIB", dots, dots, 1)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+def photo(w, h, unit, dots, *how):
+    """The first kind of picture with some grain, as a JPEG file made with cjpeg's options HOW."""
+    seed, rows = 1, b""
+    for j in range(h):
+        for i in range(w):
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff
+            grain = seed >> 24
+            corner = i < w // 3 and j < h // 3
+            rows += bytes([255 * i // w, max(0, 255 * j // h - grain // 4), 255 if corner else 40 + grain // 2])
+    d = subprocess.run(["cjpeg", *how], input=b"P6 %d %d 255\n" % (w, h) + rows, stdout=subprocess.PIPE, check=True).stdout
+    return d if unit is None or d[6:10] != b"JFIF" else d[:13] + struct.pack(">BHH", unit, dots, dots) + d[18:]
+
+
 def image(x, y, data, angle=0, dense=None, scale=2.0):
     return IMAGE, '%s image_scale { value: %s } image_data: "%s" orientation { value_degrees: %s } %s' % (
         spot("position", x, y), scale, "".join("\\%03o" % b for b in data), angle, "opacity: %s" % dense if dense is not None else "")
@@ -205,7 +218,20 @@ STACKED = [
 
 PICTURES = [picture("rgb", 60, 37), picture("rgba", 45, 60), picture("list", 40, 31)]
 
+# Ways to write a JPEG file: colours at full and at less detail, in one go or finer and finer, with its size named or not.
+PHOTOS = [
+    (60, 37, 1, 96, "-sample", "1x1"), (61, 37, 1, 72, "-sample", "2x1"), (61, 39, 1, 150, "-sample", "2x2"), (60, 37, 2, 40, "-sample", "1x2"),
+    (67, 41, 1, 96, "-sample", "4x1"), (64, 48, None, 0, "-sample", "2x2", "-quality", "20"), (50, 33, 1, 96, "-grayscale"), (47, 35, 0, 72, "-rgb"),
+    (61, 39, 1, 96, "-progressive", "-sample", "2x2"), (70, 45, 2, 38, "-progressive", "-sample", "1x1", "-quality", "95"), (60, 37, 1, 1, "-restart", "1"),
+    (53, 37, 1, 300, "-progressive", "-restart", "3B", "-sample", "2x1", "-optimize"), (3, 5, 1, 20, "-sample", "2x2"), (4, 1, 1, 20, "-sample", "2x1"),
+    (90, 60, 1, 96, "-quality", "3", "-sample", "2x2"), (33, 50, 1, 96, "-quality", "100", "-sample", "2x2,1x2,2x1"),
+]
+
 SHEETS = {
+    "photos": [
+        *[image(33.02 + 27.94 * (i % 8), 33.02 + 33.02 * (i // 8), photo(*how), 0, None, 1.0) for i, how in enumerate(PHOTOS)],
+        *[image(33.02 + 33.02 * i, 109.22, photo(*PHOTOS[n]), angle, dense, 1.0) for i, (n, angle, dense) in enumerate([(2, 90, None), (3, 30, None), (8, 0, 0.5), (6, 270, 0.25)])],
+    ],
     "flags": [flag(said, 30.48 + 25.4 * i, 30.48 + 25.4 * j, way, form, 2.54 + 1.27 * i)
               for j, (said, form) in enumerate([("", "DOT"), ("Flag", "CIRCLE"), ("A{slash}B ~{C}", "DIAMOND"), ("Two words", "RECTANGLE")])
               for i, way in enumerate(["LEFT", "UP", "RIGHT", "BOTTOM"])],
