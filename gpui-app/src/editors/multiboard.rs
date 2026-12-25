@@ -1038,13 +1038,19 @@ pub struct MbSchematicEditor {
     pub selected_connection: Option<String>,
     pub erc_report: Option<MbErcReport>,
     pub eco_preview: Option<MbEcoReport>,
+    disk_bytes: Option<Vec<u8>>,
     undo: Vec<MbSchematic>,
     redo: Vec<MbSchematic>,
 }
 
 impl MbSchematicEditor {
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let schematic = load_schematic(&path)?;
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let text = String::from_utf8(raw.clone())
+            .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
+        let mut schematic = read_schematic(&text)?;
+        schematic.base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Ok(Self {
             path,
             schematic,
@@ -1053,6 +1059,7 @@ impl MbSchematicEditor {
             selected_connection: None,
             erc_report: None,
             eco_preview: None,
+            disk_bytes: Some(raw),
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -1072,6 +1079,7 @@ impl MbSchematicEditor {
             selected_connection: None,
             erc_report: None,
             eco_preview: None,
+            disk_bytes: None,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -1100,13 +1108,28 @@ impl MbSchematicEditor {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        save_schematic(&self.path, &self.schematic)?;
+        let next = self.schematic.to_sexpr_text().into_bytes();
+        if let Some(original) = &self.disk_bytes {
+            crate::engine::replace_unchanged(&self.path, original, &next)
+                .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
+        } else {
+            crate::engine::persist(&self.path, &next)
+                .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
+        }
+        self.disk_bytes = Some(next);
         self.dirty = false;
         Ok(())
     }
 
     pub fn reload(&mut self) -> Result<(), String> {
-        self.schematic = load_schematic(&self.path)?;
+        let raw = std::fs::read(&self.path)
+            .map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
+        let text = String::from_utf8(raw.clone())
+            .map_err(|e| format!("{} is not valid UTF-8: {e}", self.path.display()))?;
+        let mut schematic = read_schematic(&text)?;
+        schematic.base = self.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.schematic = schematic;
+        self.disk_bytes = Some(raw);
         self.dirty = false;
         self.undo.clear();
         self.redo.clear();
@@ -1278,13 +1301,19 @@ pub struct MbAssemblyEditor {
     pub selected_instance: Option<String>,
     pub selected_mate: Option<String>,
     pub collisions: Option<MbCollisionReport>,
+    disk_bytes: Option<Vec<u8>>,
     undo: Vec<MbAssembly>,
     redo: Vec<MbAssembly>,
 }
 
 impl MbAssemblyEditor {
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let assembly = load_assembly(&path)?;
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let text = String::from_utf8(raw.clone())
+            .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
+        let mut assembly = read_assembly(&text)?;
+        assembly.base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Ok(Self {
             path,
             assembly,
@@ -1292,6 +1321,7 @@ impl MbAssemblyEditor {
             selected_instance: None,
             selected_mate: None,
             collisions: None,
+            disk_bytes: Some(raw),
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -1320,13 +1350,28 @@ impl MbAssemblyEditor {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        save_assembly(&self.path, &self.assembly)?;
+        let next = self.assembly.to_sexpr_text().into_bytes();
+        if let Some(original) = &self.disk_bytes {
+            crate::engine::replace_unchanged(&self.path, original, &next)
+                .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
+        } else {
+            crate::engine::persist(&self.path, &next)
+                .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
+        }
+        self.disk_bytes = Some(next);
         self.dirty = false;
         Ok(())
     }
 
     pub fn reload(&mut self) -> Result<(), String> {
-        self.assembly = load_assembly(&self.path)?;
+        let raw = std::fs::read(&self.path)
+            .map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
+        let text = String::from_utf8(raw.clone())
+            .map_err(|e| format!("{} is not valid UTF-8: {e}", self.path.display()))?;
+        let mut assembly = read_assembly(&text)?;
+        assembly.base = self.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.assembly = assembly;
+        self.disk_bytes = Some(raw);
         self.dirty = false;
         self.undo.clear();
         self.redo.clear();
@@ -1425,6 +1470,13 @@ impl MbAssemblyEditor {
         let Some(idx) = self.assembly.mate_index(id) else { return false };
         self.checkpoint();
         self.assembly.mates[idx].standoff = standoff;
+        true
+    }
+
+    pub fn set_mate_flip(&mut self, id: &str, flip: bool) -> bool {
+        let Some(idx) = self.assembly.mate_index(id) else { return false };
+        self.checkpoint();
+        self.assembly.mates[idx].flip = flip;
         true
     }
 
@@ -1550,6 +1602,17 @@ pub struct MbCollisionReport {
 
 /// Parses the textual output of `blood-kicad-cli multiboard export-step --check-collisions`.
 pub fn parse_collision_output(stdout: &str, stderr: &str, exit_code: i32) -> MbCollisionReport {
+    parse_collision_output_for_mates(stdout, stderr, exit_code, &[])
+}
+
+/// Parses collision output while preserving violations for any `Assembly collision: A / C`
+/// pair that is not explicitly mated in `mates`, even when `MATED` is reported for another pair.
+pub fn parse_collision_output_for_mates(
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    mates: &[MbMate],
+) -> MbCollisionReport {
     let mut report = MbCollisionReport {
         has_violations: exit_code == 5,
         raw_stdout: stdout.to_owned(),
@@ -1593,14 +1656,29 @@ pub fn parse_collision_output(stdout: &str, stderr: &str, exit_code: i32) -> MbC
             report.mated_engaged = true;
         }
     }
+    let is_mated_pair = |line: &str| -> bool {
+        let Some(rest) = line.strip_prefix("Assembly collision:") else { return false };
+        let pair = rest.split('(').next().unwrap_or(rest);
+        let Some((a, b)) = pair.split_once('/') else { return false };
+        let (a, b) = (a.trim(), b.trim());
+        mates.iter().any(|m| {
+            (m.from_instance == a && m.to_instance == b)
+                || (m.from_instance == b && m.to_instance == a)
+        })
+    };
+    let mut has_unmated_solid = false;
     for line in stderr.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("Assembly collision:") {
+            if !mates.is_empty() && !is_mated_pair(trimmed) {
+                has_unmated_solid = true;
+            }
             report.solid_interferences.push(trimmed.to_owned());
         }
     }
     if !report.collisions.is_empty()
         || (report.total_pins > 0 && report.aligned_pins < report.total_pins)
+        || has_unmated_solid
         || (!report.solid_interferences.is_empty() && !report.mated_engaged)
     {
         report.has_violations = true;
@@ -1703,6 +1781,14 @@ pub fn run_mb_bom(cli: &Path, mbsch: &Path) -> Result<MbBomReport, String> {
 }
 
 pub fn run_mb_collisions(cli: &Path, mbasm: &Path) -> Result<MbCollisionReport, String> {
+    run_mb_collisions_for_mates(cli, mbasm, &[])
+}
+
+pub fn run_mb_collisions_for_mates(
+    cli: &Path,
+    mbasm: &Path,
+    mates: &[MbMate],
+) -> Result<MbCollisionReport, String> {
     let input = mbasm.to_string_lossy();
     let out = spawn_cli(cli, &["multiboard", "export-step", "--check-collisions", &input])?;
     let code = out.status.code().unwrap_or(-1);
@@ -1712,10 +1798,11 @@ pub fn run_mb_collisions(cli: &Path, mbasm: &Path) -> Result<MbCollisionReport, 
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(parse_collision_output(
+    Ok(parse_collision_output_for_mates(
         &String::from_utf8_lossy(&out.stdout),
         &String::from_utf8_lossy(&out.stderr),
         code,
+        mates,
     ))
 }
 
@@ -1949,6 +2036,14 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.assembly.instances[1].at, [10.0, 20.0, 12.5]);
 
+        // Single-checkpoint mate flip: one Undo restores original flip without dropping the mate.
+        assert!(ed.assembly.mates[0].flip);
+        assert!(ed.set_mate_flip("m1", false));
+        assert!(!ed.assembly.mates[0].flip);
+        assert!(ed.undo());
+        assert_eq!(ed.assembly.mates.len(), 1);
+        assert!(ed.assembly.mates[0].flip);
+
         // 90 deg around Z maps (1, 0, 0) -> (0, 1, 0) plus translation (10, 20, 12.5).
         let m = world_transform_rows(&ed.assembly.instances[1]);
         let px = m[0][0] * 1.0 + m[0][1] * 0.0 + m[0][2] * 0.0 + m[0][3];
@@ -2018,5 +2113,71 @@ mod tests {
         assert_eq!((col.aligned_pins, col.total_pins), (3, 4));
         assert!((col.max_lateral_error_mm - 0.31).abs() < 1e-9);
         assert_eq!(col.solid_interferences.len(), 1);
+
+        // Unmated A/C solid interference remains a violation even when A/B is reported MATED.
+        let mates = vec![MbMate {
+            id: "m1".into(),
+            from_instance: "A".into(),
+            from_connector: "J1".into(),
+            to_instance: "B".into(),
+            to_connector: "J1".into(),
+            ..MbMate::default()
+        }];
+        let mixed = parse_collision_output_for_mates(
+            "OCCT Solid Check: mated connector pair engaged (MATED, 0 unintended interferences)\n",
+            "Assembly collision: A / B (0.000000 mm)\nAssembly collision: A / C (0.000000 mm)\n",
+            0,
+            &mates,
+        );
+        assert!(mixed.has_violations);
+        assert_eq!(mixed.solid_interferences.len(), 2);
+    }
+
+    #[test]
+    fn checked_save_refuses_stale_overwrite_and_external_deletion() {
+        let dir = std::env::temp_dir().join(format!("kb-mb-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // .kicad_mbsch: open twice, save A, attempt B -> refused, A's bytes survive, B stays dirty.
+        let sch_path = dir.join("sys.kicad_mbsch");
+        std::fs::write(&sch_path, SAMPLE_MBSCH).unwrap();
+        let mut sch_a = MbSchematicEditor::open(sch_path.clone()).unwrap();
+        let mut sch_b = MbSchematicEditor::open(sch_path.clone()).unwrap();
+        assert!(sch_a.move_module("main", 55.0, 65.0));
+        sch_a.save().unwrap();
+        let saved_a = std::fs::read(&sch_path).unwrap();
+
+        assert!(sch_b.move_module("main", 99.0, 99.0));
+        assert!(sch_b.save().is_err());
+        assert!(sch_b.dirty);
+        assert_eq!(std::fs::read(&sch_path).unwrap(), saved_a);
+
+        // External deletion refuses save and does not silently recreate the file.
+        std::fs::remove_file(&sch_path).unwrap();
+        assert!(sch_a.move_module("main", 10.0, 10.0));
+        assert!(sch_a.save().is_err());
+        assert!(!sch_path.exists());
+
+        // .kicad_mbasm: open twice, save A, attempt B -> refused, A's bytes survive, B stays dirty.
+        let asm_path = dir.join("sys.kicad_mbasm");
+        std::fs::write(&asm_path, SAMPLE_MBASM).unwrap();
+        let mut asm_a = MbAssemblyEditor::open(asm_path.clone()).unwrap();
+        let mut asm_b = MbAssemblyEditor::open(asm_path.clone()).unwrap();
+        asm_a.move_instance("sensor_1", [25.0, 30.0, 15.0]).unwrap();
+        asm_a.save().unwrap();
+        let saved_asm_a = std::fs::read(&asm_path).unwrap();
+
+        asm_b.move_instance("sensor_1", [99.0, 99.0, 99.0]).unwrap();
+        assert!(asm_b.save().is_err());
+        assert!(asm_b.dirty);
+        assert_eq!(std::fs::read(&asm_path).unwrap(), saved_asm_a);
+
+        std::fs::remove_file(&asm_path).unwrap();
+        asm_a.move_instance("sensor_1", [1.0, 2.0, 3.0]).unwrap();
+        assert!(asm_a.save().is_err());
+        assert!(!asm_path.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,15 +9,21 @@ use crate::editors::tools::Span;
 use crate::editors::via_stacks::{Stack, TYPE};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 type Key = (u64, u64);
 
 /// The stacks of the board. The engine does not list what is generated, but gives it by its UUID:
 /// those in the file are looked for beside opening it, and what is made here is added.
 #[derive(Default)]
+struct Known {
+    reading: Option<std::thread::JoinHandle<Vec<Key>>>,
+    keys: BTreeSet<Key>,
+}
+#[derive(Default)]
 pub(super) struct Stacks {
-    reading: RefCell<Option<std::thread::JoinHandle<Vec<Key>>>>,
-    known: RefCell<BTreeSet<Key>>,
+    /// All views of the board have these in common.
+    known: Arc<Mutex<Known>>,
     /// Which stack a via or track belongs to, as of a revision.
     now: RefCell<Option<(u64, HashMap<Key, Key>)>>,
     /// The same for length-tuning patterns, which are only asked for when something changes.
@@ -31,12 +37,20 @@ impl Stacks {
             let text = String::from_utf8_lossy(&bytes);
             router_drag::made_items(&text).iter().filter(|n| Stack::read(n).is_some() || is_tuning(n)).filter_map(key_of).collect()
         };
-        Self { reading: RefCell::new(std::thread::Builder::new().name("stacks".into()).spawn(scan).ok()), ..Self::default() }
+        let reading = std::thread::Builder::new().name("stacks".into()).spawn(scan).ok();
+        Self { known: Arc::new(Mutex::new(Known { reading, ..Known::default() })), ..Self::default() }
+    }
+    /// For another view of the same board.
+    pub(super) fn beside(&self) -> Self {
+        Self { known: self.known.clone(), ..Self::default() }
+    }
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Something generated was written.
     pub(super) fn wrote(&self, n: &Sexpr) {
         if n.key() == "generated" && let Some(key) = key_of(n) {
-            self.known.borrow_mut().insert(key);
+            self.known().keys.insert(key);
         }
     }
 }
@@ -104,13 +118,17 @@ impl Doc {
         self.belongs(&self.stacks.tuned, is_tuning)
     }
     fn belongs<'a>(&self, now: &'a RefCell<Option<(u64, HashMap<Key, Key>)>>, wanted: fn(&Sexpr) -> bool) -> R<std::cell::Ref<'a, HashMap<Key, Key>>> {
-        if let Some(reading) = self.stacks.reading.borrow_mut().take() {
-            self.stacks.known.borrow_mut().extend(reading.join().unwrap_or_default());
-        }
         let fresh = now.borrow().as_ref().is_some_and(|n| n.0 == self.rev);
         if !fresh {
             let mut all = HashMap::new();
-            for &owner in self.stacks.known.borrow().iter() {
+            let owners: Vec<Key> = {
+                let mut known = self.stacks.known();
+                if let Some(reading) = known.reading.take() {
+                    known.keys.extend(reading.join().unwrap_or_default());
+                }
+                known.keys.iter().copied().collect()
+            };
+            for owner in owners {
                 // One that was deleted may come back with undo.
                 let Some(n) = self.made_node(owner).filter(wanted) else { continue };
                 all.extend(members(&n).into_iter().map(|m| (m, owner)));
@@ -127,7 +145,7 @@ impl Doc {
     }
     /// The UUID of one that is generated, which has an id only once it was asked for.
     fn key_known(&self, id: u64) -> Option<Key> {
-        self.key(id).filter(|k| self.stacks.known.borrow().contains(k))
+        self.key(id).filter(|k| self.stacks.known().keys.contains(k))
     }
     /// These with the members of the groups, stacks and tuning patterns among them in the place of those.
     pub(super) fn drawn_items(&self, ids: &[u64]) -> R<Vec<u64>> {

@@ -1,5 +1,6 @@
 //! Editor state: tools and keys (plain data, unit-tested) and the views that drive them.
 pub mod align;
+pub mod assembly_view;
 pub mod board_setup;
 pub mod corners;
 pub mod editing;

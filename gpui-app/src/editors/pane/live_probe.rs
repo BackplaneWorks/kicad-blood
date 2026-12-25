@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbeEvent {
     pub document: PathBuf,
+    /// Project path used for matching, possibly nominal for standalone designs.
     pub project: Option<PathBuf>,
     /// The full KiCad instance path, including the root UUID.
     pub sheet_path: Option<String>,
@@ -109,13 +110,37 @@ fn reference(doc: &mut Document, owner: u64) -> Option<String> {
     doc.properties(owner).ok()?.into_iter().find(|p| p.0 == "Reference" && usable(&p.1)).map(|p| p.1)
 }
 
+/// The project browser may still hold the parent assembly or a previous project.
+/// For a standalone child, pair its root schematic and board by stem.
+fn scope(root: &Path, browser: Option<&project::Project>) -> PathBuf {
+    let twin = root.with_extension("kicad_pro");
+    if let Some(p) = browser
+        && p.file.extension().is_some_and(|e| e == "kicad_pro")
+        && p.file.parent() == root.parent()
+        && !p.entries.iter().any(|e| e.depth == 2 && e.path == root)
+        && (p.file == twin || !twin.is_file())
+    {
+        return p.file.clone();
+    }
+    twin
+}
+
 impl KicadBloodPane {
+    fn probe_scope(&self, cx: &App) -> Option<PathBuf> {
+        let mode = self.mode();
+        let doc = self.sheets.get(&mode)?.doc.path();
+        let root = self.hierarchy.tree.as_ref().filter(|tree| {
+            mode == EditorMode::Schematic && tree.nodes.iter().any(|n| n.file == doc)
+        }).map_or(doc, |tree| tree.root_file.as_path());
+        Some(scope(root, self.project.read(cx).project()))
+    }
+
     /// Apply an event from another view of this project. Receiving never emits.
     pub fn receive_probe(&mut self, event: &ProbeEvent, center: bool, cx: &mut Context<Self>) {
         let mode = self.mode();
+        let outside = event.project.as_ref().zip(self.probe_scope(cx))
+            .is_some_and(|(source, here)| !is_file(source, &here));
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
-        let outside = event.project.as_ref().zip(self.project.read(cx).project())
-            .is_some_and(|(source, here)| !is_file(source, &here.file));
         if outside {
             if sheet.scene.set_probe(&[], &[]) { cx.notify(); }
             return;
@@ -137,10 +162,11 @@ impl KicadBloodPane {
     pub(crate) fn live_probe(&mut self, hover: Option<u64>, center: bool, cx: &mut Context<Self>) {
         let mode = self.mode();
         if !matches!(mode, EditorMode::Schematic | EditorMode::Pcb) { return }
+        let project = self.probe_scope(cx);
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
         let mut event = ProbeEvent {
             document: sheet.doc.path().to_owned(),
-            project: self.project.read(cx).project().map(|p| p.file.clone()),
+            project,
             sheet_path: if mode == EditorMode::Schematic { sheet.doc.shown_copy().or_else(|| self.hierarchy.active_instance()).map(|(_, path)| path) } else { None },
             selection: sheet.tools.ordered(),
             hover,
@@ -163,6 +189,18 @@ impl KicadBloodPane {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn child_designs_do_not_share_the_outer_browser_scope() {
+        let mut browser = project::Project { file: "system.kicad_mbsch".into(), ..Default::default() };
+        let a = Path::new("a/main.kicad_pcb");
+        let b = Path::new("b/main.kicad_sch");
+        for outer in ["system.kicad_mbsch", "system.kicad_pro", "a/main.kicad_pro"] {
+            browser.file = outer.into();
+            assert_ne!(scope(a, Some(&browser)), scope(b, Some(&browser)));
+            assert_eq!(scope(a, Some(&browser)), scope(Path::new("a/main.kicad_sch"), None));
+        }
+    }
 
     #[test]
     fn annotations_only() {

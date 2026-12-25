@@ -1,6 +1,7 @@
 //! The person's steps, numbered over all files, so that several sheets have one order of undoing.
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -40,7 +41,7 @@ pub fn together<T>(change: impl FnOnce() -> T) -> T {
     change()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     // Shared by all files in one user action.
     step: u64,
@@ -61,9 +62,20 @@ impl Entry {
     }
 }
 
-/// Those of one file.
+/// What is the same for all views of a file: which step each revision belongs to, so that they agree, and
+/// those of refused changes, which are offered nowhere.
 #[derive(Debug, Default)]
+struct Common {
+    steps: BTreeMap<u64, (u64, Option<Arc<Group>>)>,
+    refused: BTreeSet<u64>,
+}
+/// As far back as Blood tells what was changed.
+const KEPT: usize = 4096;
+
+/// Those of one file.
+#[derive(Clone, Debug, Default)]
 pub struct Steps {
+    common: Arc<Mutex<Common>>,
     done: Vec<Entry>,
     /// Taken back: the step, and when.
     undone: Vec<Entry>,
@@ -87,8 +99,22 @@ impl Steps {
     }
 
     pub(super) fn edit(&mut self, revision: u64) {
-        let group = SAME.with_borrow(Clone::clone);
-        self.edited = group.as_ref().map_or_else(next, |g| g.step);
+        let mut common = self.common.lock().unwrap_or_else(|e| e.into_inner());
+        let (step, group) = match common.steps.get(&revision).filter(|_| revision != 0) {
+            // Made in another view.
+            Some(known) => known.clone(),
+            None => {
+                let group = SAME.with_borrow(Clone::clone);
+                let step = group.as_ref().map_or_else(next, |g| g.step);
+                common.steps.insert(revision, (step, group.clone()));
+                if common.steps.len() > KEPT {
+                    common.steps.pop_first();
+                }
+                (step, group)
+            }
+        };
+        drop(common);
+        self.edited = step;
         self.done.push(Entry {
             step: self.edited,
             group,
@@ -122,6 +148,9 @@ impl Steps {
             return;
         };
         let entry = from.remove(i);
+        if self.common.lock().unwrap_or_else(|e| e.into_inner()).refused.contains(&revision) {
+            return;
+        }
         to.push(Entry {
             step: entry.step,
             group: entry.group,
@@ -132,6 +161,7 @@ impl Steps {
     /// The step taken back last never was: the change it belonged to was refused.
     pub(super) fn forget(&mut self) {
         if let Some(entry) = self.undone.pop() {
+            self.common.lock().unwrap_or_else(|e| e.into_inner()).refused.insert(entry.revision);
             self.pages.remove(&entry.step);
         }
     }
