@@ -136,6 +136,22 @@ priv fn svg_symbols(input: str, filter: str) -> Option<(Vec<eeschema.symbol_form
     .Some((move syms, move selected))
 }
 
+priv fn option_parts(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        if (try arg.find("=")).ok() is .Some(eq) {
+            return (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+test "sym export svg splits a long option only at the first equals sign" {
+    let (key, value) = option_parts("--symbol=R=A")
+    assert key == "--symbol" && (value ?? "") == "R=A"
+    assert option_parts("lib=A.kicad_sym").1.is_none()
+    assert option_parts("-s=R").1.is_none()
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let out_dir = ""
     let filter_sym = ""
@@ -147,15 +163,18 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if (a == "-o" || a == "--output") && i + 1 < args.len() {
-            out_dir = kicad_cli.paths.portable(args[i + 1])
-            i += 2
-        } else if (a == "-s" || a == "--symbol") && i + 1 < args.len() {
-            filter_sym = args[i + 1].clone()
-            i += 2
-        } else if (a == "-t" || a == "--theme") && i + 1 < args.len() {
-            theme_name = args[i + 1].clone()
-            i += 2
+        let (key, inline_value) = option_parts(a)
+        if key == "-o" || key == "--output" || key == "-s" || key == "--symbol" || key == "-t" || key == "--theme" {
+            i += 1
+            let value = ""
+            if inline_value is .Some(v) { value = v }
+            else if i < args.len() && !args[i].starts_with("-") {
+                value = args[i].clone()
+                i += 1
+            }
+            if key == "-o" || key == "--output" { out_dir = kicad_cli.paths.portable(value) }
+            else if key == "-s" || key == "--symbol" { filter_sym = value }
+            else { theme_name = value }
         } else if a == "--black-and-white" {
             bw = true
             i += 1
@@ -166,19 +185,26 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             hidden_fields = true
             i += 1
         } else if a == "-h" || a == "--help" {
-            return 254
+            if kicad_cli.usage.answer(["sym", "export", "svg", "--help"]) is .Some(help) {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(help.text))
+            }
+            return 0
         } else if !a.starts_with("-") {
             input_path = kicad_cli.paths.portable(a)
             i += 1
         } else {
-            return 254
+            std.sys.Stdio.eprintln("Unknown argument: $a")
+            return 1
         }
     }
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
     let config = kicad_cli.plot.settings_folder()
     let theme: Option<kicad_plot.Theme> = .None
     if !bw && !theme_name.is_empty() && kicad_plot.theme_exists(theme_name, config) {
-        theme = .Some(kicad_plot.schematic_theme(theme_name, config) catch { _ => return 254 })
+        theme = .Some(kicad_plot.schematic_theme(theme_name, config) catch { kicad_plot.Unsupported { what } => {
+            std.sys.Stdio.eprintln("Cannot use theme '$theme_name': $what")
+            return 2
+        } })
     }
     if !(std.sys.Fs.exists(input_path) ?? false) {
         std.sys.Stdio.eprintln("Symbol file does not exist or is not accessible")
@@ -193,8 +219,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         return 1
     }
 
-    let dir = if out_dir.is_empty() { "." } else { out_dir }
-    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+    let dir = out_dir
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { _ => {
+            std.sys.Stdio.eprintln("Unable to create output directory '$dir'.")
+            return 2
+        } }
+    }
     let tmp_base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let seed = std.sys.Fs.temp_seed("symsvg")
     let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
@@ -205,6 +236,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let written: u64 = 0
     for idx in selected {
         let .Some(sym) = symbol_entry(syms, idx) else {
+            std.sys.Fs.remove(tmp_sch) catch { _ => {} }
             std.sys.Stdio.eprintln("Cannot resolve parent of symbol '${syms[idx].name}'")
             return 1
         }
@@ -212,17 +244,28 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         for u in 1..=sym.units {
             for s in 1..=sym.styles {
                 let sch_text = build_synthetic_sch(sym, u, s, hidden_pins, hidden_fields)
-                std.sys.write_text(tmp_sch, sch_text) catch { _ => return 1 }
-                let plotted = kicad_plot.plot_schematic_in(tmp_sch, options, mut font) catch { _ => {
+                let item = "symbol '${sym.name}' unit $u style $s"
+                std.sys.write_text(tmp_sch, sch_text) catch { _ => {
                     std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    return 254
+                    std.sys.Stdio.eprintln("Cannot prepare $item for plotting")
+                    return 2
                 } }
-                if plotted.is_empty() { continue }
+                let plotted = kicad_plot.plot_schematic_in(tmp_sch, options, mut font) catch { kicad_plot.Unsupported { what } => {
+                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
+                    std.sys.Stdio.eprintln("Cannot plot $item: $what")
+                    return 2
+                } }
+                if plotted.is_empty() {
+                    std.sys.Fs.remove(tmp_sch) catch { _ => {} }
+                    std.sys.Stdio.eprintln("Cannot plot $item: no page")
+                    return 2
+                }
                 let canvas = plotted[0].canvas.clone()
                 if bw { canvas.without_colors() }
                 let .Some(bounds) = plotted[0].library_box else {
                     std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    return 254
+                    std.sys.Stdio.eprintln("Cannot plot $item: no drawing bounds")
+                    return 2
                 }
                 let bbox = bounds.grown(20000) // KiCad adds 2 mm on every side.
                 let suffix = if s == 2 { "_demorgan" } else if s > 2 { "_alt$s" } else { "" }
@@ -238,7 +281,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let bytes = kicad_plot.write_svg(canvas, page, mut font)
                 kicad_cli.paths.put_bytes(out_path, bytes.into_vec()) catch { _ => {
                     std.sys.Fs.remove(tmp_sch) catch { _ => {} }
-                    return 1
+                    std.sys.Stdio.eprintln("Cannot write '$out_path'")
+                    return 2
                 } }
                 let _ = try std.sys.Stdio.write_out("Plotting symbol '${sym.name}' unit $u to '$out_path'\n")
                 written += 1
