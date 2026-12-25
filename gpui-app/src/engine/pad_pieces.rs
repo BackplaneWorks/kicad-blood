@@ -45,7 +45,15 @@ impl Doc {
     }
     /// What the panel shows.
     pub(super) fn pad_properties(&self, id: u64) -> R<Properties> {
-        let (_, at, fp) = self.pad_in_file(self.piece_at(id)?)?;
+        self.preview_pad_properties(id, &[])
+    }
+    /// The item form tries changes on a private footprint. Position edits move the
+    /// whole footprint, so read the resulting pad through its updated transform.
+    pub(super) fn preview_pad_properties(&self, id: u64, changes: &[(String, String)]) -> R<Properties> {
+        let (_, at, mut fp) = self.pad_in_file(self.piece_at(id)?)?;
+        for (key, value) in changes {
+            self.set_pad_row(&mut fp, at, key, value)?;
+        }
         let pad = fp.all("pad").nth(at).ok_or("The pad is not in its footprint")?;
         let place = Place::of(&fp)?;
         let look = pads::Look::read(pad, &place, &self.copper_names());

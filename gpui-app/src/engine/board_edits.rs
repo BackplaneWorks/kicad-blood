@@ -1467,6 +1467,11 @@ impl Doc {
 
     /// What could be edited of an item after these changes, tried on a copy.
     pub(super) fn try_properties(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
+        if pieces::is_pad(id) {
+            let mut fields = self.preview_pad_properties(id, changes)?;
+            fields.retain(|f| f.2);
+            return Ok(fields);
+        }
         let mut n = self.node_of(id)?;
         let mut locked = self.inherited_lock(id).map(|_| "yes");
         for (key, value) in changes {
@@ -2054,4 +2059,24 @@ fn what_is_tried_is_what_comes() {
     }
     assert!(made > 0);
     eprintln!("fill: tried: {made} changes as shown, {refused} refused alike, {seen:?}");
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn item_form_previews_pad_rows_without_changing_the_board() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/parity/pcb_shapes/parts/parts.kicad_pcb");
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+    let pads: HashSet<_> = doc.scene().unwrap().pieces.iter().map(|p| p.1).filter(|id| pieces::is_pad(*id)).collect();
+    assert!(pads.len() >= 2);
+    for id in pads {
+        let own: Properties = doc.properties(id).unwrap().into_iter().filter(|f| f.2).collect();
+        assert_eq!(doc.tried(id, &[]).unwrap(), own);
+        let shown = doc.tried(id, &[(NEW_NET.into(), "TEST_NET".into()), ("X".into(), "17.25".into())]).unwrap();
+        assert!(shown.iter().any(|r| r.0 == "Net" && r.1 == "TEST_NET"));
+        assert!(shown.iter().any(|r| r.0 == "X" && r.1 == "17.25"));
+        assert!(doc.tried(id, &[("Net".into(), "NoSuchNet".into())]).is_err());
+        assert_eq!(doc.tried(id, &[]).unwrap(), own);
+    }
+    assert!(doc.text().unwrap() == before);
 }
