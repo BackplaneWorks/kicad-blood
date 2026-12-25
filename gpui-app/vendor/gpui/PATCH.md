@@ -104,3 +104,5 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
   release build needs new bytes from `scripts/windows-shaders.sh`.
 - `src/window/prompts.rs`: the drawn prompt (Linux, where the desktop has none) covers what is under it. A click on one of its buttons
   also reached the window below.
+- `src/platform/linux/x11/client.rs` drops the client state borrow before handling a window manager close request.
+  This lets the last window’s close callback quit the app without a second mutable borrow.
