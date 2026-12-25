@@ -1243,13 +1243,26 @@ fn ensure_ccw(mut ring: Vec<IntPoint<i32>>) -> Option<Vec<IntPoint<i32>>> {
     Some(ring)
 }
 
+/// Full-circle segment count targeting `<= 0.002 mm` chord error up to the 256-side cap
+/// (exact to ~26.5 mm radius before 0.1 µm grid rounding), rounded up to a multiple of 4
+/// so cardinal extrema stay exact vertices while small flashes remain cheap.
+fn circle_steps(radius: f64) -> usize {
+    const MAX_CHORD_ERR: f64 = 0.002;
+    if radius <= MAX_CHORD_ERR {
+        return 24;
+    }
+    let cos_half = (1.0 - MAX_CHORD_ERR / radius).clamp(-1.0, 1.0);
+    let raw = (PI / cos_half.acos()).ceil() as usize;
+    raw.div_ceil(4).saturating_mul(4).clamp(24, 256)
+}
+
 fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
     match prim {
         GerbPrimitive::Circle { center, radius, .. } => {
             if *radius <= 0.0 {
                 return None;
             }
-            let n = 24usize;
+            let n = circle_steps(*radius);
             let pts: Vec<_> = (0..n)
                 .map(|i| {
                     let a = (i as f64) * 2.0 * PI / (n as f64);
@@ -1288,7 +1301,7 @@ fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
                 });
             }
             let base = dy.atan2(dx);
-            let steps = 8usize;
+            let steps = circle_steps(r) / 2;
             let mut pts = Vec::with_capacity((steps + 1) * 2);
             for i in 0..=steps {
                 let ang = base - PI * 0.5 + (i as f64) * PI / (steps as f64);
@@ -2845,5 +2858,25 @@ M02*
         let xray_scene = build_scene(std::slice::from_ref(&layer), true, 0x10161e);
         assert_eq!(xray_scene.items().len(), 1);
         assert!(layer.resolved_xray.get().is_some());
+
+        // Large 5 mm flash and stroke cap keep chord error <= 0.002 mm (so r=2.490 at 7.5 deg stays inside).
+        let pad_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,5.0*%\nD10*\nX0Y0D03*\nM02*\n";
+        let pad = parse_gerber(PathBuf::from("big_pad.gbr"), pad_gbr).unwrap();
+        let _ = build_scene(std::slice::from_ref(&pad), true, 0x10161e);
+        let polys = pad.resolved_xray.get().unwrap();
+        let ang = 7.5f64.to_radians();
+        assert!(
+            polys.iter().any(|p| point_in_poly([2.490 * ang.cos(), 2.490 * ang.sin()], p)),
+            "point at r=2.490 mm on 5 mm pad must lie inside X-Ray contour"
+        );
+        let cap_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,5.0*%\nG01*\nD10*\nX0Y0D02*\nX5000000Y0D01*\nM02*\n";
+        let cap = parse_gerber(PathBuf::from("big_cap.gbr"), cap_gbr).unwrap();
+        let _ = build_scene(std::slice::from_ref(&cap), true, 0x10161e);
+        let cpolys = cap.resolved_xray.get().unwrap();
+        let cap_ang = 11.25f64.to_radians();
+        assert!(
+            cpolys.iter().any(|p| point_in_poly([5.0 + 2.490 * cap_ang.cos(), 2.490 * cap_ang.sin()], p)),
+            "point at r=2.490 mm on 5 mm stroke cap must lie inside X-Ray contour"
+        );
     }
 }
