@@ -25,6 +25,10 @@ def run(server, board):
                 assert a[0] == "AS_OK" and a == b, (op, data, a, b)
                 return a[3]
 
+            cancel = "kiapi.backplane.embed.CancelProgress"
+            for body in (b"", b"\x08\x09"):
+                expected = ref.ask(cancel, body)
+                assert expected[0] == "AS_BAD_REQUEST" and local.ask(cancel, body) == expected
             # A headless board has no selected items. SketchRoute needs some,
             # whereas OptimizeTracks can return an empty successful response.
             for name in ("SketchRoute", "OptimizeTracks"):
