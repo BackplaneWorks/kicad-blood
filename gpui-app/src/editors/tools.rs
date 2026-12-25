@@ -313,6 +313,10 @@ pub enum Edit {
     ChangeText { ids: Vec<u64>, to: Becomes, grid: f64 },
     /// Items in each other's places, in this order.
     SwapPlaces { ids: Vec<u64> },
+    /// Two pins of a symbol in each other's place, by their numbers.
+    SwapPins { id: u64, pins: [String; 2] },
+    /// The labels of each row take the names of those before them.
+    SwapLabels { rows: Vec<Vec<u64>> },
     Route {
         legs: Vec<Leg>,
         vias: Vec<XY>,

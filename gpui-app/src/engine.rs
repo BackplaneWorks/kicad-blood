@@ -374,6 +374,8 @@ trait Session {
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
+    fn swappable(&mut self) -> Result<Vec<Swappable>, String>;
+    fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
     fn all_nets(&mut self) -> Result<Vec<String>, String>;
@@ -569,6 +571,16 @@ impl Document {
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
         let _turn = agents::person();
         self.engine.all_nets()
+    }
+    /// The pins of all symbols on the sheet, with the label that each has to itself.
+    pub fn swappable(&mut self) -> Result<Vec<Swappable>, String> {
+        let _turn = agents::person();
+        self.engine.swappable()
+    }
+    /// The labels that change places when these units of a part exchange theirs.
+    pub fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String> {
+        let _turn = agents::person();
+        self.engine.unit_labels(ids)
     }
     /// The nets in a bus as its sheet names them, and the point of it nearest to `near`.
     pub fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String> {
@@ -1243,6 +1255,7 @@ pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
+pub use blood::pin_swaps::Swappable;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};
 pub(crate) use blood::sheet_settings::{color as read_color, color_name};

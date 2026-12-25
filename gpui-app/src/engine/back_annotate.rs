@@ -96,6 +96,14 @@ impl Sheets {
             self.out.warnings.push(text);
         }
     }
+    /// A single sheet that is being changed.
+    pub(super) fn one(sheet: Sexpr) -> Self {
+        Self { files: vec![(PathBuf::new(), sheet)], touched: Default::default(), added: vec![], out: Default::default() }
+    }
+    /// What changed on it.
+    pub(super) fn changed(self) -> Vec<Sexpr> {
+        self.done().sheets.pop().map(|s| s.1).unwrap_or_default()
+    }
     fn done(mut self) -> SchematicUpdate {
         for (i, (file, sheet)) in self.files.iter().enumerate() {
             let items = self.touched.iter().filter(|t| t.0 == i).map(|t| sheet.items()[t.1].clone());
@@ -537,13 +545,10 @@ fn pins(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, unit
                 sheets.warn(format!("The pins of {} stay: its sheet is used more than once", copy.reference));
                 continue;
             }
-            let Some(def) = with_pins_exchanged(sheets, copy, &pairs) else {
+            if exchange_pins(sheets, copy.at, copy.unit, &pairs).is_none() {
                 sheets.warn(format!("The pins of {} stay: its drawing is not on the sheet as expected", copy.reference));
                 continue;
-            };
-            let symbol = sheets.change(copy.at);
-            symbol.items_mut().retain(|n| n.key() != "lib_name");
-            symbol.items_mut().insert(1, list("lib_name", [quote(&def)]));
+            }
             for [a, b] in pairs {
                 sheets.tell(BackKind::Pin, &copy.reference, format!("pins {a} and {b} change places"));
                 done.extend([a, b].map(|n| (c, n.to_owned())));
@@ -552,9 +557,20 @@ fn pins(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, unit
     }
     done
 }
+/// Give the symbol a drawing with these pins in each other's place.
+pub(super) fn exchange_pins(sheets: &mut Sheets, at: (usize, usize), unit: u32, pairs: &[[&str; 2]]) -> Option<()> {
+    let def = with_pins_exchanged(sheets, at, unit, pairs)?;
+    let symbol = sheets.change(at);
+    let own = word(symbol, "lib_id") == def;
+    symbol.items_mut().retain(|n| n.key() != "lib_name");
+    if !own {
+        symbol.items_mut().insert(1, list("lib_name", [quote(&def)]));
+    }
+    Some(())
+}
 /// The name of a definition like that of this symbol, but with these pins in each other's place.
-fn with_pins_exchanged(sheets: &mut Sheets, copy: &Copy, pairs: &[[&str; 2]]) -> Option<String> {
-    let (file, symbol) = (copy.at.0, sheets.item(copy.at));
+fn with_pins_exchanged(sheets: &mut Sheets, at: (usize, usize), unit: u32, pairs: &[[&str; 2]]) -> Option<String> {
+    let (file, symbol) = (at.0, sheets.item(at));
     let id = word(symbol, "lib_id");
     let kept = Some(word(symbol, "lib_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
     let style = ["body_style", "convert"].iter().find_map(|k| word(symbol, k).parse().ok()).unwrap_or(1);
@@ -566,7 +582,7 @@ fn with_pins_exchanged(sheets: &mut Sheets, copy: &Copy, pairs: &[[&str; 2]]) ->
                 let name = body.arg(0);
                 let mut last = name.rsplit('_').map(|n| n.parse::<u32>().unwrap_or(0));
                 let (its_style, its_unit) = (last.next().unwrap_or(0), last.next().unwrap_or(0));
-                let drawn = (its_unit == 0 || its_unit == copy.unit) && (its_style == 0 || its_style == style);
+                let drawn = (its_unit == 0 || its_unit == unit) && (its_style == 0 || its_style == style);
                 body.items().iter().enumerate().filter(move |(_, n)| drawn && n.key() == "pin" && word(n, "number") == number).map(move |(j, _)| (i, j))
             });
             let one = all.next()?;
@@ -583,9 +599,13 @@ fn with_pins_exchanged(sheets: &mut Sheets, copy: &Copy, pairs: &[[&str; 2]]) ->
         }
     }
     // One with the same drawing may be there already.
-    let base = kept.rsplit(':').next().unwrap_or(&kept).to_owned();
+    let base = id.rsplit(':').next().unwrap_or(&id).to_owned();
     let new = |name: &str| sheets.added.iter().filter(|a| a.0 == file).map(|a| &a.1).find(|d| d.get("lib_id").is_none() && d.key() == "symbol" && d.arg(0) == name);
     let same = |d: &Sexpr| super::change_symbol::drawing(d) == super::change_symbol::drawing(&def);
+    // Exchanged back it is as in the library.
+    if have.get(&id).is_some_and(|d| same(d)) {
+        return Some(id);
+    }
     for name in (1..).map(|n| format!("{base}_{n}")) {
         match have.get(&name).copied().or_else(|| new(&name)) {
             Some(d) if same(d) => return Some(name),

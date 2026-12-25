@@ -11,7 +11,8 @@ pub struct Node { p: kicad_plot.P, m: kicad_plot.P, e: kicad_plot.P, round: bool
 
 /// A closed outline.
 /// `flat` are the straight corners found where the ring was drawn, for one that was moved since: whether each is of an arc.
-pub struct Ring { nodes: Vec<Node>, flat: Vec<(kicad_plot.P, bool)> = [] }
+/// `error` is how far the points of its arcs may be off.
+pub struct Ring { nodes: Vec<Node>, flat: Vec<(kicad_plot.P, bool)> = [], error: f64 = 1000.0 }
 
 fn dot(p: kicad_plot.P) -> Node { Node { p, m: p, e: p, round: false } }
 fn plus(a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P { pt(a.x + b.x, a.y + b.y) }
@@ -49,7 +50,7 @@ fn Ring.point(mut r: Ring, p: kicad_plot.P) { if r.nodes.is_empty() || !alike(r.
 
 fn Ring.arc(mut r: Ring, n: Node) {
     let way: Vec<kicad_plot.P> = [n.p]
-    kicad_plot.arc_points(mut way, n.p, n.m, n.e)
+    kicad_plot.arc_points(mut way, n.p, n.m, n.e, r.error)
     // An arc flat enough for one line is that line.
     if way.len() <= 2 { for p in way { r.point(p) }; return }
     if !r.nodes.is_empty() && !r.nodes[r.nodes.len() - 1].round && alike(r.last(), n.p) { let _ = r.nodes.pop() catch { _ => dot(n.p) } }
@@ -74,7 +75,7 @@ fn Ring.marked(r: Ring) -> Vec<(kicad_plot.P, bool)> {
         if !out.is_empty() && alike(out[out.len() - 1].0, n.p) { if n.round { out[out.len() - 1].1 = true } } else { out.push((n.p, n.round)) }
         if !n.round { continue }
         let way: Vec<kicad_plot.P> = []
-        kicad_plot.arc_points(mut way, n.p, n.m, n.e)
+        kicad_plot.arc_points(mut way, n.p, n.m, n.e, r.error)
         for p in way { out.push((p, true)) }
     }
     if out.len() > 1 && alike(out[0].0, out[out.len() - 1].0) {
@@ -122,10 +123,45 @@ fn Ring.points(r: Ring) -> Vec<kicad_plot.P> {
     let out: Vec<kicad_plot.P> = []
     for n in r.nodes {
         if out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
-        if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e) }
+        if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e, r.error) }
     }
     if out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
     out
+}
+
+/// An outline from its points, with the arcs of `rounds` that are whole in it.
+fn rebent(points: [kicad_plot.P], rounds: [Node]) -> Ring {
+    let n = points.len()
+    let taken: Vec<Option<(Node, u64)>> = []
+    for _ in 0..n { taken.push(.None) }
+    let first: u64 = 0
+    for a in rounds {
+        let way: Vec<kicad_plot.P> = [a.p]
+        kicad_plot.arc_points(mut way, a.p, a.m, a.e, 5000.0)
+        if way.len() > n { continue }
+        for i in 0..n {
+            for back in [false, true] {
+                let whole = true
+                for k in 0..way.len() { if !alike(points[(i + k) % n], way[if back { way.len() - 1 - k } else { k }]) { whole = false; break } }
+                if !whole { continue }
+                taken[i] = .Some((if back { Node { p: a.e, m: a.m, e: a.p, round: true } } else { a }, way.len()))
+                // An outline does not start inside an arc.
+                if i + way.len() > n { first = i }
+            }
+        }
+    }
+    let r = Ring { nodes: [], error: 5000.0 }
+    let i: u64 = 0
+    while i < n {
+        let at = (first + i) % n
+        if taken[at] is .Some(t) {
+            r.nodes.push(t.0)
+            let last = i + t.1 - 1
+            // The next arc may start where this one ends.
+            i = if last < n && taken[(first + last) % n].is_some() { last } else { last + 1 }
+        } else { r.nodes.push(dot(points[at])); i += 1 }
+    }
+    r
 }
 
 fn ring_of(points: [kicad_plot.P]) -> Ring {
@@ -174,4 +210,16 @@ test "a ring that starts where its last arc ends starts with that arc" {
     q.arc(Node { p: pt(1000000, 1000000), m: pt(292893, 707107), e: pt(0, 0), round: true })
     q.close()
     assert q.nodes.len() == 3 && q.nodes[0].round && q.nodes[1].p.x == 2000000
+}
+
+test "arcs come back into an outline made of points" {
+    let a = Node { p: pt(1000000, 0), m: pt(1500000, 500000), e: pt(1000000, 1000000), round: true }
+    let r = Ring { nodes: [dot(pt(0, 0)), a, dot(pt(0, 1000000))], error: 5000.0 }
+    let points = r.points()
+    let same = rebent(points, [a])
+    assert same.nodes.len() == 3 && same.nodes[1].round && alike(same.nodes[1].e, a.e) && alike(same.nodes[2].p, pt(0, 1000000))
+    let other: Vec<kicad_plot.P> = []
+    for i in 0..points.len() { other.push(points[(points.len() + 3 - i) % points.len()]) }
+    let round = rebent(other, [a])
+    assert round.nodes.len() == 3 && round.nodes[0].round && alike(round.nodes[0].p, a.e) && !round.nodes[1].round
 }

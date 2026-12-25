@@ -1,0 +1,138 @@
+namespace kicad_import
+
+// Joins the lines and arcs of a board's edge that nearly meet, as KiCad's ConnectBoardShapes does.
+
+/// Ends of lines that run on in nearly the same way are welded when no farther apart than this.
+const WELD: f64 = 10000.0
+
+fn far(a: kicad_plot.P, b: kicad_plot.P) -> i64 { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) }
+
+fn crossed(a: kicad_plot.P, b: kicad_plot.P) -> i64 { a.x * b.y - a.y * b.x }
+
+/// Where the endless lines through two pairs of points meet.
+fn lines_meet(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> Option<kicad_plot.P> {
+    let (one, two, way) = (minus(b, a), minus(d, c), minus(c, a))
+    let det = crossed(two, one)
+    if det == 0 {
+        if crossed(one, way) != 0 { return .None }
+        if alike(c, d) { return .Some(c) }
+        if alike(a, b) { return .Some(a) }
+        return .Some(mid_point(a, c))
+    }
+    let k = crossed(one, way)
+    let p = pt(c.x + kicad_plot.rescale(k, two.x, det), c.y + kicad_plot.rescale(k, two.y, det))
+    if size_of(p.x) > 2147483647 || size_of(p.y) > 2147483647 { return .None }
+    .Some(p)
+}
+
+fn mid_point(a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P { pt(nearest((a.x + b.x).to_f64() / 2.0), nearest((a.y + b.y).to_f64() / 2.0)) }
+
+/// The angle between the ways of two lines, up to 180.
+fn between(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> f64 {
+    std.f64.abs(to_half(to_half(bearing_of(minus(a, b))) - to_half(bearing_of(minus(c, d)))))
+}
+
+fn Drawn.end(d: Drawn, last: bool) -> kicad_plot.P { if last { d.b } else { d.a } }
+
+/// An arc by three points, running the way KiCad keeps arcs.
+fn Drawn.set_arc(mut d: Drawn, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P) {
+    let c = kicad_plot.arc_center(kicad_plot.real(a), kicad_plot.real(m), kicad_plot.real(b))
+    let at = pt(nearest(c.x), nearest(c.y))
+    let half = kicad_plot.spin_about(a, at, -sweep_of(a, b, at) / 2.0)
+    d.a = a; d.m = m; d.b = b
+    if far(half, m) > far(half, at) { d.a = b; d.b = a }
+    d.c = .Some(at)
+}
+
+fn Drawn.pull(mut d: Drawn, last: bool, to: kicad_plot.P) {
+    if d.form == Form.Arc { let (a, m, b) = (d.a, d.m, d.b); if last { d.set_arc(a, m, to) } else { d.set_arc(to, m, b) }; return }
+    if last { d.b = to } else { d.a = to }
+}
+
+fn join_pair(mut all: Vec<Drawn>, i: u64, k: u64) {
+    let (p, q) = (all[i].form, all[k].form)
+    if (p != Form.Line && p != Form.Arc) || (q != Form.Line && q != Form.Arc) || i == k { return }
+    let (a, b) = (all[i].clone(), all[k].clone())
+    // KiCad looks at the line's ends first when a line meets an arc.
+    let turned_round = p == Form.Arc && q == Form.Line
+    let best: Option<(i64, bool, bool)> = .None
+    for n in 0..4u64 {
+        let (x, y) = if turned_round { (n % 2 == 1, n / 2 == 1) } else { (n / 2 == 1, n % 2 == 1) }
+        let long = far(a.end(x), b.end(y))
+        if best is .Some(o) { if long >= o.0 { continue } }
+        best = .Some((long, x, y))
+    }
+    let (long, x, y) = best ?? return
+    if p == Form.Arc && q == Form.Arc {
+        let mid = mid_point(a.end(x), b.end(y))
+        all[i].pull(x, mid)
+        all[k].pull(y, mid)
+        return
+    }
+    if p != q {
+        if p == Form.Line { all[i].pull(x, b.end(y)) } else { all[k].pull(y, a.end(x)) }
+        return
+    }
+    if cross_or_touch(a.a, a.b, b.a, b.b) || between(a.a, a.b, b.a, b.b) > 45.0 {
+        if lines_meet(a.a, a.b, b.a, b.b) is .Some(m) { all[i].pull(x, m); all[k].pull(y, m); return }
+    }
+    if long.to_f64() <= WELD * WELD {
+        let mid = mid_point(a.end(x), b.end(y))
+        all[i].pull(x, mid)
+        all[k].pull(y, mid)
+    }
+}
+
+/// Of the two ends nearest to `p` the nearest one within `reach` that is of another shape not yet joined.
+fn next_shape(ends: [(kicad_plot.P, u64)], done: [bool], own: u64, p: kicad_plot.P, reach: i64) -> Option<u64> {
+    let near: [(i64, u64); 2] = [(-1, 0), (-1, 0)]
+    for i in 0..ends.len() {
+        let long = far(ends[i].0, p)
+        if near[0].0 < 0 || long < near[0].0 { near[1] = near[0]; near[0] = (long, ends[i].1) } else if near[1].0 < 0 || long < near[1].0 { near[1] = (long, ends[i].1) }
+    }
+    for n in near { if n.0 >= 0 && n.1 != own && !done[n.1] && n.0 < reach * reach { return .Some(n.1) } }
+    .None
+}
+
+/// Joins what lies on `layer`; `reach` is how far apart ends may be.
+fn join_shapes(mut drawn: Vec<Drawn>, layer: i64, reach: i64) {
+    let places: Vec<u64> = []
+    let all: Vec<Drawn> = []
+    for i in 0..drawn.len() { if drawn[i].layer == layer { places.push(i); all.push(drawn[i].clone()) } }
+    let ends: Vec<(kicad_plot.P, u64)> = []
+    for i in 0..all.len() { let zero = all[i].form == Form.Poly; ends.push((if zero { pt(0, 0) } else { all[i].a }, i)); ends.push((if zero { pt(0, 0) } else { all[i].b }, i)) }
+    let done: Vec<bool> = Vec.filled(all.len(), false)
+    let left: Vec<bool> = []
+    for d in all { left.push(d.form == Form.Line || d.form == Form.Arc) }
+    // KiCad starts with the shape that lies lowest in its memory, which no file tells; here it is the first.
+    for i in 0..all.len() {
+        if !left[i] { continue }
+        let (from, to) = (all[i].a, all[i].b)
+        let (at_end, at_start) = (next_shape(ends, done, i, to, reach), next_shape(ends, done, i, from, reach))
+        let end_first = true
+        if at_start is .Some(s) {
+            end_first = false
+            if at_end is .Some(e) { end_first = std.num.min(far(to, all[e].a), far(to, all[e].b)) <= std.num.min(far(from, all[s].a), far(from, all[s].b)) }
+        }
+        for last in [end_first, !end_first] {
+            let p = all[i].end(last)
+            let me = i
+            while next_shape(ends, done, me, p, reach) is .Some(k) {
+                join_pair(mut all, me, k)
+                p = if far(p, all[k].a) < far(p, all[k].b) { all[k].b } else { all[k].a }
+                me = k
+                done[k] = true
+                left[k] = false
+            }
+        }
+        left[i] = false
+    }
+    for i in 0..places.len() { drawn[places[i]] = all[i].clone() }
+}
+
+test "lines that miss their corner are drawn out to it, and gaps between lines in one way stay" {
+    let all: Vec<Drawn> = [line(pt(0, 0), pt(1000000, 0), 1, EDGE), line(pt(1100000, 100000), pt(1100000, 2000000), 1, EDGE), line(pt(1100000, 2200000), pt(1100000, 3000000), 1, EDGE)]
+    join_shapes(mut all, EDGE, 1500000)
+    assert all[0].b.x == 1100000 && all[0].b.y == 0 && all[1].a.y == 0
+    assert all[1].b.y == 2000000 && all[2].a.y == 2200000
+}

@@ -144,6 +144,8 @@ pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
 mod update_pcb;
 #[path = "back_annotate.rs"]
 mod back_annotate;
+#[path = "pin_swaps.rs"]
+pub(crate) mod pin_swaps;
 #[path = "back_nets.rs"]
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
@@ -1179,6 +1181,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "Autoplace fields",
         Edit::ChangeText { .. } => "Change to",
         Edit::SwapPlaces { .. } => "Swap",
+        Edit::SwapLabels { .. } => "Swap labels",
         Edit::Unfold { .. } => "Unfold from bus",
         Edit::Sheet { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
@@ -1334,6 +1337,12 @@ impl Session for Doc {
     }
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
+    }
+    fn swappable(&mut self) -> R<Vec<pin_swaps::Swappable>> {
+        Doc::swappable(self)
+    }
+    fn unit_labels(&mut self, ids: &[u64]) -> R<Vec<Vec<u64>>> {
+        Doc::unit_labels(self, ids)
     }
     fn bus_nets(&mut self, id: u64, near: XY) -> R<(XY, Vec<String>)> {
         Doc::bus_nets(self, id, near)
@@ -2068,6 +2077,11 @@ impl Session for Doc {
             && let Some(moved) = self.put_at(*id, key, value)?
         {
             return self.apply(actor, &moved);
+        }
+        if let Edit::SwapPins { id, pins: [a, b] } = edit {
+            let items = self.swap_two_pins(*id, [a, b])?;
+            self.put_items(actor, "Swap pins", items)?;
+            return Ok(vec![*id]);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
             let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
