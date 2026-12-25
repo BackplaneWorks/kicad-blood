@@ -12,14 +12,18 @@
 //! - **Regulator / Attenuators:** E12/E24/E96 resistor divider pair finder and RF Pi / Tee /
 //!   Bridged-Tee / Resistive Splitter attenuator calculators.
 
+use std::cell::RefCell;
 use std::f64::consts::PI;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    KeyDownEvent, Pixels, Point, Render, SharedString, UTF16Selection, Window, div, px, size,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ShapedLine, SharedString,
+    TextRun, UTF16Selection, Window, div, fill, point, px, size,
 };
 
+use super::board_setup::{Clip, TextBox};
 use crate::theme::Theme;
 use crate::ui::icons::{Icon, icon};
 
@@ -1164,6 +1168,12 @@ pub struct PcbCalculatorView {
     theme: Theme,
     focus: FocusHandle,
     active_field: Option<FieldId>,
+    /// What is typed in the active field. The field itself always has the same text.
+    edit: TextBox,
+    /// Where that text was drawn last, for the pointer and an input method.
+    drawn: Rc<RefCell<Option<(Point<Pixels>, ShapedLine)>>>,
+    /// The fields on the open tab, in the order `Tab` goes through them.
+    order: Vec<FieldId>,
     ime_marked_utf16: usize,
 
     // Track width inputs
@@ -1249,6 +1259,9 @@ impl PcbCalculatorView {
             theme: Theme::default(),
             focus: cx.focus_handle(),
             active_field: None,
+            edit: TextBox::default(),
+            drawn: Rc::default(),
+            order: vec![],
             ime_marked_utf16: 0,
 
             tw_current: "1.0".into(),
@@ -1363,6 +1376,22 @@ impl PcbCalculatorView {
         }
     }
 
+    /// Goes to a field with all of it selected, so that the first key replaces it.
+    fn open(&mut self, field: FieldId) {
+        self.edit = TextBox::line(self.field_mut(field).clone());
+        self.active_field = Some(field);
+        self.ime_marked_utf16 = 0;
+        *self.drawn.borrow_mut() = None;
+    }
+    fn close(&mut self) {
+        self.active_field = None;
+        self.ime_marked_utf16 = 0;
+    }
+    fn store(&mut self) {
+        if let Some(field) = self.active_field {
+            *self.field_mut(field) = self.edit.text.clone();
+        }
+    }
     fn insert_text(&mut self, text: &str) -> bool {
         let Some(field) = self.active_field else {
             return false;
@@ -1371,7 +1400,8 @@ impl PcbCalculatorView {
         if filtered.is_empty() {
             return false;
         }
-        self.field_mut(field).push_str(&filtered);
+        self.edit.key("", false, false, Some(&filtered));
+        self.store();
         true
     }
 
@@ -1381,31 +1411,72 @@ impl PcbCalculatorView {
         };
         let m = &e.keystroke.modifiers;
         let ctrl = m.secondary();
+        let plain = !m.control && !m.alt && !m.platform && !m.function;
         match e.keystroke.key.as_str() {
-            "escape" | "enter" => {
-                self.active_field = None;
-                self.ime_marked_utf16 = 0;
-            }
-            "backspace" => {
-                self.field_mut(field).pop();
-            }
-            "v" if ctrl => {
-                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let s = self.field_mut(field);
-                    s.clear();
-                    s.push_str(t.trim());
+            "escape" | "enter" => self.close(),
+            "tab" if plain => {
+                if let Some(next) = beside(&self.order, field, m.shift) {
+                    self.open(next);
                 }
             }
-            _ if !m.control && !m.alt && !m.platform && !m.function => {
-                if let Some(ch) = e.keystroke.key_char.as_deref() {
-                    self.insert_text(ch);
+            key if plain || ctrl && is_editing_key(key) => {
+                let typed = e.keystroke.key_char.as_deref().filter(|_| plain).map(|c| filter_calc_input(field, c)).filter(|c| !c.is_empty());
+                match self.edit.key(key, ctrl, m.shift, typed.as_deref()) {
+                    Some(Clip::Copy(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                    Some(Clip::Paste) => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).and_then(|t| pasted(field, &t)) {
+                            self.edit.insert(&text);
+                        }
+                    }
+                    None => {}
                 }
+                self.store();
             }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
     }
+
+    /// The place in the active field's text that is under the pointer.
+    fn under(&self, at: Point<Pixels>) -> Option<usize> {
+        self.drawn.borrow().as_ref().map(|(from, line)| line.closest_index_for_x(at.x - from.x).min(self.edit.text.len()))
+    }
+    fn press(&mut self, field: FieldId, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        match self.under(e.position).filter(|_| self.active_field == Some(field) && e.click_count == 1) {
+            Some(at) => self.edit.go(at, e.modifiers.shift),
+            None => self.open(field),
+        }
+        cx.notify();
+    }
+    fn pull(&mut self, field: FieldId, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // The press that opened the field selected all of it, and a shaky hand is to leave that alone.
+        if e.pressed_button != Some(MouseButton::Left) || self.active_field != Some(field) || self.edit.selected() == (0..self.edit.text.len()) {
+            return;
+        }
+        if let Some(at) = self.under(e.position).filter(|at| *at != self.edit.caret) {
+            self.edit.go(at, true);
+            cx.notify();
+        }
+    }
+}
+
+/// The next field, or the one before, around the ends.
+fn beside(order: &[FieldId], field: FieldId, back: bool) -> Option<FieldId> {
+    let at = order.iter().position(|f| *f == field)?;
+    let n = order.len();
+    Some(order[(at + if back { n - 1 } else { 1 }) % n])
+}
+/// Those that a field takes with Ctrl or Command; all others are for the window.
+fn is_editing_key(key: &str) -> bool {
+    matches!(key, "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "home" | "end" | "backspace" | "delete")
+}
+/// The number that begins what is on the clipboard, without its unit. Nothing if there is none, as
+/// "0,5" without its comma would be another number.
+fn pasted(field: FieldId, text: &str) -> Option<String> {
+    let first = text.split_whitespace().next()?;
+    (filter_calc_input(field, first) == first).then(|| first.to_owned())
 }
 
 fn filter_calc_input(field: FieldId, text: &str) -> String {
@@ -1421,14 +1492,19 @@ fn filter_calc_input(field: FieldId, text: &str) -> String {
 }
 
 impl EntityInputHandler for PcbCalculatorView {
+    // All that a field takes is ASCII, so its bytes and UTF-16 units are the same.
     fn text_for_range(
         &mut self,
-        _: std::ops::Range<usize>,
-        _: &mut Option<std::ops::Range<usize>>,
+        range: std::ops::Range<usize>,
+        adjusted: &mut Option<std::ops::Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        self.active_field?;
+        let end = range.end.min(self.edit.text.len());
+        let range = range.start.min(end)..end;
+        *adjusted = Some(range.clone());
+        self.edit.text.get(range).map(str::to_owned)
     }
 
     fn selected_text_range(
@@ -1438,7 +1514,7 @@ impl EntityInputHandler for PcbCalculatorView {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         self.active_field
-            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+            .map(|_| UTF16Selection { range: self.edit.selected(), reversed: self.edit.caret < self.edit.anchor })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
@@ -1454,13 +1530,26 @@ impl EntityInputHandler for PcbCalculatorView {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<std::ops::Range<usize>>,
+        range: Option<std::ops::Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let had_mark = self.ime_marked_utf16 != 0;
         self.ime_marked_utf16 = 0;
+        // What is being composed is not in the text, so a range is only one of the text without it.
+        let range = range.filter(|r| !had_mark && r.start <= r.end && r.end <= self.edit.text.len());
+        // Where nothing of the input belongs in the field, nothing is replaced. Empty input clears the range.
+        let fits = self.active_field.is_some_and(|f| text.is_empty() || !filter_calc_input(f, text).is_empty());
+        if let Some(r) = range.filter(|_| fits) {
+            self.edit.go(r.start, false);
+            self.edit.go(r.end, true);
+            if text.is_empty() {
+                self.edit.insert("");
+                self.store();
+                cx.notify();
+            }
+        }
         if self.insert_text(text) || had_mark {
             cx.notify();
         }
@@ -1490,7 +1579,8 @@ impl EntityInputHandler for PcbCalculatorView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
+        let caret = self.drawn.borrow().as_ref().map(|(from, line)| from.x + line.x_for_index(self.edit.caret));
+        Some(Bounds::new(point(caret.unwrap_or(element_bounds.origin.x), element_bounds.origin.y), size(px(1.), px(18.))))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -1514,10 +1604,37 @@ fn fmt_ohm(v: f64) -> String {
     }
 }
 
+/// The text in a field with its caret and selection. A text wider than the field shows the part with the caret.
+fn draw_edit(edit: &TextBox, bounds: Bounds<Pixels>, t: &Theme, drawn: &RefCell<Option<(Point<Pixels>, ShapedLine)>>, window: &mut Window, cx: &mut App) {
+    let (height, inset, font) = (px(14.), px(8.), window.text_style().font());
+    let range = edit.selected();
+    let run = |len: usize, color: gpui::Rgba| TextRun { len, font: font.clone(), color: color.into(), background_color: None, underline: None, strikethrough: None };
+    let runs: Vec<TextRun> = [run(range.start, t.text().into()), run(range.len(), t.on_accent().into()), run(edit.text.len() - range.end, t.text().into())].into_iter().filter(|r| r.len > 0).collect();
+    let line = window.text_system().shape_line(edit.text.clone().into(), px(11.), &runs, None);
+    let past = (line.x_for_index(edit.caret) + inset * 2. - bounds.size.width).max(px(0.));
+    let from = point(bounds.origin.x + inset - past, bounds.origin.y + (bounds.size.height - height) / 2.);
+    let x = |at: usize| from.x + line.x_for_index(at);
+    if !range.is_empty() {
+        window.paint_quad(fill(Bounds::new(point(x(range.start), from.y), size(x(range.end) - x(range.start), height)), t.accent()));
+    }
+    _ = line.paint(from, height, window, cx);
+    window.paint_quad(fill(Bounds::new(point(x(edit.caret), from.y), size(px(1.), height)), t.accent()));
+    *drawn.borrow_mut() = Some((from, line));
+}
+
 impl Render for PcbCalculatorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        // A button may have set the field that is being typed in.
+        if let Some(field) = self.active_field {
+            let now = self.field_mut(field).clone();
+            if now != self.edit.text {
+                self.open(field);
+            }
+        }
         let active_field = self.active_field;
+        let (edit, drawn) = (self.edit.clone(), self.drawn.clone());
+        let order = RefCell::new(vec![]);
         let ime_focus_base = self.focus.clone();
         let ime_entity_base = cx.entity();
 
@@ -1527,8 +1644,11 @@ impl Render for PcbCalculatorView {
                          val: &str,
                          unit: &'static str,
                          cx: &mut Context<Self>| {
+            order.borrow_mut().push(field);
             let editing = active_field == Some(field);
-            let shown = if editing { format!("{val}|") } else { val.to_owned() };
+            // While it is typed in, the text is drawn with its caret and selection below. This keeps its height.
+            let shown = if editing { "\u{a0}".to_owned() } else { val.to_owned() };
+            let (edit, drawn) = (edit.clone(), drawn.clone());
             let ime_focus = ime_focus_base.clone();
             let ime_entity = ime_entity_base.clone();
             div()
@@ -1555,12 +1675,15 @@ impl Render for PcbCalculatorView {
                                 .border_color(if editing { t.accent() } else { t.line() })
                                 .text_size(px(11.))
                                 .text_color(t.text())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .child(SharedString::from(shown))
                                 .when(editing, |d| {
                                     d.child(
                                         gpui::canvas(
                                             |_, _, _| {},
                                             move |bounds, _, window, cx| {
+                                                draw_edit(&edit, bounds, &t, &drawn, window, cx);
                                                 window.handle_input(
                                                     &ime_focus,
                                                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -1572,12 +1695,8 @@ impl Render for PcbCalculatorView {
                                         .inset_0(),
                                     )
                                 })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus.focus(window);
-                                    this.active_field = Some(field);
-                                    this.ime_marked_utf16 = 0;
-                                    cx.notify();
-                                })),
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e, window, cx| this.press(field, e, window, cx)))
+                                .on_mouse_move(cx.listener(move |this, e, window, cx| this.pull(field, e, window, cx))),
                         )
                         .child(
                             div()
@@ -2285,6 +2404,7 @@ impl Render for PcbCalculatorView {
                     })
             }
         };
+        self.order = order.into_inner();
 
         div()
             .size_full()
@@ -2359,6 +2479,28 @@ mod tests {
         assert_eq!(filter_calc_input(FieldId::TwCurrent, "3.5\r\nA"), "3.5");
         assert_eq!(filter_calc_input(FieldId::TwCurrent, "-1.2e+3"), "-1.2e+3");
         assert_eq!(filter_calc_input(FieldId::SmdCode, "01C\r\n!"), "01C");
+    }
+
+    #[test]
+    fn a_paste_is_a_whole_number_or_nothing() {
+        let paste = |t| pasted(FieldId::TwCurrent, t);
+        assert_eq!(paste(" 10.5 mm\n").as_deref(), Some("10.5"));
+        assert_eq!(paste("1e-3").as_deref(), Some("1e-3"));
+        assert_eq!([paste("0,5"), paste("abc"), paste("")], [None, None, None]);
+        assert_eq!(pasted(FieldId::SmdCode, "4R7").as_deref(), Some("4R7"));
+    }
+    #[test]
+    fn tab_goes_around_the_fields_of_a_tab() {
+        let order = [FieldId::RegVref, FieldId::RegVout, FieldId::AttZout];
+        assert_eq!(beside(&order, FieldId::RegVref, false), Some(FieldId::RegVout));
+        assert_eq!(beside(&order, FieldId::AttZout, false), Some(FieldId::RegVref));
+        assert_eq!(beside(&order, FieldId::RegVref, true), Some(FieldId::AttZout));
+        assert_eq!(beside(&order, FieldId::WlEr, false), None);
+    }
+    #[test]
+    fn keys_for_the_window_are_left_to_it() {
+        assert!(["a", "c", "x", "v", "z", "y"].iter().all(|k| is_editing_key(k)));
+        assert!(["s", "w", "tab", "p", "1"].iter().all(|k| !is_editing_key(k)));
     }
 
     #[test]
