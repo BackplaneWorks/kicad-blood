@@ -1,0 +1,228 @@
+namespace kicad_import
+
+// Reads an Eagle board into KiCad's.
+
+/// Whether a file is one of Eagle's designs in XML.
+pub fn is_eagle(text: str) -> bool {
+    let (from, lines): (u64, u64) = (0, 0)
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        if text[from..i].contains("<eagle") { return true }
+        lines += 1
+        from = i + 1
+        if lines == 8 { return false }
+    }
+    text[from..text.len()].contains("<eagle")
+}
+
+/// A board from Eagle's document. A failure without words is something only KiCad reads.
+pub fn read_eagle(doc: Tag, map: Vec<(str, str)> = []) -> Board fails { Broken } {
+    let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
+    for m in map { e.board.given.insert(m.0.clone(), m.1.clone()) }
+    e.board.thick = 1600000
+    let none = Tag { name: "", attrs: [], text: "", kids: [] }
+    let drawing = doc.kid("drawing") ?? none.clone()
+    let board = drawing.kid("board") ?? none
+    if board.kid("attributes") is .Some(all) { for a in all.kids { if a.name == "attribute" { e.words.insert(a.word("name"), a.word("value")) } } }
+    if board.kid("designrules") is .Some(t) { e.rules.read(t) catch { b => fail in_path(b, "board.designrules") } }
+    if drawing.kid("layers") is .Some(t) { e.read_layers(t) catch { b => fail in_path(b, "layers") } }
+    if board.kid("plain") is .Some(t) { for g in t.kids { e.plain(g) catch { b => fail in_path(b, "board.plain${if g.name == "dimension" { "" } else { ".${g.name}" }}") } } }
+    if board.kid("classes") is .Some(t) { e.read_classes(t) catch { b => fail in_path(b, "board.classes.class") } }
+    if board.kid("signals") is .Some(t) { e.read_signals(t)? }
+    if board.kid("libraries") is .Some(t) { e.read_libraries(t)? }
+    if board.kid("elements") is .Some(t) { 
+        // KiCad has the name of the part before when it cannot read the element itself.
+        let before = ""
+        for g in t.kids {
+            if g.name != "element" { continue }
+            g.whole_element() catch { b => fail in_path(b, "board.elements.element$before") }
+            before = if g.word("name").is_empty() { "" } else { "[name=${g.word("name")}]" }
+            e.element(g) catch { b => fail in_path(b, "board.elements.element$before") }
+        }
+    }
+    let out = e.board.clone()
+    // KiCad has an A3 sheet in mind here.
+    out.center(419989000, 297002200)
+    let met: Set<str> = Set.new()
+    for l in out.layer_names { met.insert(l.0.clone()) }
+    for m in map { if !met.contains(m.0) { out.late.push("Layer map entry '${m.0}' does not match any source layer in the imported file; it will be ignored") } }
+    out
+}
+
+/// A thing on the board that belongs to no net.
+fn Eagle.plain(mut e: Eagle, t: Tag) fails { Broken } {
+    match t.name.clone() {
+        "wire" => { let layer = e.layer(t.number("layer")?); if layer >= 0 { e.board.drawn.push(t.stroke(layer)?) } }
+        "text" => {
+            let layer = e.layer(t.number("layer")?)
+            if layer < 0 { return }
+            let w = t.lettered(layer, eagle_words(t.text))?
+            w.settle_turn(t.turn() ?? FLAT_TURN, FLAT_TURN)
+            e.board.words.push(w)
+        }
+        "circle" => {
+            let from = t.number("layer")?
+            if is_bar(from) { e.board.zones.push(e.bars(from, t.hoop()?)); return }
+            let layer = e.layer(from)
+            let at = t.place()?
+            if layer >= 0 { e.board.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x + t.length("radius")?, at.y), width: t.length("width")? }) }
+        }
+        "rectangle" => {
+            let from = t.number("layer")?
+            let layer = e.layer(from)
+            if !is_bar(from) && layer < 0 { return }
+            let (corners, middle) = t.corner_box()?
+            let ring = ring_of(corners)
+            if t.turn() is .Some(r) { ring = turned_ring(ring, middle, r.angle) }
+            e.board.zones.push(if is_bar(from) { e.bars(from, [ring]) } else { Zone { layers: layers_of([layer]), rings: [ring] } })
+        }
+        "hole" => {
+            let at = t.place()?
+            let f = blank_foot("dummyfp${e.holes}", at, F_FAB)
+            f.reference.text = "UNK_HOLE_${e.holes}"
+            f.reference.hidden = true
+            e.holes += 1
+            if bare_hole(t, pt(0, 0))? is .Some(p) { f.pads.push(p) } else { f.at = pt(0, 0) }
+            e.board.foots.push(f)
+        }
+        "polygon" => { if e.polygon(t)? is .Some(z) { e.board.zones.push(z) } }
+        "dimension" => e.dimension(t)?,
+        _ => {},
+    }
+}
+
+/// A dimension. KiCad passes over those of an angle.
+fn Eagle.dimension(mut e: Eagle, t: Tag) fails { Broken } {
+    let (a, b, c) = (t.place("x1", "y1")?, t.place("x2", "y2")?, t.place("x3", "y3")?)
+    let size = t.maybe_length("textsize")?
+    let layer = e.layer(t.number("layer")?)
+    if layer < 0 { return }
+    let line = usual_width(layer)
+    let words = plain_words("", layer, c, usual_height(layer), line)
+    if size is .Some(s) { let pen = nearest(s.to_f64() * 8.0 / 100.0); words = plain_words("", layer, c, s - pen, pen) }
+    match t.word("dtype") {
+        "angle" => {},
+        "radius" => e.board.dimensions.push(Dimension { kind: 1, layer, a, b, leader: 3810000, prefix: "R ", unit: 2, precision: 2, line, words }),
+        // KiCad gives an arrow no words, and keeps inches.
+        "leader" => e.board.dimensions.push(Dimension { kind: 3, layer, a, b, precision: 2, line, along: false, words }),
+        kind => {
+            if kind == "horizontal" { a.y = (a.y + b.y) / 2; b.y = a.y }
+            if kind == "vertical" { a.x = (a.x + b.x) / 2; b.x = a.x }
+            let height = if size_of(a.x - b.x) < 50000 {
+                if a.y > b.y { c.x - a.x } else { a.x - c.x }
+            } else if size_of(a.y - b.y) < 50000 {
+                if a.x > b.x { a.y - c.y } else { c.y - a.y }
+            } else {
+                let far = nearest(apart(c, a))
+                if a.y > b.y { far } else { -far }
+            }
+            e.board.dimensions.push(Dimension { kind: 0, layer, a, b, height, unit: 2, unit_text: 1, precision: 2, line, words })
+        },
+    }
+}
+
+/// A pour, or an area that keeps things out.
+fn Eagle.polygon(e: Eagle, t: Tag) -> Option<Zone> fails { Broken } {
+    let from = t.number("layer")?
+    let width = t.length("width")?
+    let layer = e.layer(from)
+    if !is_bar(from) && layer < 0 { return .None }
+    let corners = t.corners()?
+    if corners.is_empty() { return .None }
+    let area = kicad_plot.PolySet.new()
+    area.add(corners)
+    if width > 0 { area = area.grown(width / 2, kicad_plot.Corners.Miter, FINE, 10.0) }
+    if area.polys.len() != 1 { return .None }
+    let rings: Vec<Ring> = [ring_of(area.polys[0][0])]
+    let z = if is_bar(from) { e.bars(from, move rings) } else { Zone { layers: layers_of([layer]), rings } }
+    z.islands = if t.yes("orphans")? ?? false { 1 } else { 0 }
+    let pour = t.word("pour")
+    if pour == "cutout" { z.rule = true; z.no_vias = false; z.no_tracks = false; z.no_pads = false; z.no_pour = true; z.edge = false }
+    if pour == "hatch" { z.hatched = true; z.hatch_least = 0.15; z.hatch = width; z.hatch_gap = (t.maybe_length("spacing")? ?? 1270000) - width }
+    z.thin = std.num.max(25000, width / 2)
+    z.clear = t.maybe_length("isolate")? ?? 1
+    if z.rule { z.clear = 0 }
+    if t.yes("thermals")? ?? true { z.gap = width + 50000; z.spoke = width + 50000 } else { z.join = 1 }
+    z.priority = 6 - (if t.some("rank") is .Some(v) { lead_int(v) } else { 0 })
+    .Some(z)
+}
+
+fn Eagle.read_signals(mut e: Eagle, t: Tag) fails { Broken } {
+    let used: Set<str> = Set.new()
+    for s in t.kids { let n = net_text(s.word("name")); if !n.is_empty() { used.insert(n) } }
+    let codes: Map<str, u64> = Map.new()
+    let code: u64 = 1
+    for s in t.kids {
+        let name = net_text(s.word("name"))
+        if name.is_empty() {
+            let n = code
+            while true { name = "N$$$n"; n += 1; if !used.contains(name) { break } }
+            used.insert(name.clone())
+        }
+        let net = codes.lookup(name) ?? e.board.nets.len()
+        if net == e.board.nets.len() { e.board.nets.push(name.clone()); codes.insert(name.clone(), net) }
+        code = net + 1
+        for g in s.kids { e.signal_item(g, net) catch { b => fail in_path(b, "board.signals.signal[name=$name].${g.name}") } }
+    }
+}
+
+/// A thing that belongs to a net.
+fn Eagle.signal_item(mut e: Eagle, g: Tag, net: u64) fails { Broken } {
+            match g.name.clone() {
+                "wire" => { let layer = e.layer(g.number("layer")?); if is_copper(layer) { e.board.tracks.push(g.track(layer, net)?) } }
+                "via" => e.via(g, net)?,
+                "contactref" => e.pads.insert("${g.word("element")}\u{2}${g.word("pad")}", net),
+                "polygon" => { if e.polygon(g)? is .Some(z) { if !z.rule { z.net = net }; e.board.zones.push(z) } }
+                _ => {},
+            }
+}
+
+fn Tag.track(t: Tag, layer: i64, net: u64) -> Track fails { Broken } {
+    let (a, b, width) = (t.place("x1", "y1")?, t.place("x2", "y2")?, t.length("width")?)
+    let curve = t.real("curve")? ?? return Track { a, m: a, b, center: a, round: false, width, layer, net }
+    let c = arc_middle(a, b, curve)?
+    let radius = apart(c, a)
+    let half = to_half(bearing_of(minus(a, c)) - bearing_of(minus(b, c))) / 2.0
+    let (m, other) = (kicad_plot.spin_about(a, c, half), kicad_plot.spin_about(a, c, half + 180.0))
+    if std.f64.abs(apart(m, c) - radius) > std.f64.abs(apart(other, c) - radius) { m = other }
+    Track { a, m, b, center: c, round: true, width, layer, net }
+}
+
+fn Eagle.via(mut e: Eagle, t: Tag, net: u64) fails { Broken } {
+    let ends = t.need("extent")?.split("-")
+    if ends.len() != 2 { fail broken("") }
+    let (one, two) = (lead_int(ends[0]), lead_int(ends[1]))
+    let (from, to) = (e.layer(std.num.min(one, two)), e.layer(std.num.max(one, two)))
+    let (drill, own) = (t.length("drill")?, t.maybe_length("diameter")?)
+    if !is_copper(from) || !is_copper(to) || from == to { return }
+    let r = e.rules.clone()
+    let size = own ?? nearest(drill.to_f64() + 2.0 * held_real(r.via_low, drill.to_f64() * r.via_ring, r.via_high))
+    if own.is_none() || size <= drill { size = (drill.to_f64() + 2.0 * held_real(r.via_low, (size - drill).to_f64() / 2.0, r.via_high)).to_i64() }
+    let kind: u64 = if from == F_CU && to == B_CU { 0 } else if from == F_CU || to == B_CU { 1 } else { 2 }
+    // A layer map can turn the ends round; KiCad writes the upper one first.
+    if from == B_CU || (to != B_CU && from > to) { let t = from; from = to; to = t }
+    e.board.vias.push(Via { at: t.place()?, size, drill, from, to, kind, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+}
+
+test "an Eagle board: a part turned over, a net's track and pour" {
+    let xml = "<eagle><drawing><layers><layer number='1' name='Top'/><layer number='16' name='Bottom'/><layer number='20' name='Dimension'/><layer number='25' name='tNames'/></layers><board><plain><wire x1='0' y1='0' x2='10' y2='0' width='0' layer='20'/></plain><libraries><library name='l'><packages><package name='R/1'><smd name='1' x='1' y='2' dx='1' dy='0.5' layer='1'/><text x='0' y='1' size='1' layer='25'>&gt;NAME</text></package></packages></library></libraries><elements><element name='R' library='l' package='R/1' value='1k' x='5' y='5' rot='MR90'/></elements><signals><signal name='A'><contactref element='R' pad='1'/><wire x1='0' y1='0' x2='1' y2='1' width='0.2' layer='16'/></signal></signals></board></drawing></eagle>"
+    let b = read_eagle(read_markup(xml)?)?
+    let f = b.foots[0].clone()
+    assert f.name == "R_1" && f.back && f.angle == 90.0 && f.reference.text == "R0" && f.value.text == "1k" && f.value.hidden && !f.reference.hidden
+    assert f.pads[0].net == 1 && f.pads[0].at.y == 2000000 && f.pads[0].layers.has(B_CU) && !f.pads[0].layers.has(F_CU)
+    assert b.tracks.len() == 1 && b.tracks[0].layer == B_CU && b.drawn[0].width == 50000
+    assert b.layer_names.len() == 4 && b.known.len() == 1
+}
+
+test "an Eagle board that is wrong says where, and one without a board is empty" {
+    let xml = "<eagle>\n<drawing><layers><layer number='21' name='tPlace'/></layers><board><plain>\n<wire x1='0' y1='q' x2='1' y2='1' width='0.1' layer='21'/></plain></board></drawing></eagle>"
+    let said = ""
+    let _ = read_eagle(read_markup(xml)?) catch { b => { said = b.what; Board.new() } }
+    assert said == "XML parser failed - Invalid coordinate\n@ eagle.drawing.board.plain.wire"
+    let _ = read_eagle(read_markup(xml.replace("y1='q' ", ""))?) catch { b => { said = b.what; Board.new() } }
+    assert said == "XML parser failed - The required attribute y1 is missing at line 3.\n@ eagle.drawing.board.plain.wire"
+    let dims = xml.replace("<wire x1='0' y1='q' x2='1' y2='1' width='0.1' layer='21'/>", "<dimension x1='0' y1='0' x2='20' y2='0' x3='10' y3='5' textsize='1' layer='21'/>")
+    let b = read_eagle(read_markup(dims)?)?
+    assert b.dimensions.len() == 1 && b.dimensions[0].height == -5000000 && b.dimensions[0].words.text == "20.00 mm"
+    assert read_eagle(read_markup("<eagle/>")?)?.copper == 2
+}

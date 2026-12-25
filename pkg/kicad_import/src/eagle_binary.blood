@@ -1,0 +1,584 @@
+namespace kicad_import
+
+// Reads the binary files of Eagle 3 to 5 into the elements its XML files have.
+//
+// The format was worked out for pcb-rnd (src_plugins/io_eagle/eagle_bin.c), copyright (C) 2017 Tibor 'Igor2' Palinkas
+// and (C) 2017 Erich S. Heinzle; KiCad's reader, which this follows, is made after it.
+
+/// Whether a file is one of Eagle's binary designs.
+pub fn is_binary_eagle(d: [u8]) -> bool { d.len() >= 2 && d[0] == 0x10 && (d[1] == 0 || d[1] == 0x80) }
+
+enum Reading { Flag, Bits, Whole, Count, Word, Raw }
+
+/// A value in a block: `size` bytes at `at`, of which the bits `from` to `to` count, or those of the mask `from`.
+struct Field { name: str, kind: Reading, at: u64, size: u64, from: u64 = 0, to: u64 = 0 }
+
+/// The blocks that belong to a block: their number is at `at`. `kind`: 0 its own, 1 with all in them, 2 the same with itself.
+struct Part { at: u64, size: u64, kind: u64, name: str }
+
+/// A kind of block: its number, and the bits of it that count.
+struct Row { code: u64, mask: u64, name: str, parts: Vec<Part>, fields: Vec<Field> }
+
+fn row(code: u64, mask: u64, name: str, parts: [Part], fields: [Field]) -> Row { Row { code, mask, name: name.clone(), parts: parts.to_vec(), fields: fields.to_vec() } }
+fn part(at: u64, size: u64, kind: u64, name: str) -> Part { Part { at, size, kind, name: name.clone() } }
+fn flag(name: str, at: u64, mask: u64) -> Field { Field { name: name.clone(), kind: Reading.Flag, at, size: 1, from: mask } }
+fn bits(name: str, at: u64, size: u64, from: u64, to: u64) -> Field { Field { name: name.clone(), kind: Reading.Bits, at, size, from, to } }
+fn whole(name: str, at: u64, size: u64) -> Field { Field { name: name.clone(), kind: Reading.Whole, at, size } }
+fn count(name: str, at: u64, size: u64) -> Field { Field { name: name.clone(), kind: Reading.Count, at, size } }
+fn word(name: str, at: u64, size: u64) -> Field { Field { name: name.clone(), kind: Reading.Word, at, size } }
+fn raw(name: str, at: u64, size: u64) -> Field { Field { name: name.clone(), kind: Reading.Raw, at, size } }
+
+/// Every kind of block. The pads and lands of version 3 come before those of the later ones.
+fn block_rows() -> Vec<Row> {
+    [
+        row(0x1000, 0xFF7F, "drawing", [part(4, 4, 2, "")], [whole("v1", 8, 1), whole("v2", 9, 1)]),
+        row(0x1100, 0xFFFF, "unknown11", [], []),
+        row(0x1200, 0xFF7F, "grid", [], []),
+        row(0x1300, 0xFF7F, "layer", [], [bits("visible", 2, 1, 2, 3), flag("active", 2, 0x02), bits("number", 3, 1, 0, 7), word("name", 15, 9)]),
+        row(0x1400, 0xFF00, "schema", [part(4, 4, 0, "")], [word("xref_format", 19, 5)]),
+        row(0x1500, 0xFF7F, "library", [part(4, 4, 1, ""), part(8, 4, 1, ""), part(12, 4, 1, "")], [word("name", 16, 8)]),
+        row(0x1700, 0xFF7F, "devices", [part(4, 4, 0, "")], [word("library", 16, 8)]),
+        row(0x1800, 0xFF7F, "symbols", [part(4, 4, 1, "")], [word("library", 16, 8)]),
+        row(0x1900, 0xFF5F, "packages", [part(4, 4, 1, "")], [word("desc", 10, 6), word("library", 16, 8)]),
+        row(0x1a00, 0xFF00, "schemasheet", [part(2, 2, 0, "")], []),
+        row(0x1b00, 0xFF37, "board", [part(12, 4, 1, "libraries"), part(2, 2, 0, "plain"), part(16, 4, 1, "elements"), part(20, 4, 1, "signals")], []),
+        row(0x1c00, 0xFFB3, "signal", [part(2, 2, 1, "")], [bits("netclass", 13, 1, 0, 3), word("name", 16, 8)]),
+        row(0x1d00, 0xFF7F, "symbol", [part(2, 2, 1, "")], [word("name", 16, 8)]),
+        row(0x1e00, 0xFF00, "package", [part(2, 2, 1, "")], [word("desc", 13, 5), word("name", 18, 6)]),
+        row(0x1f00, 0xFF00, "schemanet", [part(2, 2, 1, "")], [bits("netclass", 13, 1, 0, 3), word("name", 16, 8)]),
+        row(0x2000, 0xFF00, "path", [part(2, 2, 1, "")], []),
+        row(0x2100, 0xFF00, "polygon", [part(2, 2, 0, "")], [
+            count("half_width", 12, 2), count("half_spacing", 14, 2), count("half_isolate", 16, 2), bits("layer", 18, 1, 0, 7), flag("pour", 19, 0x01),
+            flag("rank", 19, 0x3), flag("thermals", 19, 0x80), flag("orphans", 19, 0x40)
+        ]),
+        row(0x2200, 0xFF00, "wire", [], [
+            bits("layer", 3, 1, 0, 7), whole("half_width", 20, 2), flag("ccw", 22, 0x20), bits("linetype", 23, 1, 0, 7), whole("linetype_0_x1", 4, 4),
+            whole("linetype_0_y1", 8, 4), whole("linetype_0_x2", 12, 4), whole("linetype_0_y2", 16, 4), bits("arc_negflags", 19, 1, 0, 4), whole("arc_c1", 7, 1),
+            whole("arc_c2", 11, 1), whole("arc_c3", 15, 1), whole("arc_x1", 4, 3), whole("arc_y1", 8, 3), whole("arc_x2", 12, 3), whole("arc_y2", 16, 3)
+        ]),
+        row(0x2400, 0xFF7F, "arc", [], [
+            bits("layer", 3, 1, 0, 7), whole("half_width", 20, 2), flag("ccw", 22, 0x20), bits("arctype", 23, 1, 0, 7), bits("arc_negflags", 19, 1, 0, 7),
+            whole("arc_c1", 7, 1), whole("arc_c2", 11, 1), whole("arc_c3", 15, 1), whole("arc_x1", 4, 3), whole("arc_y1", 8, 3), whole("arc_x2", 12, 3),
+            whole("arc_y2", 16, 3), whole("arctype_other_x1", 4, 4), whole("arctype_other_y1", 8, 4), whole("arctype_other_x2", 12, 4),
+            whole("arctype_other_y2", 16, 4)
+        ]),
+        row(0x2500, 0xFF53, "circle", [], [bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), whole("radius", 12, 4), whole("half_width", 20, 4)]),
+        row(0x2600, 0xFF00, "rectangle", [], [
+            bits("layer", 3, 1, 0, 7), whole("x1", 4, 4), whole("y1", 8, 4), whole("x2", 12, 4), whole("y2", 16, 4), whole("bin_rot", 20, 2)
+        ]),
+        row(0x2700, 0xFF00, "junction", [], [bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), whole("width_2", 12, 2)]),
+        row(0x2800, 0xFF53, "hole", [], [whole("x", 4, 4), whole("y", 8, 4), bits("half_diameter", 12, 2, 0, 15), bits("half_drill", 12, 2, 0, 15)]),
+        row(0x2900, 0xFF00, "via", [], [
+            whole("shape", 2, 1), whole("x", 4, 4), whole("y", 8, 4), bits("half_drill", 12, 2, 0, 15), bits("half_diameter", 14, 2, 0, 15),
+            bits("layers", 16, 1, 0, 7), flag("stop", 17, 0x01)
+        ]),
+        row(0x2a00, 0xFFDF, "pad", [], [
+            whole("shape", 2, 1), whole("x", 4, 4), whole("y", 8, 4), bits("half_drill", 12, 2, 0, 15), bits("half_diameter", 14, 2, 0, 15), word("name", 16, 8)
+        ]),
+        row(0x2b00, 0xFF80, "smd", [], [
+            whole("roundness", 2, 1), bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), bits("half_dx", 12, 2, 0, 15), bits("half_dy", 14, 2, 0, 15),
+            word("name", 16, 8)
+        ]),
+        row(0x2a00, 0xFF5F, "pad", [], [
+            whole("shape", 2, 1), whole("x", 4, 4), whole("y", 8, 4), bits("half_drill", 12, 2, 0, 15), bits("half_diameter", 14, 2, 0, 15), whole("bin_rot", 16, 2),
+            flag("stop", 18, 0x01), flag("thermals", 18, 0x04), flag("first", 18, 0x08), word("name", 19, 5)
+        ]),
+        row(0x2b00, 0xFF00, "smd", [], [
+            whole("roundness", 2, 1), bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), bits("half_dx", 12, 2, 0, 15), bits("half_dy", 14, 2, 0, 15),
+            bits("bin_rot", 16, 2, 0, 11), flag("stop", 18, 0x01), flag("cream", 18, 0x02), flag("thermals", 18, 0x04), flag("first", 18, 0x08), word("name", 19, 5)
+        ]),
+        row(0x2c00, 0xFF7F, "pin", [], [
+            bits("function", 2, 1, 0, 1), bits("visible", 2, 1, 6, 7), whole("x", 4, 4), whole("y", 8, 4), bits("direction", 12, 1, 0, 3), bits("length", 12, 1, 4, 5),
+            bits("bin_rot", 12, 1, 6, 7), whole("swaplevel", 13, 1), word("name", 14, 10)
+        ]),
+        row(0x2d00, 0xFF7F, "gate", [], [whole("x", 4, 4), whole("y", 8, 4), whole("addlevel", 12, 1), whole("swap", 13, 1), whole("symno", 14, 2), word("name", 16, 8)]),
+        row(0x2e00, 0xFF00, "element", [part(2, 2, 0, "")], [
+            whole("x", 4, 4), whole("y", 8, 4), whole("library", 12, 2), whole("package", 14, 2), bits("bin_rot", 16, 2, 0, 11), flag("mirrored", 17, 0x10),
+            flag("spin", 17, 0x40)
+        ]),
+        row(0x2f00, 0xFF5F, "element2", [], [word("name", 2, 8), word("value", 10, 14)]),
+        row(0x3000, 0xFF00, "instance", [part(2, 2, 0, "")], [
+            whole("x", 4, 4), whole("y", 8, 4), whole("gateno", 14, 2), bits("bin_rot", 16, 2, 10, 11), bits("mirrored", 16, 2, 12, 12), flag("smashed", 18, 0x01)
+        ]),
+        row(0x3100, 0xFF53, "text", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("half_size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x3200, 0xFFFF, "longtext", [], [word("textfield", 2, 22)]),
+        row(0x3300, 0xFF00, "netbuslabel", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x3400, 0xFF00, "name", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x3500, 0xFF00, "value", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x3600, 0xFF7F, "packagevariant", [part(2, 2, 0, "")], [whole("package", 4, 2), word("table", 6, 13), word("name", 19, 5)]),
+        row(0x3700, 0xFF7F, "device", [part(4, 2, 1, "variants"), part(2, 2, 1, "gates")], [
+            whole("gates", 2, 2), whole("variants", 4, 2), word("prefix", 8, 5), word("desc", 13, 5), word("name", 18, 5), bits("pin_bits", 7, 1, 0, 3),
+            bits("con_byte", 7, 1, 7, 7)
+        ]),
+        row(0x3800, 0xFF00, "part", [part(2, 2, 1, "")], [
+            whole("lib", 4, 2), whole("device", 6, 2), count("variant", 8, 1), whole("technology", 9, 2), word("name", 11, 5), word("value", 16, 8)
+        ]),
+        row(0x3a00, 0xFF00, "", [], [word("name", 4, 20)]),
+        row(0x3c00, 0xFF7F, "variantconnections", [], [raw("pads", 2, 22)]),
+        row(0x3d00, 0xFF00, "", [], []),
+        row(0x3e00, 0xFF57, "contactref", [], [whole("partnumber", 4, 2), whole("pin", 6, 2)]),
+        row(0x3f00, 0xFF7F, "smashedpart", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x4000, 0xFF7F, "smashedgate", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x4100, 0xFF00, "attribute", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x4200, 0xFF7F, "attribute-value", [], [word("symbol", 2, 5), word("attribute", 7, 17)]),
+        row(0x4300, 0xFF00, "frame", [], [
+            bits("layer", 3, 1, 0, 7), whole("x1", 4, 4), whole("y1", 8, 4), whole("x2", 12, 4), whole("y2", 16, 4), whole("cols", 20, 1), whole("rows", 21, 1),
+            whole("borders", 22, 1)
+        ]),
+        row(0x4400, 0xFF7F, "smashedxref", [], [
+            bits("layer", 3, 1, 0, 7), whole("x", 4, 4), whole("y", 8, 4), count("size", 12, 2), bits("ratio", 14, 2, 2, 6), bits("bin_rot", 16, 2, 0, 11),
+            bits("mirrored", 16, 2, 12, 12), bits("spin", 16, 2, 14, 14), word("textfield", 18, 6)
+        ]),
+        row(0x5300, 0xFFFF, "", [], []),
+        row(0x2d84, 0xFFFF, "", [], [])
+    ]
+}
+
+/// What stands for a text kept after the blocks, and for one KiCad does not see as such.
+const LATER: str = "\u{7f}"
+const GARBLED: str = "\u{7f}\u{7f}"
+
+struct Blocks { data: Vec<u8>, at: u64, rows: Vec<Row>, version: i64 }
+
+fn Blocks.count(b: Blocks, at: u64, size: u64) -> u64 fails { Broken } {
+    if at + size > b.data.len() { fail broken("Short read in Eagle binary file (field out of bounds).") }
+    let v: u64 = 0
+    for i in 0..size { v = v | (b.data[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+fn Blocks.whole(b: Blocks, at: u64, size: u64) -> i64 fails { Broken } {
+    let v = b.count(at, size)?.to_i64()
+    let top = (1u64 << (8 * size)).to_i64()
+    if v >= top / 2 { v - top } else { v }
+}
+
+fn Blocks.word(b: Blocks, at: u64, size: u64) -> str fails { Broken } {
+    let _ = b.count(at, 1)?
+    let n: u64 = 0
+    while n < size && at + n < b.data.len() && b.data[at + n] != 0 { n += 1 }
+    let said = (try std.text.from_utf8_slice(b.data[at..at + n])).ok()
+    if n > 0 && b.data[at] == 0x7f { return if said.is_some() { LATER.clone() } else { GARBLED.clone() } }
+    said ?? ""
+}
+
+fn Blocks.value(b: Blocks, from: u64, f: Field) -> str fails { Broken } {
+    let at = from + f.at
+    match f.kind {
+        Reading.Flag => if b.count(at, 1)? & f.from != 0 { "yes" } else { "no" },
+        Reading.Bits => "${(b.count(at, f.size)? >> f.from) & ((1 << (f.to - f.from + 1)) - 1)}",
+        Reading.Whole => "${b.whole(at, f.size)?}",
+        Reading.Count => "${b.count(at, f.size)?}",
+        Reading.Word => b.word(at, f.size)?,
+        Reading.Raw => { let out = ""; for i in 0..f.size { let v = b.count(at + i, 1)?; out = "$out${hex_letter(v >> 4)}${hex_letter(v & 15)}" }; out },
+    }
+}
+
+fn hex_letter(v: u64) -> str { "0123456789abcdef"[v..v + 1].clone() }
+
+/// Reads a block and those that belong to it; says how many. `left` is how many may still come.
+fn Blocks.read(mut b: Blocks, mut left: i64, mut into: Vec<Tag>) -> i64 fails { Broken } {
+    if b.at + 2 <= b.data.len() && b.data[b.at] == 0x13 && b.data[b.at + 1] == 0x12 { left = 0; return 0 }
+    if b.at + 24 > b.data.len() { fail broken("Short read in Eagle binary file (truncated block).") }
+    let from = b.at
+    b.at += 24
+    let done: i64 = 1
+    if left < 0 && b.data[from] == 0x10 { left = b.whole(from + 4, 4)? }
+    let code = (b.data[from].to_u64() << 8) | b.data[from + 1].to_u64()
+    let found: Option<u64> = .None
+    for i in 0..b.rows.len() {
+        if code & b.rows[i].mask != b.rows[i].code { continue }
+        // Pads had no turn before version 4, and their name in its place.
+        if b.version > 3 && (b.rows[i].code == 0x2a00 || b.rows[i].code == 0x2b00) && b.rows[i].fields.any({ f => f.name == "name" && f.at == 16 }) { continue }
+        found = .Some(i)
+        break
+    }
+    let .Some(k) = found else { fail broken("Unknown Eagle binary block id 0x${hex_letter(code >> 12)}${hex_letter((code >> 8) & 15)}${hex_letter((code >> 4) & 15)}${hex_letter(code & 15)} at offset $from.") }
+    let t = Tag { name: b.rows[k].name.clone(), attrs: [], text: "", kids: [] }
+    for i in 0..b.rows[k].fields.len() { let v = b.value(from, b.rows[k].fields[i])?; t.attrs.push((b.rows[k].fields[i].name.clone(), v)) }
+    left -= 1
+    for i in 0..b.rows[k].parts.len() {
+        let p = b.rows[k].parts[i].clone()
+        let n = b.count(from + p.at, p.size)?.to_i64()
+        let kids: Vec<Tag> = []
+        if p.kind == 0 {
+            let i: i64 = 0
+            while i < n && left > 0 { let r = b.read(mut left, mut kids)?; if r == 0 { break }; done += r; i += 1 }
+        } else {
+            if p.kind == 2 && n > 0 { n -= 1 }
+            let (i, rest): (i64, i64) = (0, n)
+            while i < n && rest > 0 { let r = b.read(mut rest, mut kids)?; if r == 0 { break }; left -= r; done += r; i += 1 }
+        }
+        if p.name.is_empty() { for k in kids { t.kids.push(k.clone()) } } else { t.kids.push(Tag { name: p.name.clone(), attrs: [], text: "", kids }) }
+    }
+    into.push(t)
+    done
+}
+
+/// The texts too long for their blocks, which follow them.
+fn Blocks.read_texts(mut b: Blocks) -> Vec<str> fails { Broken } {
+    let out: Vec<str> = []
+    if b.at + 8 > b.data.len() || b.data[b.at] != 0x13 || b.data[b.at + 1] != 0x12 { return out }
+    let size = b.count(b.at + 4, 4)? + 4
+    b.at += 8
+    if b.at + size > b.data.len() { return out }
+    let (at, end) = (b.at, b.at + size)
+    while at < end && b.data[at] != 0 {
+        let from = at
+        while at < end && b.data[at] != 0 { at += 1 }
+        out.push(std.text.from_utf8_slice(b.data[from..at]) ?? "")
+        at += 1
+    }
+    b.at = end
+    out
+}
+
+/// The design rules that KiCad takes from the file, as its XML has them.
+fn Blocks.read_rules(mut b: Blocks) -> Tag fails { Broken } {
+    let said: Vec<(str, str)> = [("mdWireWire", "12mil"), ("msWidth", "10mil"), ("rvPadTop", "0.25"), ("rvPadInner", "0.25"), ("rvPadBottom", "0.25")]
+    if b.find_rules() is .Some(at) {
+        said[0].1 = "${b.whole(at, 4)? / 254}mil"
+        said[1].1 = "${b.whole(at + 64, 4)? / 254}mil"
+        for i in 0..3 { said[2 + i].1 = "${std.f64.from_bits(b.count(at + 84 + 8 * i, 8)?)}" }
+    }
+    let t = Tag { name: "designrules", attrs: [], text: "", kids: [] }
+    for p in said { t.kids.push(Tag { name: "param", attrs: [("name", p.0.clone()), ("value", p.1.clone())], text: "", kids: [] }) }
+    t
+}
+
+fn Blocks.find_rules(b: Blocks) -> Option<u64> {
+    let (d, at) = (b.data.clone(), b.at)
+    if at + 4 > d.len() || d[at] != 0x10 || d[at + 1] != 4 || d[at + 2] != 0 || d[at + 3] != 0x20 { return .None }
+    at += 4
+    while at < d.len() {
+        at += 1
+        if d[at - 1] != 0 { continue }
+        if at + 4 > d.len() { return .None }
+        let ends = d[at] == 0x78 && d[at + 1] == 0x56 && d[at + 2] == 0x34 && d[at + 3] == 0x12
+        at += 4
+        if ends { return if at + 244 > d.len() { .None } else { .Some(at) } }
+    }
+    .None
+}
+
+fn Tag.set(mut t: Tag, name: str, value: str) {
+    for i in 0..t.attrs.len() { if t.attrs[i].0 == name { t.attrs[i].1 = value.clone(); return } }
+    t.attrs.push((name.clone(), value.clone()))
+}
+
+fn Tag.figure(t: Tag, name: str) -> i64 { lead_int(t.word(name)) }
+
+/// Doubles what the file keeps by halves.
+fn Tag.double(mut t: Tag, half: str, name: str) { if t.get(half) is .Some(_) { t.set(name, "${t.figure(half) * 2}") } }
+
+/// Whether a text of this kind can go on in the blocks after it.
+fn long_kind(name: str) -> bool { ["text", "netbuslabel", "name", "value", "smashedpart", "smashedgate", "attribute", "smashedxref"].any({ n => n == name }) }
+
+/// Puts the texts kept after the blocks in their places, when there are as many as places. Those of one block are the other way round.
+fn Tag.place_texts(mut t: Tag, texts: [str], mut at: u64) {
+    let here: Vec<u64> = []
+    for i in 0..t.attrs.len() { if t.attrs[i].1 == LATER || t.attrs[i].1 == GARBLED { here.push(i) } }
+    for i in 0..here.len() { t.attrs[here[here.len() - 1 - i]].1 = texts[at + i].clone() }
+    at += here.len()
+    for i in 0..t.kids.len() { t.kids[i].place_texts(texts, mut at) }
+}
+
+fn Tag.places(t: Tag) -> u64 {
+    let n: u64 = 0
+    for a in t.attrs { if a.1 == LATER || a.1 == GARBLED { n += 1 } }
+    for k in t.kids { n += k.places() }
+    n
+}
+
+/// Joins the texts that go on in the next block.
+fn Tag.join_texts(mut t: Tag) {
+    let kept: Vec<Tag> = []
+    let open = false
+    for k in t.kids {
+        if k.name == "longtext" {
+            if open { let n = kept.len() - 1; kept[n].set("textfield", k.word("textfield")) }
+            open = false
+            continue
+        }
+        open = long_kind(k.name) && k.get("textfield").is_some()
+        kept.push(k.clone())
+    }
+    t.kids = move kept
+    for i in 0..t.kids.len() { t.kids[i].join_texts() }
+}
+
+/// The attributes that can have a long text, in the order KiCad looks at them.
+fn long_fields(name: str) -> Vec<str> {
+    if long_kind(name) { return ["textfield"] }
+    match name {
+        "layer" | "library" | "signal" | "symbol" | "UNKNOWN" | "schemanet" | "pad" | "smd" | "pin" | "gate" => ["name"],
+        "element2" | "part" => ["value", "name"],
+        "devices" | "symbols" => ["library"],
+        "packagevariant" => ["name", "table"],
+        "package" => ["name", "desc"],
+        "packages" => ["library", "desc"],
+        "schema" => ["xref_format"],
+        "attribute-value" => ["attribute", "symbol"],
+        "device" => ["name", "desc", "prefix"],
+        _ => [],
+    }
+}
+
+/// Texts that did not find their place at once, one after the other.
+struct Rest { texts: Vec<str>, at: u64 }
+
+fn Tag.fill_texts(mut t: Tag, mut r: Rest) {
+    for f in long_fields(t.name) {
+        if t.word(f) != LATER { continue }
+        t.set(f, if r.at < r.texts.len() { r.texts[r.at].clone() } else { "<invalid>" })
+        r.at += 1
+    }
+    for i in 0..t.attrs.len() { if t.attrs[i].1 == GARBLED { t.attrs[i].1 = "" } }
+    if long_kind(t.name) { if t.get("textfield") is .Some(s) { t.text = s } }
+    for i in 0..t.kids.len() { t.kids[i].fill_texts(mut r) }
+}
+
+const LENGTHS: [str; 17] = ["x", "y", "x1", "y1", "x2", "y2", "x3", "y3", "width", "drill", "diameter", "radius", "size", "dx", "dy", "spacing", "isolate"]
+const TURNING: [str; 13] = ["smd", "pin", "rectangle", "pad", "text", "value", "name", "netbuslabel", "smashedxref", "attribute", "smashedgate", "smashedpart", "instance"]
+
+/// Gives an element and those in it the attributes that XML files have.
+fn Tag.finish(mut t: Tag) {
+    match t.name.clone() {
+        "wire" => {
+            for k in ["x1", "y1", "x2", "y2"] { t.set(k, t.word("linetype_0_$k")) }
+            t.double("half_width", "width")
+            if t.figure("linetype") > 0 { t.bend() }
+        }
+        "polygon" => { t.double("half_width", "width"); t.double("half_spacing", "spacing"); t.double("half_isolate", "isolate") }
+        "circle" => t.double("half_width", "width"),
+        "smd" => { t.double("half_dx", "dx"); t.double("half_dy", "dy") }
+        "via" => t.set("extent", "1-16"),
+        "pad" => {
+            let shape = match t.figure("shape") { 0 => "square", 1 => "round", 2 => "octagon", 3 => "long", 4 => "offset", _ => "" }
+            t.set("shape", shape)
+        }
+        _ => {},
+    }
+    if t.name == "pad" || t.name == "hole" || t.name == "via" || t.name == "text" { t.double("half_drill", "drill"); t.double("half_diameter", "diameter"); t.double("half_size", "size") }
+    if t.get("bin_rot").is_some() && (t.name == "element" || TURNING.any({ n => n == t.name })) {
+        let turn = t.figure("bin_rot")
+        let angle = if t.name == "pin" || t.name == "instance" { (turn & 3).to_f64() * 90.0 } else { 360.0 * (turn & 0xfff).to_f64() / 4096.0 }
+        t.set("rot", "${if is_on(t.word("spin")) { "S" } else { "" }}${if is_on(t.word("mirrored")) { "M" } else { "" }}R${kicad_plot.fixed_text(angle, 4)}")
+    }
+    let kept: Vec<Tag> = []
+    for k in t.kids {
+        if k.name == "attribute" && k.get("name").is_none() { continue }
+        let kid = k.clone()
+        kid.finish()
+        if t.name == "polygon" && kid.name == "wire" {
+            kid.name = "vertex"
+            let corner = Tag { name: "vertex", attrs: [("x", kid.word("x1")), ("y", kid.word("y1"))], text: "", kids: [] }
+            if kid.get("curve") is .Some(c) { corner.set("curve", c) }
+            kid = corner
+        }
+        kept.push(kid)
+    }
+    t.kids = move kept
+    for i in 0..t.attrs.len() {
+        if LENGTHS.any({ n => n == t.attrs[i].0 }) { if (try std.num.parse_f64(t.attrs[i].1)).ok() is .Some(v) { t.attrs[i].1 = kicad_plot.fixed_text(v * 0.0001, 4) } }
+    }
+}
+
+fn is_on(v: str) -> bool { v != "" && v != "no" && v != "0" }
+
+/// The curve of a bent line.
+fn Tag.bend(mut t: Tag) {
+    let kind = t.figure("linetype")
+    if kind != 129 {
+        let way: i64 = if t.word("ccw") == "yes" { 1 } else { -1 }
+        let turn: i64 = if kind >= 0x78 && kind <= 0x7b { 90 } else if kind >= 0x7c && kind <= 0x7f { 180 } else { 0 }
+        if turn != 0 { t.set("curve", "${way * turn}") }
+        return
+    }
+    let flags = t.figure("arc_negflags")
+    let (x1, y1) = (three_bytes(t.figure("arc_x1"), flags & 2), three_bytes(t.figure("arc_y1"), flags & 4))
+    let (x2, y2) = (three_bytes(t.figure("arc_x2"), flags & 8), three_bytes(t.figure("arc_y2"), flags & 16))
+    let c = (t.figure("arc_c1") & 255) | ((t.figure("arc_c2") & 255) << 8) | ((t.figure("arc_c3") & 255) << 16)
+    if c & 0x800000 != 0 { c -= 0x1000000 }
+    c = three_bytes(c, flags & 1)
+    t.set("x1", "$x1")
+    t.set("y1", "$y1")
+    t.set("x2", "$x2")
+    t.set("y2", "$y2")
+    let (x3, y3) = ((x1 + x2) / 2, (y1 + y2) / 2)
+    let (cx, cy) = if x1 == x2 && y1 == y2 { (x1, y1) }
+        else if size_of(x2 - x1) < size_of(y2 - y1) { (c, (x3 - c) * (x2 - x1) / (y2 - y1) + y3) }
+        else { ((y3 - c) * (y2 - y1) / (x2 - x1) + x3, c) }
+    let quarter = (cx == x2 && cy == y1 && x2 != x1 && y2 != y1 && (x2 < x1) == (y2 > y1)) || (cx == x1 && cy == y2 && x2 != x1 && y2 != y1 && (x2 < x1) == (y1 > y2))
+    let turn: i64 = 90
+    if !quarter {
+        let half: f64 = 180.0
+        let a = half - half / 3.14159265358979323846 * std.f64.atan2((cy - y1).to_f64(), (x1 - cx).to_f64())
+        let b = half - half / 3.14159265358979323846 * std.f64.atan2((cy - y2).to_f64(), (x2 - cx).to_f64())
+        let by = b - a
+        while by < -180.0 { by += 360.0 }
+        while by > 180.0 { by -= 360.0 }
+        turn = by.to_i64()
+    }
+    if turn != 0 { t.set("curve", "$turn") }
+}
+
+fn three_bytes(v: i64, below: i64) -> i64 {
+    if v > 0 && below != 0 { return v - 0x800000 }
+    if v < 0 && below == 0 { return v + 0x800000 }
+    v
+}
+
+/// The place of an element of that name.
+fn Tag.find(t: Tag, name: str) -> Option<u64> { for i in 0..t.kids.len() { if t.kids[i].name == name { return .Some(i) } }; .None }
+
+/// A name no one before it had.
+fn named_apart(name: str, mut seen: Map<str, i64>) -> str {
+    let n = seen.lookup(name) ?? 0
+    seen.insert(name.clone(), n + 1)
+    if n > 0 { "${name}_${n + 1}" } else { name.clone() }
+}
+
+fn Tag.nth(t: Tag, n: i64) -> Option<u64> { if n >= 1 && n <= t.kids.len().to_i64() { .Some(n.to_u64() - 1) } else { .None } }
+
+/// Names libraries, packages, parts and pads, which the blocks only number.
+fn Tag.name_parts(mut board: Tag) {
+    let (.Some(l), .Some(e), .Some(s)) = (board.find("libraries"), board.find("elements"), board.find("signals")) else { return }
+    if board.kids[l].find("library").is_none() {
+        let packed: Vec<Tag> = []
+        for k in board.kids[l].kids { if k.name == "packages" { packed.push(Tag { name: "library", attrs: [], text: "", kids: [k.clone()] }) } }
+        if !packed.is_empty() { board.kids[l].kids = move packed }
+    }
+    let libraries = board.kids[l].clone()
+    let elements = board.kids[e].clone()
+    for i in 0..board.kids[s].kids.len() {
+        for j in 0..board.kids[s].kids[i].kids.len() {
+            let r = board.kids[s].kids[i].kids[j].clone()
+            if r.name != "contactref" { continue }
+            let part = elements.nth(r.figure("partnumber")) ?? continue
+            r.set("element", elements.kids[part].word("name"))
+            r.set("pad", libraries.pad_name(elements.kids[part], r.figure("pin")) ?? "PIN_NOT_FOUND")
+            board.kids[s].kids[i].kids[j] = r
+        }
+    }
+    let seen: Map<str, i64> = Map.new()
+    for i in 0..libraries.kids.len() {
+        if libraries.kids[i].name != "library" { continue }
+        let at = libraries.kids[i].find("packages")
+        let name = if at is .Some(p) { libraries.kids[i].kids[p].word("library") } else { "" }
+        if name.is_empty() { name = "lib${i + 1}" }
+        libraries.kids[i].set("name", named_apart(name, mut seen))
+        let .Some(p) = at else { continue }
+        let met: Map<str, i64> = Map.new()
+        for j in 0..libraries.kids[i].kids[p].kids.len() {
+            let own = libraries.kids[i].kids[p].kids[j].word("name")
+            if own.is_empty() { own = "pkg${j + 1}" }
+            libraries.kids[i].kids[p].kids[j].set("name", named_apart(own, mut met))
+        }
+    }
+    for i in 0..elements.kids.len() {
+        if elements.kids[i].name != "element" { continue }
+        let at = libraries.nth(elements.kids[i].figure("library")) ?? continue
+        elements.kids[i].set("library", libraries.kids[at].word("name"))
+        let p = libraries.kids[at].find("packages") ?? continue
+        let k = libraries.kids[at].kids[p].nth(elements.kids[i].figure("package")) ?? continue
+        let name = libraries.kids[at].kids[p].kids[k].word("name")
+        if !name.is_empty() { elements.kids[i].set("package", name) }
+    }
+    board.kids[l] = libraries
+    board.kids[e] = elements
+}
+
+/// The name of the `pin`th pad of a part's package.
+fn Tag.pad_name(libraries: Tag, part: Tag, pin: i64) -> Option<str> {
+    let l = libraries.nth(part.figure("library"))?
+    let p = libraries.kids[l].find("packages")?
+    let k = libraries.kids[l].kids[p].nth(part.figure("package"))?
+    let n = pin
+    for t in libraries.kids[l].kids[p].kids[k].kids {
+        if t.name != "pad" && t.name != "smd" && t.name != "pin" { continue }
+        n -= 1
+        if n < 1 { return .Some(t.word("name")) }
+    }
+    .None
+}
+
+/// A binary board as Eagle's document. A failure without words is something only KiCad reads.
+pub fn read_binary_eagle(move data: Vec<u8>) -> Tag fails { Broken } {
+    if data.len() < 24 { fail broken("File is too small to be an Eagle binary board.") }
+    let b = Blocks { data, at: 0, rows: block_rows(), version: 0 }
+    b.version = b.whole(8, 1)?
+    let left: i64 = -1
+    let doc = Tag { name: "eagle", attrs: [], text: "", kids: [] }
+    let _ = b.read(mut left, mut doc.kids)?
+    if doc.kids.is_empty() { fail broken("Eagle binary file has no drawing section.") }
+    let k = doc.kids[0].find("board") ?? fail broken("")
+    let rest = Rest { texts: b.read_texts()?, at: 0 }
+    let places = doc.places()
+    if places > 0 && places == rest.texts.len() { let at: u64 = 0; doc.place_texts(rest.texts, mut at) }
+    let rules = b.read_rules()?
+    doc.join_texts()
+    // Only the first element in a part has its name and value, before KiCad looks for long texts once more.
+    if doc.kids[0].kids[k].find("elements") is .Some(e) {
+        for i in 0..doc.kids[0].kids[k].kids[e].kids.len() {
+            let t = doc.kids[0].kids[k].kids[e].kids[i].clone()
+            if t.kids.is_empty() || t.kids[0].name != "element2" { continue }
+            for n in t.kids { if n.name == "element2" { t.set("name", if n.word("name") == "-" { "HYPHEN" } else { n.word("name") }); t.set("value", n.word("value")) } }
+            doc.kids[0].kids[k].kids[e].kids[i] = t
+        }
+    }
+    doc.fill_texts(mut rest)
+    doc.finish()
+    doc.kids[0].kids[k].name_parts()
+    doc.kids[0].kids[k].kids.push(rules)
+    let (layers, others): (Vec<Tag>, Vec<Tag>) = ([], [])
+    for t in doc.kids[0].kids { if t.name == "layer" { layers.push(t.clone()) } else { others.push(t.clone()) } }
+    others.push(Tag { name: "layers", attrs: [], text: "", kids: layers })
+    doc.kids[0].kids = move others
+    doc
+}
+
+fn small_block(d: [u8]) -> Vec<u8> { let out = d.to_vec(); while out.len() < 24 { out.push(0) }; out }
+
+test "a binary Eagle board: a bent line, a part with a name, and a file cut short" {
+    let d: Vec<u8> = []
+    for b in [
+        small_block([0x10, 0, 0, 0, 9, 0, 0, 0, 5, 11]), small_block([0x13, 0, 6, 21, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 't', 'P']),
+        small_block([0x1b, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2]), small_block([0x19, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 'l']),
+        small_block([0x1e, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'P']), small_block([0x28, 0, 0, 0, 0x10, 0x27, 0, 0, 0, 0, 0, 0, 0x88, 0x13]),
+        small_block([0x22, 0, 0, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x27, 0, 0, 0x10, 0x27, 0, 0, 0xe8, 3, 0x20, 0x78]),
+        small_block([0x2e, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 4]), small_block([0x2f, 0, '-']),
+    ] { for c in b { d.push(c) } }
+    let doc = read_binary_eagle(d.clone())?
+    let drawing = doc.kids[0].clone()
+    let board = drawing.kid("board") ?? Tag { name: "", attrs: [], text: "", kids: [] }
+    let .Some(plain) = board.kid("plain") else { assert false; return }
+    let wire = plain.kids[0].clone()
+    assert wire.word("x2") == "1.0000" && wire.word("width") == "0.2000" && wire.word("curve") == "90" && wire.word("layer") == "21"
+    let .Some(parts) = board.kid("elements") else { assert false; return }
+    let part = parts.kids[0].clone()
+    assert part.word("name") == "HYPHEN" && part.word("library") == "l" && part.word("package") == "P" && part.word("rot") == "R90.0000"
+    assert drawing.kids.any({ k => k.name == "layers" && k.kids.len() == 1 && k.kids[0].word("name") == "tP" })
+    assert is_binary_eagle(d) && (try read_binary_eagle(d[0..100].to_vec())).is_err()
+}

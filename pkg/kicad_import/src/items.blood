@@ -88,9 +88,10 @@ pub enum Form { Line, Box, Arc, Circle, Poly }
 
 /// A drawn shape. A circle has its centre in `a` and a point on it in `b`; an arc runs from `a` over `m` to `b`.
 /// `c` is the centre of an arc made from one. `pen`: 0 solid, 1 whatever is usual, 2 dashes. `rings` hold an outline and then its holes.
+/// `widened` for a polygon of a library that KiCad has grown by its lines, but writes without.
 pub struct Drawn {
     layer: i64 = -1, form: Form, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, c: Option<kicad_plot.P> = .None, width: i64 = 0, filled: bool = false, pen: u64 = 0
-    rings: Vec<Ring> = [], net: u64 = 0
+    rings: Vec<Ring> = [], net: u64 = 0, widened: bool = false
 }
 
 fn line(a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn { Drawn { layer, form: Form.Line, a, m: a, b, width } }
@@ -114,13 +115,13 @@ pub struct Pad {
     locked: bool = false, die: i64 = 0, die_delay: i64 = 0, more: bool = false
 }
 
-/// A zone or a rule area. `join`: 0 with spokes, 1 whole, 2 not at all.
+/// A zone or a rule area. `join`: 0 with spokes, 1 whole, 2 not at all. `islands`: 0 all go, 1 all stay. `edge`: shown with a hatched edge.
 pub struct Zone {
     layers: Layers, net: u64 = 0, locked: bool = false, rings: Vec<Ring>, priority: i64 = 0, tear: bool = false, join: u64 = 0
     clear: i64 = 500000, thin: i64 = 250000, gap: i64 = 500000, spoke: i64 = 500000
-    hatched: bool = false, hatch: i64 = 0, hatch_gap: i64 = 0, hatch_turn: i64 = 0
+    hatched: bool = false, hatch: i64 = 0, hatch_gap: i64 = 0, hatch_turn: i64 = 0, hatch_least: f64 = 0.3
     rule: bool = false, no_vias: bool = false, no_tracks: bool = false, no_pour: bool = false, no_pads: bool = false
-    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = []
+    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = [], islands: i64 = 0, edge: bool = true
 }
 
 /// A text, or with `boxed` a text box from `at` of the size `room`.
@@ -133,21 +134,25 @@ pub struct Words {
 
 pub struct Shape3 { file: str, offset: P3, turn: P3, opacity: f64 }
 
+/// A footprint. With `own_frame` its parts have its own coordinates and not the board's; the angles are the board's all the same.
+/// `baked` when those are written the way KiCad has them on a board.
+/// `more` are its fields after the value, all of them when there is any.
 pub struct Foot {
     lib: str, name: str, back: bool, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
     path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false
     drawn: Vec<Drawn> = [], texts: Vec<Words> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
+    own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = []
 }
 
 pub struct Via {
     at: kicad_plot.P, size: i64, drill: i64, from: i64, to: i64, kind: u64, net: u64, locked: bool, tent_front: bool, tent_back: bool
-    mode: u64, sizes: Vec<(i64, i64)>
+    mode: u64, sizes: Vec<(i64, i64)>, usual_tents: bool = false
 }
 
 pub struct Track { a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, center: kicad_plot.P, round: bool, width: i64, layer: i64, net: u64, union: u64 = 0 }
 
-/// `kind`: 0 along a line, 1 a radius, 2 a centre mark.
+/// `kind`: 0 along a line, 1 a radius, 2 a centre mark, 3 an arrow to a text.
 pub struct Dimension {
     kind: u64, layer: i64, a: kicad_plot.P, b: kicad_plot.P, height: i64 = 0, leader: i64 = 0, prefix: str = "", suffix: str = "", unit: i64 = 0, unit_text: i64 = 0
     precision: i64 = 0, line: i64, inward: bool = false, along: bool = true, words: Words
@@ -155,6 +160,12 @@ pub struct Dimension {
 
 /// The footprint's own coordinates of a point on the board.
 fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
+    // KiCad goes by the place on the board once, where a turned point falls between two nanometres.
+    if f.own_frame { return if f.baked { f.seen_from(f.outside(p)) } else { p } }
+    f.seen_from(p)
+}
+
+fn Foot.seen_from(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
     pt(nearest(v.x), nearest(v.y))
 }
@@ -209,6 +220,16 @@ fn Drawn.turn(mut d: Drawn, about: kicad_plot.P, angle: f64) {
             let n = d.rings[r].nodes[i]
             d.rings[r].nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
         }
+    }
+}
+
+/// Drops the corners that are the same as the one before them.
+fn Drawn.settle_corners(mut d: Drawn) {
+    for i in 0..d.rings.len() {
+        if d.rings[i].nodes.any({ n => n.round }) { continue }
+        let r = Ring.new()
+        for n in d.rings[i].nodes { r.point(n.p) }
+        d.rings[i] = move r
     }
 }
 

@@ -1,0 +1,193 @@
+namespace kicad_import
+
+// What an Eagle board says of its pads, layers and net classes.
+
+/// The design rules that shape pads and vias, with Eagle's own values until the file has others.
+struct EagleRules {
+    long: i64 = 100, mask: f64 = 1.0, paste: f64 = 0.0, mask_low: i64 = 101600, mask_high: i64 = 101600, paste_low: i64 = 0, paste_high: i64 = 0
+    front: i64 = -1, back: i64 = -1, first: i64 = -1, round: f64 = 0.0, round_low: i64 = 0, round_high: i64 = 0
+    ring: f64 = 0.25, ring_low: i64 = 254000, ring_high: i64 = 508000, inner_low: i64 = 0, back_low: i64 = 0
+    via_ring: f64 = 0.25, via_low: i64 = 254000, via_high: i64 = 508000
+}
+
+fn real_or(s: str, other: f64) -> f64 { std.num.parse_f64(s) catch { _ => other } }
+
+fn EagleRules.read(mut r: EagleRules, t: Tag) fails { Broken } {
+    for p in t.kids {
+        if p.name != "param" { continue }
+        let v = p.word("value")
+        match p.word("name") {
+            "psElongationLong" => r.long = lead_int(v), "mvStopFrame" => r.mask = real_or(v, r.mask), "mvCreamFrame" => r.paste = real_or(v, r.paste),
+            "mlMinStopFrame" => r.mask_low = eagle_length(v)?, "mlMaxStopFrame" => r.mask_high = eagle_length(v)?, "mlMinCreamFrame" => r.paste_low = eagle_length(v)?, "mlMaxCreamFrame" => r.paste_high = eagle_length(v)?,
+            "srRoundness" => r.round = real_or(v, r.round), "srMinRoundness" => r.round_low = eagle_length(v)?, "srMaxRoundness" => r.round_high = eagle_length(v)?,
+            "psTop" => r.front = lead_int(v), "psBottom" => r.back = lead_int(v), "psFirst" => r.first = lead_int(v),
+            "rvPadTop" => r.ring = real_or(v, r.ring), "rlMinPadTop" => r.ring_low = eagle_length(v)?, "rlMaxPadTop" => r.ring_high = eagle_length(v)?,
+            "rlMinPadInner" => r.inner_low = eagle_length(v)?, "rlMinPadBottom" => r.back_low = eagle_length(v)?,
+            "rvViaOuter" => r.via_ring = real_or(v, r.via_ring), "rlMinViaOuter" => r.via_low = eagle_length(v)?, "rlMaxViaOuter" => r.via_high = eagle_length(v)?,
+            _ => {},
+        }
+    }
+}
+
+fn held(low: i64, v: i64, high: i64) -> i64 { std.num.min(high, std.num.max(low, v)) }
+fn held_real(low: i64, v: f64, high: i64) -> f64 { std.num.min(high.to_f64(), std.num.max(low.to_f64(), v)) }
+
+/// An Eagle board on its way to KiCad's.
+struct Eagle {
+    board: Board, rules: EagleRules, names: Map<i64, str>, copper: Map<i64, i64>, to: Map<str, i64>
+    classes: Map<str, str>, pads: Map<str, u64>, words: Map<str, str>, kinds: Map<str, u64>, holes: u64 = 0
+}
+
+const E_FRONT_BAR: i64 = 41
+const E_BACK_BAR: i64 = 42
+const E_VIA_BAR: i64 = 43
+/// A layer the report calls undefined.
+const UNCHOSEN: i64 = -2
+
+/// KiCad's layer for one of Eagle's that is not copper.
+fn usual_layer(n: i64) -> i64 {
+    match n {
+        20 => EDGE, 21 | 25 => F_SILK, 22 | 26 => B_SILK, 27 | 51 => F_FAB, 28 | 52 => B_FAB, 29 | 33 => F_MASK, 30 | 34 => B_MASK, 31 => F_PASTE, 32 => B_PASTE,
+        35 => F_ADHES, 36 => B_ADHES, 48 | 49 | 50 => CMTS, 160 => ECO1, 161 => ECO1 + 2, 162 | 19 => DWGS, 163 => MARGIN, 39 => F_YARD, 40 => B_YARD,
+        _ => if n >= 170 && n <= 178 { USER_1 + (n - 170) * 2 } else { UNCHOSEN },
+    }
+}
+
+/// KiCad's layer for one of Eagle's, `LOST` when it has none.
+fn Eagle.layer(e: Eagle, n: i64) -> i64 {
+    let name = e.names.lookup(n) ?? "unknown"
+    let k = e.to.lookup(name) ?? LOST
+    if k < 0 { LOST } else { k }
+}
+
+fn Eagle.read_layers(mut e: Eagle, t: Tag) fails { Broken } {
+    let copper: Vec<i64> = []
+    let all: Vec<(i64, str)> = []
+    for l in t.kids {
+        let (n, name) = (l.number("number")?, l.need("name")?)
+        if !e.names.contains(n) { e.names.insert(n, name.clone()); all.push((n, name)) }
+        if n >= 1 && n <= 16 && (l.yes("active")? ?? true) { copper.push(n) }
+    }
+    for i in 0..copper.len() {
+        let k = if i == 0 { F_CU } else if i + 1 == copper.len() { B_CU } else { 2 * i.to_i64() + 2 }
+        e.copper.insert(copper[i], k)
+    }
+    all.sort()
+    let most: i64 = 2
+    let rows: Vec<(str, i64)> = []
+    for l in all {
+        let k = usual_layer(l.0)
+        if l.0 >= 0 && l.0 <= 16 { k = e.copper.lookup(l.0) ?? continue }
+        if e.board.given.lookup(l.1) is .Some(asked) {
+            let to = layer_called(asked)
+            let fits = true
+            if l.0 >= 0 && l.0 <= 16 { fits = false; for c in copper { if e.copper.lookup(c) is .Some(v) { if v == to { fits = true } } } }
+            if l.0 == 20 { fits = to == EDGE }
+            if to < 0 { e.board.late.push("Layer map entry '${l.1}' -> '$asked' names an unknown KiCad layer; using automatic mapping instead") }
+            else if !fits { e.board.late.push("Layer map entry '${l.1}' -> '$asked' is not a permitted target for this layer; using automatic mapping instead") }
+            else { k = to; e.board.chosen.insert(l.1.clone()) }
+        }
+        let twice = e.to.contains(l.1)
+        if !twice { e.to.insert(l.1.clone(), k) }
+        // The report has the last of those called the same.
+        for i in 0..rows.len() { if rows[i].0 == l.1 { rows[i].1 = k } }
+        if !twice { rows.push((l.1.clone(), k)) }
+    }
+    for l in all {
+        let k = e.to.lookup(l.1) ?? continue
+        if k < 0 { continue }
+        e.board.enabled.put(k)
+        if is_inner(k) { most = std.num.max(most, k / 2 + 1) }
+    }
+    e.board.copper = most + most % 2
+    for k in copper_of(e.board.copper) { e.board.enabled.put(k) }
+    e.board.layer_names = rows
+}
+
+/// The rules between net classes, which KiCad has in a file beside the board.
+fn Eagle.read_classes(mut e: Eagle, t: Tag) fails { Broken } {
+    let all: Vec<(str, str, Vec<(str, i64)>)> = []
+    for c in t.kids {
+        let gaps: Vec<(str, i64)> = []
+        for g in c.kids { if g.name == "clearance" { gaps.push((g.need("class")?, g.length("value")?)) } }
+        gaps.sort()
+        let (number, name) = (c.need("number")?, c.need("name")?)
+        e.classes.insert(number.clone(), if lower(name) == "default" { "Default" } else { name.clone() })
+        all.push((move number, move name, move gaps))
+    }
+    let out = ""
+    for c in all {
+        for g in c.2 {
+            if g.0 == "0" { continue }
+            let other = e.classes.lookup(g.0) ?? continue
+            out.push("\n(rule \"class ${c.0}:${g.0}\"\n  (condition \"A.NetClass == '${c.1}' && B.NetClass == '$other'\")\n  (constraint clearance (min ${mm(g.1)}mm)))\n")
+        }
+    }
+    if !out.is_empty() { e.board.dru = "(version 2)$out" }
+}
+
+/// Makes an area keep out what Eagle's layer says; any other layer keeps out copper pours.
+fn Eagle.bars(e: Eagle, layer: i64, move rings: Vec<Ring>) -> Zone {
+    let z = Zone { layers: layers_of([e.layer(layer)]), rings, rule: true, clear: 0, no_pour: true }
+    if layer == E_FRONT_BAR || layer == E_BACK_BAR {
+        z.layers = layers_of([if layer == E_FRONT_BAR { F_CU } else { B_CU }])
+        z.no_vias = true; z.no_tracks = true; z.no_pads = true
+    } else if layer == E_VIA_BAR { z.layers = ALL_COPPER; z.no_vias = true; z.no_pour = false }
+    z
+}
+
+fn is_bar(layer: i64) -> bool { layer >= E_FRONT_BAR && layer <= E_VIA_BAR }
+
+/// How wide KiCad draws a line on a layer when the file does not say.
+fn usual_height(k: i64) -> i64 { if is_copper(k) { 1500000 } else { 1000000 } }
+fn usual_width(k: i64) -> i64 { if k == EDGE || k == F_YARD || k == B_YARD { 50000 } else if is_copper(k) { 200000 } else { 100000 } }
+
+fn Tag.corner_box(t: Tag) -> (Vec<kicad_plot.P>, kicad_plot.P) fails { Broken } {
+    let (a, b) = (t.place("x1", "y1")?, t.place("x2", "y2")?)
+    ([a, pt(b.x, a.y), b, pt(a.x, b.y)], pt((a.x + b.x) / 2, (a.y + b.y) / 2))
+}
+
+/// The ring a restricted circle covers, and its hole when it has a width.
+fn Tag.hoop(t: Tag) -> Vec<Ring> fails { Broken } {
+    let (at, radius, width) = (t.place()?, t.length("radius")?, t.length("width")?)
+    let out: Vec<Ring> = [round_ring(at, radius + width / 2)]
+    if width > 0 { out.push(round_ring(at, radius - width / 2)) }
+    out
+}
+
+/// A line or an arc.
+fn Tag.stroke(t: Tag, layer: i64) -> Drawn fails { Broken } {
+    let (a, b, width) = (t.place("x1", "y1")?, t.place("x2", "y2")?, t.length("width")?)
+    if width <= 0 { width = usual_width(layer) }
+    let curve = t.real("curve")? ?? return line(a, b, width, layer)
+    let c = arc_middle(a, b, curve)?
+    let end = kicad_plot.spin_about(a, c, curve)
+    let (from, to) = if curve > 0.0 { (end, a) } else { (a, end) }
+    let m = kicad_plot.spin_about(from, c, -sweep_of(from, to, c) / 2.0)
+    Drawn { layer, form: Form.Arc, a: from, m, b: to, c: .Some(c), width }
+}
+
+/// A text at its place, as Eagle has it: not turned round for reading yet.
+fn Tag.lettered(t: Tag, layer: i64, text: str) -> Words fails { Broken } {
+    let size = t.length("size")?
+    let pen = nearest(size.to_f64() * (t.real("ratio")? ?? 8.0) / 100.0)
+    let w = plain_words(text, layer, t.place()?, size - pen, pen)
+    let (across, down) = aligned(t.word("align"))
+    w.across = across
+    w.down = down
+    w
+}
+
+/// Turns a text the way Eagle shows it: never upside down unless it is told to. `own` is the text's turn, `on` its element's.
+fn Words.settle_turn(mut w: Words, own: Turn, on: Turn) {
+    let angle = turned((if own.mirror { -1.0 } else { 1.0 }) * turned(own.angle) + turned(on.angle))
+    if own.spin == on.spin && ((!own.mirror && angle > 90.0 && angle <= 270.0) || (own.mirror && angle >= 90.0 && angle < 270.0)) {
+        w.across = -w.across
+        w.down = -w.down
+        angle -= 180.0
+    }
+    if on.mirror { angle = -angle }
+    w.angle = turned(angle)
+    w.mirror = own.mirror != on.mirror
+    w.free = true
+}

@@ -1,0 +1,351 @@
+namespace kicad_import
+
+// The footprints of an Eagle board.
+
+/// A name for a library's part: Eagle's libraries can be of the same name with other numbers.
+fn part_key(lib: str, urn: str, name: str) -> str {
+    let bits: Vec<str> = []
+    for b in urn.split(":") { if !b.is_empty() { bits.push(b.clone()) } }
+    let id = if bits.len() > 3 { bits[3].split("/")[0].clone() } else { "" }
+    "$lib${if urn.is_empty() { "" } else { "_$id" }}\u{2}$name"
+}
+
+const FIELD_SIZE: i64 = 1270000
+
+fn Eagle.read_libraries(mut e: Eagle, t: Tag) fails { Broken } {
+    let all: Vec<(str, Foot)> = []
+    let met: Set<str> = Set.new()
+    for lib in t.kids {
+        let packages = lib.kid("packages") ?? continue
+        for p in packages.kids {
+            let name = file_name(p.word("name"))
+            let key = part_key(lib.word("name"), lib.word("urn"), name)
+            let library = if lib.word("name").is_empty() { "" } else { "[name=${lib.word("name")}]" }
+            let f = e.package(p, name) catch { b => fail in_path(b, "board.libraries.library$library.packages.package${if name.is_empty() { "" } else { "[name=$name]" }}") }
+            if met.contains(key) { fail broken("<package> '$name' duplicated in <library> '${lib.word("name")}'") }
+            met.insert(key.clone())
+            all.push((key, move f))
+        }
+    }
+    let order: Vec<(str, u64)> = []
+    for i in 0..all.len() { order.push((all[i].0.clone(), i)) }
+    order.sort()
+    for o in order {
+        e.kinds.insert(o.0.clone(), e.board.known.len())
+        e.board.known.push(all[o.1].1.clone())
+    }
+}
+
+fn blank_foot(name: str, at: kicad_plot.P, value_layer: i64) -> Foot {
+    Foot {
+        lib: "", name: name.clone(), back: false, at, angle: 0.0, own_frame: true
+        reference: plain_words("", F_SILK, pt(0, 0), FIELD_SIZE, 0), value: plain_words("", value_layer, pt(0, 0), FIELD_SIZE, 0)
+    }
+}
+
+fn Eagle.package(e: Eagle, t: Tag, name: str) -> Foot fails { Broken } {
+    let f = blank_foot(name, pt(0, 0), e.layer(27))
+    f.reference.free = false
+    for k in t.kids {
+        match k.name.clone() {
+            "description" => f.about = description_text(k.text),
+            "wire" => { let layer = e.layer(k.number("layer")?); if layer >= 0 { f.drawn.push(k.stroke(layer)?) } }
+            "pad" => { if e.hole_pad(k)? is .Some(p) { f.pads.push(p) } }
+            "smd" => { if e.flat_pad(k)? is .Some(p) { f.pads.push(p) } }
+            "hole" => { if bare_hole(k, k.place()?)? is .Some(p) { f.pads.push(p) } }
+            "text" => e.package_text(mut f, k)?,
+            "rectangle" => e.package_box(mut f, k)?,
+            "polygon" => e.package_polygon(mut f, k)?,
+            "circle" => e.package_circle(mut f, k)?,
+            _ => {},
+        }
+    }
+    for n in ["Datasheet", "Description"] { let w = plain_words("", F_FAB, pt(0, 0), FIELD_SIZE, 0); w.hidden = true; f.more.push((n.clone(), move w)) }
+    f
+}
+
+fn Eagle.package_text(e: Eagle, mut f: Foot, t: Tag) fails { Broken } {
+    let layer = e.layer(t.number("layer")?)
+    if layer < 0 { return }
+    let what = upper(t.text)
+    let w = t.lettered(layer, eagle_words(t.text))?
+    let turn = t.turn() ?? FLAT_TURN
+    w.angle = turned(turn.angle)
+    w.mirror = turn.mirror
+    w.free = turn.spin
+    if what == ">NAME" && f.reference.text.is_empty() { w.text = "REF**"; f.reference = w }
+    else if what == ">VALUE" && f.value.text.is_empty() { w.text = f.name.clone(); f.value = w }
+    else { f.texts.push(w) }
+}
+
+fn Eagle.package_box(e: Eagle, mut f: Foot, t: Tag) fails { Broken } {
+    let from = t.number("layer")?
+    let (corners, middle) = t.corner_box()?
+    let ring = ring_of(corners)
+    if is_bar(from) {
+        if t.turn() is .Some(r) { ring = turned_ring(ring, middle, r.angle) }
+        f.zones.push(e.bars(from, [ring]))
+        return
+    }
+    let layer = e.layer(from)
+    if layer < 0 { return }
+    if t.turn() is .Some(r) {
+        let (low, high) = bounds(corners)
+        ring = turned_ring(ring, pt(low.x + (high.x - low.x) / 2, low.y + (high.y - low.y) / 2), r.angle)
+    }
+    f.drawn.push(filled_ring(layer, ring))
+}
+
+fn filled_ring(layer: i64, move ring: Ring) -> Drawn { Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings: [ring] } }
+
+fn turned_ring(r: Ring, about: kicad_plot.P, angle: f64) -> Ring {
+    let out: Vec<kicad_plot.P> = []
+    for p in r.points() { out.push(kicad_plot.spin_about(p, about, angle)) }
+    ring_of(out)
+}
+
+fn Eagle.package_polygon(e: Eagle, mut f: Foot, t: Tag) fails { Broken } {
+    let corners = t.corners()?
+    let from = t.number("layer")?
+    let width = t.length("width")?
+    if corners.is_empty() { return }
+    let layer = e.layer(from)
+    if is_bar(from) || (t.word("pour") == "cutout" && layer >= 0) { f.zones.push(e.bars(from, [ring_of(corners)])); return }
+    if layer < 0 { return }
+    let d = filled_ring(layer, ring_of(corners))
+    d.widened = width / 2 > 0
+    f.drawn.push(d)
+}
+
+fn Eagle.package_circle(e: Eagle, mut f: Foot, t: Tag) fails { Broken } {
+    let from = t.number("layer")?
+    if is_bar(from) { f.zones.push(e.bars(from, t.hoop()?)); return }
+    let layer = e.layer(from)
+    if layer < 0 { return }
+    let (at, radius, width) = (t.place()?, t.length("radius")?, t.length("width")?)
+    let filled = width <= 0
+    if filled { width = radius; radius = radius / 2 }
+    f.drawn.push(Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x + radius, at.y), width, filled })
+}
+
+/// A hole without copper.
+fn bare_hole(t: Tag, at: kicad_plot.P) -> Option<Pad> fails { Broken } {
+    let drill = t.length("drill")?
+    if drill == 0 { return .None }
+    .Some(Pad {
+        name: "", net: 0, at, angle: 0.0, mount: Mount.Bare, drill: pt(drill, drill), slot: false, layers: ALL_COPPER.either(layers_of([F_MASK, B_MASK])), mode: 0
+        lands: [Land { layer: F_CU, look: Look.Circle, size: pt(drill, drill), offset: pt(0, 0) }]
+    })
+}
+
+/// KiCad works out the margin before the pad has its size, from the one that new pads have.
+fn EagleRules.mask_margin(r: EagleRules) -> i64 { held(r.mask_low, (r.mask * 1524000.0).to_i64(), r.mask_high) }
+
+const SHAPE_NAMES: [str; 5] = ["square", "round", "octagon", "long", "offset"]
+
+fn Eagle.hole_pad(e: Eagle, t: Tag) -> Option<Pad> fails { Broken } {
+    let drill = t.maybe_length("drill")? ?? 0
+    let shape: i64 = 1
+    for i in 0..5u64 { if t.word("shape") == SHAPE_NAMES[i] { shape = i.to_i64() } }
+    let r = e.rules.clone()
+    let asked = if (t.yes("first")? ?? false) && r.first != -1 { r.first } else { r.front }
+    if asked >= 0 && asked <= 2 { shape = asked }
+    let layers = ALL_COPPER
+    if t.yes("stop")? ?? true { layers = layers.either(layers_of([F_MASK, B_MASK])) }
+    let size = t.maybe_length("diameter")? ?? 0
+    if size <= 0 { size = nearest(drill.to_f64() + 2.0 * held_real(r.ring_low, drill.to_f64() * r.ring, r.ring_high)) }
+    let l = Land { layer: F_CU, look: match shape { 0 => Look.Box, 1 => Look.Circle, 2 => Look.Cut, _ => Look.Oval }, size: pt(size, size), offset: pt(0, 0), spoke: .Some(0.0) }
+    l.chamfer = 1.0 - 0.70710678118654752440
+    l.full = !(t.yes("thermals")? ?? true)
+    if shape >= 3 {
+        l.size.x = size * (100 + r.long) / 100
+        if shape == 4 { l.offset.x = nearest((l.size.x - l.size.y).to_f64() / 2.0) }
+    }
+    if l.size.x <= 0 || l.size.y <= 0 { fail broken("") }
+    .Some(Pad {
+        name: t.need("name")?, net: 0, at: t.place()?, angle: (t.turn() ?? FLAT_TURN).angle, mount: Mount.Plated, drill: pt(drill, drill), slot: false, layers, mode: 0
+        lands: [l], mask: .Some(r.mask_margin())
+    })
+}
+
+fn Eagle.flat_pad(e: Eagle, t: Tag) -> Option<Pad> fails { Broken } {
+    let layer = e.layer(t.number("layer")?)
+    let size = pt(t.length("dx")?, t.length("dy")?)
+    let name = t.need("name")?
+    if !is_copper(layer) || size.x == 0 || size.y == 0 { return .None }
+    // Pads on inner layers are KiCad's to say.
+    if is_inner(layer) { fail broken("") }
+    let r = e.rules.clone()
+    let front = layer == F_CU
+    let layers = layers_of([layer])
+    if t.yes("stop")? ?? true { layers.put(if front { F_MASK } else { B_MASK }) }
+    if t.yes("cream")? ?? true { layers.put(if front { F_PASTE } else { B_PASTE }) }
+    let low = std.num.min(size.x, size.y)
+    let round = held(r.round_low * 2, (low.to_f64() * r.round).to_i64(), r.round_high * 2)
+    let l = Land { layer: F_CU, look: Look.Box, size, offset: pt(0, 0), spoke: .Some(0.0), full: !(t.yes("thermals")? ?? true) }
+    let own = t.some("roundness")
+    if own.is_some() || round > 0 {
+        l.ratio = round.to_f64() / low.to_f64() / 2.0
+        if own is .Some(v) { l.ratio = std.num.max(lead_int(v).to_f64() / 200.0, l.ratio) }
+        if l.ratio != 0.0 { l.look = Look.Soft }
+    }
+    .Some(Pad {
+        name, net: 0, at: t.place()?, angle: (t.turn() ?? FLAT_TURN).angle, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers, mode: 0, lands: [l], mask: .Some(r.mask_margin())
+        paste: .Some(-held(r.paste_low, (r.paste * low.to_f64()).to_i64(), r.paste_high))
+    })
+}
+
+/// Gives round holes the copper the rules want at least.
+fn EagleRules.widen(r: EagleRules, mut f: Foot) {
+    for i in 0..f.pads.len() {
+        let p = f.pads[i].clone()
+        if p.drill.x <= 0 || p.lands[0].look != Look.Circle { continue }
+        let more = if r.ring_low != 0 { r.ring_low } else { std.num.max(r.back_low, r.inner_low) }
+        if more == 0 { continue }
+        let size = std.num.max(p.lands[0].size.x, p.drill.x + 2 * more)
+        f.pads[i].lands[0].size = pt(size, size)
+    }
+}
+
+/// An angle from above -180 up to 180.
+fn to_half(a: f64) -> f64 {
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
+}
+
+/// What KiCad can say of a part or its board without another field.
+fn known_word(s: str) -> bool {
+    if ["REFERENCE", "VALUE", "LAYER", "FOOTPRINT_LIBRARY", "FOOTPRINT_NAME", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_POS_FILES", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "FILENAME", "FILEPATH"
+        "VARIANT", "VARIANT_DESC", "PROJECTNAME", "ISSUE_DATE", "CURRENT_DATE", "CURRENT_TIME_HH_MM_SS", "CURRENT_TIME_LOCALE", "REVISION", "TITLE", "COMPANY"].any({ w => w == s }) { return true }
+    s.len() == 8 && s.starts_with("COMMENT") && s.byte(7) >= '1' && s.byte(7) <= '9'
+}
+
+/// Turns the part over and round; its parts stay in its own frame, their angles are the board's.
+fn Foot.lay(mut f: Foot, turn: Turn, copper: i64) {
+    f.angle = to_half(turn.angle)
+    if turn.mirror {
+        f.angle = to_half(-to_half(turn.angle + 180.0))
+        f.back = true
+        for i in 0..f.drawn.len() { let layer = other_side(f.drawn[i].layer, copper); f.drawn[i] = f.drawn[i].over(); f.drawn[i].layer = layer }
+        for i in 0..f.pads.len() {
+            f.pads[i].at.y = -f.pads[i].at.y
+            f.pads[i].lands[0].offset.y = -f.pads[i].lands[0].offset.y
+            f.pads[i].angle = -f.pads[i].angle
+            f.pads[i].layers = f.pads[i].layers.on(copper).over(copper)
+        }
+        for i in 0..f.zones.len() {
+            f.zones[i].layers = f.zones[i].layers.over_on(copper)
+            for r in 0..f.zones[i].rings.len() { let way: Vec<kicad_plot.P> = []; for n in f.zones[i].rings[r].nodes { way.push(pt(n.p.x, -n.p.y)) }; f.zones[i].rings[r] = ring_of(way) }
+        }
+        for i in 0..f.texts.len() { f.texts[i].turn_over(copper); f.texts[i].angle = turned(180.0 - f.texts[i].angle) }
+        f.reference.turn_over(copper)
+        f.value.turn_over(copper)
+        for i in 0..f.more.len() { f.more[i].1.turn_over(copper) }
+    }
+    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + f.angle) }
+    // KiCad sets the pads by their places on the board, where a turned one falls between two nanometres.
+    let g = f.clone()
+    for i in 0..f.pads.len() { f.pads[i].at = g.seen_from(g.outside(g.pads[i].at)) }
+    for i in 0..f.texts.len() { f.texts[i].angle = turned(f.texts[i].angle + f.angle) }
+}
+
+fn Words.turn_over(mut w: Words, copper: i64) {
+    w.at.y = -w.at.y
+    if sided(w.layer) { w.mirror = !w.mirror }
+    w.layer = other_side(w.layer, copper)
+}
+
+/// What an element says of its name's or its value's place.
+struct Placed { tag: Tag, text: Option<str> }
+
+/// Puts a field where its element has it, or turns it with the element.
+fn Foot.settle_field(f: Foot, mut w: Words, own: Turn, on: Turn, placed: Option<Placed>) fails { Broken } {
+    let p = placed ?? { w.settle_turn(own, on); return }
+    let t = p.tag.clone()
+    if p.text is .Some(s) { w.text = s.clone() }
+    if t.some("x").is_some() && t.some("y").is_some() { w.at = f.seen_from(t.place()?) }
+    w.pen = nearest(w.high.to_f64() * (t.real("ratio")? ?? 8.0) / 100.0)
+    if t.maybe_length("size")? is .Some(size) { w.high = size - w.pen; w.wide = w.high }
+    let (across, down) = aligned(t.word("align"))
+    w.across = across
+    w.down = down
+    w.settle_turn(t.turn() ?? FLAT_TURN, FLAT_TURN)
+}
+
+/// Looks at what an element must have.
+fn Tag.whole_element(t: Tag) fails { Broken } {
+    for n in ["name", "library", "value", "package"] { let _ = t.need(n)? }
+    let _ = t.place()?
+    let _ = t.yes("smashed")?
+}
+
+fn Eagle.element(mut e: Eagle, t: Tag) fails { Broken } {
+    let (name, value) = (t.need("name")?, t.need("value")?)
+    let at = e.kinds.lookup(part_key(t.need("library")?, t.word("library_urn"), file_name(t.need("package")?)))
+        ?? fail broken("No '${file_name(t.word("package"))}' package in library '${t.word("library")}'.")
+    let f = e.board.known[at].clone()
+    // KiCad measures the letters of a part that is nothing but its name and value; that is left to it.
+    if f.drawn.is_empty() && f.pads.is_empty() && f.zones.is_empty() && f.texts.is_empty() { fail broken("") }
+    let copper = e.board.copper
+    // KiCad drops a corner that comes twice when it copies the outline.
+    for i in 0..f.drawn.len() { f.drawn[i].settle_corners(); f.drawn[i].widened = false }
+    for i in 0..f.pads.len() { if e.pads.lookup("$name\u{2}${f.pads[i].name}") is .Some(n) { f.pads[i].net = n } }
+    for w in f.texts.clone() {
+        if !w.text.starts_with("$${") || !w.text.ends_with("}") { continue }
+        let word = w.text[2..w.text.len() - 1].clone()
+        if word.is_empty() || known_word(word) || ["Reference", "Value", "Datasheet", "Description"].any({ k => k == word }) || f.more.any({ m => m.0 == word }) { continue }
+        let says = e.words.lookup(word) ?? ""
+        for a in t.kids { if a.name == "attribute" && a.word("name") == word { if a.get("value") is .Some(v) { says = v } } }
+        let field = plain_words(says, w.layer, pt(0, 0), FIELD_SIZE, 0)
+        field.hidden = true
+        f.more.push((move word, move field))
+    }
+    f.at = t.place()?
+    let (has_name, has_value) = (!f.reference.text.is_empty(), !f.value.text.is_empty())
+    if !has_name { f.reference.hidden = true }
+    if !has_value { f.value.hidden = true }
+    let called = name.clone()
+    if called.is_empty() || (called.byte(0) >= '0' && called.byte(0) <= '9') { called = "UNK$called" }
+    if called.starts_with("#") { called = "UNK$called" }
+    let last = called.byte(called.len() - 1)
+    if !(last >= '0' && last <= '9') { called.push("0") }
+    f.reference.text = called
+    f.value.text = value.clone()
+    let (named, valued): (Option<Placed>, Option<Placed>) = (.None, .None)
+    if t.yes("smashed")? is .Some(true) {
+        f.value.hidden = true
+        f.reference.hidden = true
+        for a in t.kids {
+            if a.name != "attribute" { continue }
+            let show = a.word("display")
+            if a.need("name")? == "NAME" {
+                named = .Some(Placed { tag: a.clone(), text: a.some("value") })
+                if show == "off" { f.reference.hidden = true; continue }
+                if has_name { f.reference.hidden = false }
+                if show == "name" { if has_name { f.reference.text = "NAME" } }
+                if show == "both" { f.reference.text = "NAME = $name" }
+            } else if a.word("name") == "VALUE" {
+                if show == "off" { valued = .Some(Placed { tag: a.clone(), text: a.some("value") }); f.value.hidden = true; continue }
+                if has_value { f.value.hidden = false }
+                let says: Option<str> = .Some(if show == "both" { "VALUE = $value" } else { value.clone() })
+                if show == "name" { says = a.some("value") }
+                f.value.text = if show == "name" { "VALUE" } else if show == "both" { "VALUE = $value" } else { value.clone() }
+                valued = .Some(Placed { tag: a.clone(), text: says })
+            }
+        }
+    }
+    let turn = t.turn() ?? FLAT_TURN
+    let (one, two) = (Turn { angle: f.reference.angle, mirror: f.reference.mirror, spin: f.reference.free }, Turn { angle: f.value.angle, mirror: f.value.mirror, spin: f.value.free })
+    f.lay(turn, copper)
+    let w = f.reference.clone()
+    f.settle_field(mut w, one, turn, named)?
+    f.reference = w.clone()
+    w = f.value.clone()
+    f.settle_field(mut w, two, turn, valued)?
+    f.value = w.clone()
+    for i in 0..f.more.len() { w = f.more[i].1.clone(); f.settle_field(mut w, FLAT_TURN, turn, .None)?; f.more[i].1 = w.clone() }
+    e.rules.widen(mut f)
+    e.board.foots.push(f)
+}

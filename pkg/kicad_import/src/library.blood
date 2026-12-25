@@ -33,6 +33,9 @@ fn Layers.over(s: Layers, copper: i64) -> Layers {
     out
 }
 
+/// The same for a board with that much copper; what copper it does not have stays.
+fn Layers.over_on(s: Layers, copper: i64) -> Layers { s.less(s.on(copper)).either(s.on(copper).over(copper)) }
+
 /// The layers a board with that much copper has.
 fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ALL_COPPER).either(s.both(layers_of(copper_of(copper)))) }
 
@@ -120,12 +123,14 @@ fn Foot.laid(f: Foot, copper: i64) -> Foot {
     for i in 0..f.pads.len() { out.pads[i] = f.pads[i].laid(f, copper) }
     for i in 0..f.zones.len() {
         out.zones[i].net = 0
-        if f.back { out.zones[i].layers = f.zones[i].layers.over(copper) }
+        if f.back { out.zones[i].layers = f.zones[i].layers.over_on(copper) }
         for j in 0..f.zones[i].rings.len() { out.zones[i].rings[j] = f.zones[i].rings[j].laid(f) }
     }
     out.reference = f.reference.laid(f, copper)
     out.value = f.value.laid(f, copper)
+    for i in 0..f.more.len() { out.more[i].1 = f.more[i].1.laid(f, copper) }
     out.turned_over = f.back
+    out.own_frame = false
     out.back = false
     out.angle = 0.0
     out.at = pt(0, 0)
@@ -356,7 +361,9 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     if a.wide != b.wide || a.high != b.high || f.pads.len() != g.pads.len() || f.zones.len() != g.zones.len() || f.drawn.len() + f.texts.len() != g.drawn.len() + g.texts.len() { return false }
     if f.drawn.len() != g.drawn.len() || f.smd != g.smd || f.through != g.through || f.stack != g.stack { return false }
     let (left, right) = (a.seen(b.back, b.angle), b.seen(b.back, b.angle))
-    for i in 0..left.len() { if !same_shape(left[i], right[i], false) { return false } }
+    // KiCad looks at a widened polygon only where it need not turn it.
+    let still = !b.back && b.angle == 0.0
+    for i in 0..left.len() { if !same_shape(left[i], right[i], false) || (still && left[i].widened != right[i].widened) { return false } }
     let one: Vec<str> = []
     let two: Vec<str> = []
     for p in f.pads { one.push(pad_key(p)) }
@@ -383,9 +390,29 @@ fn free_name(name: str, mut taken: Set<str>) -> str {
 /// One footprint of the library: its name there, and what its file says. Its letters are those of the place in `text`.
 pub struct Item { name: str, text: str }
 
+/// A footprint as its file in a library has it, `at` being the place its texts are drawn for.
+fn Board.library_item(b: Board, f: Foot, name: str, at: kicad_plot.P, kept: [Kept]) -> Item {
+    let s = Sheet { out: std.bytes.Bytes.new() }
+    let own = f.clone()
+    own.lib = ""
+    own.name = name.clone()
+    own.reference.text = "REF**"
+    own.locked = false
+    own.at = at
+    for t in 0..own.drawn.len() { own.drawn[t].settle_corners(); own.drawn[t].shift(own.at) }
+    for t in 0..own.texts.len() { own.texts[t].at = plus(own.texts[t].at, own.at) }
+    for t in 0..own.pads.len() { own.pads[t].at = plus(own.pads[t].at, own.at) }
+    for t in 0..own.zones.len() { for r in 0..own.zones[t].rings.len() { own.zones[t].rings[r].shift(own.at) } }
+    own.reference.at = plus(own.reference.at, own.at)
+    own.value.at = plus(own.value.at, own.at)
+    for t in 0..own.more.len() { own.more[t].1.at = plus(own.more[t].1.at, own.at) }
+    s.foot(own, b, kept, true)
+    Item { name: name.clone(), text: s.out.into_str_lossy() }
+}
+
 /// Finds the footprints for a library called `nick`, links the board's to them, and tells what KiCad does.
-/// `kept` are the model files. Returns the library with its messages: (weight, text).
-pub fn Board.make_library(mut b: Board, nick: str, kept: [Kept]) -> (Vec<Item>, Vec<Note>) {
+/// `kept` are the model files, `known` the footprints the file itself has, by name. Returns the library with its messages: (weight, text).
+pub fn Board.make_library(mut b: Board, nick: str, kept: [Kept], known: Vec<Foot> = []) -> (Vec<Item>, Vec<Note>) {
     let items: Vec<Item> = []
     let notes: Vec<Note> = []
     let renames: Vec<Note> = []
@@ -406,33 +433,27 @@ pub fn Board.make_library(mut b: Board, nick: str, kept: [Kept]) -> (Vec<Item>, 
     for g in groups {
         let (lib, name, which) = g
         let found: Vec<(Flat, str)> = []
+        // The file's own footprint is one of the versions, and goes into the library even when all of the board's differ from it.
+        for k in known { if k.name == name { found.push((Flat.of(k, b.copper), "")); break } }
+        let own_one = !found.is_empty()
         let first = ""
         for i in members[which].clone() {
             let me = Flat.of(b.foots[i], b.copper)
             let at = found.len()
             for k in 0..found.len() { if found[k].0.same(me, b.copper) { at = k; break } }
-            if at == found.len() {
+            if at == found.len() { found.push((me, "")) }
+            if found[at].1.is_empty() {
                 let called = free_name(name, mut taken)
-                let s = Sheet { out: std.bytes.Bytes.new() }
-                let own = me.foot.clone()
-                own.lib = ""
-                own.name = called.clone()
-                own.reference.text = "REF**"
-                own.locked = false
-                own.at = b.foots[i].at
-                for t in 0..own.drawn.len() { own.drawn[t].shift(own.at) }
-                for t in 0..own.texts.len() { own.texts[t].at = plus(own.texts[t].at, own.at) }
-                for t in 0..own.pads.len() { own.pads[t].at = plus(own.pads[t].at, own.at) }
-                for t in 0..own.zones.len() { for r in 0..own.zones[t].rings.len() { own.zones[t].rings[r].shift(own.at) } }
-                own.reference.at = plus(own.reference.at, own.at)
-                own.value.at = plus(own.value.at, own.at)
-                s.foot(own, b, kept, true)
-                items.push(Item { name: called.clone(), text: s.out.into_str_lossy() })
-                found.push((me, called))
+                items.push(b.library_item(found[at].0.foot, called, if at == 0 && own_one { pt(0, 0) } else { b.foots[i].at }, kept))
+                found[at].1 = called.clone()
             }
             b.foots[i].name = found[at].1.clone()
             b.foots[i].lib = nick.clone()
             if first.is_empty() { first = found[at].1.clone() }
+        }
+        if own_one && found[0].1.is_empty() {
+            let called = free_name(name, mut taken)
+            items.push(b.library_item(found[0].0.foot, called, pt(0, 0), kept))
         }
         if found.len() > 1 { notes.push(Note { weight: 0, text: "Imported footprint '$name' has ${found.len()} differing placed versions; each is kept as its own library item." }) }
         if first != name { renames.push(Note { weight: 1, text: "Imported footprint '$name' from '$lib' was renamed to '$first' in the import cache." }) }

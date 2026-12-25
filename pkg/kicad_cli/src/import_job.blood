@@ -151,6 +151,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
+    if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(a, path, map) }
     if a.format != "auto" && a.format != "altium" { return 254 }
     let maker: u64 = 0
     let kind = "Altium Designer"
@@ -170,6 +171,34 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         return 3
     } }
     let kept = models_of(b, file) ?? return 254
+    finish(a, move b, kept, kind, start, mut pens)
+}
+
+fn eagle_board(move data: Vec<u8>, map: Vec<(str, str)>) -> kicad_import.Board fails { kicad_import.Broken } {
+    if kicad_import.is_binary_eagle(data) { return kicad_import.read_eagle(kicad_import.read_binary_eagle(move data)?, map)? }
+    let text = std.text.from_utf8_slice(data[0..data.len()]) ?? fail kicad_import.Broken { what: "" }
+    if !kicad_import.is_eagle(text) { fail kicad_import.Broken { what: "" } }
+    // What is no XML is left to KiCad.
+    let doc = kicad_import.read_markup(text) catch { _ => fail kicad_import.Broken { what: "" } }
+    kicad_import.read_eagle(doc, map)?
+}
+
+/// An Eagle board. 254 for what is another program's, or only KiCad reads.
+fn run_eagle(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    let start = "Importing '${a.file}' using Eagle format...\n"
+    let b = eagle_board(move data, map) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { return 254 }
+        say(start)
+        std.sys.Stdio.eprintln("Failed to load board: $what")
+        return 3
+    } }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    finish(a, move b, [], "Eagle", start, mut pens)
+}
+
+/// Writes the board with its library and tells of it, as `a` asks.
+fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
     let made = library(mut b, out, a.file, kept, mut pens)
@@ -185,6 +214,10 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         std.sys.Stdio.eprintln("Error during import: Cannot create file '$shown'.")
         return 2
     } }
+    if !b.dru.is_empty() {
+        let rules = with_ending(out, "kicad_dru")
+        std.sys.Fs.write(rules, std.bytes.of_str(b.dru)) catch { _ => say("Could not write imported design rules to '$rules'\n") }
+    }
     say("Successfully saved imported board to '$shown'\n")
     let warnings: Vec<str> = []
     let errors: Vec<str> = []
@@ -196,9 +229,9 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         return 0
     }
     let layers: Vec<(str, str)> = []
-    for l in b.layer_names { layers.push((l.0.clone(), if l.1 < 0 { "" } else { kicad_import.layer_text(l.1) })) }
+    for l in b.layer_names { layers.push((l.0.clone(), if l.1 == -2 { "UNDEFINED" } else if l.1 < 0 { "" } else { kicad_import.layer_text(l.1) })) }
     let facts = Facts {
-        source: kicad_cli.paths.leaf(a.file), format: kind, output: kicad_cli.paths.leaf(shown), layers, chosen: b.chosen.clone(), warnings, errors
+        source: kicad_cli.paths.leaf(a.file), format: kind.clone(), output: kicad_cli.paths.leaf(shown), layers, chosen: b.chosen.clone(), warnings, errors
         counts: [("footprints", b.foots.len()), ("tracks", b.tracks.len()), ("vias", b.vias.len()), ("zones", b.zones.len())]
     }
     let report = if a.report == "json" { report_json(facts) } else { report_text(facts) }
