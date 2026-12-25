@@ -1,0 +1,571 @@
+/// `pcb export step|stpz|brep|xao|glb|stl|ply` as `PCB_EXPORT_3D_COMMAND` and `EXPORTER_STEP` have it.
+namespace kicad_cli.export3d
+
+const BAD_ARGS: u8 = 1
+const WRONG: u8 = 2
+
+/// What became of the model of a part: the file that was read, or nothing where none could be.
+pub struct Told { pub uuid: str, pub reference: str, pub index: u64, pub file: Option<str> }
+
+struct Wish {
+    out: str = "", input: str = "", defined: Vec<(str, str)> = [], variant: str = ""
+    drill: bool = false, grid: bool = false, user: Option<(i64, i64)> = .None
+    bare: bool = false, no_body: bool = false, no_dnp: bool = false, only_specified: bool = false, other_files: bool = false
+    filter: str = "", report: str = "", required: str = "", fold: Option<f64> = .None, curves: bool = false
+    glb: kicad_cli.mesh3d.GlbOptions = kicad_cli.mesh3d.GlbOptions {}
+}
+
+/// A file refused with an exit status, or something only KiCad can do.
+enum Stop { Code(u8), KiCad(str) }
+struct Stopped { stop: Stop }
+
+fn code(rc: u8) -> Stopped { Stopped { stop: .Code(rc) } }
+fn beyond(why: str) -> Stopped { Stopped { stop: .KiCad(why.clone()) } }
+
+/// A number the way KiCad's pattern takes one off a length: blanks, a sign, digits, a point, digits. All of it may be missing.
+priv fn quantity(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == 32 || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i < s.len() && s.byte(i) == '.' { i += 1 }
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+priv fn number(s: str) -> f64 {
+    let t = s.trim()
+    if t.starts_with("+") { return std.num.parse_f64(t[1..t.len()]) ?? 0.0 }
+    std.num.parse_f64(t) ?? 0.0
+}
+
+priv fn unit_at(s: str, i: u64) -> str {
+    if i + 2 > s.len() { return "" }
+    let u = s[i..i + 2]
+    if u.lower() == "mm" || u.lower() == "in" { u.clone() } else { "" }
+}
+
+/// Where the person puts the origin, in nanometres. KiCad finds nothing without a unit and then keeps the board's own origin; it does not
+/// know a unit in capitals. None for that.
+fn user_origin(s: str) -> Option<(i64, i64)> {
+    for from in 0..s.len() {
+        let a = quantity(s, from)
+        let x = a
+        while x < s.len() && (s.byte(x) == 32 || (s.byte(x) >= 9 && s.byte(x) <= 13)) { x += 1 }
+        if x >= s.len() || (s.byte(x) != 'x' && s.byte(x) != 'X') { continue }
+        let b = quantity(s, x + 1)
+        let unit = unit_at(s, b)
+        if unit.is_empty() { continue }
+        if (unit != "mm" && unit != "in") || s[from..a] == " " || s[x + 1..b] == " " { return .None }
+        let by = if unit == "in" { 25.4 } else { 1.0 }
+        let nm = (std.f64.round(std.f64.round(number(s[from..a]) * 1000000.0) * by).to_i64(), std.f64.round(std.f64.round(number(s[x + 1..b]) * 1000000.0) * by).to_i64())
+        return .Some(nm)
+    }
+    .Some((0, 0))
+}
+
+/// A point in nanometres as `--user-origin` takes it.
+pub fn origin_text(x: i64, y: i64) -> str { "${plain_mm(x)}x${plain_mm(y)}mm" }
+
+priv fn plain_mm(nm: i64) -> str {
+    let n = if nm < 0 { -nm } else { nm }
+    let rest = "${n % 1000000}"
+    while rest.len() < 6 { rest = "0$rest" }
+    "${if nm < 0 { "-" } else { "" }}${n / 1000000}.$rest"
+}
+
+/// KiCad reads this distance and does nothing with it. False for a unit it does not know.
+fn distance_reads(s: str) -> bool {
+    for from in 0..s.len() {
+        let unit = unit_at(s, quantity(s, from))
+        if !unit.is_empty() { return unit == "mm" || unit == "in" }
+    }
+    true
+}
+
+priv const SWITCHES: [str; 27] = ["-f", "--force", "--drill-origin", "--grid-origin", "--subst-models", "--board-only", "--no-components", "--no-board-body", "--no-dnp",
+    "--no-unspecified", "--no-optimize-step", "--folded", "--include-tracks", "--include-pads", "--include-zones", "--include-silkscreen", "--include-soldermask", "--cut-vias-in-body",
+    "--include-inner-copper", "--fuse-shapes", "--fill-all-vias", "--no-extra-pad-thickness", "--list-variants", "--help", "-h", "--version", "-v"]
+
+priv fn is_switch(a: str) -> bool {
+    for s in SWITCHES { if s == a { return true } }
+    false
+}
+
+priv fn wished(fmt: str, args: [str]) -> Wish needs { std.sys.Stdio } fails { Stopped } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if !w.input.is_empty() { fail beyond("extra input argument") }
+            w.input = kicad_cli.paths.portable(a)
+            continue
+        }
+        if is_switch(a) {
+            match a {
+                "-f" | "--force" => {}
+                "--drill-origin" => w.drill = true
+                "--grid-origin" => w.grid = true
+                "--subst-models" => w.other_files = true
+                "--board-only" | "--no-components" => w.bare = true
+                "--no-board-body" => w.no_body = true
+                "--no-dnp" => w.no_dnp = true
+                "--no-unspecified" => w.only_specified = true
+                "--folded" => { if w.fold.is_none() { w.fold = .Some(1.0) } }
+                "--no-optimize-step" => {
+                    if fmt != "step" && fmt != "stpz" { fail beyond("option $a") }
+                    w.curves = true
+                }
+                _ => {
+                    if fmt != "glb" { fail beyond("option $a") }
+                    match a {
+                        "--include-tracks" => w.glb.include_tracks = true
+                        "--include-pads" => w.glb.include_pads = true
+                        "--include-zones" => w.glb.include_zones = true
+                        "--include-silkscreen" => w.glb.include_silkscreen = true
+                        "--include-soldermask" => w.glb.include_soldermask = true
+                        "--cut-vias-in-body" => w.glb.cut_vias = true
+                        _ => fail beyond("option $a")
+                    }
+                }
+            }
+            continue
+        }
+        let name = a.clone()
+        let value = ""
+        let eq = if a.starts_with("--") { a.find("=") ?? 0 } else { 0u64 }
+        if eq > 0 {
+            name = a[0..eq].clone()
+            value = a[eq + 1..a.len()].clone()
+        } else {
+            if i >= args.len() { fail beyond("option $a") }
+            value = args[i].clone()
+            i += 1
+        }
+        match name {
+            "-o" | "--output" => w.out = kicad_cli.paths.portable(value)
+            "-D" | "--define-var" => {
+                let eq = value.find("=") ?? 0
+                if eq == 0 { fail beyond("option $name") }
+                w.defined.push((value[0..eq].clone(), value[eq + 1..value.len()].clone()))
+            }
+            "--variant" => { if w.variant.is_empty() { w.variant = value } }
+            "--component-filter" => w.filter = value
+            "--model-report" => w.report = kicad_cli.paths.portable(value)
+            "--require-refs" => w.required = value
+            "--fold-percent" => {
+                let share = std.num.parse_f64(value) ?? -1.0
+                if !(share >= 0.0 && share <= 100.0) {
+                    std.sys.Stdio.eprintln("--fold-percent must be between 0 and 100")
+                    fail code(BAD_ARGS)
+                }
+                w.fold = .Some(share / 100.0)
+            }
+            "--user-origin" => {
+                if value.is_empty() { continue }
+                w.user = .Some(user_origin(value) ?? {
+                    std.sys.Stdio.eprintln("--user-origin must be two lengths and a unit such as 1x1in or 25.4x25.4mm")
+                    fail code(BAD_ARGS)
+                })
+            }
+            "--min-distance" => {
+                if !distance_reads(value) {
+                    std.sys.Stdio.eprintln("--min-distance must be a length in mm or in")
+                    fail code(BAD_ARGS)
+                }
+            }
+            _ => fail beyond("option $name")
+        }
+    }
+    if w.input.is_empty() {
+        std.sys.Stdio.eprintln("error: missing input file")
+        fail code(WRONG)
+    }
+    w
+}
+
+/// The words of a list as `wxStringTokenizer` has them, without the empty ones.
+priv fn split_at(text: str, between: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() {
+            let cut = false
+            for k in 0..between.len() { if between.byte(k) == text.byte(i) { cut = true } }
+            if !cut { continue }
+        }
+        if i > from { out.push(text[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+struct Row { uuid: str, reference: str, index: i64 = -1, status: str, model: str = "", found: str = "", reason: str = "" }
+
+/// `src` has the values of the person's variables; `plain` still has their names.
+struct Asked { src: str, plain: str, dir: str, path: str, dest: str, w: Wish, told: Vec<Told> }
+
+/// What became of every model of the board (`EXPORTER_STEP::buildFootprint3DShapes`).
+fn rows(board: kicad_cli.model.BoardModel, a: Asked) -> Vec<Row> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let env = kicad_cli.models3d_glb.default_env()
+    for d in a.w.defined { env.insert(d.0.clone(), d.1.clone()) }
+    let all = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
+        pcb: a.plain.clone(), board_dir: a.dir.clone(), env, include_dnp: true, include_hidden: true, substitute_step: a.w.other_files
+    })
+    let of: Map<str, Vec<u64>> = Map.new()
+    for k in 0..all.placements.len() {
+        let p = all.placements[k]
+        let key = "${p.footprint_uuid} ${p.reference}"
+        let list = of.lookup(key) ?? []
+        list.push(k)
+        of.insert(key, move list)
+    }
+    let read: Map<str, Option<str>> = Map.new()
+    for t in a.told { read.insert("${t.uuid} ${t.reference} ${t.index}", t.file.clone()) }
+    let drawn: Set<str> = Set.new()
+    if !a.w.bare && a.src.contains("(type extruded)") {
+        let bodies = kicad_cli.step.extruded_bodies(a.src, a.path, 0.0, 0.0, a.w.no_dnp, kicad_cli.models3d_glb.Selection {}) catch { kicad_cli.step.NoOutline { .. } => [] }
+        for b in bodies { let _ = drawn.insert(b.uuid.clone()) }
+    }
+    let picked = kicad_cli.models3d_glb.Selection { patterns: patterns(a.w.filter) }
+    let out: Vec<Row> = []
+    for fp in board.footprints {
+        let row = Row { uuid: fp.uuid.clone(), reference: fp.refdes.clone(), status: "hidden" }
+        let as_part = pcbnew.models3d.Model3DPlacement { footprint_uuid: fp.uuid.clone(), reference: fp.refdes.clone(), value: "", fpid: "", side: "", raw_path: "" }
+        if fp.dnp && a.w.no_dnp { row.status = "filtered_dnp"; out.push(row); continue }
+        if !fp.smd && !fp.through_hole && a.w.only_specified { row.reason = "filtered_unspecified"; out.push(row); continue }
+        if a.w.bare { row.reason = "components_disabled"; out.push(row); continue }
+        if !kicad_cli.models3d_glb.selected(picked, as_part) { row.reason = "component_filter"; out.push(row); continue }
+        let n: i64 = 0
+        for k in of.lookup("${fp.uuid} ${fp.refdes}") ?? [] {
+            let p = all.placements[k]
+            // The body drawn from the outline is no file, and KiCad forgets a model without a name.
+            if p.raw_path.is_empty() { continue }
+            let r = Row { uuid: fp.uuid.clone(), reference: fp.refdes.clone(), index: n, status: "hidden", model: p.raw_path.clone() }
+            n += 1
+            if p.visible && !p.file_exists { r.status = "unresolved_path"; r.found = p.raw_path.clone() }
+            else if p.visible {
+                r.status = "load_failed"
+                r.found = p.resolved_path.clone()
+                if read.lookup("${p.footprint_uuid} ${p.reference} ${p.model_index}") is .Some(.Some(file)) {
+                    r.status = if file == p.resolved_path { "included" } else { "substituted" }
+                    r.found = file.clone()
+                }
+            }
+            out.push(r)
+        }
+        if drawn.contains(fp.uuid) {
+            out.push(Row { uuid: fp.uuid.clone(), reference: fp.refdes.clone(), index: n, status: "included", reason: "extruded_body" })
+        } else if n == 0 { row.status = "no_model"; out.push(row) }
+    }
+    out
+}
+
+/// The parts asked for. A list of nothing asks for none.
+fn patterns(filter: str) -> Vec<str> {
+    let out = split_at(filter, ", \t\r\n")
+    if out.is_empty() && !filter.is_empty() { out.push("") }
+    out
+}
+
+/// The parts that must have a model, and those of them that have none (`EXPORTER_STEP::evaluateRequiredRefs`).
+fn required(board: kicad_cli.model.BoardModel, list: str, rows: [Row]) -> (Vec<str>, Vec<str>) {
+    let there: Set<str> = Set.new()
+    for r in rows { if r.status == "included" || r.status == "substituted" { let _ = there.insert(r.reference.clone()) } }
+    let asked: Vec<str> = []
+    let missing: Vec<str> = []
+    for word in split_at(list, ",\r\n") {
+        let one = word.trim().clone()
+        if one.is_empty() { continue }
+        asked.push(one.clone())
+        let lacks: Vec<str> = []
+        if one.contains("*") || one.contains("?") {
+            let any = false
+            for fp in board.footprints {
+                if !kicad_cli.review_view.glob_match(one, fp.refdes) { continue }
+                any = true
+                if !there.contains(fp.refdes) { lacks.push(fp.refdes.clone()) }
+            }
+            if !any { lacks.push(one) }
+        } else if !there.contains(one) { lacks.push(one) }
+        for l in lacks { if !missing.contains(l) { missing.push(l.clone()) } }
+    }
+    (asked, missing)
+}
+
+priv fn list_of(name: str, all: [str]) -> str {
+    if all.is_empty() { return "  \"$name\": [],\n" }
+    let lines: Vec<str> = []
+    for one in all { lines.push("    ${std.json.encode(one)}") }
+    "  \"$name\": [\n${std.text.join(lines, ",\n")}\n  ],\n"
+}
+
+/// The report on the models, letter for letter as KiCad writes it.
+fn report(a: Asked, footprints: u64, rows: [Row], asked: [str], missing: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"board\": ${std.json.encode(a.path)},\n")
+    out.push_str(list_of("missing_required_refs", missing))
+    out.push_str("  \"models\": [")
+    for k in 0..rows.len() {
+        let r = rows[k]
+        let why = if r.reason.is_empty() { "" } else { "      \"reason\": ${std.json.encode(r.reason)},\n" }
+        out.push_str(if k > 0 { ",\n" } else { "\n" })
+        out.push_str("    {\n      \"model_index\": ${r.index},\n      \"model_path\": ${std.json.encode(r.model)},\n$why      \"ref\": ${std.json.encode(r.reference)},\n")
+        out.push_str("      \"resolved_path\": ${std.json.encode(r.found)},\n      \"status\": ${std.json.encode(r.status)},\n      \"uuid\": ${std.json.encode(r.uuid)}\n    }")
+    }
+    out.push_str(if rows.is_empty() { "],\n" } else { "\n  ],\n" })
+    out.push_str("  \"output\": ${std.json.encode(a.dest)},\n")
+    out.push_str(list_of("required_refs", asked))
+    out.push_str("  \"schema_version\": 1,\n  \"summary\": {\n")
+    for state in ["filtered_dnp", "hidden", "included", "load_failed", "no_model", "substituted", "total_footprints", "unresolved_path"] {
+        let n = if state == "total_footprints" { footprints } else { 0u64 }
+        for r in rows { if r.status == state { n += 1 } }
+        out.push_str("    \"$state\": $n${if state == "unresolved_path" { "" } else { "," }}\n")
+    }
+    out.push_str("  }\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Report and required parts, once the file is written.
+priv fn looked_over(board: kicad_cli.model.BoardModel, a: Asked, rc: u8) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if a.w.report.is_empty() && a.w.required.is_empty() { return rc }
+    let found = rows(board, a)
+    let (asked, missing) = required(board, a.w.required, found)
+    if !a.w.report.is_empty() {
+        let text = report(a, board.footprints.len(), found, asked, missing)
+        if !kicad_cli.paths.write_export(a.w.report, text) { return WRONG }
+    }
+    if missing.is_empty() { return rc }
+    std.sys.Stdio.eprintln("Required 3D model(s) missing for reference(s): ${std.text.join(missing, ", ")}\n")
+    WRONG
+}
+
+/// The point the person set as the origin of the grid.
+priv fn grid_origin(src: str) -> (i64, i64) {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return (0, 0) }
+    let .Some(setup) = kicad_sexpr.child(src, nodes, 0, "setup") else { return (0, 0) }
+    (kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 0)), kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 1)))
+}
+
+const NO_OUTLINE: str = "Warning: Board outline is malformed. Run DRC for a full analysis.\n"
+
+pub fn run(fmt: str, args: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let rc = exported(fmt, args) catch { Stopped { stop } => match stop { .Code(rc) => return .Ok(rc), .KiCad(why) => return .Err(why) } }
+    .Ok(rc)
+}
+
+priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let w = wished(fmt, args)?
+    let src = std.sys.Fs.read_text(w.input) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to read ${w.input}"); fail code(BAD_ARGS) }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid UTF-8 in ${w.input}"); fail code(BAD_ARGS) }
+    }
+    if fmt == "stpz" && w.out.is_empty() {
+        std.sys.Stdio.eprintln("Unknown export format")
+        fail code(WRONG)
+    }
+    let leaf = kicad_cli.paths.leaf(w.input)
+    let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+    let dest = if w.out.is_empty() { "$stem.$fmt" } else { w.out.clone() }
+    let plain = src.clone()
+    for d in w.defined { src = src.replace("$${${d.0}}", d.1.replace("\\", "\\\\").replace("\"", "\\\"")) }
+    if !w.variant.is_empty() { src = (kicad_cli.board_variant.applied(src, w.variant) ?? fail beyond("this variant")).text.clone() }
+    if w.input.ends_with(".kicad_pcb") {
+        let pro = std.sys.Fs.read_text("${w.input[0..w.input.len() - 10]}.kicad_pro") ?? ""
+        src = kicad_plot.with_via_drills(kicad_plot.with_project_margins(kicad_plot.with_known_layers(src), pro), pro)
+    }
+    let keep = fmt == "glb" && w.no_body
+    // KiCad reads no further than the end of the board, whatever comes after it.
+    if (try kicad_cli.model.checked_root(src, "kicad_pcb")) is .Err(_) { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
+    let (board, nodes) = kicad_cli.model.checked_export_board(src, stem, false, .None, keep) catch {
+        kicad_sexpr.Bad { at } => {
+            std.sys.Stdio.eprintln("error: invalid board at byte $at in ${w.input}")
+            fail code(BAD_ARGS)
+        }
+    }
+    // Everything below knows the origin of the drill file. The board's own comes first, then the grid's, then the person's.
+    if !w.drill {
+        let (x, y) = if w.grid { grid_origin(src) } else { w.user ?? (0, 0) }
+        board.aux_x = x
+        board.aux_y = y
+        w.drill = x != 0 || y != 0
+    }
+    let selection = kicad_cli.models3d_glb.Selection { patterns: patterns(w.filter) }
+    if w.only_specified {
+        for fp in board.footprints {
+            if !fp.smd && !fp.through_hole { selection.excluded.insert(if fp.uuid.is_empty() { fp.refdes.clone() } else { fp.uuid.clone() }) }
+        }
+    }
+    let layout = kicad_cli.gerber.load_structure(w.input) ?? pcbnew.structure.Structure {}
+    let flex: Option<kicad_cli.step.FlexBoard> = .None
+    if w.fold.is_some() || !pcbnew.structure.is_empty(layout) {
+        flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill) catch { pcbnew.structure.Bad { why } => {
+            std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
+            fail code(WRONG)
+        } })
+    }
+    let a = Asked { dir: kicad_cli.paths.parent(kicad_cli.paths.from_root(w.input)), path: w.input.clone(), dest, told: [], plain: move plain, src: move src, w: move w }
+    let rc = if fmt == "step" || fmt == "stpz" { step(fmt, board, flex, selection, mut a)? }
+        else if fmt == "brep" || fmt == "xao" { shape(fmt, board, flex, selection, a)? }
+        else if fmt == "glb" { glb(board, nodes, flex, selection, mut a)? }
+        else { triangles(fmt, mut board, flex, selection, mut a)? }
+    looked_over(board, a, rc)
+}
+
+priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Stdio } {
+    if kicad_cli.step.profiles(board, 16).is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(NO_OUTLINE)) ?? () }
+}
+
+priv fn written(path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    if !kicad_cli.paths.ensure_parent(path) {
+        std.sys.Stdio.eprintln("error: cannot create directory for $path")
+        fail code(BAD_ARGS)
+    }
+    std.sys.Fs.write(path, data.into_vec()) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: failed to write $path")
+        fail code(BAD_ARGS)
+    } }
+}
+
+priv fn step(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+    let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(a.dest), dest: a.dest.clone(), timestamp: kicad_cli.plot.timestamp() }
+    let (text, rc) = if a.w.bare && a.w.no_body {
+        std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, "STEP"))
+        fail code(WRONG)
+    } else if a.w.bare && flex is .Some(made) {
+        (kicad_cli.step.export_solids(board.name, made.solids, file), 0u8)
+    } else if a.w.bare {
+        warn_of_outline(board)
+        (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: a.w.drill, infer_outline: true }, file), 0u8)
+    } else {
+        kicad_cli.step.assembly_told(board, a.src, a.dir, a.w.no_dnp, a.w.other_files, a.w.drill, a.w.no_body, selection, file, false, flex, mut a.told)
+    }
+    if text.is_empty() {
+        if rc == WRONG { fail code(WRONG) }
+        std.sys.Stdio.eprintln("error: STEP requires an importable model or a closed, supported Edge.Cuts outline")
+        fail code(BAD_ARGS)
+    }
+    if a.w.curves { text = kicad_cli.step.with_pcurves(text) }
+    let out = std.bytes.Bytes.new()
+    if fmt == "stpz" { out = kicad_cli.step.gzip_step(text) } else { out.push_str(text) }
+    written(a.dest, move out)?
+    rc
+}
+
+priv fn shape(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+    if !a.w.bare {
+        if a.src.contains("(type extruded)") { fail beyond("parts in ${fmt.upper()}") }
+        let all = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
+            pcb: a.src.clone(), board_dir: a.dir.clone(), env: kicad_cli.models3d_glb.default_env(), include_dnp: !a.w.no_dnp, include_hidden: false, substitute_step: false
+        })
+        for p in all.placements {
+            if !kicad_cli.models3d_glb.selected(selection, p) { continue }
+            if p.file_exists { fail beyond("parts in ${fmt.upper()}") }
+            std.sys.Stdio.write_out(std.bytes.of_str(kicad_cli.models3d_glb.missing_model_warning(p))) ?? ()
+        }
+    }
+    if a.w.no_body {
+        std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, fmt.upper()))
+        fail code(WRONG)
+    }
+    if flex.is_none() { warn_of_outline(board) }
+    let text = if flex is .Some(f) { kicad_cli.brep.solids_brep(f.solids) } else {
+        kicad_cli.brep.export_brep(board, kicad_cli.step.StepOptions { drill_origin: a.w.drill, arc_segments: 32, infer_outline: true })
+    }
+    if fmt == "xao" {
+        let leaf = kicad_cli.paths.leaf(a.dest)
+        text = kicad_cli.brep.wrap_xao(text, if leaf.ends_with(".xao") { leaf[0..leaf.len() - 4].clone() } else { leaf })
+    }
+    if !kicad_cli.paths.write_export(a.dest, text) { fail code(BAD_ARGS) }
+    0
+}
+
+priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+    let whole = !a.w.no_body && flex.is_none()
+    if whole {
+        for curve in board.gr_curves { if curve.layer == "Edge.Cuts" { fail beyond("curved mesh outline") } }
+        for fp in board.footprints { for curve in fp.curves { if curve.layer == "Edge.Cuts" { fail beyond("curved mesh outline") } } }
+        kicad_cli.models3d_glb.prepare_body(mut board)
+    }
+    let ox = if a.w.drill { board.aux_x } else { 0 }
+    let oy = if a.w.drill { board.aux_y } else { 0 }
+    let body: Option<kicad_cli.models3d_glb.GlbPrim> = if whole { kicad_cli.mesh3d.board_body_prim(board, ox, oy) } else { .None }
+    if whole && body.is_none() { fail beyond("board outline") }
+    let (data, rc) = kicad_cli.models3d_glb.glb_told(body, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, fmt, [], flex, !a.w.no_body, mut a.told)
+    if data.len() == 0 {
+        // Of a folded board it has been said why.
+        if a.w.fold.is_none() {
+            if rc != WRONG && !a.w.no_body { fail beyond("empty mesh") }
+            std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, fmt.upper()))
+        }
+        fail code(WRONG)
+    }
+    written(a.dest, move data)?
+    rc
+}
+
+priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
+    let o = a.w.glb
+    for (on, flag) in [
+        (o.include_tracks, "--include-tracks"), (o.include_pads, "--include-pads"), (o.include_zones, "--include-zones"),
+        (o.include_soldermask, "--include-soldermask"), (o.include_silkscreen, "--include-silkscreen"), (o.cut_vias, "--cut-vias-in-body")
+    ] {
+        if on && a.w.no_body { std.sys.Stdio.write_out(std.bytes.of_str("Warning: $flag was ignored in this GLB export.\n")) ?? () }
+    }
+    let ox = if a.w.drill { board.aux_x } else { 0 }
+    let oy = if a.w.drill { board.aux_y } else { 0 }
+    let overlays = if a.w.no_body { [] } else {
+        kicad_cli.mesh3d.glb_overlays(board, a.src, a.path, ox, oy, o) catch { kicad_plot.Unsupported { what } => fail beyond(what) }
+    }
+    let (data, rc) = if flex.is_some() {
+        kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", overlays, flex, !a.w.no_body, mut a.told)
+    } else if a.w.no_body {
+        // Component transforms use stackup, footprints and embedded files only.
+        let (short, skipped) = kicad_plot.without_top_zones_from(a.src, nodes)
+        let text = if a.w.bare { "" } else if skipped.is_empty() { a.src.clone() } else { short }
+        kicad_cli.models3d_glb.glb_told(.None, text, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", [], .None, true, mut a.told)
+    } else {
+        warn_of_outline(board)
+        if a.w.bare { (kicad_cli.mesh3d.export_glb_with_opts(board, ox, oy, o, overlays), 0u8) } else {
+            let body = kicad_cli.mesh3d.board_body_prim_opts(board, ox, oy, o.cut_vias)
+            kicad_cli.models3d_glb.glb_told(body, a.src, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", overlays, .None, true, mut a.told)
+        }
+    }
+    if data.len() < 20 {
+        if a.w.fold.is_none() { std.sys.Stdio.eprintln("error: GLB export produced empty mesh") }
+        fail code(if a.w.fold.is_some() { WRONG } else { BAD_ARGS })
+    }
+    written(a.dest, move data)?
+    rc
+}
+
+test "origins and lengths read as KiCad reads them" {
+    assert user_origin("10x20mm") == .Some((10000000, 20000000)) && user_origin("1x2in") == .Some((25400000, 50800000))
+    assert user_origin("abc-1.5x-2.5inch") == .Some((-38100000, -63500000)) && user_origin("+1.x.5mm") == .Some((1000000, 500000))
+    // No unit, or one after a blank, and the origin stays.
+    assert user_origin("10x20") == .Some((0, 0)) && user_origin("1x2 mm") == .Some((0, 0))
+    assert user_origin("1x2MM").is_none() && user_origin(" x1mm").is_none()
+    assert user_origin(origin_text(-1, 1234567)) == .Some((-1, 1234567))
+    assert distance_reads("0.01mm") && distance_reads("3") && !distance_reads("1IN")
+}
+
+test "the report says what became of every model" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/junk.step", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (footprint "x:a" (layer "F.Cu") (uuid "u1") (at 1 1) (property "Reference" "R1" (at 0 0 0)) (attr smd) (model "${KIPRJMOD}/junk.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (footprint "x:a" (layer "F.Cu") (uuid "u2") (at 5 1) (property "Reference" "R2" (at 0 0 0)) (attr smd) (model "${KIPRJMOD}/none.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+          (footprint "x:a" (layer "F.Cu") (uuid "u3") (at 9 1) (property "Reference" "H1" (at 0 0 0)))
+          (footprint "x:a" (layer "F.Cu") (uuid "u4") (at 9 5) (property "Reference" "C1" (at 0 0 0)) (attr smd)))"#))?
+        let rc = run("step", ["--component-filter", "R* H1", "--require-refs", "R?, Q*", "--model-report", "/p/r/m.json", "-o", "/p/a.step", "/p/a.kicad_pcb"])
+        assert rc == .Ok(2)
+        let text = std.sys.Fs.read_text("/p/r/m.json")?
+        assert text.starts_with("{\n  \"board\": \"/p/a.kicad_pcb\",\n  \"missing_required_refs\": [\n    \"R1\",\n    \"R2\",\n    \"Q*\"\n  ],\n  \"models\": [\n    {\n      \"model_index\": 0,")
+        for line in ["\"load_failed\": 1,", "\"unresolved_path\": 1\n", "\"no_model\": 1,", "\"hidden\": 1,", "\"total_footprints\": 4,", "\"resolved_path\": \"/p/junk.step\""] { assert text.contains(line) }
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("Required 3D model(s) missing for reference(s): R1, R2, Q*")
+    }
+}

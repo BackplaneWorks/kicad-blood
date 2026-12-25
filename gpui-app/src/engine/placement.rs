@@ -659,18 +659,22 @@ fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
 pub(crate) fn library_symbols<'a>(folder: &Path, ids: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, R<Sexpr>> {
     let project = folder.ancestors().take(3).find(|dir| dir.join("sym-lib-table").is_file()).unwrap_or(folder);
     let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
-    let read = |lib: &str| -> R<Sexpr> {
+    let find = |lib: &str| -> R<PathBuf> {
         let file = listed.iter().find(|l| l.nickname == lib).map(|l| l.path.clone());
-        let file = file
-            .or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
-            .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
-        sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        file.or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
+            .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))
     };
     let mut files: BTreeMap<&str, R<Sexpr>> = BTreeMap::new();
     let one = |id: &'a str| -> R<Sexpr> {
         let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
-        let library = files.entry(lib).or_insert_with(|| read(lib)).as_ref().map_err(Clone::clone)?;
-        let mut def = resolve_symbol(library, name, 0)?;
+        let read = |path: &Path| crate::editors::symbol_browser::read_library(path, name);
+        let path = find(lib)?;
+        // Of one kept as a folder only what this symbol needs is read.
+        let mut def = if path.is_dir() {
+            resolve_symbol(&read(&path)?, name, 0)?
+        } else {
+            resolve_symbol(files.entry(lib).or_insert_with(|| read(&path)).as_ref().map_err(Clone::clone)?, name, 0)?
+        };
         def.items_mut()[1] = quote(id);
         // Older libraries number their fields. KiCad does not write that any more.
         for field in def.items_mut().iter_mut().filter(|n| n.key() == "property") {

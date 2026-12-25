@@ -414,3 +414,51 @@ test "lossless S-expr round-trip mutation and IPC dispatch" {
 }
 
 
+
+test "project bus aliases join named members across hierarchical sheet pins" {
+    let pins = r#"(lib_symbols (symbol "Test:Pair" (symbol "Pair_1_1"
+        (pin passive line (at 0 0 0) (length 1) (name "~") (number "1"))
+        (pin passive line (at 0 -5 0) (length 1) (name "~") (number "2")))))
+      (label "MPU.D+" (at 10 10 0) (uuid "plus"))
+      (label "MPU.D-" (at 10 15 0) (uuid "minus"))
+      (symbol (lib_id "Test:Pair") (at 10 10 0) (unit 1) (uuid "s")
+        (property "Reference" "J1" (at 10 10 0)) (property "Value" "Pair" (at 10 10 0)))"#
+    let root = r#"(kicad_sch (version 20261130) (uuid "root") PINS
+      (sheet (at 20 20) (size 10 10) (uuid "sheet")
+        (property "Sheetname" "Module" (at 20 19 0))
+        (property "Sheetfile" "sub.kicad_sch" (at 20 31 0))
+        (pin "MPU{USB}" bidirectional (at 20 25 180) (uuid "link"))))"#.replace("PINS",pins)
+    let child = r#"(kicad_sch (version 20261130) (uuid "sub") PINS
+      (hierarchical_label "MPU{USB}" (shape bidirectional) (at 0 5 0) (uuid "bus")))"#.replace("PINS",pins.replace("J1","J2"))
+    let files: Map<str,eeschema.schematic.SchematicSheet> = Map.new()
+    files.insert("root.kicad_sch",eeschema.schematic.parse_schematic_str(root,"root.kicad_sch")?)
+    files.insert("sub.kicad_sch",eeschema.schematic.parse_schematic_str(child,"sub.kicad_sch")?)
+    let proj = eeschema.schematic.SchematicProject {
+        root_path:"root.kicad_sch",project_name:"root",root_uuid:"root",
+        sheets_by_file:move files,erc_settings:eeschema.schematic.default_erc_settings()
+    }
+    let before = eeschema.connectivity.solve(proj)
+    assert before.instances.len() == 2
+    assert before.instances[0].pins[0].net_id != before.instances[1].pins[0].net_id
+    let settings = std.json.Value.parse(r#"{"schematic":{"bus_aliases":{"USB":["D+","D-"]}}}"#)?
+    proj.bus_aliases = eeschema.schematic.project_bus_aliases(settings)
+    let after = eeschema.connectivity.solve(proj)
+    assert after.instances.len() == 2
+    for i in 0..2 {
+        assert after.instances[i].pins.len() == 2
+        assert after.instances[0].pins[i].net_id == after.instances[1].pins[i].net_id
+    }
+    assert after.instances[0].pins[0].net_id != after.instances[0].pins[1].net_id
+}
+
+test "nested bus aliases expand alongside literal members and reject cycles" {
+    let aliases: Vec<eeschema.schematic.BusAlias> = [
+        eeschema.schematic.BusAlias { name:"PORT",members:["USB","ID"] },
+        eeschema.schematic.BusAlias { name:"USB",members:["D+","D-"] },
+        eeschema.schematic.BusAlias { name:"LOOP",members:["LOOP"] }
+    ]
+    let g = eeschema.connectivity.expand_bus_members("A{PORT EN}",aliases)
+    assert g.0 && g.1.len() == 4
+    assert g.1.contains("A.D+") && g.1.contains("A.D-") && g.1.contains("A.ID") && g.1.contains("A.EN")
+    assert !eeschema.connectivity.expand_bus_members("A{LOOP}",aliases).0
+}
