@@ -3,12 +3,15 @@
 
 usage: downgrade_diff.py OURS KICAD [--target 10.0,9.0] [--cache DIR] [--show N] [--options "--drop-approximations"] FILE|FOLDER|LIST.txt...
 
-Ids that are not in the source file are made up by either program and are not compared.
+Ids that are not in the source file are made up by either program and are not compared. KiCad sorts
+items by id, so where a made-up one is among them, items of that kind are compared in any order.
+Lines KiCad stamps with the time of day (fonts it had to replace) are not compared.
 A file the native command leaves to KiCad is counted as `bridged`. Exits 1 on any difference.
 """
 import argparse, collections, difflib, hashlib, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+LOG = re.compile(r"^\d\d:\d\d:\d\d (?:[AP]M)?: .*\n?", re.M)
 ID = re.compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
 
 
@@ -38,6 +41,38 @@ def sources(src):
     return "".join(read(os.path.join(r, n)) for r, _, ns in os.walk(os.path.dirname(src)) for n in ns if n.endswith(".kicad_sch"))
 
 
+def settled(lines):
+    """The lines, with each run of sheet items of one kind sorted when one of them has a made-up id."""
+    out, group, item, head = [], [], [], None
+
+    def close():
+        nonlocal group
+        if any('\t\t(uuid "NEW")' in x for x in group):
+            group.sort()
+        for x in group:
+            out.extend(x)
+        group = []
+
+    for line in lines:
+        if item:
+            item.append(line)
+            if line == "\t)":
+                group.append(item)
+                item = []
+        elif re.fullmatch(r"\t\([a-z_]+", line) or re.match(r"\t\((?:symbol|text|label|global_label|hierarchical_label|property)\b[^)]*$", line):
+            # Wires, buses and lines are one kind to KiCad.
+            kind = re.sub("bus$|polyline$", "wire", line.split()[0])
+            if kind != head:
+                close()
+            head, item = kind, [line]
+        else:
+            close()
+            head = None
+            out.append(line)
+    close()
+    return out + item
+
+
 def run(tool, src, target, options, folder, env):
     os.makedirs(folder, exist_ok=True)
     out, rep = (os.path.join(folder, n) for n in ("out" + os.path.splitext(src)[1], "report.txt"))
@@ -45,6 +80,7 @@ def run(tool, src, target, options, folder, env):
     r = subprocess.run([tool, kind, "downgrade", "--force", "--target", target, "--report", rep, "-o", out, *options, src],
                        capture_output=True, timeout=300, env=env)
     text = (r.stdout + r.stderr).decode(errors="replace").replace(folder, "@")
+    text = LOG.sub("", text)
     return r.returncode, text, read(rep), read(out)
 
 
@@ -71,7 +107,7 @@ def main():
             kept = os.path.join(theirs_dir, "answer")
             if os.path.exists(kept):
                 code, text = open(kept).read().split("\n", 1)
-                theirs = int(code), text, read(os.path.join(theirs_dir, "report.txt")), read(os.path.join(theirs_dir, "out" + os.path.splitext(src)[1]))
+                theirs = int(code), LOG.sub("", text), read(os.path.join(theirs_dir, "report.txt")), read(os.path.join(theirs_dir, "out" + os.path.splitext(src)[1]))
             else:
                 theirs = run(a.kicad, src, target, options, theirs_dir, os.environ)
                 open(kept, "w").write(f"{theirs[0]}\n{theirs[1]}")
@@ -84,6 +120,8 @@ def main():
         rows, bad = [], []
         for name, x, y in zip(("code", "messages", "report", "file"), theirs, mine):
             x, y = same(str(x)), same(str(y))
+            if x != y and name == "file" and not src.endswith(".kicad_pcb"):
+                x, y = settled(x), settled(y)
             if x == y:
                 continue
             bad.append(name)

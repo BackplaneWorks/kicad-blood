@@ -1,0 +1,99 @@
+/// Arcs of library symbols as KiCad has them once it has read them (parseSymbolArc and EDA_SHAPE).
+namespace kicad_cli.upgrade
+
+/// Files up to this version may hold arcs that KiCad puts right: those of more than half a turn, and half circles.
+const ARCS_MENDED: str = "20230121"
+
+priv struct Whole { x: i64, y: i64 }
+
+priv fn nearest(v: f64) -> i64 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i64() }
+
+priv fn into_turn(a: f64) -> f64 {
+    let v = a
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    v
+}
+
+/// The sine and cosine of an angle in degrees, exact at every eighth of a turn.
+priv fn sine_cosine(deg: f64) -> (f64, f64) {
+    let a = into_turn(deg)
+    let half: f64 = 0.7071067811865476
+    if a == 0.0 { return (0.0, 1.0) }
+    if a == 45.0 { return (half, half) }
+    if a == 90.0 { return (1.0, 0.0) }
+    if a == 135.0 { return (half, -half) }
+    if a == 180.0 { return (0.0, -1.0) }
+    if a == 225.0 { return (-half, -half) }
+    if a == 270.0 { return (-1.0, 0.0) }
+    if a == 315.0 { return (-half, half) }
+    let r = deg * 0.017453292519943295
+    (kicad_geom.exact.sin(r), kicad_geom.exact.cos(r))
+}
+
+/// The angle an arc covers, counted from its start.
+priv fn covered(c: Whole, start: Whole, end: Whole) -> f64 {
+    let from = kicad_plot.bearing((start.x - c.x).to_f64(), (start.y - c.y).to_f64())
+    let to = kicad_plot.bearing((end.x - c.x).to_f64(), (end.y - c.y).to_f64())
+    if to == from { to = from + 360.0 }
+    while to < from { to += 360.0 }
+    to - from
+}
+
+/// EDA_SHAPE::GetArcMid when nothing is remembered from the file.
+priv fn middle(c: Whole, start: Whole, end: Whole) -> Whole {
+    let (s, k) = sine_cosine(-covered(c, start, end) / 2.0)
+    let x = (start.x - c.x).to_f64()
+    let y = (start.y - c.y).to_f64()
+    Whole { x: c.x + nearest(y * s + x * k), y: c.y + nearest(y * k - x * s) }
+}
+
+/// CalcArcCenter from two ends and an angle of up to half a turn; KiCad cuts the result to whole steps.
+priv fn center_by_angle(a: Whole, b: Whole, deg: f64) -> Whole {
+    let x = (b.x - a.x).to_f64()
+    let y = (b.y - a.y).to_f64()
+    let chord = std.f64.sqrt(x * x + y * y)
+    let (s, k) = sine_cosine(deg / 2.0)
+    if s == 0.0 || chord == 0.0 { return Whole { x: ((a.x + b.x).to_f64() / 2.0).to_i64(), y: ((a.y + b.y).to_f64() / 2.0).to_i64() } }
+    let d = (chord / 2.0) * k / s
+    Whole { x: (a.x.to_f64() + x / 2.0 - y / chord * d).to_i64(), y: (a.y.to_f64() + y / 2.0 + x / chord * d).to_i64() }
+}
+
+priv fn spot(name: str, p: Whole) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [from_steps(p.x), from_steps(-p.y)]) }
+
+/// An arc in the one direction KiCad keeps. `old` is one from a file KiCad mends arcs of.
+priv fn library_arc(t: kicad_sexpr.Tree, old: bool) -> kicad_sexpr.Tree {
+    let start = t.find("start") ?? return t.clone()
+    let mid = t.find("mid") ?? return t.clone()
+    let end = t.find("end") ?? return t.clone()
+    // KiCad's library has up as positive, its arcs do not.
+    let first = Whole { x: steps(start.arg(0)), y: -steps(start.arg(1)) }
+    let via = Whole { x: steps(mid.arg(0)), y: -steps(mid.arg(1)) }
+    let last = Whole { x: steps(end.arg(0)), y: -steps(end.arg(1)) }
+    let bend = (via.x - first.x) * (last.y - first.y) - (via.y - first.y) * (last.x - first.x)
+    if bend == 0 { return t.clone() }
+    let real = kicad_plot.whole_center(kicad_plot.P { x: first.x, y: first.y }, kicad_plot.P { x: via.x, y: via.y }, kicad_plot.P { x: last.x, y: last.y })
+    let c = Whole { x: nearest(real.x), y: nearest(real.y) }
+    let (a, b) = if bend < 0 { (last.clone(), first.clone()) } else { (first.clone(), last.clone()) }
+    let m = via
+    let sweep = covered(c, a, b)
+    if old && sweep > 180.0 {
+        a = last
+        b = first
+        m = middle(center_by_angle(a, b, 360.0 - sweep), a, b)
+    } else if old && sweep == 180.0 { m = middle(center_by_angle(a, b, 179.5), a, b) }
+    t.with("start", spot("start", a)).with("mid", spot("mid", m)).with("end", spot("end", b))
+}
+
+priv fn read_arc(s: str) -> kicad_sexpr.Tree { kicad_sexpr.tree(s) catch { _ => kicad_sexpr.atom("") } }
+
+test "half circles of old files become a little less than half, whichever way they were drawn" {
+    let up = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), true)
+    assert up.value("start", 1) == "2.54" && up.value("mid", 0) == "2.529" && up.value("end", 1) == "-2.54"
+    let down = library_arc(read_arc("(arc (start 0.635 0) (mid 0 -0.635) (end -0.635 0))"), true)
+    assert down.value("start", 0) == "0.635" && down.value("mid", 1) == "-0.6323"
+    let slant = library_arc(read_arc("(arc (start 0.449 0.449) (mid -0.449 0.449) (end -0.449 -0.449))"), true)
+    assert slant.value("mid", 0) == "-0.4471" && slant.value("mid", 1) == "0.4471"
+    let new = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), false)
+    assert new.value("start", 1) == "2.54" && new.value("mid", 0) == "2.54"
+}

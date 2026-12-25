@@ -106,7 +106,7 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
 }
 
 /// What the items of a file need to know about it.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool }
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool }
 
 /// One item and all in it as KiCad writes them now.
 priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.Tree fails { NoUpgrade } {
@@ -175,10 +175,10 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         words[1] = kicad_sexpr.quoted(if page.is_empty() { "#" } else { page })
     }
     // Places reached from this very sheet belong to the project it lies in.
-    if head == "project" && words.len() == 2 {
+    if head == "project" && words.len() == 2 && on.rename {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.items()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.items()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols")? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
@@ -189,7 +189,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     }
     if head == "text_box" && t.find("margins") is .None { children = with_margins(children) }
     if head == "global_label" { children = with_references(children, t) }
-    if head == "symbol" && parent == "kicad_sch" { children = places_sorted(own_variants(first_place(in_simulation(children)), on.bom_turned)) }
+    if head == "symbol" && parent == "kicad_sch" { children = places_sorted(own_variants(first_place(in_simulation(children)), on.bom_turned, !on.rename)) }
     if children.is_empty() && sheet_order(parent, words[0].raw()) is .None { return .List(move words) }
     let order = sheet_order(parent, words[0].raw()) ?? fail NoUpgrade { what: "a $head item with parts of its own" }
     let all = words.clone()
@@ -238,29 +238,6 @@ priv fn first_place(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
 priv fn steps(s: str) -> i64 { let v = number(s) * 10000.0; (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i64() }
 priv fn from_steps(v: i64) -> str { length(v.to_f64() / 10000.0) }
 
-/// Library arcs in the one direction KiCad keeps, half circles a little less than half.
-priv fn library_arc(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    let start = t.find("start") ?? return t.clone()
-    let mid = t.find("mid") ?? return t.clone()
-    let end = t.find("end") ?? return t.clone()
-    let x = number(start.arg(0))
-    let y = number(start.arg(1))
-    let across = number(end.arg(0)) - x
-    let up = number(end.arg(1)) - y
-    if (number(mid.arg(0)) - x) * up - (number(mid.arg(1)) - y) * across <= 0.0 { return t.clone() }
-    let turned = t.with("start", kicad_sexpr.atoms("start", [end.arg(0), end.arg(1)])).with("end", kicad_sexpr.atoms("end", [start.arg(0), start.arg(1)]))
-    let half_x = x + across / 2.0
-    let half_y = y + up / 2.0
-    let out_x = number(mid.arg(0)) - half_x
-    let out_y = number(mid.arg(1)) - half_y
-    let high = std.f64.sqrt(out_x * out_x + out_y * out_y)
-    let chord = std.f64.sqrt(across * across + up * up) / 2.0
-    if high - chord > 0.0002 || chord - high > 0.0002 { return turned }
-    // tan(179.5 / 4)
-    let less = 0.995646 * chord / high
-    turned.with("mid", kicad_sexpr.atoms("mid", [from_steps(steps("${half_x + out_x * less}")), from_steps(steps("${half_y + out_y * less}"))]))
-}
-
 /// Where KiCad sorts a drawing of a library symbol: arcs and circles by their centre, others by their first point.
 priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
     let at: (f64, f64) = (0.0, 0.0)
@@ -288,7 +265,7 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
 }
 
 /// The drawings of one unit in KiCad's order: shapes, texts, then pins by number.
-priv fn drawings(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     for i in 0..items.len() {
@@ -302,7 +279,7 @@ priv fn drawings(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> fails { NoU
             if x.find("hide") is .Some(_) { fail NoUpgrade { what: "a hidden text in a library symbol, which KiCad loses" } }
             key = "2${drawing_key(x)?}"
         } else {
-            if is_list(x, "arc") { x = library_arc(x) }
+            if is_list(x, "arc") { x = library_arc(x, mend) }
             if is_list(x, "polyline") { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
             key = "1${drawing_key(x)?}"
         }
@@ -339,21 +316,21 @@ priv fn in_simulation(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
     out
 }
 
-/// Variants only with what differs from the symbol itself.
-priv fn own_variants(items: [kicad_sexpr.Tree], turned: bool) -> Vec<kicad_sexpr.Tree> {
+/// Variants only with what differs from the symbol itself, and those without anything only if `empty`.
+priv fn own_variants(items: [kicad_sexpr.Tree], turned: bool, empty: bool) -> Vec<kicad_sexpr.Tree> {
     let base: Map<str, str> = Map.new()
     for d in [("dnp", "no"), ("exclude_from_sim", "no"), ("in_bom", "yes"), ("on_board", "yes"), ("in_pos_files", "yes")] { base.insert(d.0.clone(), d.1.clone()) }
     for x in items { if base.contains(x.head()) { base.insert(x.head(), x.arg(0)) } }
     let out: Vec<kicad_sexpr.Tree> = []
-    for x in items { out.push(if is_list(x, "instances") { less_variants(x, base, turned) } else { x.clone() }) }
+    for x in items { out.push(if is_list(x, "instances") { less_variants(x, base, turned, empty) } else { x.clone() }) }
     out
 }
 
-priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool) -> kicad_sexpr.Tree {
+priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool, empty: bool) -> kicad_sexpr.Tree {
     if t is .Atom(_) { return t.clone() }
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.items() {
-        if !is_list(x, "variant") { out.push(less_variants(x, base, turned)); continue }
+        if !is_list(x, "variant") { out.push(less_variants(x, base, turned, empty)); continue }
         let kept: Vec<kicad_sexpr.Tree> = []
         for y in x.items() {
             let z = if turned && is_list(y, "in_bom") { node("in_bom", if y.arg(0) == "yes" { "no" } else { "yes" }) } else { y.clone() }
@@ -361,7 +338,7 @@ priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool) ->
             if z is .List(_) && !same.is_empty() && z.arg(0) == same { continue }
             kept.push(move z)
         }
-        if kept.len() > 2 { out.push(.List(move kept)) }
+        if kept.len() > 2 || empty { out.push(.List(move kept)) }
     }
     .List(move out)
 }
@@ -577,12 +554,14 @@ priv fn alias_recorded(t: kicad_sexpr.Tree, aliases: Map<str, Vec<str>>) -> bool
 
 /// The schematic `src` in KiCad's newest format. `project` is the name of the project
 /// file beside it, empty without one; `aliases` are the bus aliases projects there hold.
-pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new()) -> str fails { NoUpgrade } {
+/// Without `rename` the places of symbols and sheets keep the project names they have,
+/// and variants that change nothing stay.
+pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "schematic format $version" } }
-    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN }
+    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED }
     let keyed: Map<str, u64> = Map.new()
     let rows: Vec<kicad_sexpr.Tree> = [node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["eeschema"]), kicad_sexpr.strings("generator_version", ["10.99"])]
     for x in whole.items() {
@@ -776,8 +755,8 @@ test "a place under this sheet takes the project's name, others keep theirs" {
 
 test "variants lose what the symbol says too, and once had in_bom turned round" {
     let base: [kicad_sexpr.Tree] = [node("in_bom", "yes"), kicad_sexpr.tree("(instances (project \"p\" (path \"/x\" (variant (name \"A\") (in_bom no)) (variant (name \"B\") (in_bom yes)))))") catch { _ => .List([]) }]
-    assert own_variants(base, false)[1].pretty().contains("\"A\"") && !own_variants(base, false)[1].pretty().contains("\"B\"")
-    assert own_variants(base, true)[1].pretty().contains("\"B\"") && !own_variants(base, true)[1].pretty().contains("\"A\"")
+    assert own_variants(base, false, false)[1].pretty().contains("\"A\"") && !own_variants(base, false, false)[1].pretty().contains("\"B\"")
+    assert own_variants(base, true, false)[1].pretty().contains("\"B\"") && !own_variants(base, true, false)[1].pretty().contains("\"A\"")
 }
 
 test "ids count up in hexadecimal" {
