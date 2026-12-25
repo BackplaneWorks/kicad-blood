@@ -307,7 +307,7 @@ pub fn flat_dxf(move c: kicad_plot.Canvas, inches: bool) -> std.bytes.Bytes {
 /// `Thu Dec 24 15:39:43 2026`
 pub fn today_in_words() -> str needs { std.sys.Clock } { date_words() }
 
-struct BoardDxfWish { inches: bool = true, contours: bool = false, polygons: bool = false, edges: bool = false, words: bool = false, drill_origin: bool = false, untold: bool = false, rest: Vec<str> = [] }
+struct BoardDxfWish { inches: bool = true, contours: bool = false, polygons: bool = false, edges: bool = false, words: bool = false, drill_origin: bool = false, untold: bool = false, wrong_units: bool = false, rest: Vec<str> = [] }
 
 // Takes out what only a DXF file has. A job can ask for polygons without contours, contours without polygons,
 // and DXF's own texts: `--polygon-mode`, `--edges-only`, `--dxf-texts`. What is left reads as for a PDF.
@@ -320,7 +320,7 @@ priv fn read_dxf_wish(args: [str]) -> Option<BoardDxfWish> {
         let a = args[i]
         i += 1
         if (a == "--ou" || a == "--output-units") && i < args.len() {
-            if args[i] != "mm" && args[i] != "in" { return .None }
+            w.wrong_units = args[i] != "mm" && args[i] != "in"
             w.inches = args[i] == "in"
             i += 1
         } else if a == "--uc" || a == "--use-contours" { w.contours = true } else if a == "--polygon-mode" { w.polygons = true } else if a == "--edges-only" { w.edges = true } else if a == "--dxf-texts" { w.words = true } else if a == "--udo" || a == "--use-drill-origin" { w.drill_origin = true } else if a == "--mode-multi" { many = true } else if a == "--mode-single" { single = true } else if a == "--mode-separate" || a == "--mode-multipage" || a == "--black-and-white" || a == "-m" || a == "--mirror" || a == "-t" || a == "--theme" {
@@ -337,31 +337,26 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     let .Some(w) = read_dxf_wish(args) else { return give_up("this option") }
     let .Some(r) = read_board_request(w.rest, true) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
+    if no_board(r.input) { return 3 }
+    if w.wrong_units { return refuse("Invalid units specified") }
     r.board.pdf = false
     r.board.popups = false
-    if !r.many && r.out.ends_with("/") { return BRIDGE }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     if !settle_out(mut r, b) { return give_up("this output path") }
-    let .Some(all) = b.pick(r.layers) else { return BRIDGE }
-    if r.all_copper { all = b.with_copper(all) }
-    // One file for all has the layers asked for and no others.
-    let .Some(common) = b.pick(if r.many { r.common.clone() } else { "" }) else { return BRIDGE }
+    if w.untold {
+        let _ = try std.sys.Stdio.write_out("\u{1b}[33;1mThis command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.\u{1b}[0m\n\u{1b}[33;1mThe new behavior will match --mode-multi\u{1b}[0m\n")
+    }
+    let .Some((all, common)) = picked(b, r) else { return 1 }
+    // Copper the board lacks has no file or part of one, but is drawn where it is a common layer.
     let runs: Vec<Vec<u64>> = []
-    if r.many {
-        for layer in all {
-            if !b.keeps(layer) { continue }
-            let run: Vec<u64> = [layer]
-            for k in common { if k != layer { run.push(k) } }
-            runs.push(run)
-        }
-    } else if !all.is_empty() { runs.push(all.clone()) }
-    if runs.is_empty() { return BRIDGE }
+    for layer in all {
+        if !b.keeps(layer) { continue }
+        let run: Vec<u64> = [layer]
+        for k in common { if k != layer { run.push(k) } }
+        runs.push(run)
+    }
     // The sheet around the drawing counts layers, also when one file has them all.
     let count = runs.len()
-    if !r.many {
-        count = 0
-        for layer in all { if b.keeps(layer) { count += 1 } }
-    }
     let stem = board_stem(r.input)
     let inks = palette()
     // Each file names all layers asked for, also those the others have.
@@ -370,25 +365,42 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     let pages: Vec<(str, Vec<kicad_plot.DxfLayer>)> = []
     let paths: Set<str> = Set.new()
     for i in 0..runs.len() {
-        let drawn = b.dxf(runs[i], w.contours || w.polygons, w.drill_origin, r.many, i + 1, count, ready, !w.contours && !w.edges, w.edges, w.words) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let drawn = b.dxf(runs[i], w.contours || w.polygons, w.drill_origin, true, i + 1, count, ready, !w.contours && !w.edges, w.edges, w.words) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        if !r.many && i > 0 {
+            for l in move drawn { pages[0].1.push(move l) }
+            continue
+        }
         let path = if r.many { std.path.join(if r.out.is_empty() { "." } else { r.out.clone() }, "$stem-${file_part(b.title_of(runs[i][0]))}.dxf") } else if r.out.is_empty() {
             "$stem.dxf"
         } else { r.out.clone() }
         let _ = paths.insert(path.clone())
         pages.push((path, drawn))
+        // One sheet and one ground for a file.
+        if !r.many {
+            b.o.frame = false
+            b.o.negative = false
+        }
     }
-    if w.untold {
-        let _ = try std.sys.Stdio.write_out("\u{1b}[33;1mThis command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.\u{1b}[0m\n\u{1b}[33;1mThe new behavior will match --mode-multi\u{1b}[0m\n")
-    }
+    let folder = if r.many { r.out.clone() } else { std.path.parent(r.out) ?? "" }
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder) catch { _ => { std.sys.Stdio.eprintln("Failed to create output directory"); return 4 } } }
     // Two layers whose names give one file are written in turn: the last one stays.
     let at_once: u64 = if paths.len() == pages.len() { 1 } else { pages.len() }
     let written = std.tasks.par_map_dynamic(pages, at_once, |page: (str, Vec<kicad_plot.DxfLayer>)| -> bool {
         kicad_cli.paths.publish_bytes(page.0, write_board_dxf(page.1, table, w.inches, inks).view_of())
     })
-    for i in 0..pages.len() { if !tell_saved(pages[i].0, written[i]) { return 1 } }
+    let whole = true
+    for i in 0..pages.len() {
+        if written[i] {
+            let _ = tell_saved(pages[i].0, true)
+            continue
+        }
+        // KiCad tries one file for all again with every layer.
+        for _ in 0..(if r.many { 1 } else { runs.len() }) { std.sys.Stdio.eprintln("Failed to create file '${pages[i].0}'.") }
+        whole = false
+    }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
-    0
+    if whole { 0 } else { 2 }
 }
 
 /// The board as it is open now, `layers` in one file as `--mode-single` writes them. What is wrong comes second.

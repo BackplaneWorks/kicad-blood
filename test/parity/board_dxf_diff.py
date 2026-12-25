@@ -26,6 +26,9 @@ CASES = [
     ["--mode-multi", "-l", "F.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Fab,Edge.Cuts"],
     ["-l", "F.Cu,F.SilkS", "--cl", "Edge.Cuts", "--ou", "mm", "--drill-shape-opt", "1"],
     ["--mode-multi", "-l", "F.SilkS,Edge.Cuts", "--uc", "--ibt", "--udo"],
+    # Pads sketched on both sides, and a common copper layer few boards have.
+    ["--mode-multi", "-l", "F.Fab,B.Fab,F.SilkS", "--sp", "--cl", "In8.Cu"],
+    ["--mode-single", "-l", "F.Cu,In8.Cu,F.SilkS", "--cl", "Edge.Cuts", "--ibt", "--scale", "2"],
 ]
 
 
@@ -53,7 +56,7 @@ def rounded(item):
 
 def run(cli, args, out, board):
     env = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1"}
-    p = subprocess.run([cli, "pcb", "export", "dxf", *args, "-o", f"{out}/", board], capture_output=True, text=True, timeout=300, env=env)
+    p = subprocess.run([cli, "pcb", "export", "dxf", *args, "-o", f"{out}/{'all.dxf' if '--mode-single' in args else ''}", board], capture_output=True, text=True, timeout=300, env=env)
     return p.returncode, p.stdout.replace(str(out), "OUT"), p.stderr.strip()[-120:]
 
 

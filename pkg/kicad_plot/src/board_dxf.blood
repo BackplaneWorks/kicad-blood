@@ -15,7 +15,7 @@ pub struct DxfLayer {
 /// Layers without their drawings, for a file's list of the layers asked for.
 pub fn BoardPlot.dxf_table(b: BoardPlot, layers: [u64]) -> Vec<DxfLayer> {
     let out: Vec<DxfLayer> = []
-    for layer in layers { out.push(DxfLayer { name: b.title_of(layer), color: b.theme.of(layer), canvas: Canvas.new(1.0) }) }
+    for layer in layers { if b.keeps(layer) { out.push(DxfLayer { name: b.title_of(layer), color: b.theme.of(layer), canvas: Canvas.new(1.0) }) } }
     move out
 }
 
@@ -99,11 +99,8 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
     b.drew = []
     for _ in 0..b.parts.len() { b.drew.push(false) }
     let view = b.view()?
-    if from_drill_origin {
-        // KiCad moves a scaled board by it before it centres it.
-        if b.o.scale != 1.0 { fail Unsupported { what: "scale from the drill origin" } }
-        view.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin")
-    }
+    // A board of another scale is centred on its page, and only the drawing sheet heeds the origin.
+    if from_drill_origin && b.o.scale == 1.0 { view.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
     if b.o.negative {
         // The ground a negative stands on, on no layer either.
         let ground = b.area()?.grown(5000000)
@@ -231,7 +228,7 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64, edges: bool
             let on = b.parts[k].pads[x].on
             let near_side = is_fab(layer) && b.o.sketch_pads && on.has(if layer == F_FAB { F_CU } else { B_CU })
             if near_side && b.o.pad_numbers { b.pad_number(mut c, k, x, layer)? }
-            if on.has(layer) || near_side { b.pad_sketch(mut c, k, x, layer)? }
+            if on.has(layer) || near_side { b.pad_sketch(mut c, k, x, layer, on.has(layer))? }
         }
         if is_fab(layer) && b.parts[k].back == (layer == B_FAB) && b.parts[k].dnp && b.o.cross_dnp && !b.o.hide_dnp { b.cross_out(mut c, k)? }
     }
@@ -537,6 +534,8 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
         let t = b.drawings[x]
         if t.on.has(layer) { b.item_areas(t, NO_PLACE, layer, mut out)? }
     }
+    // Copper the board lacks has its pads through all copper, and its vias.
+    let absent = is_copper(layer) && !b.enabled.has(layer)
     let words = PolySet.new()
     for k in 0..b.parts.len() {
         b.part_words(k, layer, mut words)?
@@ -552,7 +551,8 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
             out.append(b.hatch_ink(t.node, t.on, k, false)?)
         }
         for x in 0..b.parts[k].pads.len() {
-            if !b.parts[k].pads[x].on.has(layer) { continue }
+            let t = b.parts[k].pads[x]
+            if !t.on.has(layer) && !(absent && b.goes_through(t.node)) { continue }
             b.pad_areas(k, x, layer, mut out)?
         }
     }
@@ -561,7 +561,7 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
     let mask = layer == F_MASK || layer == B_MASK
     for x in 0..b.vias.len() {
         let t = b.vias[x]
-        if !t.on.has(layer) { continue }
+        if !(if is_copper(layer) { b.is_drilled(t.node, layer) } else { t.on.has(layer) }) { continue }
         let width = b.via_here(t.node, layer)?
         if width > 0 { out.circle(b.d.spot(t.node, "at"), width / 2, b.error, 0) }
     }
@@ -631,6 +631,18 @@ fn BoardPlot.pad_areas(mut b: BoardPlot, k: u64, x: u64, layer: u64, mut out: Po
     if by != 0 && form != "trapezoid" { one = one.grown(by, if by > 0 { .Round } else { .Miter }, b.error).fractured() }
     out.append(one)
 }
+
+// Whether a via goes through the depth of a copper layer. KiCad draws it there even when the board lacks the layer.
+fn BoardPlot.is_drilled(b: BoardPlot, i: u64, layer: u64) -> bool {
+    if !b.d.flag(i, "blind") && !b.d.flag(i, "buried") && !b.d.flag(i, "micro") { return true }
+    let ends = b.d.kid(i, "layers")
+    let (from, to) = (from_top(layer_number(b.d.word(ends, 0))), from_top(layer_number(b.d.word(ends, 1))))
+    let at = from_top(layer)
+    if from > to { at >= to && at <= from } else { at >= from && at <= to }
+}
+
+// A copper layer's number, with the back below all others.
+fn from_top(layer: u64) -> u64 { if layer == B_CU { NO_LAYER } else { layer } }
 
 // How wide a via is drawn on a layer it goes through. KiCad's outlines have the rings it leaves out elsewhere.
 fn BoardPlot.via_here(mut b: BoardPlot, i: u64, layer: u64) -> i64 fails { Unsupported } {
@@ -748,5 +760,44 @@ test "graphics as outlines show both sides of their lines, and a text stays one"
         assert words == 1
         // Letters DXF has no code for are drawn.
         assert is_plain_text("5 \u{b5}m") && !is_plain_text("10 \u{3a9}") && !is_plain_text("x^{2}") && !is_plain_text("a\nb")
+    }
+}
+
+test "vias and pads through all copper are among the outlines of a copper layer the board lacks" {
+    provide { std.sys.MemFs() } {
+        let via = "(at 5 5) (size 1) (drill 0.5)"
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" signal))
+            (via $via (layers \"F.Cu\" \"B.Cu\")) (via blind $via (layers \"F.Cu\" \"In1.Cu\"))
+            (footprint \"x\" (layer \"F.Cu\") (at 9 9) (pad \"1\" thru_hole rect (at 0 0) (size 2 2) (drill 1) (layers \"*.Cu\")) (pad \"2\" smd rect (at 4 0) (size 2 2) (layers \"B.Cu\"))))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        for _ in 0..b.parts.len() { b.drew.push(false) }
+        assert b.contours(6)?.polys.len() == 2
+        assert b.contours(4)?.polys.len() == 3
+        assert b.contours(B_CU)?.polys.len() == 3
+    }
+}
+
+test "a sketched pad is drawn from the corner KiCad starts its outline at, with an angle from 0 to 360" {
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (35 \"F.Fab\" user))
+            (footprint \"x\" (layer \"F.Cu\") (at 0 0) (pad \"1\" smd rect (at 0 0) (size 4 2) (layers \"F.Cu\")) (pad \"2\" smd oval (at 9 0 -90) (size 1 2) (layers \"F.Cu\"))))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        for _ in 0..b.parts.len() { b.drew.push(false) }
+        let c = b.fresh()
+        b.pad_sketch(mut c, 0, 0, F_FAB)?
+        b.pad_sketch(mut c, 0, 1, F_FAB)?
+        let turns: Vec<f64> = []
+        for op in c.ops {
+            match op.shape {
+                .Chain(pts) => { assert pts.len() == 4 && is_at(pts[0], P { x: -2000000, y: -1000000 }) && is_at(pts[1], P { x: 2000000, y: -1000000 }) }
+                .Arc(_, _, start, _) => turns.push(start)
+                _ => {}
+            }
+        }
+        assert turns.len() == 2 && turns[0] == -270.0
+        // On its own layer it is plotted, which begins down the other side.
+        let own = b.fresh()
+        b.pad_sketch(mut own, 0, 0, F_FAB, true)?
+        assert own.ops[0].shape is .Chain(pts) && is_at(pts[1], P { x: -2000000, y: 1000000 })
     }
 }
