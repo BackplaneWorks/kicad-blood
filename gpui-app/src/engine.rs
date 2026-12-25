@@ -1265,6 +1265,10 @@ pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
+/// Where KiCad keeps its settings.
+pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {
+    checks::home().map(|h| h.0)
+}
 pub use checks::{Check, Report};
 
 #[test]

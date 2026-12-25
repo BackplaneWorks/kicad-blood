@@ -52,6 +52,10 @@ struct Drawn {
     revision: u64,
     all: std::rc::Rc<Prims>,
     near: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
+    /// Where each item with a UUID is, those inside of footprints too.
+    named: std::rc::Rc<HashMap<(u64, u64), u32>>,
+    /// The same shapes with the bores of plated holes.
+    bored: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
 }
 impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
@@ -121,7 +125,7 @@ impl Held {
     }
     #[cfg(test)]
     pub fn block_of(moved: Vec<u64>) -> Self {
-        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default() };
+        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
         Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
     }
@@ -407,7 +411,8 @@ impl Doc {
     fn drawn(&self) -> R<Drawn> {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
         let points = read(1 << 16, |p, n, want| unsafe { api().kb_scene_points(self.h, p, n, want) })?;
-        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default() })
+        let named = self.items.iter().enumerate().filter(|(_, t)| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(i, t)| ((t.uuid_hi, t.uuid_lo), i as u32)).collect();
+        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default(), named: std::rc::Rc::new(named), bored: RefCell::default() })
     }
     /// The copper of these items, taken apart, by its net.
     fn taken_apart(&self, drawn: &Drawn, ids: &HashSet<u64>, kinds: &[u32]) -> R<Vec<(String, Vec<Stroke>)>> {
@@ -417,7 +422,11 @@ impl Doc {
         }
         Ok(out.into_iter().map(|(n, s)| (n.to_owned(), s)).collect())
     }
-    fn apart_of(&self, (prims, points): &Prims, t: &Raw) -> R<Vec<Stroke>> {
+    fn apart_of(&self, all: &Prims, t: &Raw) -> R<Vec<Stroke>> {
+        self.shapes_of(all, t, false)
+    }
+    /// With `bores` the holes of plated pads and vias as well.
+    fn shapes_of(&self, (prims, points): &Prims, t: &Raw, bores: bool) -> R<Vec<Stroke>> {
         let bit = |id: i32| self.layers.iter().any(|l| l.copper && l.id == id && (0..64).contains(&id)).then(|| 1u64 << id);
         let every = || self.layers.iter().filter_map(|l| bit(l.id)).sum();
         let own = slice(prims, t.first_prim, t.prim_count)?;
@@ -428,7 +437,7 @@ impl Doc {
             let (layers, hole) = match bit(p.layer) {
                 Some(l) if p.flags & KB_FLAG_HOLE == 0 => (l, false),
                 // A bare hole keeps copper away on every layer, and so does the edge of the board.
-                None if !plated && (p.layer == KB_LAYER_HOLE as i32 || edge) => (every(), !edge),
+                None if (!plated || bores) && (p.layer == KB_LAYER_HOLE as i32 || edge) => (every(), !edge),
                 _ => continue,
             };
             let (a, b, width) = (xy(p.x0, p.y0), xy(p.x1, p.y1), mm(p.width));
@@ -457,7 +466,7 @@ impl Doc {
             };
             // The same shape on several layers is looked at once.
             for s in made {
-                match out.iter_mut().find(|o| (o.ends, o.width) == (s.ends, s.width)) {
+                match out.iter_mut().find(|o| (o.ends, o.width, o.hole) == (s.ends, s.width, s.hole)) {
                     Some(o) => o.layers |= s.layers,
                     None => out.push(s),
                 }
@@ -516,10 +525,15 @@ impl Doc {
     /// break. One that cannot be measured, as a keepout, does not pass.
     fn no_closer(&self, block: &Block, by: XY, pairs: &HashSet<(String, String)>) -> R<bool> {
         for (ours, theirs) in pairs {
-            let of = |uuid: &str| -> R<Vec<Stroke>> {
-                let Some(id) = uuid_words(uuid).and_then(|k| self.stable.get(&k)) else { return Ok(vec![]) };
-                let t = self.get(*id)?;
-                if t.kind == KB_ITEM_ZONE { Ok(vec![]) } else { self.apart_of(&block.drawn.all, &t) }
+            let of = |uuid: &str| -> R<std::rc::Rc<Vec<Stroke>>> {
+                let Some(i) = uuid_words(uuid).and_then(|k| block.drawn.named.get(&k)) else { return Ok(Default::default()) };
+                if let Some(known) = block.drawn.bored.borrow().get(i) {
+                    return Ok(known.clone());
+                }
+                let t = self.items[*i as usize];
+                let made = std::rc::Rc::new(if t.kind == KB_ITEM_ZONE { vec![] } else { self.shapes_of(&block.drawn.all, &t, true)? });
+                block.drawn.bored.borrow_mut().insert(*i, made.clone());
+                Ok(made)
             };
             let (ours, theirs) = (of(ours)?, of(theirs)?);
             // Copper and holes each for themselves: which of them it is about is not said.

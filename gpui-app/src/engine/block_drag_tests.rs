@@ -216,8 +216,8 @@ fn groups_hear_of_what_a_batch_does() {
 #[ignore = "requires the real Blood library with route.moved_hits"]
 fn pads_keep_to_custom_rules_and_keepouts() {
     let area = |pads: &str| format!(r#"(zone (net "") (layer "F.Cu") (uuid "{}") (hatch edge 0.5) (keepout (tracks allowed) (vias allowed) (pads {pads}) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 42 17) (xy 46 17) (xy 46 23) (xy 42 23))))"#, id(40));
-    let clear = |rule: &str, pads: &str, to: XY| {
-        let text = open("ruled", &[track(8, "D", [14., 25.], [18., 25.]), area(pads)].concat()).text().unwrap();
+    let ask = |rule: &str, pads: &str, y: f64, to: XY| {
+        let text = open("ruled", &[track(8, "D", [14., y], [18., y]), area(pads)].concat()).text().unwrap();
         let folder = std::env::temp_dir().join(format!("ruled-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let at = folder.join("ruled.kicad_pcb");
@@ -228,15 +228,44 @@ fn pads_keep_to_custom_rules_and_keepouts() {
         let part = doc.find(&id(50)).unwrap();
         let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
         let Grip::Block(b) = &held.grip else { panic!() };
-        assert!(b.rigid.is_some(), "the engine was not asked");
+        let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(8)));
         let clear = doc.drag_lead(&held, to, Way::Walk).unwrap().clear;
         std::fs::remove_dir_all(&folder).unwrap();
-        clear
+        (before, clear)
     };
+    let clear = |rule: &str, pads: &str, to: XY| ask(rule, pads, 25., to).1;
     let far = r#"(rule "far" (condition "A.NetName == 'D'") (constraint clearance (min 1.5mm)))"#;
     // A gap of 2.2, then of 1 mm.
     assert_eq!([clear(far, "allowed", [20., 22.]), clear(far, "allowed", [20., 23.2]), clear("", "allowed", [20., 23.2])], [true, false, true]);
+    // 0.6 mm where the rule wants 0.8: more is a step in the right direction, less is not, though the class only asks for 0.2.
+    let near = r#"(rule "near" (condition "A.NetName == 'D'") (constraint clearance (min 0.8mm)))"#;
+    assert_eq!([ask(near, "allowed", 21.4, [20., 19.9]), ask(near, "allowed", 21.4, [20., 20.2])], [(true, true), (true, false)]);
     assert_eq!([clear("", "allowed", [41., 20.]), clear("", "not_allowed", [41., 20.])], [true, false]);
+}
+
+/// The bore of pad 1 lies too close to that of a via of its own net, and its copper is off to the side.
+#[test]
+#[ignore = "requires the real Blood library with route.moved_hits"]
+fn plated_bores_come_no_closer() {
+    let via = format!(r#"(via (at 17 20.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, id(9));
+    let was = open("bores", &via).text().unwrap();
+    let from = was.find("(pad \"1\"").unwrap();
+    let to = from + was[from..].find("(pad \"2\"").unwrap();
+    let pad = format!(r#"(pad "1" thru_hole circle (at -3 0) (size 0.8 0.8) (drill 0.3 (offset 0.2 0)) (layers "*.Cu" "*.Mask") (net "A") (uuid "{}")) "#, id(52));
+    let folder = std::env::temp_dir().join(format!("bores-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let at = folder.join("bores.kicad_pcb");
+    std::fs::write(&at, [&was[..from], &pad, &was[to..]].concat()).unwrap();
+    std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}},"meta":{"filename":"bores.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
+    let mut doc = Document::open(&at).unwrap();
+    let part = doc.find(&id(50)).unwrap();
+    let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+    let Grip::Block(b) = &held.grip else { panic!() };
+    let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(9)));
+    // Away with its copper but closer with its bore, then away with both.
+    let clear = [[20.1, 20.025], [20.1, 19.975]].map(|to| doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!((before, clear), (true, [false, true]));
 }
 
 #[test]

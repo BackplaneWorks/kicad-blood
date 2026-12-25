@@ -20,7 +20,7 @@ fn cell(d: &LibDoc) -> &Sexpr {
     d.cell(d.parts()[0].0).unwrap()
 }
 fn shown(c: &Sexpr, look: Look) -> Vec<String> {
-    rows(&SymbolKind, c, &look).iter().map(|r| numbers(c, r)).collect()
+    rows(&SymbolKind, c, &look, &Picked::default()).iter().map(|r| numbers(c, r)).collect()
 }
 fn change<T>(d: &mut LibDoc, f: impl FnOnce(&mut Sexpr) -> Result<T, String>) -> Result<T, String> {
     let at = d.parts()[0].0;
@@ -49,10 +49,32 @@ fn rows_sort_group_and_filter() {
 }
 
 #[test]
+fn picked_pins_show_alone_or_as_one_row() {
+    let mut d = doc();
+    let c = cell(&d);
+    let pin = |c: &Sexpr, n: &str| rows(&SymbolKind, c, &Look::default(), &Picked::default()).into_iter().flatten().find(|p| numbers(c, &[*p]) == n).unwrap();
+    let some = |all: &[&str]| Some(all.iter().map(|n| pin(c, n)).collect::<BTreeSet<_>>());
+    let shown = |c: &Sexpr, p: &Picked| rows(&SymbolKind, c, &Look::default(), p).iter().map(|r| numbers(c, r)).collect::<Vec<_>>();
+    let mut picked = Picked::default();
+    picked.check(&SymbolKind, c);
+    picked.together = some(&["10", "2"]);
+    assert_eq!(shown(c, &picked), ["2, 10", "1", "3", "4"]);
+    picked.only = some(&["3", "10"]);
+    assert_eq!(shown(c, &picked), ["10", "3"]);
+    // The same pins keep it, one more ends it.
+    let kept = picked.clone();
+    picked.check(&SymbolKind, c);
+    assert_eq!(picked, kept);
+    change(&mut d, |c| append(c, Unit { number: 1, style: 1 })).unwrap();
+    picked.check(&SymbolKind, cell(&d));
+    assert_eq!((&picked.only, &picked.together), (&None, &None));
+}
+
+#[test]
 fn a_rows_numbers_add_and_remove_pins() {
     let mut d = doc();
     let before = d.text();
-    let group = rows(&SymbolKind, cell(&d), &Look { grouped: true, ..Look::default() }).remove(0);
+    let group = rows(&SymbolKind, cell(&d), &Look { grouped: true, ..Look::default() }, &Picked::default()).remove(0);
     let made = change(&mut d, |c| renumber(c, &group, "1, 3,7 , 8, [11,12]")).unwrap();
     assert_eq!(made.len(), 5);
     let c = cell(&d);
@@ -63,7 +85,7 @@ fn a_rows_numbers_add_and_remove_pins() {
     // New pins are like the last one, one step below each other.
     let at = |n: &str| named.iter().map(|p| node(c, *p).unwrap()).find(|p| number(p).unwrap() == n).unwrap().xy("at").unwrap();
     assert_eq!((at("7"), at("8"), at("[11,12]")), ([-7.62, 0.], [-7.62, -2.54], [-7.62, -5.08]));
-    let group = rows(&SymbolKind, c, &Look { grouped: true, ..Look::default() }).remove(0);
+    let group = rows(&SymbolKind, c, &Look { grouped: true, ..Look::default() }, &Picked::default()).remove(0);
     let kept = change(&mut d, |c| renumber(c, &group, "21")).unwrap();
     let kept: Vec<u64> = kept.into_iter().collect();
     assert_eq!(numbers(cell(&d), &kept), "21");
@@ -76,7 +98,7 @@ fn a_rows_numbers_add_and_remove_pins() {
 #[test]
 fn pins_change_unit_and_body() {
     let mut d = doc();
-    let all = |c: &Sexpr, look| rows(&SymbolKind, c, &look).into_iter().flatten().collect::<Vec<_>>();
+    let all = |c: &Sexpr, look| rows(&SymbolKind, c, &look, &Picked::default()).into_iter().flatten().collect::<Vec<_>>();
     let pins = all(cell(&d), Look { unit: Some(1), ..Look::default() });
     // 1, 2, 4 and 10 go to unit C, which is new.
     let made: Vec<u64> = change(&mut d, |c| change_unit(c, &pins, Some(3), None)).unwrap().into_iter().collect();
@@ -98,7 +120,7 @@ fn a_new_pin_follows_the_last() {
 #[test]
 fn text_sizes_stay_square() {
     let mut d = doc();
-    let at = rows(&SymbolKind, cell(&d), &Look::default())[0][0];
+    let at = rows(&SymbolKind, cell(&d), &Look::default(), &Picked::default())[0][0];
     let f = pin_fields(node(cell(&d), at).unwrap()).into_iter().find(|f| f.label == "Name size").unwrap();
     change(&mut d, |c| set_field(library::node_mut(c, at).unwrap(), &f, "0.8")).unwrap();
     let n = node(cell(&d), at).unwrap().compact();
