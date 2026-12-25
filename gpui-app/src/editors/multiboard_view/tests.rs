@@ -114,6 +114,13 @@ fn sample() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn a_changed_board_is_refused_with_what_to_do() {
+    let said = refused("Stale child board 'io': file changed on disk since ECO preview");
+    assert!(said.starts_with("'io' was changed") && said.contains("Import changes from boards first"));
+    assert_eq!(refused("Invalid ECO target: J1"), "Invalid ECO target: J1");
+}
+
+#[test]
 #[ignore = "needs KICAD_BLOOD_LIB with multi-board commands"]
 fn blood_checks_edits_and_compares_what_is_not_saved() {
     let (dir, path) = sample();
@@ -145,6 +152,11 @@ fn blood_checks_edits_and_compares_what_is_not_saved() {
     let ids: Vec<_> = report.actions.iter().map(|a| a.id.clone()).collect();
     let got = ask("push", &input(&named, json!({ "expected_diff_json": found["push_diff_json"], "action_ids": ids }))).unwrap();
     let mut boards = got["boards"].clone();
+    let mut stale = named.clone();
+    stale.modules.iter_mut().for_each(|m| m.source_hash = "0".into());
+    let found_stale = ask("validate", &input(&stale, json!({}))).unwrap();
+    let why = ask("push", &input(&stale, json!({ "expected_diff_json": found_stale["push_diff_json"], "action_ids": ids }))).unwrap_err();
+    assert!(why.contains("Import changes from boards first"), "{why}");
     let near = dir.path().join("carrier/carrier.kicad_pcb");
     let text = std::fs::read_to_string(&near).unwrap();
     boards.as_array_mut().unwrap().push(json!({ "path": near, "original": text, "text": text.replacen("+3V3", "MAIN_RAIL", 1) }));

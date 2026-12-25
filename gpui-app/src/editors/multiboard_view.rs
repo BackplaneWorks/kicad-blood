@@ -59,9 +59,17 @@ fn ask(op: &str, input: &Value) -> Result<Value, String> {
         }
     })?;
     if let Some(why) = reply["error"].as_str() {
-        return Err(why.to_owned());
+        return Err(refused(why));
     }
     Ok(reply["answer"].take())
+}
+
+/// A refusal in words that say what to do about it.
+fn refused(why: &str) -> String {
+    match why.strip_prefix("Stale child board '").and_then(|w| w.split_once("': ")) {
+        Some((board, _)) => format!("'{board}' was changed after this schematic last read it. Import changes from boards first, then update. No board was changed"),
+        None => why.to_owned(),
+    }
 }
 
 /// All boards are looked at before the first is written, and put back if a later one fails.
