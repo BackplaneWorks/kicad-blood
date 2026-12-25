@@ -162,28 +162,52 @@ pub struct TranslineResult {
     pub width_for_target_z0_mm: Option<f64>,
 }
 
-/// Hammerstad-Jensen microstrip characteristic impedance and effective permittivity.
+fn delta_u_thickness(u: f64, t_h: f64, er: f64) -> f64 {
+    if t_h <= 0.0 {
+        return 0.0;
+    }
+    let th = (6.517 * u).sqrt().tanh();
+    let du1 = (t_h / PI) * (1.0 + (4.0 * std::f64::consts::E) * th * th / t_h).ln();
+    0.5 * du1 * (1.0 + 1.0 / (er - 1.0).max(0.0).sqrt().cosh())
+}
+
+fn z0_homogeneous(u: f64) -> f64 {
+    const ZF0: f64 = 376.730_313_412;
+    let fu = 6.0 + (2.0 * PI - 6.0) * (-(30.666 / u).powf(0.7528)).exp();
+    (ZF0 / (2.0 * PI)) * (fu / u + (1.0 + (2.0 / u).powi(2)).sqrt()).ln()
+}
+
+/// Hammerstad-Jensen quasistatic microstrip characteristic impedance and effective permittivity,
+/// matching KiCad's `common/transline_calculations/microstrip.cpp` (open cover).
 pub fn microstrip_z0(width_mm: f64, height_mm: f64, thickness_mm: f64, er: f64) -> Option<(f64, f64)> {
     if width_mm <= 0.0 || height_mm <= 0.0 || thickness_mm < 0.0 || er < 1.0 {
         return None;
     }
     let u0 = width_mm / height_mm;
     let t_h = thickness_mm / height_mm;
-    let du1 = if t_h > 0.0 {
-        (t_h / PI) * (1.0 + 4.0 * std::f64::consts::E / (t_h * (1.0 / (6.5 * t_h).cosh()).powi(2).max(1e-12))).ln().max(0.0)
-    } else {
-        0.0
-    };
-    let u = (u0 + du1 * 0.5 * (1.0 + 1.0 / er.sqrt())).max(1e-6);
+
+    let du1 = delta_u_thickness(u0, t_h, 1.0);
+    let z0_h_1 = z0_homogeneous(u0 + du1);
+
+    let dur = delta_u_thickness(u0, t_h, er);
+    let u = u0 + dur;
+    let z0_h_r = z0_homogeneous(u);
+
     let u4 = u.powi(4);
     let a = 1.0
         + (1.0 / 49.0) * ((u4 + (u / 52.0).powi(2)) / (u4 + 0.432)).ln()
         + (1.0 / 18.7) * (1.0 + (u / 18.1).powi(3)).ln();
     let b = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
-    let er_eff = (er + 1.0) * 0.5 + (er - 1.0) * 0.5 * (1.0 + 10.0 / u).powf(-a * b);
-    let fu = 6.0 + (2.0 * PI - 6.0) * (-(30.666 / u).powf(0.7528)).exp();
-    let z0_air = (376.730_313_668 / (2.0 * PI)) * (fu / u + (1.0 + (2.0 / u).powi(2)).sqrt()).ln();
-    let z0 = z0_air / er_eff.sqrt();
+    let q_inf = (1.0 + 10.0 / u).powf(-a * b);
+    let q_t = (2.0 * std::f64::consts::LN_2 / PI) * (t_h / u.sqrt());
+    let q = q_inf - q_t;
+
+    let er_eff_t = 0.5 * (er + 1.0) + 0.5 * q * (er - 1.0);
+    if er_eff_t <= 0.0 {
+        return None;
+    }
+    let er_eff = er_eff_t * (z0_h_1 / z0_h_r).powi(2);
+    let z0 = z0_h_r / er_eff_t.sqrt();
     (z0.is_finite() && er_eff.is_finite()).then_some((z0, er_eff))
 }
 
@@ -784,8 +808,8 @@ impl PcbCalculatorView {
     }
 }
 
-fn parse_f64(s: &str) -> f64 {
-    s.trim().parse::<f64>().unwrap_or(0.0)
+fn parse_f64_opt(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn fmt_ohm(v: f64) -> String {
@@ -872,13 +896,15 @@ impl Render for PcbCalculatorView {
 
         let body = match self.tab {
             CalcTab::TrackWidth => {
-                let res = solve_track_width(
-                    parse_f64(&self.tw_current),
-                    parse_f64(&self.tw_delta_t),
-                    parse_f64(&self.tw_length),
-                    parse_f64(&self.tw_ext_th),
-                    parse_f64(&self.tw_int_th),
-                );
+                let res = (|| {
+                    solve_track_width(
+                        parse_f64_opt(&self.tw_current)?,
+                        parse_f64_opt(&self.tw_delta_t)?,
+                        parse_f64_opt(&self.tw_length)?,
+                        parse_f64_opt(&self.tw_ext_th)?,
+                        parse_f64_opt(&self.tw_int_th)?,
+                    )
+                })();
                 div()
                     .flex()
                     .flex_col()
@@ -902,14 +928,16 @@ impl Render for PcbCalculatorView {
                     })
             }
             CalcTab::Transline => {
-                let res = solve_transline(
-                    self.tl_kind,
-                    parse_f64(&self.tl_width),
-                    parse_f64(&self.tl_height),
-                    parse_f64(&self.tl_thickness),
-                    parse_f64(&self.tl_er),
-                    parse_f64(&self.tl_target_z0),
-                );
+                let res = (|| {
+                    solve_transline(
+                        self.tl_kind,
+                        parse_f64_opt(&self.tl_width)?,
+                        parse_f64_opt(&self.tl_height)?,
+                        parse_f64_opt(&self.tl_thickness)?,
+                        parse_f64_opt(&self.tl_er)?,
+                        parse_f64_opt(&self.tl_target_z0)?,
+                    )
+                })();
                 let is_ms = self.tl_kind == TranslineKind::Microstrip;
                 div()
                     .flex()
@@ -974,18 +1002,20 @@ impl Render for PcbCalculatorView {
                     })
             }
             CalcTab::ViaSize => {
-                let res = solve_via_size(
-                    parse_f64(&self.via_hole),
-                    parse_f64(&self.via_plate),
-                    parse_f64(&self.via_len),
-                    parse_f64(&self.via_pad),
-                    parse_f64(&self.via_clear),
-                    parse_f64(&self.via_z0),
-                    parse_f64(&self.via_current),
-                    parse_f64(&self.via_er),
-                    parse_f64(&self.via_delta_t),
-                    parse_f64(&self.via_rise_ns),
-                );
+                let res = (|| {
+                    solve_via_size(
+                        parse_f64_opt(&self.via_hole)?,
+                        parse_f64_opt(&self.via_plate)?,
+                        parse_f64_opt(&self.via_len)?,
+                        parse_f64_opt(&self.via_pad)?,
+                        parse_f64_opt(&self.via_clear)?,
+                        parse_f64_opt(&self.via_z0)?,
+                        parse_f64_opt(&self.via_current)?,
+                        parse_f64_opt(&self.via_er)?,
+                        parse_f64_opt(&self.via_delta_t)?,
+                        parse_f64_opt(&self.via_rise_ns)?,
+                    )
+                })();
                 div()
                     .flex()
                     .flex_col()
@@ -1016,30 +1046,77 @@ impl Render for PcbCalculatorView {
                     })
             }
             CalcTab::Spacing => {
-                let vals = ipc2221_spacing_mm(parse_f64(&self.sp_voltage));
+                let parsed = parse_f64_opt(&self.sp_voltage).filter(|&v| v >= 0.0);
                 let mut col = div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(input_row("sp-v", FieldId::SpVoltage, "Peak working voltage", &self.sp_voltage, "V", cx))
                     .child(div().h(px(4.)));
-                for (label, mm) in IPC2221_LABELS.iter().zip(vals) {
-                    col = col.child(result_row(label, format!("{mm:.3} mm ({:.1} mil)", mm / MIL_IN_MM)));
+                if let Some(v) = parsed {
+                    let vals = ipc2221_spacing_mm(v);
+                    for (label, mm) in IPC2221_LABELS.iter().zip(vals) {
+                        col = col.child(result_row(label, format!("{mm:.3} mm ({:.1} mil)", mm / MIL_IN_MM)));
+                    }
+                } else {
+                    col = col.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter a valid non-negative working voltage (V)"),
+                    );
                 }
                 col
             }
             CalcTab::RegulatorAtten => {
-                let reg = solve_regulator_divider(
-                    parse_f64(&self.reg_vref),
-                    parse_f64(&self.reg_vout),
-                    self.reg_series,
-                );
-                let att = solve_attenuator(
-                    self.att_kind,
-                    parse_f64(&self.att_db),
-                    parse_f64(&self.att_zin),
-                    parse_f64(&self.att_zout),
-                );
+                let reg = (|| {
+                    solve_regulator_divider(
+                        parse_f64_opt(&self.reg_vref)?,
+                        parse_f64_opt(&self.reg_vout)?,
+                        self.reg_series,
+                    )
+                })();
+                let att_db_enabled = self.att_kind != AttenuatorKind::Splitter;
+                let att_zin_enabled = matches!(self.att_kind, AttenuatorKind::Pi | AttenuatorKind::Tee);
+                let att = (|| {
+                    let zout = parse_f64_opt(&self.att_zout)?;
+                    let zin = if att_zin_enabled { parse_f64_opt(&self.att_zin)? } else { zout };
+                    let db = if att_db_enabled { parse_f64_opt(&self.att_db)? } else { 6.0 };
+                    solve_attenuator(self.att_kind, db, zin, zout)
+                })();
+                let locked_row = |label: &'static str, val: String, unit: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(11.)).text_color(t.faint()).child(label))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .px_2()
+                                        .py(px(3.))
+                                        .bg(t.panel())
+                                        .border_1()
+                                        .border_color(t.line())
+                                        .text_size(px(11.))
+                                        .text_color(t.faint())
+                                        .child(SharedString::from(val)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .text_size(px(10.))
+                                        .text_color(t.faint())
+                                        .child(unit),
+                                ),
+                        )
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -1102,12 +1179,32 @@ impl Render for PcbCalculatorView {
                                     .child(lbl)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.att_kind = kind;
+                                        if kind == AttenuatorKind::Splitter {
+                                            this.att_db = "6.0".into();
+                                            this.att_zin = this.att_zout.clone();
+                                            if matches!(this.active_field, Some(FieldId::AttDb | FieldId::AttZin)) {
+                                                this.active_field = None;
+                                            }
+                                        } else if kind == AttenuatorKind::BridgedTee {
+                                            this.att_zin = this.att_zout.clone();
+                                            if this.active_field == Some(FieldId::AttZin) {
+                                                this.active_field = None;
+                                            }
+                                        }
                                         cx.notify();
                                     }))
                             })),
                     )
-                    .child(input_row("a-db", FieldId::AttDb, "Attenuation", &self.att_db, "dB", cx))
-                    .child(input_row("a-zin", FieldId::AttZin, "Zin", &self.att_zin, "Ω", cx))
+                    .child(if att_db_enabled {
+                        input_row("a-db", FieldId::AttDb, "Attenuation", &self.att_db, "dB", cx)
+                    } else {
+                        locked_row("Attenuation (fixed)", "6.0".into(), "dB")
+                    })
+                    .child(if att_zin_enabled {
+                        input_row("a-zin", FieldId::AttZin, "Zin", &self.att_zin, "Ω", cx)
+                    } else {
+                        locked_row("Zin (= Zout)", self.att_zout.clone(), "Ω")
+                    })
                     .child(input_row("a-zout", FieldId::AttZout, "Zout", &self.att_zout, "Ω", cx))
                     .when_some(att, |d, a| {
                         d.child(result_row("R1 / R2", format!("{} / {}", fmt_ohm(a.r1_ohm), fmt_ohm(a.r2_ohm))))
@@ -1202,8 +1299,19 @@ mod tests {
 
     #[test]
     fn microstrip_and_stripline_z0_and_width_synthesis_converge() {
+        // Forward reference values from compiled KiCad microstrip.cpp (quasistatic, open cover,
+        // H=0.2 mm, T=0.035 mm, er=4.5).
+        for (w, want_z0, want_er_eff) in [
+            (0.020, 130.048_087_676_103, 2.357_234_057_167),
+            (0.300, 54.870_275_232_919, 3.089_569_713_464),
+            (0.400, 46.725_845_535_188, 3.201_889_181_878),
+        ] {
+            let (z0, er_eff) = microstrip_z0(w, 0.20, 0.035, 4.5).unwrap();
+            assert!((z0 - want_z0).abs() < 1e-6, "w={w}: got z0={z0}, want {want_z0}");
+            assert!((er_eff - want_er_eff).abs() < 1e-6, "w={w}: got er_eff={er_eff}, want {want_er_eff}");
+        }
+
         let ms = solve_transline(TranslineKind::Microstrip, 0.35, 0.20, 0.035, 4.5, 50.0).unwrap();
-        assert!(ms.z0_ohm > 40.0 && ms.z0_ohm < 65.0, "ms z0 = {}", ms.z0_ohm);
         let w50 = ms.width_for_target_z0_mm.unwrap();
         let (check_z0, _) = microstrip_z0(w50, 0.20, 0.035, 4.5).unwrap();
         assert!((check_z0 - 50.0).abs() < 1e-4, "synthesized microstrip Z0 = {check_z0}");
@@ -1212,6 +1320,12 @@ mod tests {
         let sw50 = sl.width_for_target_z0_mm.unwrap();
         let (scheck_z0, _) = stripline_z0(sw50, 0.60, 0.035, 4.5).unwrap();
         assert!((scheck_z0 - 50.0).abs() < 1e-4, "synthesized stripline Z0 = {scheck_z0}");
+
+        // Invalid / partial numeric strings must return None rather than silently 0.0.
+        assert!(parse_f64_opt("600 V").is_none());
+        assert!(parse_f64_opt("6e").is_none());
+        assert!(parse_f64_opt("").is_none());
+        assert_eq!(parse_f64_opt(" 48.0 "), Some(48.0));
     }
 
     #[test]
