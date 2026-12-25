@@ -6,14 +6,19 @@ usage: downgrade_diff.py OURS KICAD [--target 10.0,9.0] [--cache DIR] [--show N]
 Ids that are not in the source file are made up by either program and are not compared. KiCad sorts
 items by id, so where a made-up one is among them, items of that kind are compared in any order.
 Generated board barcode polygons compare by closed outline, preserving winding and multiplicity.
-Lines KiCad stamps with the time of day (fonts it had to replace) are not compared.
+Ignore clock prefixes on warnings, retaining their text and multiplicity.
 A file the native command leaves to KiCad is counted as `bridged`. Exits 1 on any difference.
 """
 import argparse, collections, difflib, hashlib, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 LOG = re.compile(r"^\d\d:\d\d:\d\d (?:[AP]M)?: .*\n?", re.M)
+CLOCK = re.compile(r"^\d\d:\d\d:\d\d(?: [AP]M)?: (?=Warning: )", re.M)
 ID = re.compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+
+
+def messages(text):
+    return LOG.sub("", CLOCK.sub("", text))
 
 
 def files(args):
@@ -74,6 +79,40 @@ def settled(lines):
     return out + item
 
 
+def board_order(lines):
+    """Sort whole generated records within the same parent, keeping known IDs in order."""
+    out = []
+    records = re.compile(r"^(\t{1,2})\((segment|via|arc|pad|fp_text|zone|gr_text|gr_line|gr_arc|gr_circle)\b")
+
+    def key(line):
+        match = records.match(line)
+        if match:
+            indent, kind = match.groups()
+            # Lines, circles and arcs share a single drawing order.
+            return indent, "shape" if kind in ("gr_line", "gr_arc", "gr_circle") else kind
+
+    i = 0
+    while i < len(lines):
+        match = key(lines[i])
+        if not match:
+            out.append(lines[i])
+            i += 1
+            continue
+        indent, _ = match
+        known, new = [], []
+        while i < len(lines) and key(lines[i]) == match:
+            try:
+                end = lines.index(indent + ")", i + 1) + 1
+            except ValueError:
+                return lines
+            item = lines[i:end]
+            (new if indent + '\t(uuid "NEW")' in item else known).append(item)
+            i = end
+        for item in known + sorted(new):
+            out.extend(item)
+    return out
+
+
 def barcode_polygons(lines):
     """KiCad gives each new polygon a random id and sorts drawings by it."""
     ink = []
@@ -101,8 +140,7 @@ def run(tool, src, target, options, folder, env):
     r = subprocess.run([tool, kind, "downgrade", "--force", "--target", target, "--report", rep, "-o", out, *options, src],
                        capture_output=True, timeout=300, env=env)
     text = (r.stdout + r.stderr).decode(errors="replace").replace(folder, "@")
-    text = LOG.sub("", text)
-    return r.returncode, text, read(rep), read(out)
+    return r.returncode, messages(text), read(rep), read(out)
 
 
 def main():
@@ -128,7 +166,7 @@ def main():
             kept = os.path.join(theirs_dir, "answer")
             if os.path.exists(kept):
                 code, text = open(kept).read().split("\n", 1)
-                theirs = int(code), LOG.sub("", text), read(os.path.join(theirs_dir, "report.txt")), read(os.path.join(theirs_dir, "out" + os.path.splitext(src)[1]))
+                theirs = int(code), messages(text), read(os.path.join(theirs_dir, "report.txt")), read(os.path.join(theirs_dir, "out" + os.path.splitext(src)[1]))
             else:
                 theirs = run(a.kicad, src, target, options, theirs_dir, os.environ)
                 open(kept, "w").write(f"{theirs[0]}\n{theirs[1]}")
@@ -145,6 +183,8 @@ def main():
                 x, y = settled(x), settled(y)
             if x != y and name == "file" and src.endswith(".kicad_pcb") and target == "9.0" and "(barcode" in old:
                 x, y = barcode_polygons(x), barcode_polygons(y)
+            if x != y and name == "file" and src.endswith(".kicad_pcb"):
+                x, y = board_order(x), board_order(y)
             if x == y:
                 continue
             bad.append(name)
