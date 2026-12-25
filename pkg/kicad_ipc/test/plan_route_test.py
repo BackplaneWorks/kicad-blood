@@ -2,9 +2,10 @@
 the board itself: nets already routed, nets with missing connections, a corridor
 between two parts, nets that are not there, planes with and without a net.
 
-  plan_route_test.py SERVER BOARD.kicad_pcb ...   boards are copied, never written
+  plan_route_test.py SERVER [--verify-only] BOARD.kicad_pcb ...   boards are copied, never written
 
-One net loses its tracks first. The two routers draw different copper, so a
+With --verify-only both servers check the same untouched copper, including
+a group whose only net is missing. Otherwise one net loses its tracks first. The two routers draw different copper, so a
 corridor with something to route is compared by its total alone, and what this server says of the result
 is checked by kicad-cli's design rule check of the saved board.
 
@@ -22,6 +23,9 @@ PLAN = "kiapi.backplane.plan."
 # What the place chosen for a test plane brings with it: pads with room for one
 # spoke, and drawn mask openings, which no pour looks at.
 SPOT = ("starved_thermal", "solder_mask_bridge")
+
+
+ABSENT = "/no such net"
 
 
 def nets_of(text):
@@ -44,7 +48,7 @@ def plan_for(text):
     box = [[x - 4, y - 4], [x + 4, y - 4], [x + 4, y + 4], [x - 4, y + 4]]
     hole = [[x - 1, y - 1], [x + 1, y - 1], [x + 1, y + 1], [x - 1, y + 1]]
     parts = sorted({r for r in pads[multi[0]] if r})
-    groups = {"g-1": pairs[:6], "g-2": multi[:3], "g-3": one_pad[:2] + ["/no such net"], "g-4": multi[:1], "g-5": []}
+    groups = {"g-1": pairs[:6], "g-2": multi[:3], "g-3": one_pad[:2] + [ABSENT], "g-4": multi[:1], "g-5": []}
     corridor = lambda i, g, **k: dict(id=f"c-{i}", group=g, layer="F.Cu", path=[[x, y], [x + 2, y + 2]], order=i, status="approved", **k)
     return dict(
         format=1, revision=1,
@@ -53,7 +57,7 @@ def plan_for(text):
                    corridor(4, "g-4", **{"from": parts[:1], "to": parts[1:2]}), corridor(5, "g-5"), corridor(6, "g-none"),
                    dict(corridor(7, "g-1"), status="proposed")],
         planes=[dict(id="p-1", layer="F.Cu", net=multi[0], outline=[box, hole], priority=9, status="approved"),
-                dict(id="p-2", layer="F.Cu", net="/no such net", outline=[box], status="approved"),
+                dict(id="p-2", layer="F.Cu", net=ABSENT, outline=[box], status="approved"),
                 dict(id="p-3", layer="No.Cu", net=multi[0], outline=[box], status="approved"),
                 dict(id="p-4", layer="B.Cu", net=multi[0], outline=[box])])
 
@@ -109,6 +113,40 @@ def findings(path):
         for n in nets(v) if v["severity"] == "error" and not v.get("excluded") else []:
             errors[n] = errors.get(n, 0) + 1
     return errors, {n for v in got["unconnected_items"] for n in nets(v)}
+
+
+def verify_only(server, board):
+    """Compare all report fields before routing can change the two boards."""
+    source = Path(board).read_text()
+    assert json.dumps(ABSENT) not in source
+    plan = plan_for(source)
+    plan["groups"].append(dict(id="gone", name="removed", nets=[ABSENT]))
+    plan["corridors"].append(dict(plan["corridors"][0], id="removed", group="gone", status="verified"))
+
+    def verify(argv):
+        with session(argv, board) as (client, doc, copy):
+            file = Path(copy).with_suffix(".kicad_plan")
+            file.write_text(json.dumps(plan))
+            assert client.send("kiapi.common.commands.RevertDocument", ld(1, doc))[0] == "AS_OK"
+            st, why, kind, body = client.send(PLAN + "VerifyPlan", ld(1, doc))
+            assert st == "AS_OK" and kind == PLAN + "VerifyPlanResponse", (st, why, kind)
+            if argv != ORACLE:
+                assert b"removed" not in [v for n, _, v in fields(body) if n == 1]
+                saved = json.loads(file.read_text())
+                assert next(c for c in saved["corridors"] if c["id"] == "removed")["status"] == "routed"
+            return json.loads(one(body, 2))
+
+    native, reference = verify([server]), verify(ORACLE)
+    assert native.keys() == reference.keys() == {g["id"] for g in plan["groups"]}
+    for group in plan["groups"]:
+        key = group["id"]
+        expected = reference[key].copy()
+        # KiCad 17.4 skips unknown nets. We must never certify a missing net.
+        if ABSENT in group["nets"]:
+            expected["ok"] = False
+        assert native[key] == expected, (key, native[key], expected)
+    print(f"{Path(board).stem}: {len(native)} VerifyPlan groups passed including missing-net demotion")
+    return 0
 
 
 def drive(argv, board, plan, judge):
@@ -190,7 +228,7 @@ def compare(server, board):
         want = dict(ref, drc=sum(errors.get(plain(n), 0) for n in g["nets"]), unrouted=len(loose.intersection(map(plain, g["nets"]))))
         if g["id"] in wanted:
             want.update({k: mine[k] for k in ("min_length", "max_length", "skew")})
-        want["ok"] = (not want["drc"] and not want["unrouted"] and want["max_length"] <= (g.get("max_length") or 1e9)
+        want["ok"] = (ABSENT not in g["nets"] and not want["drc"] and not want["unrouted"] and want["max_length"] <= (g.get("max_length") or 1e9)
                       and want["skew"] <= (g.get("max_skew") or 1e9))
         if any(abs(mine[k] - want[k]) > 1e-9 for k in want):
             bad.append(("verify " + g["id"], mine, want))
@@ -250,5 +288,11 @@ def overlapping(server, board):
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--verify-only"]:
+        if not sys.argv[3:]:
+            sys.exit("expected at least one board")
+        for board in sys.argv[3:]:
+            verify_only(sys.argv[1], board)
+        sys.exit(0)
     with ThreadPoolExecutor(3) as pool:
         sys.exit(1 if sum(pool.map(lambda b: compare(sys.argv[1], b) + overlapping(sys.argv[1], b), sys.argv[2:])) else 0)
