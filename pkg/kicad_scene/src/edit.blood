@@ -107,19 +107,20 @@ priv fn sweep(src: str, nodes: [kicad_sexpr.Node], root: u64, dx: i64, dy: i64, 
 }
 
 /// Turn one item by `udeg` microdegrees counterclockwise about (cx, cy).
-/// Rectangles, dimensions and schematic items take quarter turns.
+/// Rectangles and schematic items take quarter turns.
 pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: bool) -> str fails { kicad_sexpr.Bad, Refused } {
     let nodes = kicad_sexpr.parse(src)?
     let kind = head(src, nodes, 0)
     if kind.is_empty() { fail Refused.NotAnItem }
-    let quarter = udeg % 90_000_000 == 0
-    if !quarter {
-        if schematic { fail Refused.Angle }
-        for i in 0..nodes.len() {
-            let h = head(src, nodes, i)
-            if i == 0 && (h == "gr_rect" || h == "dimension") { fail Refused.Angle }
-        }
+    if !schematic && kind == "dimension" {
+        // Even a quarter turn changes the measured axis and signed height.
+        let deg = udeg.to_f64() / 1_000_000.0
+        let c = pcbnew.geom.pt(cx, cy)
+        let m = pcbnew.turn.Motion { deg, by: pcbnew.geom.sub(c, pcbnew.geom.rotate(c, deg)) }
+        let t = pcbnew.turn.turned(kicad_sexpr.build(src, nodes, 0), m)
+        return settle_dimension(t.pretty_at(1).trim())?
     }
+    if udeg % 90_000_000 != 0 && (schematic || kind == "gr_rect") { fail Refused.Angle }
     let f = frame(cx, cy, udeg)
     let patches: Vec<Patch> = []
     if kind == "footprint" || kind == "module" {
@@ -397,10 +398,14 @@ priv fn turn_child_dimension(src: str, f: Frame, udeg: i64) -> str fails { kicad
             whirl(src, ns, k, f, udeg, mut edits)
         }
     }
-    let raw = splice(src, mut edits)
+    settle_dimension(splice(src, mut edits))?
+}
+
+/// Points and manual text have already been rotated exactly once.
+priv fn settle_dimension(raw: str) -> str fails { kicad_sexpr.Bad } {
     let n = kicad_sexpr.parse(raw)?
-    let .Some(g) = kicad_sexpr.child(raw, n, 0, "gr_text") else { return raw }
-    let .Some(a) = kicad_sexpr.child(raw, n, g, "at") else { return raw }
+    let .Some(g) = kicad_sexpr.child(raw, n, 0, "gr_text") else { return raw.clone() }
+    let .Some(a) = kicad_sexpr.child(raw, n, g, "at") else { return raw.clone() }
     let t = kicad_sexpr.build(raw, n, 0)
     let height: i64 = 1000000
     let pen: i64 = 150000
@@ -427,7 +432,7 @@ priv fn turn_child_dimension(src: str, f: Frame, udeg: i64) -> str fails { kicad
     if old.x != pos.x || old.y != pos.y || deg != next {
         fix.push(Patch { start: n[a].start, end: n[a].end, text: "(at ${millimetres(pos.x)} ${millimetres(pos.y)} ${millimetres(next)})" })
     }
-    if fix.is_empty() { return raw }
+    if fix.is_empty() { return raw.clone() }
     if kicad_sexpr.child(raw,n,g,"render_cache") is .Some(c) {
         fix.push(Patch { start: n[c].start, end: n[c].end, text: "" })
     }
@@ -480,4 +485,30 @@ test "turning a footprint refreshes orthogonal measurements and honors dimension
     let placed = place_absolute_children(lib, 10000000, 5000000, 90000000)?
     assert placed.contains("(gr_text \"W=1.00 (mm) max\" (at 12 4 90)")
     assert placed.contains("(gr_text \"REF in\" (at 11 3 90)")
+}
+
+test "free dimension quarter turn changes the axis and settles the measured label" {
+    let src = r#"(dimension (type orthogonal) (pts (xy 10 71) (xy 17 72))
+        (height 3) (orientation 1)
+        (format (units 3) (units_format 0) (precision 4) (suppress_zeroes yes))
+        (style (text_position_mode 0) (keep_text_aligned yes))
+        (gr_text "old" (at 10 74 0) (effects (font (size 1 1) (thickness 0.15)))))"#
+    let result = rotated(src, 90000000, 64500000, 67500000, false, false)?
+    assert result.contains("(height -3)")
+    assert result.contains("(orientation 0)")
+    assert result.contains("(at 68.5 117.85 0)")
+    assert kicad_sexpr.tree(result)?.value("gr_text", 0) == "1"
+}
+
+test "free manual dimension text rotates once and keeps its own angle" {
+    let src = r#"(dimension (type aligned) (pts (xy 10 30) (xy 17 32)) (height -2)
+        (format (units 3) (units_format 0) (precision 4) (suppress_zeroes yes))
+        (style (text_position_mode 2)) (gr_text "old" (at 11 25 20)))"#
+    let result = rotated(src, 15945396, 64500000, 67500000, false, false)?
+    let t = kicad_sexpr.tree(result)?
+    assert t.value("gr_text", 0) == "7.2801"
+    let .Some(g) = t.find("gr_text") else { assert false; return }
+    assert (nano(g.value("at", 0)) - 1382821).abs() <= 2
+    assert (nano(g.value("at", 1)) - 41332813).abs() <= 2
+    assert nano(g.value("at", 2)) == 35945396
 }
