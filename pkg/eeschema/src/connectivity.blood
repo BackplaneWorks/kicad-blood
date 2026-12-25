@@ -167,6 +167,12 @@ priv fn dsu_union(mut d: Dsu, a: u64, b: u64) {
 // - "{alias}" -> expanded via sheet bus_aliases
 // Returns (is_bus, members).
 pub fn expand_bus_members(raw: str, aliases: Vec<eeschema.schematic.BusAlias>) -> (bool, Vec<str>) {
+    let by_name: Map<str,Vec<str>> = Map.new()
+    for a in aliases { by_name.insert(a.name.trim(),a.members.clone()) }
+    expand_with_aliases(raw,by_name)
+}
+
+priv fn expand_with_aliases(raw: str,aliases: Map<str,Vec<str>>) -> (bool,Vec<str>) {
     let s = raw.trim()
     let n = s.len()
     if n == 0 {
@@ -197,23 +203,12 @@ pub fn expand_bus_members(raw: str, aliases: Vec<eeschema.schematic.BusAlias>) -
             "$prefix."
         }
 
-        // Check if inner is a single bus alias name
-        if !inner.contains(" ") && !inner.contains("\t") {
-            for alias in aliases {
-                if alias.name == inner {
-                    for am in alias.members {
-                        let sub = expand_bus_members(am, aliases)
-                        for m in sub.1 {
-                            if norm_prefix.is_empty() {
-                                members.push(m.clone())
-                            } else {
-                                members.push("$norm_prefix$m")
-                            }
-                        }
-                    }
-                    return (true, members)
-                }
-            }
+        // ERC resolves nested aliases, including vectors and mixed groups,
+        // and rejects cycles. Preserve the normalized outer prefix above.
+        if !aliases.is_empty() {
+            let .Some(group) = eeschema.erc.BusSchema.parse(s[open_brace..n],aliases) else { return (false,[s]) }
+            for leaf in group.leaves { members.push("$norm_prefix${leaf.name}") }
+            return (true,move members)
         }
 
         // Split whitespace-separated members inside braces
@@ -223,7 +218,7 @@ pub fn expand_bus_members(raw: str, aliases: Vec<eeschema.schematic.BusAlias>) -
             if t.is_empty() {
                 continue
             }
-            let sub = expand_bus_members(t, aliases)
+            let sub = expand_with_aliases(t, aliases)
             for m in sub.1 {
                 if norm_prefix.is_empty() {
                     members.push(m.clone())
@@ -472,6 +467,15 @@ priv struct PendingBusEntry {
 }
 
 pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
+    // Legacy sheet definitions take precedence over project aliases.
+    // Both ends of a hierarchical bus must expand the same member names.
+    let aliases: Map<str,Vec<str>> = Map.new()
+    for a in proj.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
+    for path in proj.sheets_by_file.keys_view() {
+        if proj.sheets_by_file.get_view(path) is .Some(sheet) {
+            for a in sheet.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
+        }
+    }
     // 1. Expand sheet hierarchy
     let sheets: Vec<SheetInstance> = []
     let root_uuid_path = "/${proj.root_uuid}"
@@ -607,7 +611,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
             // Register labels (local, hierarchical, global, and bus labels)
             for lbl in sh.labels {
                 let pk = pt_key(sheet_id, lbl.at)
-                let exp = expand_bus_members(lbl.text, sh.bus_aliases)
+                let exp = expand_with_aliases(lbl.text, aliases)
                 if exp.0 {
                     // Bus label!
                     let bnode = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pk.clone())
@@ -675,7 +679,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
             for sub in sh.sheets {
                 for sp in sub.pins {
                     let pk = pt_key(sheet_id, sp.at)
-                    let exp = expand_bus_members(sp.name, sh.bus_aliases)
+                    let exp = expand_with_aliases(sp.name, aliases)
                     if exp.0 {
                         let _ = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pk)
                         let k = "${sp.at.x}:${sp.at.y}"
@@ -907,7 +911,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
                         continue
                     }
                     for sp in sub.pins {
-                        let exp = expand_bus_members(sp.name, parent_sh.bus_aliases)
+                        let exp = expand_with_aliases(sp.name, aliases)
                         let matched_count: u64 = 0
                         let matched_shapes: Vec<eeschema.schematic.LabelShape> = []
 
