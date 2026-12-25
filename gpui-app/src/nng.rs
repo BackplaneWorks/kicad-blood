@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod action;
 mod plan;
 
 const MAX_FRAME: u64 = 1 << 30;
@@ -82,8 +83,9 @@ pub fn converse(
         // Validate the original client/token through the engine before invoking
         // the pane. Leave all engine turns before waiting for the GPUI thread.
         let select = kind(&request) == Some(plan::SELECT);
+        let run = kind(&request) == Some(action::RUN);
         let probe =
-            (review_cmd.is_some() || select || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -123,6 +125,8 @@ pub fn converse(
                 plan::get(&request, &reply, real, &client)
             } else if select {
                 plan::select(&request, reply, &client)
+            } else if run {
+                action::run(&request, reply, &client)
             } else {
                 plan::capabilities(&request, reply)
             }

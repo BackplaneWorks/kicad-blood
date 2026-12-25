@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/actions.rs"]
+mod actions;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
 #[path = "pane/back_annotate.rs"]
@@ -4184,9 +4186,33 @@ impl KicadBloodPane {
         let peers = self.other_panes();
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
+    /// A dialog, a list or a question is over the page.
+    fn overlaid(&self) -> bool {
+        self.prompt.is_some()
+            || self.ui.command_palette.is_open
+            || self.ui.export_dialog.is_open
+            || self.symbol_browser.is_open
+            || self.annotate_dialog.is_open
+            || self.fields.is_some()
+            || self.assign.is_some()
+            || self.printing.is_some()
+            || self.older.is_some()
+            || self.statistics.is_some()
+            || self.update_pcb_dialog.is_open
+            || self.back_annotation.is_some()
+            || self.spice_sim.is_open
+            || self.page_settings.is_some()
+            || self.bulk.is_some()
+            || self.variables.is_some()
+            || self.sync_pins.is_some()
+            || self.board_setup.is_open
+    }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
             return self.route_plan(request, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "action.run") {
+            return self.route_action(request, window, cx);
         }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
@@ -5335,24 +5361,7 @@ impl KicadBloodPane {
             self.ui.status_bar.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
         }
         self.show_review();
-        let overlay = self.prompt.is_some()
-            || self.ui.command_palette.is_open
-            || self.ui.export_dialog.is_open
-            || self.symbol_browser.is_open
-            || self.annotate_dialog.is_open
-            || self.fields.is_some()
-            || self.assign.is_some()
-            || self.printing.is_some()
-            || self.older.is_some()
-            || self.statistics.is_some()
-            || self.update_pcb_dialog.is_open
-            || self.back_annotation.is_some()
-            || self.spice_sim.is_open
-            || self.page_settings.is_some()
-            || self.bulk.is_some()
-            || self.variables.is_some()
-            || self.sync_pins.is_some()
-            || self.board_setup.is_open;
+        let overlay = self.overlaid();
         if let Some(older) = self.older.as_ref().map(|o| o.focus_handle(cx)).filter(|o| !o.contains_focused(window, cx)) {
             older.focus(window);
         }

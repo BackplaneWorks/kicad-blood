@@ -18,7 +18,7 @@ pub(super) fn documents(reply: &[u8]) -> Option<&[u8]> {
     )
 }
 
-fn response(reply: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+pub(super) fn response(reply: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
     let url = format!("type.googleapis.com/{name}");
     let any = [field(1, url.as_bytes()), field(2, data)].concat();
     [
@@ -35,22 +35,21 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
         && let Some(body) = payload(&reply, NAME)
     {
         // Capabilities describe the GUI, while commands depend on open documents.
-        let (mut advertised, mut get, mut select) = (false, false, false);
-        if fields(body, |key, _, data| {
-            advertised |= key == (5 << 3 | 2) && data == b"plan-select";
-            get |= key == (6 << 3 | 2) && data == GET.as_bytes();
-            select |= key == (6 << 3 | 2) && data == SELECT.as_bytes();
-        })
-        .is_none()
-        {
+        let mut said = vec![];
+        if fields(body, |key, _, data| said.push((key, data.to_vec()))).is_none() {
             return reply;
         }
+        let has = |n: u64, name: &str| said.iter().any(|(k, d)| *k == (n << 3 | 2) && d == name.as_bytes());
         let mut data = body.to_vec();
-        if !advertised {
-            data.extend(field(5, b"plan-select"));
-        }
-        if get && !select {
-            data.extend(field(6, SELECT.as_bytes()));
+        for (n, name, wanted) in [
+            (5, "plan-select", true),
+            (5, "runaction-frame", true),
+            (6, SELECT, has(6, GET)),
+            (6, action::RUN, true),
+        ] {
+            if wanted && !has(n, name) {
+                data.extend(field(n, name.as_bytes()));
+            }
         }
         if data.len() != body.len() {
             return response(&reply, NAME, &data);
@@ -76,7 +75,7 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 // Unlike part(), retain every occurrence of a repeated field.
-fn fields(mut bytes: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> Option<()> {
+pub(super) fn fields(mut bytes: &[u8], mut visit: impl FnMut(u64, u64, &[u8])) -> Option<()> {
     while !bytes.is_empty() {
         let key = varint(&mut bytes)?;
         if key < 8 {
@@ -238,7 +237,13 @@ mod tests {
         let answer = capabilities(&req, initial.clone());
         assert_eq!(
             payload(&answer, name).unwrap(),
-            [existing, field(5, b"plan-select")].concat()
+            [
+                existing,
+                field(5, b"plan-select"),
+                field(5, b"runaction-frame"),
+                field(6, action::RUN.as_bytes())
+            ]
+            .concat()
         );
         let board = field(6, GET.as_bytes());
         let command = field(6, SELECT.as_bytes());
