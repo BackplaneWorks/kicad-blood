@@ -39,6 +39,8 @@ CASES = {
     "sch-svg-bare": lambda b, out: ["sch", "export", "svg", "-e", "-n", "-o", f"{out}/", f"{b}.kicad_sch"],
     "sch-pdf-bare": lambda b, out: ["sch", "export", "pdf", "-e", "-n", "--exclude-pdf-property-popups", "--exclude-pdf-hierarchical-links",
                                     "--exclude-pdf-metadata", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
+    "sch-svg-variant": lambda b, out: ["sch", "export", "svg", "-e", "--variant", "B", "-o", f"{out}/", f"{b}.kicad_sch"],
+    "sch-pdf-variant": lambda b, out: ["sch", "export", "pdf", "--exclude-pdf-hierarchical-links", "--variant", "B", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "sch-pdf-menus": lambda b, out: ["sch", "export", "pdf", "--exclude-pdf-hierarchical-links", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "pcb-svg": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-svg-back": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", MORE, "-o", f"{out}/", f"{b}.kicad_pcb"],

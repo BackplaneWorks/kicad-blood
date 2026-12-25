@@ -101,16 +101,16 @@ def box(said, x, y, wide, tall, pen=0.254, margins=None, fill="UNFILLED", paint=
         spot("top_left", x, y), spot("bottom_right", x + wide, y + tall), letters(**how), said, edge, size("width", pen), fill, color(paint) if paint else "")
 
 
-def table(x, y, across, down, angle):
-    """Cells of 15 by 6 mm, turned as a whole."""
+def table(x, y, across, down, angle, said=None, wide=15):
+    """Cells of 15 by 6 mm, or WIDE ones, turned as a whole. SAID has their texts, row by row."""
     cells = []
     for j in range(down):
         for i in range(across):
-            at = {0: (x + 15 * i, y + 6 * j, 15, 6), 90: (x + 6 * j, y + 15 * (across - 1 - i), 6, 15),
+            at = {0: (x + wide * i, y + 6 * j, wide, 6), 90: (x + 6 * j, y + 15 * (across - 1 - i), 6, 15),
                   180: (x + 15 * (across - 1 - i), y + 6 * (down - 1 - j), 15, 6), 270: (x + 6 * (down - 1 - j), y + 15 * i, 6, 15)}[angle]
-            cells.append("cells { text_box { %s } column_span: 1 row_span: 1 }" % box("R%dC%d" % (j, i), *at, angle=angle)[1])
+            cells.append("cells { text_box { %s } column_span: 1 row_span: 1 }" % box(said[j * across + i] if said else "R%dC%d" % (j, i), *at, angle=angle)[1])
     line = lambda name, pen, style: "%s { %s style: SLS_%s }" % (name, size("width", pen), style)
-    long, short = "column_widths { value_nm: 15000000 }", "row_heights { value_nm: 6000000 }"
+    long, short = "column_widths { value_nm: %d }" % (wide * 1e6), "row_heights { value_nm: 6000000 }"
     return TABLE, """column_count: %d %s %s %s external_border: TSM_ENABLED header_separator: TSM_ENABLED row_separators: TSM_ENABLED
         column_separators: TSM_ENABLED %s %s""" % (across, " ".join([long] * across), " ".join([short] * down), " ".join(cells),
                                                   line("border_stroke", 0.3, "SOLID"), line("separators_stroke", 0.15, "DASH"))
@@ -183,14 +183,20 @@ def wire(*pts):
     return [("kiapi.schematic.types.SchematicLine", "%s %s type: SLT_WIRE" % (spot("start", *a), spot("end", *b))) for a, b in zip(pts, pts[1:])]
 
 
-def symbol(ref, x, y, way, mirror, items, dnp=False, more=""):
+def symbol(ref, x, y, way, mirror, items, dnp=False, more="", keywords=""):
     """A symbol with a body of its own, placed one way round."""
     kids = " ".join("items { item { [type.googleapis.com/%s] { %s } } }" % (i if isinstance(i, tuple) else (SHAPE, i)) for i in items)
     label = lambda name, said: '%s_field { name: "%s" text { %s attributes { %s } text: "%s" } visible: true }' % (
         name.lower(), name, spot("position", x, y), "size { x_nm: 1270000 y_nm: 1270000 }", said)
     return SYMBOL, """%s transform { orientation: SSO_%d %s } unit { unit: 1 } %s %s attributes { do_not_populate: %s }
-        definition { id { library_nickname: "shapes" entry_name: "Shapes" } %s unit_count: 1 } %s""" % (
-        spot("position", x, y), way, mirror, label("Reference", ref), label("Value", "Shapes"), "true" if dnp else "false", kids, more)
+        definition { id { library_nickname: "shapes" entry_name: "Shapes" } %s unit_count: 1 keywords: "%s" } %s""" % (
+        spot("position", x, y), way, mirror, label("Reference", ref), label("Value", "Shapes"), "true" if dnp else "false", kids, keywords, more)
+
+
+def variant(name, fields, **flags):
+    """What the variant NAME changes about a symbol: its FIELDS, and any FLAGS."""
+    return 'variants { variants { name: "%s" attributes { %s } %s } }' % (
+        name, " ".join("%s: true" % f for f in flags), " ".join('fields { key: "%s" value: "%s" }' % f for f in fields.items()))
 
 
 BODY = [
@@ -245,12 +251,24 @@ PHOTOS = [
 
 OF_PARTS = ["DNP", "UNIT", "VARIANT", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "SYMBOL_NAME", "SYMBOL_LIBRARY", "SYMBOL_DESCRIPTION",
             "SYMBOL_KEYWORDS", "SHORT_REFERENCE", "NET_NAME(1)", "SHORT_NET_NAME(1)", "NET_CLASS(1)", "PIN_NAME(2)", "NET_NAME(9)", "UNIT(1)", "REFERENCE(1)"]
+WITH_VARIANT = ["VALUE", "DNP", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "VARIANT", "VARIANT_DESC"]
 OF_NETS = ["NET_NAME", "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "DNP", "EXCLUDE_FROM_BOM", "OP", "SHEETNAME"]
 TWO_PINS = [shape(rect(-5.08, -5.08, 10.16, 10.16), 0.254), pin("1", "A", -10.16, 0, "RIGHT"), pin("2", "B", 10.16, 0, "LEFT")]
 
 
 def asks(names, of=""):
     return ["%s: ${%s%s}" % (n.replace("(", " ").replace(")", ""), of, n) for n in names]
+
+
+CELLS = [
+    "${ADDR}", "${ROW}/${COL}", "@{${ROW}*10+${COL}}", "${TITLE}",
+    '${CELL(\\"A0\\")}', "${CELL(0, 1)}", "${CELL( 0 , 2 )} mm", '${CELL(\\"b1\\")}',
+    '${CELL(\\"Z9\\")}', "${CELL(9, 9)}", "${CELL(1)}", "${CELL(a, b)}",
+    '${CELL(\\"9\\")}', '${CELL(\\"C3\\")}', '${CELL(\\"D3\\")}', "${CELL(${ROW}, 0)}",
+    "${row}", "${NOTHING}", "${SHEETNAME} ${#}", '${CELL(\\"D0\\")} ${ADDR}',
+    "\\\\${ROW}", "${CELL(5, 0)} ${COL}", "@{1+2}", "${CELL(-1, 0)}",
+]
+WORDS = "${REFERENCE} ${VALUE} ${SYMBOL_NAME} ${SYMBOL_LIBRARY} ${DESCRIPTION} ${SYMBOL_IS_POWER} ${NOTHING} @{1+2} ${DNP} ${FOOTPRINT_NAME}"
 
 
 SHEETS = {
@@ -267,6 +285,33 @@ SHEETS = {
         *[text(said, 25.4, 127 + 3.81 * i) for i, said in enumerate(asks(OF_PARTS[:12]) + asks(OF_NETS[:4]))],
         *[text(said, 101.6, 127 + 3.81 * i) for i, said in enumerate(asks(OF_PARTS, "X2:"))],
         box("\\n".join(asks(["VARIANT", "DNP", "NET_NAME", "SHEETNAME"]) + asks(OF_PARTS[:12], "X1:")), 177.8, 127, 76.2, 50.8),
+    ],
+    "cells": [
+        table(25.4, 25.4, 4, 6, 0, CELLS, 50),
+        *[label("Directive", said, 38.1 + 63.5 * i, 101.6, fields, "DOT", size("pin_length", 2.54))
+          for i, (said, fields) in enumerate([("F ${NET_NAME}", ["one"]), ("G ${SHORT_NET_NAME} @{2*3}", []), ("H ${F0} ${SHEETNAME}", ["two"])])],
+        *wire((25.4, 101.6), (190.5, 101.6)), label("Local", "NET", 30.48, 101.6, []),
+        symbol("X1", 63.5, 139.7, 0, "", TWO_PINS, keywords=WORDS),
+    ],
+    "escapes": [
+        *[f(said, i) for i, said in enumerate(["\\\\${TITLE}", "\\\\${TITLE} ${#}", "\\\\@{1+2} @{1+2}", "a\\\\b ${#}"]) for f in (
+            lambda said, i: text(said, 25.4, 25.4 + 5.08 * i), lambda said, i: box(said, 76.2, 25.4 + 10.16 * i, 50.8, 7.62),
+            lambda said, i: label("Hierarchical", "H%d " % i + said, 25.4, 76.2 + 15.24 * i, [said], "INPUT"),
+            lambda said, i: label("Global", "G%d " % i + said, 101.6, 76.2 + 15.24 * i, [said], "INPUT"),
+            lambda said, i: label("Directive", "F " + said, 177.8, 76.2 + 15.24 * i, ["x " + said], "DOT", size("pin_length", 2.54)))],
+        symbol("X1", 203.2, 38.1, 0, "", TWO_PINS + [text("\\\\${DNP} ${REFERENCE}", -5.08, -10.16)],
+               more="user_fields " + told("F0", "\\\\${VALUE} ${VALUE}", 200, 50.8)),
+    ],
+    "variants": [
+        *[symbol(ref, x, 50.8, 0, "", TWO_PINS + [text("${REFERENCE} ${VALUE} ${DNP}${EXCLUDE_FROM_BOM}", -5.08, -10.16)], dnp,
+                 " ".join("user_fields " + told("F%d" % i, f, x - 5.08, 63.5 + 2.54 * i) for i, f in enumerate(asks(WITH_VARIANT + ["F9"]) + ["plain"] * 2
+                          + asks(["VALUE", "DNP"], "X1:"))) + " " + more)
+          for ref, x, dnp, more in (("X1", 50.8, False, variant("B", {"Value": "Other", "F9": "changed"}, do_not_populate=1, exclude_from_bill_of_materials=1)),
+                                    ("X2", 111.76, True, variant("B", {"F9": "too"}, exclude_from_board=1, exclude_from_simulation=1)), ("X3", 172.72, True, ""))],
+        *[text(said, x, 116.84 + 3.81 * i) for x, of, how in ((25.4, "", ""), (76.2, "X1:", ""), (127, "X2:", ""), (177.8, "X1:", ":B"), (228.6, "X3:", ":none"))
+          for i, said in enumerate(asks([n + how for n in WITH_VARIANT + ["F9", "REFERENCE"]], of))],
+        *wire((60.96, 50.8), (101.6, 50.8)), label("Local", "NET ${X1:VALUE}", 66.04, 50.8, ["${X1:VALUE} ${X1:DNP}", "${VARIANT} ${DNP}"]),
+        box("${X1:VALUE} ${VARIANT} ${VARIANT_DESC}", 25.4, 160.02, 50.8, 7.62),
     ],
     "spins": [label("Global", "WAY%d" % i, 50.8 + 50.8 * i, 50.8 + 63.5 * j, ["first", "${SHORT_NET_NAME}", "a longer third"], shape, way=way)
               for j, shape in enumerate(["OUTPUT", "BIDI"]) for i, way in enumerate(["LEFT", "UP", "RIGHT", "BOTTOM"])],
@@ -354,12 +399,16 @@ SHEETS = {
 }
 
 
+# The variants of the sheets that have any.
+VARIANTS = {"variants": [("B", "the second one")]}
+
+
 def draw(cli, name):
     path = HERE / name / (name + ".kicad_sch")
-    fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])])
+    fill(cli, path, 1, [i if isinstance(i, tuple) else (SHAPE, i) for i in (SHEETS[name]() if callable(SHEETS[name]) else SHEETS[name])], VARIANTS.get(name, []))
 
 
-def fill(cli, path, kind, items):
+def fill(cli, path, kind, items, variants=()):
     """Puts ITEMS on an empty document: a schematic is of KIND 1, a board of 3."""
     name = path.stem
     if kind == 1 and "(uuid" in path.read_text().split("(lib_symbols", 1)[-1]:
@@ -382,6 +431,8 @@ def fill(cli, path, kind, items):
                 return r[3]
             doc = one(ask("OpenDocument", varint(8) + varint(kind) + ld(2, str(path))), 1)
             head = ld(1, ld(1, doc))
+            for v in variants:
+                ask("AddVariant", ld(1, doc) + ld(2, v[0]) + ld(3, v[1]))
             made = ask("CreateItems", head + b"".join(ld(2, ld(1, "type.googleapis.com/" + k) + ld(2, encode(k, t))) for k, t in items))
             ask("SaveDocument", ld(1, doc))
             print(name, len(items), "shapes,", len(made), "bytes of answer")

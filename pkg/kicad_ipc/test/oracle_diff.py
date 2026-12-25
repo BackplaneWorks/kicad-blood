@@ -3,7 +3,7 @@ compare the answers byte for byte. Only what is random or names the server is no
 ids, folder names.
 
 usage: python3 oracle_diff.py SERVER_BINARY BOARD.kicad_pcb ..."""
-import os, re, shutil, subprocess, sys, tempfile
+import os, re, shutil, struct, subprocess, sys, tempfile
 from collections import Counter
 from hashlib import sha256
 from kipc import *
@@ -128,6 +128,26 @@ def main(server, boards):
             assert status == "AS_OK" and manifest["version"] == one(caps, 1).decode()
             assert manifest["capabilities"] == [v.decode() for n, _, v in fields(caps) if n == 5]
             both("ping", C + "Ping", b"")
+            def xy(x, y):
+                return varint(8) + varint(x) + varint(16) + varint(y)
+
+            def angle(deg):
+                return ld(4, b"\x09" + struct.pack("<d", deg))
+
+            italic = (b"\x10\x03\x18\x01" + angle(90) + ld(6, b"\x08" + varint(90000))
+                      + b"\x38\x01" + ld(14, xy(1000000, 900000)))
+            multi = (angle(30) + b"\x29" + struct.pack("<d", 1.2) + b"\x40\x01\x58\x01\x60\x01"
+                     + ld(14, xy(1100000, 1200000)))
+            labels = [b"", ld(5, "H"), ld(5, "A{slash}B"),
+                      ld(2, xy(200000, -100000)) + ld(3, italic) + ld(5, "µ"),
+                      ld(3, multi) + ld(5, "H\nA")]
+            for i, sample in enumerate(labels):
+                both(f"text extents {i}", C + "GetTextExtents", ld(1, sample))
+            box = (ld(2, b"\x08" + varint(100)) + ld(3, xy(5000000, 3000000))
+                   + ld(4, ld(6, b"\x08" + varint(20000)) + ld(14, xy(500000, 500000)))
+                   + ld(6, "X") + b"\x40\x01")
+            both("text and box shapes", C + "GetTextAsShapes",
+                 b"".join(ld(1, ld(1, sample)) for sample in labels) + ld(1, ld(2, box)))
             both("no document", C + "GetOpenDocuments", varint(8) + varint(3))
             both("missing", C + "OpenDocument", varint(8) + varint(3) + ld(2, "/nonexistent/none.kicad_pro"), only_status=True)
             both("open", C + "OpenDocument", lambda s: varint(8) + varint(3) + ld(2, s.path))

@@ -75,6 +75,7 @@ shapes=("$ROOT"/test/parity/sch_shapes/*/*.kicad_sch)
 [ -e "$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch" ] && shapes+=("$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch")
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${shapes[@]}"
 python3 "$ROOT/test/parity/sch_dxf_diff.py" "$bin" "${shapes[@]}"
+python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg-variant sch-pdf-variant "$ROOT/test/parity/sch_shapes/variants/variants.kicad_sch"
 python3 "$ROOT/test/parity/png_diff.py" "$bin" sch sch-mono "$ROOT"/test/parity/sch_shapes/{images/images,texts/texts,pins/pins,flags/flags,photos/photos}
 # Arrows, dots and squares at the ends of lines on a board, and the variables of its texts and parts.
 boards=("$ROOT"/test/parity/pcb_shapes/*/*.kicad_pcb)

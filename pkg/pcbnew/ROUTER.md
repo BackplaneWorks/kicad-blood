@@ -422,6 +422,19 @@ layer in stack order. If its copper or hole spans the board, the
 selected routing pair wins. An endpoint on the current layer switches
 to the other member of the pair if the current layer belongs to it.
 
+Build `router_probe.via_span.main` as `PROBE` and run
+`python3 pkg/router_probe/via_span_oracle.py PROBE KICAD_SOURCE`.
+The script compiles the via helpers from a trusted KiCad source tree
+using a C++17 compiler. It checks every ordered pair of layer IDs 0–64
+on even copper counts 2–32, including disabled layers and equal endpoints.
+Each row covers automatic classification, explicit through, blind, buried
+and microvia requests, then the target from each enabled copper layer.
+The native probe matched all 67,600 classifications, 270,400 explicit
+types and 1,149,200 targets from the reference checkout at `b4f63751`.
+A separate comparison with the three functions in the installed Linux
+17.4 `_pcbnew.kiface` produced identical rows. These checks cover layer
+decisions independently of interactive routing.
+
 `python3 pkg/pcbnew/region_oracle.py PROBE --boards 60 --seed 100`
 compares with KiCad, where `PROBE` is `router_probe.selection.main`. It
 has both engines straighten detours round regions and rule areas.

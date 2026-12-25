@@ -1,0 +1,134 @@
+namespace kicad_ipc
+
+priv fn rpc_just(n: u64) -> i64 { if n == 1 { -1 } else if n == 3 { 1 } else { 0 } }
+
+priv fn rpc_point(v: [u8]) -> kicad_plot.P {
+    kicad_plot.P { x: int(v, 1), y: int(v, 2) }
+}
+
+// EDA_TEXT starts at 50 mil. An explicit attributes message replaces both dimensions.
+priv fn rpc_label(t: [u8], box: bool) -> kicad_plot.Label {
+    let field: u64 = if box { 4 } else { 3 }
+    let a = part(t, field)
+    let size = if box || has(t, field) { rpc_point(part(a, 14)) } else { kicad_plot.P { x: 1270000, y: 1270000 } }
+    let deg = double(part(a, 4), 1)
+    kicad_plot.Label {
+        text: kicad_doc.text_vars.unescaped(text(t, if box { 6 } else { 5 })),
+        at: if box { kicad_plot.P { x: 0, y: 0 } } else { rpc_point(part(t, 2)) },
+        w: size.x, h: size.y, angle: deg % 360.0,
+        hjust: rpc_just(uint(a, 2)), vjust: rpc_just(uint(a, 3)),
+        spacing: if has(a, 5) { double(a, 5) } else { 1.0 },
+        italic: uint(a, 7) != 0, bold: uint(a, 8) != 0, mirror: uint(a, 11) != 0,
+    }
+}
+
+priv fn rpc_text_invalid(a: [u8]) -> Option<Reply> {
+    let deg = double(part(a, 4), 1)
+    let spacing = double(a, 5)
+    if !std.f64.is_finite(deg) || !std.f64.is_finite(spacing) {
+        return .Some(refuse(BAD, "invalid text angle or spacing"))
+    }
+    let face = text(a, 1)
+    if !face.is_empty() && face != "KiCad Font" {
+        return .Some(refuse(UNIMPLEMENTED, "outline font text geometry"))
+    }
+    .None
+}
+
+priv fn rpc_text_extents(body: [u8]) -> Reply {
+    let t = part(body, 1)
+    let a = part(t, 3)
+    if rpc_text_invalid(a) is .Some(err) { return err }
+    let l = rpc_label(t, false)
+    let font = kicad_plot.Font.new()
+    let pen = kicad_plot.text_pen(int(part(a, 6), 1), l.w, l.h, l.bold, 0)
+    let b = font.text_box(l, pen, uint(a, 12) != 0)
+    let bounds = b
+    if l.angle != 0.0 {
+        let p = kicad_plot.spin_about(kicad_plot.P { x: b.x, y: b.y }, l.at, l.angle)
+        bounds = kicad_plot.box_of(p, p)
+        for x in [b.x, b.right()] {
+            for y in [b.y, b.bottom()] {
+                let q = kicad_plot.spin_about(kicad_plot.P { x, y }, l.at, l.angle)
+                bounds = bounds.join(kicad_plot.box_of(p, q))
+            }
+        }
+    }
+    let o = std.bytes.Bytes.new()
+    put_vec2(mut o, 1, bounds.x, bounds.y)
+    put_vec2(mut o, 2, bounds.w, bounds.h)
+    good("kiapi.common.types.Box2", move o)
+}
+
+priv fn rpc_text_segment(mut shapes: std.bytes.Bytes, a: kicad_plot.P, b: kicad_plot.P, width: i64, border: bool) {
+    let stroke = std.bytes.Bytes.new()
+    put_distance(mut stroke, 1, width)
+    if !border { put_uint(mut stroke, 2, 1) }
+    let attrs = std.bytes.Bytes.new()
+    put_message(mut attrs, 1, stroke)
+    if !border {
+        let color = std.bytes.Bytes.new()
+        put_double(mut color, 4, 1.0)
+        let fill = std.bytes.Bytes.new()
+        put_uint(mut fill, 1, 1)
+        put_message(mut fill, 2, color)
+        put_message(mut attrs, 2, fill)
+    }
+    let seg = std.bytes.Bytes.new()
+    put_vec2(mut seg, 1, a.x, a.y)
+    put_vec2(mut seg, 2, b.x, b.y)
+    let shape = std.bytes.Bytes.new()
+    put_message(mut shape, 3, attrs)
+    put_message(mut shape, 4, seg)
+    put_message(mut shapes, 1, shape)
+}
+
+priv fn rpc_text_shapes(body: [u8]) -> Reply {
+    let font = kicad_plot.Font.new()
+    let out = std.bytes.Bytes.new()
+    for f in every(body, 1) {
+        let msg = body[f.from..f.to]
+        let box = has(msg, 2)
+        let t = part(msg, if box { 2 } else { 1 })
+        let a = part(t, if box { 4 } else { 3 })
+        if rpc_text_invalid(a) is .Some(err) { return err }
+        let l = rpc_label(t, box)
+        let width = int(part(a, 6), 1)
+        let pen = kicad_plot.text_pen(width, l.w, l.h, l.bold, 0)
+        let shapes = std.bytes.Bytes.new()
+        // KiCad lays glyphs out with the requested width, then emits the effective pen.
+        for s in font.strokes(l, width) { rpc_text_segment(mut shapes, s.a, s.b, pen, false) }
+        if box && uint(t, 8) != 0 {
+            let p = rpc_point(part(t, 2))
+            let q = rpc_point(part(t, 3))
+            let corners = [p, kicad_plot.P { x: q.x, y: p.y }, q, kicad_plot.P { x: p.x, y: q.y }]
+            for i in 0..4 { rpc_text_segment(mut shapes, corners[i], corners[(i+1)%4], width, true) }
+        }
+        let entry = std.bytes.Bytes.new()
+        put_part(mut entry, 1, msg)
+        if shapes.len() > 0 { put_message(mut entry, 2, shapes) }
+        put_message(mut out, 1, entry)
+    }
+    good("kiapi.common.commands.GetTextAsShapesResponse", move out)
+}
+
+test "IPC stroke text default size, pen, bounds and segments" {
+    let t = std.bytes.Bytes.new()
+    put_text(mut t, 5, "H")
+    let one = std.bytes.Bytes.new()
+    put_message(mut one, 1, t)
+    let r = rpc_text_extents(one.view_of())
+    let b = r.body.view_of()
+    assert int(part(b, 1), 1) == -776363 && int(part(b, 1), 2) == -1021556
+    assert int(part(b, 2), 1) == 1552726 && int(part(b, 2), 2) == 2043113
+    let req = std.bytes.Bytes.new()
+    put_message(mut req, 1, one)
+    let drawn = rpc_text_shapes(req.view_of())
+    let strokes = part(part(drawn.body.view_of(), 1), 2)
+    assert every(strokes, 1).len() == 3
+    let f = every(strokes, 1)[0]
+    let first = strokes[f.from..f.to]
+    assert int(part(part(part(first, 3), 1), 1), 1) == 158750
+    let start = rpc_point(part(part(first, 4), 1))
+    assert start.x == -362857 && start.y == 587526
+}
