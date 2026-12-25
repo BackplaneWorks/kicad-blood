@@ -1,0 +1,867 @@
+/// What each person and agent has selected, and where the same parts, pins and
+/// nets are in the other open documents: schematic, board and multi-board
+/// system. Selections are no document edits; nothing here touches undo.
+namespace kicad_ipc
+
+priv const PICK_TTL: u64 = 600000
+priv const PICK_MAX_TTL: u64 = 86400000
+/// Of each list in an answer; `counts` has what there is.
+priv const PICK_LIST: u64 = 10000
+priv const PICKS: u64 = 4096
+priv const BOOKS: u64 = 16
+
+@derive(Copy, Eq, std.Show)
+priv enum What { Part, Pin, Net, Sheet, Board, Nothing }
+
+/// Something that can be selected, on one sheet of a schematic or on a board.
+priv struct Thing {
+    id: str
+    what: What
+    /// The board it belongs to, as `project_key` names it.
+    project: str = ""
+    sheet: str = ""
+    /// In a multi-board document "carrier:", before references and nets.
+    prefix: str = ""
+    reference: str = ""
+    number: str = ""
+    pads: Vec<str> = []
+    net: str = ""
+    /// The path a footprint has to its symbol.
+    link: str = ""
+    owner: str = ""
+}
+
+priv struct Groups { at: Map<str, u64>, rows: Vec<Vec<u64>> }
+
+priv fn groups() -> Groups { Groups { at: Map.new(), rows: [] } }
+
+priv fn group_add(mut g: Groups, key: str, i: u64) {
+    let k = match g.at.lookup(key) {
+        .Some(k) => k,
+        .None => { g.at.insert(key.clone(), g.rows.len()); g.rows.push([]); g.rows.len() - 1 },
+    }
+    g.rows[k].push(i)
+}
+
+priv fn group_of(g: Groups, key: str) -> Vec<u64> { if g.at.lookup(key) is .Some(k) { g.rows[k].clone() } else { [] } }
+
+/// The things of one document as it stands. A schematic is one document with all its sheets.
+priv struct Book {
+    path: str
+    /// sch, pcb, mbsch or mbasm
+    kind: str
+    project: str
+    /// What it was made from; anything else asks for a new one.
+    mark: str = ""
+    files: Vec<str> = []
+    /// Of every sheet its path of uuids and its file.
+    sheets: Vec<(str, str)> = []
+    things: Vec<Thing> = []
+    by_id: Groups
+    by_ref: Groups
+    by_pin: Groups
+    by_net: Groups
+    by_link: Groups
+    /// Pins by sheet and part.
+    by_owner: Groups
+}
+
+priv fn new_book(path: str, kind: str, project: str) -> Book {
+    Book { path: path.clone(), kind: kind.clone(), project: project.clone(), by_id: groups(), by_ref: groups(), by_pin: groups(), by_net: groups(), by_link: groups(), by_owner: groups() }
+}
+
+/// `named`: found by its reference. The texts of a footprint are not.
+priv fn book_add(mut b: Book, move t: Thing, named: bool) {
+    let i = b.things.len()
+    // A pad of an older file can be without an id; its number still finds it.
+    if !t.id.is_empty() { group_add(mut b.by_id, t.id, i) }
+    if t.what == .Part && named {
+        if !t.reference.is_empty() {
+            group_add(mut b.by_ref, t.reference, i)
+            if !t.prefix.is_empty() { group_add(mut b.by_ref, "${t.prefix}${t.reference}", i) }
+        }
+        if !t.link.is_empty() { group_add(mut b.by_link, t.link, i) }
+    }
+    if t.what == .Pin {
+        group_add(mut b.by_owner, "${t.sheet} ${t.owner}", i)
+        let numbers = t.pads.clone()
+        if !numbers.contains(t.number) { numbers.push(t.number.clone()) }
+        for n in numbers {
+            group_add(mut b.by_pin, "${t.reference}.$n", i)
+            if !t.prefix.is_empty() { group_add(mut b.by_pin, "${t.prefix}${t.reference}.$n", i) }
+        }
+    }
+    if !t.net.is_empty() {
+        group_add(mut b.by_net, t.net, i)
+        if !t.prefix.is_empty() { group_add(mut b.by_net, "${t.prefix}${t.net}", i) }
+    }
+    b.things.push(move t)
+}
+
+/// What one actor has selected on one sheet or board.
+priv struct Pick {
+    client: str
+    actor: str
+    path: str
+    sheet: str
+    /// Files of the document, one of which must stay open.
+    files: Vec<str>
+    revision: u64
+    expires: u64
+    target: Target
+    hover: str = ""
+}
+
+@derive(Eq)
+priv struct Target { uuids: Vec<str> = [], references: Vec<str> = [], pins: Vec<str> = [], nets: Vec<str> = [] }
+
+priv fn no_target(t: Target) -> bool { t.uuids.is_empty() && t.references.is_empty() && t.pins.is_empty() && t.nets.is_empty() }
+
+pub struct Selections {
+    priv books: Vec<Book> = []
+    priv picks: Vec<Pick> = []
+    priv revision: u64 = 0
+    /// When a document's selections last changed.
+    priv changed: Map<str, u64> = Map.new()
+    /// Multi-board files a client has named. They are read from disk.
+    priv systems: Vec<str> = []
+}
+
+priv fn touch(mut p: Selections, path: str) -> u64 {
+    p.revision += 1
+    p.changed.insert(path.clone(), p.revision)
+    p.revision
+}
+
+// ---- reading documents
+
+priv fn is_system(path: str) -> bool { path.ends_with(".kicad_mbsch") || path.ends_with(".kicad_mbasm") }
+
+/// The project a board or root schematic belongs to, without its extension.
+priv fn project_key(path: str) -> str needs { std.sys.Fs } {
+    let p = normalize_path(path)
+    let (dir, file) = cut(p)
+    let own = "$dir${stem(file)}"
+    for end in ["kicad_pro", "kicad_sch"] { if std.sys.Fs.exists("$own.$end") ?? false { return own } }
+    let only: Vec<str> = []
+    for e in std.sys.Fs.list(if dir.is_empty() { "." } else { dir.clone() }) catch { _ => return own } {
+        if e.name.ends_with(".kicad_pro") { only.push(e.name.clone()) }
+    }
+    if only.len() == 1 { "$dir${stem(only[0])}" } else { own }
+}
+
+priv fn stamped(path: str) -> str needs { std.sys.Fs } { let s = stamp(path); "$path ${s.0} ${s.1}\n" }
+
+priv fn live_mark(d: Open) -> str { "${d.path} ${d.id} ${kicad_doc.sequence(d.src.doc)}\n" }
+
+/// Changes when the document, one of its sheets or its project does.
+priv fn mark_of(s: Server, b: Book) -> str needs { std.sys.Fs } {
+    let out = ""
+    let open: Set<str> = Set.new()
+    for d in s.docs {
+        let p = normalize_path(d.path)
+        if b.files.contains(p) && b.kind == doc_word(d.kind) { open.insert(move p); out.push(live_mark(d)) }
+    }
+    for f in b.files { if !open.contains(f) { out.push(stamped(f)) } }
+    if b.kind == "sch" { out.push(stamped("${b.project}.kicad_pro")) }
+    out
+}
+
+priv fn keep(mut s: Server, move b: Book) -> u64 needs { std.sys.Fs } {
+    b.mark = mark_of(s, b)
+    s.selections.books.retain { o => o.path != b.path }
+    if s.selections.books.len() >= BOOKS + s.docs.len() { let _ = (try s.selections.books.remove(0)).ok() }
+    s.selections.books.push(move b)
+    s.selections.books.len() - 1
+}
+
+/// The book of `path` if it still says what the document does.
+priv fn kept(s: Server, path: str) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..s.selections.books.len() {
+        if s.selections.books[i].path == path && s.selections.books[i].mark == mark_of(s, s.selections.books[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn board_book(d: Open) -> Book needs { std.sys.Fs } fails { Failed } {
+    let path = normalize_path(d.path)
+    let text = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render ${d.file}" } }
+    let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { why } => fail Failed { why } }
+    let out = new_book(path, "pcb", project_key(path))
+    out.files.push(path.clone())
+    let project = out.project.clone()
+    let feet: Map<u64, u64> = Map.new()
+    for i in 0..b.fps.len() { feet.insert(b.fps[i].item, i) }
+    for i in 0..b.items.len() {
+        let it: view pcbnew.board.Item = b.items[i]
+        let t = Thing { id: it.uuid.clone(), what: .Nothing, project: project.clone() }
+        if it.net != 0 && it.net < b.nets.len() { t.net = b.nets[it.net].name.clone(); if !t.net.is_empty() { t.what = .Net } }
+        let fp = feet.lookup(i) ?? it.fp
+        if fp < b.fps.len() {
+            t.reference = b.fps[fp].reference.clone()
+            t.link = b.fps[fp].path.clone()
+            t.owner = b.items[b.fps[fp].item].uuid.clone()
+            if it.kind == .Pad {
+                t.number = b.pads[it.sub].number.clone()
+                if !t.number.is_empty() { t.what = .Pin; t.pads.push(t.number.clone()) }
+            } else if t.net.is_empty() { t.what = .Part }
+        }
+        book_add(mut out, move t, it.kind == .Footprint)
+    }
+    out
+}
+
+priv fn schematic_book(s: Server, root: str) -> Book needs { std.sys.Fs } fails { Failed } {
+    let texts: Map<str, str> = Map.new()
+    for d in s.docs {
+        if d.kind != DOC_SCH { continue }
+        texts.insert(normalize_path(d.path), kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render ${d.file}" } })
+    }
+    let key = project_key(root)
+    let project = (try std.sys.Fs.read_text("$key.kicad_pro")).ok() ?? ""
+    let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
+    let screens = eeschema.erc.load_screens_with_settings(root, texts, settings) catch { e => fail Failed { why: "cannot read ${e.file}" } }
+    // A nil project uuid stands for that of the root file.
+    if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" { settings.top_level_sheets[0].uuid = "" }
+    let out = new_book(root, "sch", key)
+    for x in screens { let f = normalize_path(x.file); if !out.files.contains(f) { out.files.push(f) } }
+    let files: Vec<str> = [normalize_path(x.file) for x in screens]
+    let m = eeschema.erc.Model.build(move screens, settings, cut(key).1)
+    let pads = kicad_cli.netlist.pin_pads(m, settings, root, project, texts) catch { kicad_plot.Unsupported { what } => fail Failed { why: "cannot read the $what" } }
+    for h in m.sheets { out.sheets.push((h.uuid_path.clone(), if h.screen < files.len() { files[h.screen].clone() } else { "" })) }
+    for y in m.symbols {
+        let sheet = m.sheets[y.sheet].uuid_path.clone()
+        book_add(mut out, Thing { id: y.id.clone(), what: .Part, project: key.clone(), link: "${under(sheet)}/${y.id}", sheet, reference: y.reference.clone() }, true)
+    }
+    for y in m.sheet_symbols { book_add(mut out, Thing { id: y.id.clone(), what: .Sheet, project: key.clone(), sheet: m.sheets[y.sheet].uuid_path.clone() }, false) }
+    for f in m.facts {
+        if f.kind == .Symbol || f.kind == .Sheet { continue }
+        let sheet = m.sheets[f.sheet].uuid_path.clone()
+        let net = if f.component < m.components.len() { m.components[f.component].name.clone() } else { "" }
+        let t = Thing { id: f.id.clone(), what: if net.is_empty() { .Nothing } else { .Net }, project: key.clone(), net, sheet }
+        if f.kind == .Pin && f.pin is .Some(p) {
+            t.what = .Pin
+            t.number = p.number.clone()
+            t.reference = f.reference.clone()
+            t.owner = f.owner.clone()
+            t.link = "${under(t.sheet)}/${f.owner}"
+            t.pads = kicad_cli.netlist.pads_on_board(pads, m, f.sheet, f.owner, p.number)
+        }
+        book_add(mut out, move t, false)
+    }
+    out
+}
+
+/// A sheet path without the root, as footprints write it.
+priv fn under(p: str) -> str { if p.len() > 37 { p[37..p.len()].clone() } else { "" } }
+
+priv fn system_book(path: str) -> Book needs { std.sys.Fs } fails { Failed } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Failed { why: "File not found: $path" } }
+    let dir = cut(path).0
+    let out = new_book(path, if path.ends_with(".kicad_mbsch") { "mbsch" } else { "mbasm" }, "")
+    out.files.push(path.clone())
+    if out.kind == "mbsch" {
+        let m = pcbnew.mb.read_schematic(text) catch { pcbnew.mb.Bad { why } => fail Failed { why } }
+        for b in m.modules {
+            let file = if b.pcb.is_empty() { b.schematic.clone() } else { b.pcb.clone() }
+            let key = if file.is_empty() { "" } else { project_key(file_from(dir, file)) }
+            let prefix = "${b.id}:"
+            book_add(mut out, Thing { id: b.id.clone(), what: .Board, project: key.clone() }, false)
+            for e in b.entries {
+                let id = "$prefix${e.reference}"
+                book_add(mut out, Thing { id: id.clone(), what: .Part, project: key.clone(), prefix: prefix.clone(), reference: e.reference.clone() }, true)
+                for p in e.pins {
+                    book_add(mut out, Thing { id: "$id.${p.number}", what: .Pin, project: key.clone(), prefix: prefix.clone(), reference: e.reference.clone(),
+                        number: p.number.clone(), pads: [p.number.clone()], net: p.net.clone(), owner: id.clone() }, false)
+                }
+            }
+        }
+        for c in m.connections { book_add(mut out, Thing { id: c.id.clone(), what: .Nothing }, false) }
+        return out
+    }
+    let m = pcbnew.mb.read_assembly(text) catch { pcbnew.mb.Bad { why } => fail Failed { why } }
+    let keys: Map<str, str> = Map.new()
+    for b in m.instances {
+        let key = if b.pcb.is_empty() { "" } else { project_key(file_from(dir, b.pcb)) }
+        keys.insert(b.id.clone(), key.clone())
+        book_add(mut out, Thing { id: b.id.clone(), what: .Board, project: key }, false)
+    }
+    for t in m.mates {
+        book_add(mut out, Thing { id: t.id.clone(), what: .Nothing }, false)
+        for (board, name) in [(t.from_instance.clone(), t.from_connector.clone()), (t.to_instance.clone(), t.to_connector.clone())] {
+            let id = "$board:$name"
+            if name.is_empty() || !group_of(out.by_id, id).is_empty() { continue }
+            book_add(mut out, Thing { id, what: .Part, project: keys.lookup(board) ?? "", prefix: "$board:", reference: name.clone() }, true)
+        }
+    }
+    out
+}
+
+/// The book of an open document. A sheet's is that of the schematic it is part of.
+priv fn book_of(mut s: Server, i: u64) -> u64 needs { std.sys.Fs } fails { Failed } {
+    let path = normalize_path(s.docs[i].path)
+    if s.docs[i].kind == DOC_PCB {
+        if kept(s, path) is .Some(k) { return k }
+        let b = board_book(s.docs[i])?
+        return keep(mut s, move b)
+    }
+    for k in 0..s.selections.books.len() {
+        if s.selections.books[k].kind == "sch" && s.selections.books[k].files.contains(path) && s.selections.books[k].mark == mark_of(s, s.selections.books[k]) { return k }
+    }
+    let own = std.sys.Fs.exists("${path[0..path.len() - stem_end(path)]}.kicad_pro") ?? false
+    if !own && project_root_schematic(s.docs[i]) is .Some(root) && root != path {
+        // A sheet the project does not use stands alone.
+        if (try schematic_book(s, root)) is .Ok(b) && b.files.contains(path) { return keep(mut s, move b) }
+    }
+    let b = schematic_book(s, path)?
+    keep(mut s, move b)
+}
+
+/// How long the extension is, with its dot.
+priv fn stem_end(path: str) -> u64 { if last_at(path, ".") is .Some(i) { path.len() - i } else { 0 } }
+
+priv fn system_of(mut s: Server, path: str) -> u64 needs { std.sys.Fs } fails { Failed } {
+    if kept(s, path) is .Some(k) { return k }
+    let b = system_book(path)?
+    if !s.selections.systems.contains(path) { s.selections.systems.push(path.clone()) }
+    keep(mut s, move b)
+}
+
+/// Paths of the open documents, a schematic once however many of its sheets are open.
+priv fn open_books(mut s: Server) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..s.docs.len() {
+        let path = normalize_path(s.docs[i].path)
+        if (try book_of(mut s, i)) is .Ok(k) { path = s.selections.books[k].path.clone() }
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// The book of a path `open_books` gave, or of a multi-board file.
+priv fn book_at(mut s: Server, path: str) -> u64 needs { std.sys.Fs } fails { Failed } {
+    if is_system(path) { return system_of(mut s, path)? }
+    for i in 0..s.docs.len() {
+        if normalize_path(s.docs[i].path) == path { return book_of(mut s, i)? }
+    }
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind != DOC_SCH { continue }
+        let k = book_of(mut s, i) catch { _ => continue }
+        if s.selections.books[k].path == path { return k }
+    }
+    fail Failed { why: "doc_id names no open document; ListDocuments gives them" }
+}
+
+/// The document a request means. Without a name there must be only one it can be.
+priv fn meant(mut s: Server, id: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if is_system(id) {
+        let path = normalize_path(id)
+        let _ = system_of(mut s, path)?
+        return path
+    }
+    let open = open_books(mut s)
+    let found: Vec<str> = []
+    if id.is_empty() { found = open.clone() }
+    else {
+        let want = normalize_path(id)
+        for p in open {
+            let sheet = p.ends_with(".kicad_sch")
+            if p == want { return p.clone() }
+            if cut(p).1 == id || (id == "sch" && sheet) || (id == "pcb" && !sheet) { found.push(p.clone()) }
+        }
+        // A sheet stands for its schematic.
+        for i in 0..s.docs.len() {
+            let here = normalize_path(s.docs[i].path)
+            if here != want && s.docs[i].file != id { continue }
+            let k = book_of(mut s, i) catch { _ => continue }
+            if here == want { return s.selections.books[k].path.clone() }
+            let p = s.selections.books[k].path.clone()
+            if !found.contains(p) { found.push(p) }
+        }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if s.docs.is_empty() { fail Failed { why: "no document is open" } }
+    if found.is_empty() { fail Failed { why: "doc_id names no open document; ListDocuments gives them" } }
+    fail Failed { why: "several documents are open, give doc_id: ${std.text.join(found, ", ")}" }
+}
+
+// ---- finding things
+
+@derive(Copy)
+priv struct Found { thing: u64, what: What }
+
+priv struct Lookup { hits: Vec<Found> = [], loose: Vec<str> = [], missing: Target = Target {} }
+
+priv const PICK_KEYS: [str; 4] = ["uuids", "references", "pins", "nets"]
+
+priv fn asks(v: std.json.Value) -> bool {
+    for k in PICK_KEYS { if v.get_view(k) is .Some(x) && !x.is_null() { return true } }
+    false
+}
+
+/// What is wrong with a request's fields, or "".
+priv fn bad_pick(v: std.json.Value) -> str {
+    for k in PICK_KEYS {
+        let .Some(x) = v.get_view(k) else { continue }
+        if x.is_null() { continue }
+        if !x.is_array() { return "$k must be a list of texts" }
+        for i in 0..x.len() { if x.at_view(i) is .Some(e) && (e.as_str() ?? "").is_empty() { return "$k must be a list of texts" } }
+    }
+    for k in ["ttl_ms", "wait_ms", "since_revision"] { if v.get_view(k) is .Some(x) && x.as_u64().is_none() { return "$k must be a nonnegative integer" } }
+    for k in ["doc_id", "to_doc_id", "sheet_path", "actor", "epoch", "hover"] {
+        if v.get_view(k) is .Some(x) && !x.is_null() && x.as_str().is_none() { return "$k must be a text" }
+    }
+    for k in ["add", "all"] { if v.get_view(k) is .Some(x) && x.as_bool().is_none() { return "$k must be true or false" } }
+    ""
+}
+
+/// The document whose file shows on this sheet has the item, though it is no part, pin or net.
+priv fn drawn(s: Server, b: Book, sheet: str, id: str) -> bool {
+    let files: Vec<str> = []
+    if b.kind == "sch" { for h in b.sheets { if sheet.is_empty() || h.0 == sheet { files.push(h.1.clone()) } } } else { files.push(b.path.clone()) }
+    for d in s.docs { if files.contains(normalize_path(d.path)) && kicad_doc.item(d.src.doc, id).is_some() { return true } }
+    false
+}
+
+priv fn look_up(s: Server, b: Book, sheet: str, q: Target) -> Lookup {
+    let out = Lookup {}
+    for id in q.uuids {
+        let got = false
+        for i in group_of(b.by_id, id) { if sheet.is_empty() || b.things[i].sheet == sheet { got = true; out.hits.push(Found { thing: i, what: b.things[i].what }) } }
+        if got { continue }
+        if drawn(s, b, sheet, id) { out.loose.push(id.clone()) } else { out.missing.uuids.push(id.clone()) }
+    }
+    for (names, what) in [(q.references.clone(), What.Part), (q.pins.clone(), What.Pin), (q.nets.clone(), What.Net)] {
+        for n in names {
+            let got = false
+            for i in (match what { .Part => group_of(b.by_ref, n), .Pin => group_of(b.by_pin, n), _ => group_of(b.by_net, n) }) {
+                if sheet.is_empty() || b.things[i].sheet == sheet { got = true; out.hits.push(Found { thing: i, what }) }
+            }
+            if got { continue }
+            match what { .Part => out.missing.references.push(n.clone()), .Pin => out.missing.pins.push(n.clone()), _ => out.missing.nets.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn once(mut seen: Set<str>, mut to: Vec<str>, name: str) { if seen.insert(name.clone()) { to.push(name.clone()) } }
+
+/// Those hits as ids and names.
+priv fn target_of(b: Book, hits: [Found], loose: [str]) -> Target {
+    let t = Target {}
+    let (ids, refs, pins, nets) = (Set<str>.new(), Set<str>.new(), Set<str>.new(), Set<str>.new())
+    for h in hits {
+        let x: view Thing = b.things[h.thing]
+        if !x.id.is_empty() { once(mut ids, mut t.uuids, x.id) }
+        match h.what {
+            .Part => if !x.reference.is_empty() { once(mut refs, mut t.references, "${x.prefix}${x.reference}") },
+            .Pin => once(mut pins, mut t.pins, "${x.prefix}${x.reference}.${x.number}"),
+            .Net => once(mut nets, mut t.nets, "${x.prefix}${x.net}"),
+            _ => (),
+        }
+    }
+    for id in loose { once(mut ids, mut t.uuids, id) }
+    t
+}
+
+/// A part, pin or net with what finds it in another document.
+priv struct Probe { what: What, project: str, reference: str = "", link: str = "", pads: Vec<str> = [], net: str = "" }
+
+priv fn probe_of(t: Thing, what: What) -> Probe {
+    Probe { what, project: t.project.clone(), reference: t.reference.clone(), link: t.link.clone(), pads: t.pads.clone(), net: t.net.clone() }
+}
+
+priv fn probes(b: Book, hits: [Found]) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    let seen: Set<str> = Set.new()
+    for h in hits {
+        let t: view Thing = b.things[h.thing]
+        if h.what == .Nothing { continue }
+        if h.what == .Sheet {
+            // All parts on the sheet and those below it.
+            let path = "${t.sheet}/${t.id}"
+            for x in b.things { if x.what == .Part && (x.sheet == path || x.sheet.starts_with("$path/")) { out.push(probe_of(x, .Part)) } }
+            continue
+        }
+        // A net is asked for once, not for each of its wires.
+        if h.what == .Net && !seen.insert("${t.project}\n${t.net}") { continue }
+        out.push(probe_of(t, h.what))
+    }
+    out
+}
+
+priv fn parts(b: Book, p: Probe) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let reference = p.reference.clone()
+    // The link first: the reference may have changed on one side only.
+    if !p.link.is_empty() {
+        for i in group_of(b.by_link, p.link) { if b.things[i].project == p.project { out.push(i); reference = b.things[i].reference.clone() } }
+    }
+    let linked = !out.is_empty()
+    if linked && b.kind != "sch" { return out }
+    if reference.is_empty() || reference.starts_with("#") || reference.ends_with("?") { return out }
+    // A part of several units has a symbol for each, and only one of them is linked.
+    for i in group_of(b.by_ref, reference) {
+        let t: view Thing = b.things[i]
+        if t.project != p.project || t.reference != reference || out.contains(i) { continue }
+        if linked && t.id == b.things[out[0]].id { continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn matches(b: Book, list: [Probe]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for p in list {
+        match p.what {
+            .Part => for i in parts(b, p) { out.push(Found { thing: i, what: .Part }) },
+            .Pin => for i in parts(b, p) {
+                for k in group_of(b.by_owner, "${b.things[i].sheet} ${b.things[i].id}") {
+                    if b.things[k].pads.any({ n => p.pads.contains(n) }) { out.push(Found { thing: k, what: .Pin }) }
+                }
+            },
+            .Net => for i in group_of(b.by_net, p.net) {
+                if b.things[i].project == p.project && b.things[i].net == p.net { out.push(Found { thing: i, what: .Net }) }
+            },
+            .Board => for i in 0..b.things.len() {
+                if b.things[i].what == .Board && b.things[i].project == p.project { out.push(Found { thing: i, what: .Board }) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+// ---- answers
+
+priv fn list_field(mut w: std.json.Writer, name: str, list: [str]) {
+    w.key(name)
+    w.begin_array()
+    for i in 0..std.num.min(list.len(), PICK_LIST) { w.str(list[i]) }
+    w.end_array()
+}
+
+priv fn target_fields(mut w: std.json.Writer, t: Target) {
+    list_field(mut w, "uuids", t.uuids)
+    list_field(mut w, "references", t.references)
+    list_field(mut w, "pins", t.pins)
+    list_field(mut w, "nets", t.nets)
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("uuids", t.uuids.len())
+    w.field_u64("references", t.references.len())
+    w.field_u64("pins", t.pins.len())
+    w.field_u64("nets", t.nets.len())
+    w.end_object()
+    w.field_bool("truncated", t.uuids.len() > PICK_LIST || t.references.len() > PICK_LIST || t.pins.len() > PICK_LIST || t.nets.len() > PICK_LIST)
+}
+
+priv fn missing_field(mut w: std.json.Writer, t: Target) {
+    w.key("not_found")
+    w.begin_object()
+    list_field(mut w, "uuids", t.uuids)
+    list_field(mut w, "references", t.references)
+    list_field(mut w, "pins", t.pins)
+    list_field(mut w, "nets", t.nets)
+    w.end_object()
+}
+
+priv fn kind_word(path: str) -> str {
+    if path.ends_with(".kicad_pcb") { "pcb" } else if path.ends_with(".kicad_mbsch") { "mbsch" } else if path.ends_with(".kicad_mbasm") { "mbasm" } else { "sch" }
+}
+
+/// The document, its sheet and what is on it, as fields of the object being written.
+priv fn place_fields(mut w: std.json.Writer, path: str, project: str, sheet: str, file: str, t: Target) {
+    w.key("document")
+    w.begin_object()
+    w.field_str("doc_id", path)
+    w.field_str("kind", kind_word(path))
+    w.field_str("path", path)
+    w.field_str("project", if project.is_empty() { "" } else { "$project.kicad_pro" })
+    w.end_object()
+    w.field_str("sheet_path", sheet)
+    w.field_str("sheet_file", file)
+    target_fields(mut w, t)
+}
+
+priv fn pick_object(mut w: std.json.Writer, s: Server, p: Pick, now: u64) {
+    let (project, file) = ("", "")
+    for b in s.selections.books {
+        if b.path != p.path { continue }
+        project = b.project.clone()
+        for h in b.sheets { if h.0 == p.sheet { file = h.1.clone() } }
+    }
+    w.begin_object()
+    w.field_str("client", p.client)
+    w.field_str("actor", p.actor)
+    w.field_u64("revision", p.revision)
+    w.field_u64("expires_in_ms", if p.expires > now { p.expires - now } else { 0 })
+    w.key("target")
+    w.begin_object()
+    place_fields(mut w, p.path, project, p.sheet, file, p.target)
+    w.field_str("hover", p.hover)
+    w.end_object()
+    w.end_object()
+}
+
+// ---- commands
+
+/// Selections that ran out, or whose document was closed.
+priv fn prune(mut s: Server, now: u64) needs { std.sys.Fs } {
+    let open: Set<str> = Set.new()
+    for d in s.docs { open.insert(normalize_path(d.path)) }
+    let gone: Vec<str> = []
+    let left: Vec<Pick> = []
+    for p in s.selections.picks {
+        let there = if is_system(p.path) { std.sys.Fs.exists(p.path) ?? false } else { p.files.any({ f => open.contains(f) }) }
+        if there && p.expires > now { left.push(p.clone()) } else { gone.push(p.path.clone()) }
+    }
+    if gone.is_empty() { return }
+    s.selections.picks = move left
+    for g in gone { let _ = touch(mut s.selections, g) }
+}
+
+priv fn read_target(v: std.json.Value) -> Target { Target { uuids: jl(v, "uuids"), references: jl(v, "references"), pins: jl(v, "pins"), nets: jl(v, "nets") } }
+
+priv fn check_sheet(b: Book, sheet: str) -> str {
+    if sheet.is_empty() { return "" }
+    if b.kind != "sch" { return "sheet_path is for schematics; ${b.path} is none" }
+    for h in b.sheets { if h.0 == sheet { return "" } }
+    "no sheet $sheet in ${b.path}; its sheets are ${std.text.join([h.0.clone() for h in b.sheets], ", ")}"
+}
+
+priv fn selection_rpc(mut s: Server, c: Call, rpc: str, v: std.json.Value, mut again: u64) -> Reply needs { std.sys.Fs } {
+    let why = bad_pick(v)
+    if !why.is_empty() { return refuse(BAD, why) }
+    prune(mut s, c.now)
+    let json = try {
+        match rpc {
+            "SetSelection" => set_selection(mut s, c, v)?,
+            "GetSelection" => get_selection(mut s, c, v, mut again)?,
+            _ => probe_selection(mut s, c, v)?,
+        }
+    } catch { Failed { why } => return refuse(BAD, why) }
+    answer(c, json)
+}
+
+priv fn own_client(c: Call) -> str { if c.client.is_empty() { "agent" } else { c.client.clone() } }
+
+/// Who selects: the client, or one of the people it speaks for.
+priv fn chooser(c: Call, v: std.json.Value) -> str { let a = js(v, "actor"); if a.is_empty() { own_client(c) } else { a } }
+
+priv fn state_head(mut w: std.json.Writer, s: Server, revision: u64) {
+    w.field_str("epoch", epoch_of(s))
+    w.field_u64("revision", revision)
+}
+
+/// Another run of the server counts its revisions anew.
+priv fn epoch_of(s: Server) -> str { s.token.clone() }
+
+priv fn set_selection(mut s: Server, c: Call, v: std.json.Value) -> str needs { std.sys.Fs } fails { Failed } {
+    let (client, actor) = (own_client(c), chooser(c, v))
+    let sheet = js(v, "sheet_path")
+    let q = read_target(v)
+    let hover = v.get_view("hover").is_some()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    if jb(v, "all") && (!no_target(q) || !js(v, "doc_id").is_empty() || !sheet.is_empty() || jb(v, "add")) {
+        fail Failed { why: "all clears every document of the actor and goes with nothing else" }
+    }
+    if no_target(q) && (asks(v) || !hover) && !jb(v, "add") {
+        // Clear a sheet, a document, or everything.
+        let path = if jb(v, "all") { "" } else { meant(mut s, js(v, "doc_id"))? }
+        if !sheet.is_empty() { let k = book_at(mut s, path)?; let bad = check_sheet(s.selections.books[k], sheet); if !bad.is_empty() { fail Failed { why: bad } } }
+        let gone: Vec<str> = []
+        for p in s.selections.picks {
+            if p.client == client && p.actor == actor && (path.is_empty() || p.path == path) && (sheet.is_empty() || p.sheet == sheet) { gone.push(p.path.clone()) }
+        }
+        s.selections.picks.retain { p => !(p.client == client && p.actor == actor && (path.is_empty() || p.path == path) && (sheet.is_empty() || p.sheet == sheet)) }
+        for g in gone { let _ = touch(mut s.selections, g) }
+        state_head(mut w, s, if path.is_empty() { s.selections.revision } else { s.selections.changed.lookup(path) ?? 0 })
+        w.field_str("client", client)
+        w.field_str("actor", actor)
+        w.field_u64("cleared", gone.len())
+        w.key("selection")
+        w.null()
+        missing_field(mut w, Target {})
+        w.end_object()
+        return w.finish()
+    }
+    let path = meant(mut s, js(v, "doc_id"))?
+    let k = book_at(mut s, path)?
+    let bad = check_sheet(s.selections.books[k], sheet)
+    if !bad.is_empty() { fail Failed { why: bad } }
+    let got = look_up(s, s.selections.books[k], sheet, q)
+    if sheet.is_empty() && s.selections.books[k].kind == "sch" { sheet = only_sheet(s, s.selections.books[k], got)? }
+    let target = target_of(s.selections.books[k], got.hits, got.loose)
+    let before: Option<u64> = .None
+    for i in 0..s.selections.picks.len() {
+        let p: view Pick = s.selections.picks[i]
+        if p.client == client && p.actor == actor && p.path == path && p.sheet == sheet { before = .Some(i) }
+    }
+    let over = js(v, "hover")
+    if before is .Some(i) {
+        if !hover { over = s.selections.picks[i].hover.clone() }
+        // Pointing at something keeps what is selected.
+        if jb(v, "add") || !asks(v) { target = with_more(s.selections.picks[i].target, target) }
+    }
+    let ttl = ju(v, "ttl_ms")
+    let expires = c.now + if ttl == 0 { PICK_TTL } else { std.num.min(ttl, PICK_MAX_TTL) }
+    let at = match before {
+        .Some(i) => {
+            s.selections.picks[i].expires = expires
+            // The same again only renews it and wakes nobody.
+            if s.selections.picks[i].target != target || s.selections.picks[i].hover != over {
+                s.selections.picks[i].target = move target
+                s.selections.picks[i].hover = move over
+                s.selections.picks[i].revision = touch(mut s.selections, path)
+            }
+            i
+        },
+        .None => {
+            if s.selections.picks.len() >= PICKS { fail Failed { why: "too many selections; clear some" } }
+            let files = s.selections.books[k].files.clone()
+            let revision = touch(mut s.selections, path)
+            s.selections.picks.push(Pick { client: client.clone(), actor: actor.clone(), path: path.clone(), sheet, files, revision, expires, target: move target, hover: move over })
+            s.selections.picks.len() - 1
+        },
+    }
+    state_head(mut w, s, s.selections.changed.lookup(path) ?? 0)
+    w.field_str("client", client)
+    w.field_str("actor", actor)
+    w.field_u64("cleared", 0)
+    w.key("selection")
+    pick_object(mut w, s, s.selections.picks[at], c.now)
+    missing_field(mut w, got.missing)
+    w.end_object()
+    w.finish()
+}
+
+priv fn with_more(a: Target, b: Target) -> Target {
+    let out = a.clone()
+    let ids: Set<str> = Set.new()
+    for x in a.uuids { ids.insert(x.clone()) }
+    for x in b.uuids { once(mut ids, mut out.uuids, x) }
+    let refs: Set<str> = Set.new()
+    for x in a.references { refs.insert(x.clone()) }
+    for x in b.references { once(mut refs, mut out.references, x) }
+    let pins: Set<str> = Set.new()
+    for x in a.pins { pins.insert(x.clone()) }
+    for x in b.pins { once(mut pins, mut out.pins, x) }
+    let nets: Set<str> = Set.new()
+    for x in a.nets { nets.insert(x.clone()) }
+    for x in b.nets { once(mut nets, mut out.nets, x) }
+    out
+}
+
+/// The one sheet a selection given without one is on.
+priv fn only_sheet(s: Server, b: Book, got: Lookup) -> str fails { Failed } {
+    if b.sheets.len() == 1 { return b.sheets[0].0.clone() }
+    let on: Vec<str> = []
+    for h in got.hits { if !on.contains(b.things[h.thing].sheet) { on.push(b.things[h.thing].sheet.clone()) } }
+    for id in got.loose { for h in b.sheets { if !on.contains(h.0) && drawn(s, b, h.0, id) { on.push(h.0.clone()) } } }
+    if on.len() == 1 { return on[0].clone() }
+    let where = if on.is_empty() { [h.0.clone() for h in b.sheets] } else { move on }
+    fail Failed { why: "give sheet_path, one of ${std.text.join(where, ", ")}" }
+}
+
+priv fn get_selection(mut s: Server, c: Call, v: std.json.Value, mut again: u64) -> str needs { std.sys.Fs } fails { Failed } {
+    let id = js(v, "doc_id")
+    let path = if id.is_empty() { "" } else { meant(mut s, id)? }
+    let (sheet, actor) = (js(v, "sheet_path"), js(v, "actor"))
+    if !sheet.is_empty() {
+        if path.is_empty() { path = meant(mut s, "")? }
+        let k = book_at(mut s, path)?
+        let bad = check_sheet(s.selections.books[k], sheet)
+        if !bad.is_empty() { fail Failed { why: bad } }
+    }
+    let revision = if path.is_empty() { s.selections.revision } else { s.selections.changed.lookup(path) ?? 0 }
+    let until = c.arrived + std.num.min(ju(v, "wait_ms"), MAX_WAIT)
+    let epoch = js(v, "epoch")
+    let same = epoch.is_empty() || epoch == epoch_of(s)
+    if same && v.get_view("since_revision").is_some() && ju(v, "since_revision") == revision && until > c.now {
+        // A selection that runs out before is a change as well.
+        again = until
+        for p in s.selections.picks { if (path.is_empty() || p.path == path) && p.expires < again { again = p.expires } }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    state_head(mut w, s, revision)
+    w.key("selections")
+    w.begin_array()
+    for p in s.selections.picks {
+        if (path.is_empty() || p.path == path) && (sheet.is_empty() || p.sheet == sheet) && (actor.is_empty() || p.actor == actor) { pick_object(mut w, s, p, c.now) }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Where the given things, or those the actor has selected, are in the other documents. Selects nothing.
+priv fn probe_selection(mut s: Server, c: Call, v: std.json.Value) -> str needs { std.sys.Fs } fails { Failed } {
+    let path = meant(mut s, js(v, "doc_id"))?
+    let sheet = js(v, "sheet_path")
+    let to = js(v, "to_doc_id")
+    let k = book_at(mut s, path)?
+    let bad = check_sheet(s.selections.books[k], sheet)
+    if !bad.is_empty() { fail Failed { why: bad } }
+    let got = Lookup {}
+    if asks(v) { got = look_up(s, s.selections.books[k], sheet, read_target(v)) }
+    else {
+        let (client, actor) = (own_client(c), chooser(c, v))
+        for p in s.selections.picks {
+            if p.client != client || p.actor != actor || p.path != path || (!sheet.is_empty() && p.sheet != sheet) { continue }
+            for h in look_up(s, s.selections.books[k], p.sheet, Target { uuids: p.target.uuids.clone() }).hits {
+                // An item of a selected net is that net.
+                got.hits.push(h)
+            }
+        }
+    }
+    let source = target_of(s.selections.books[k], got.hits, got.loose)
+    let asked = probes(s.selections.books[k], got.hits)
+    let project = s.selections.books[k].project.clone()
+    let there: Vec<str> = []
+    if to.is_empty() {
+        for p in open_books(mut s) { if p != path { there.push(p.clone()) } }
+        for p in s.selections.systems { if p != path && (std.sys.Fs.exists(p) ?? false) { there.push(p.clone()) } }
+    } else { there.push(meant(mut s, to)?) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("source")
+    w.begin_object()
+    place_fields(mut w, path, project, sheet, "", source)
+    w.end_object()
+    w.key("targets")
+    w.begin_array()
+    let unread: Vec<str> = []
+    for p in there {
+        let n = book_at(mut s, p) catch { Failed { why } => { unread.push("$p: $why"); continue } }
+        let b: view Book = s.selections.books[n]
+        // The whole of a board that a system names has nothing to list.
+        if b.kind == "sch" || b.kind == "pcb" {
+            if asked.any({ q => q.what == .Board && q.project == b.project }) {
+                w.begin_object()
+                place_fields(mut w, b.path, b.project, "", "", Target {})
+                w.end_object()
+            }
+        }
+        let hits = matches(b, asked)
+        if hits.is_empty() { continue }
+        let sheets: Vec<(str, str)> = if b.kind == "sch" { b.sheets.clone() } else { [("", "")] }
+        for h in sheets {
+            let here: Vec<Found> = [x for x in hits if b.things[x.thing].sheet == h.0]
+            if here.is_empty() { continue }
+            w.begin_object()
+            place_fields(mut w, b.path, b.project, h.0, h.1, target_of(b, here, []))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    missing_field(mut w, got.missing)
+    list_field(mut w, "unread", unread)
+    w.end_object()
+    w.finish()
+}

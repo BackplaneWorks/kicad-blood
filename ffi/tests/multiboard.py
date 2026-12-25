@@ -16,6 +16,39 @@ def probe(doc, op, req):
     )
 
 
+def check_push(lib, sch, root):
+    edit = dict(action="reverse", kind="connection", id="CONN_MEZZ")
+    reverse = sch.op("multiboard.edit", edits=[edit])
+    source = reverse["answer"]["source"]
+    tx = sch.begin("editor").value
+    assert sch.op("multiboard.commit", tx=tx, base_seq=reverse["base_seq"], source=source) == {"ok": True}
+    state = sch.op("multiboard.validate")
+    diff = state["answer"]["push_diff_json"]
+    assert json.loads(diff)["action_count"] == 4
+    req = dict(expected_diff_json=diff, action_ids=["ECO_PUSH_1", "ECO_PUSH_2"])
+    assert "error" in sch.op("multiboard.push", expected_diff_json="stale", action_ids=req["action_ids"])
+    assert "error" in sch.op("multiboard.push", expected_diff_json=diff, action_ids=["unknown"])
+    reply = sch.op("multiboard.push", **req)
+    assert reply["base_seq"] == state["base_seq"] and "boards" not in reply
+    answer = reply["answer"]
+    assert answer == lib.engine("multiboard.push", dict(req, path=sch.path, source=source))["answer"]
+    assert answer["source"] != source and sch.text() == source
+    board, = answer["boards"]
+    child = root / "daughter" / "daughter.kicad_pcb"
+    assert Path(board["path"]) == child and child.read_bytes() == board["original"].encode()
+    expected = board["original"].replace('(net 4 "I2C_SCL"))', '(net 1 "+3V3"))', 1)
+    expected = expected.replace('(net 3 "I2C_SDA"))', '(net 2 "GND"))', 1)
+    assert board["text"] == expected and board["text"] != board["original"]
+    # The proposed system already refers to the new child bytes. Reusing it
+    # against the unchanged board on disk must trip the child hash check.
+    pending = dict(path=sch.path, source=answer["source"])
+    stale = lib.engine("multiboard.validate", pending)["answer"]["push_diff_json"]
+    rejected = lib.engine("multiboard.push", dict(pending, expected_diff_json=stale,
+                                                   action_ids=["ECO_PUSH_1"]))
+    assert "Stale child board" in rejected.get("error", ""), rejected.keys()
+    print("Read-only push passed with two selected actions on one board")
+
+
 def main(library, directory):
     lib = Lib(library)
     root = Path(directory).resolve()
@@ -60,6 +93,8 @@ def main(library, directory):
             assert sch.op("multiboard.get")["base_seq"] == 1
             assert sch.undo("editor") == 1 and sch.text() == original
             assert lib.c.kb_redo(sch.h, b"editor", SZ(6)) == 1 and sch.text() == changed
+            if "CONN_MEZZ" in original and (root / "daughter" / "daughter.kicad_pcb").exists():
+                check_push(lib, sch, root)
             assert Path(sch.path).read_bytes() == original.encode()
         assert probe(sch, "multiboard.get", {"path": sch.path}) == -1  # closed
         assert [d.text() for d in others] == snapshots
