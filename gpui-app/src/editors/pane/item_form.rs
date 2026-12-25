@@ -1,6 +1,7 @@
 //! Edit the selected items in one form. Board rows update as their dependencies change.
 //! Schematic fields are validated together when the user applies them.
 use super::*;
+use super::pad::NET;
 
 /// More than this would be slow to try at every key.
 const MOST: usize = 200;
@@ -45,7 +46,21 @@ fn orders(changes: &[Row]) -> Vec<Vec<Row>> {
     all
 }
 
+impl Own {
+    /// The changes as the board is asked for them: a net that it does not have yet is asked for as a new one.
+    fn asked(&self, changes: &[Row]) -> Vec<Row> {
+        let known = |net: &String| net.is_empty() || self.lists.get(NET).is_none_or(|l| l.contains(net)) || find(&self.base, NET) == Some(net);
+        changes.iter().map(|(key, value)| {
+            let new = !self.schematic && key == NET && !known(value);
+            (if new { crate::engine::NEW_NET.to_owned() } else { key.clone() }, value.clone())
+        }).collect()
+    }
+}
+
 impl Form {
+    pub(super) fn takes_new_net(&self) -> bool {
+        self.kind == Kind::Own && !self.own.schematic
+    }
     pub(super) fn lay_out_own(&mut self, rows: &[Row]) {
         if self.fields.is_empty() {
             let name = self.own.name.clone();
@@ -115,7 +130,8 @@ impl Form {
                 return Ok((Edit::SetProperty { id: *id, key: key.clone(), value: value.clone() }, format!("Changes {key}")));
             }
         }
-        let changes = own.ids.iter().flat_map(|&id| own.given.iter().map(move |(k, v)| (id, k.clone(), v.clone()))).collect();
+        let asked = own.asked(&own.given);
+        let changes = own.ids.iter().flat_map(|&id| asked.iter().map(move |(k, v)| (id, k.clone(), v.clone()))).collect();
         let names: Vec<&str> = own.given.iter().map(|g| g.0.as_str()).collect();
         let whom = if own.ids.len() > 1 { format!(" of {}", own.name) } else { String::new() };
         Ok((Edit::SetProperties { changes }, format!("Changes {}{whom}", names.join(", "))))
@@ -228,7 +244,8 @@ impl KicadBloodPane {
         let mut attempt = |given: &[Row]| -> Result<(Vec<Row>, Vec<Row>), String> {
             let mut first = None;
             for order in orders(given) {
-                match own.ids.iter().map(|&id| sheet.doc.tried(id, &order)).collect::<Result<Vec<_>, _>>() {
+                let asked = own.asked(&order);
+                match own.ids.iter().map(|&id| sheet.doc.tried(id, &asked)).collect::<Result<Vec<_>, _>>() {
                     Ok(all) => {
                         let rows = several::common(all.into_iter().map(Ok))?;
                         return Ok((rows.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect(), order));
@@ -311,6 +328,27 @@ mod tests {
         assert_eq!(f.newly_given().unwrap(), rows(&[("Locked", "yes")]));
     }
 
+    #[test]
+    fn a_net_that_is_not_there_is_asked_for_as_a_new_one() {
+        let base = rows(&[("Layer", "F.Cu"), ("Net", "GND"), ("Width", "0.2")]);
+        let mut f = blank(Kind::Own);
+        f.own = Own { ids: vec![7, 8], name: "2 items".into(), base: base.clone(), ..Own::default() };
+        f.own.lists.insert("Net".into(), vec!["GND".into(), "VCC".into()]);
+        f.lay_out_own(&base);
+        for (to, key) in [("VCC", "Net"), ("VBAT", crate::engine::NEW_NET)] {
+            if let Some(Value::One(all, _)) = f.fields.iter_mut().find(|x| x.name == "Net").map(|x| &mut x.value) {
+                if !all.iter().any(|n| n == to) { all.push(to.into()); }
+            }
+            set(&mut f, "Net", to);
+            f.own.given = f.newly_given().unwrap();
+            assert_eq!(f.own.given, rows(&[("Net", to)]));
+            let Edit::SetProperties { changes } = f.own_edit().unwrap().0 else { panic!() };
+            assert_eq!(changes, [7, 8].map(|id| (id, key.to_owned(), to.to_owned())));
+        }
+        // The row keeps its choice when it is laid out again.
+        f.lay_out_own(&rows(&[("Layer", "F.Cu"), ("Net", "VBAT"), ("Width", "0.2")]));
+        assert_eq!(f.fields.iter().find(|x| x.name == "Net").and_then(|x| text_of(&x.value)), Some("VBAT"));
+    }
     #[test]
     fn schematic_fields_and_position_share_an_edit() {
         let mut f = blank(Kind::Own);

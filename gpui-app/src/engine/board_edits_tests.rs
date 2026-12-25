@@ -549,6 +549,11 @@ fn a_new_net_comes_with_the_first_item_on_it() {
     for &id in &all {
         assert!(doc.apply(&set(id, "Net", "B/C")).unwrap_err().contains("no net B/C"));
         assert!(doc.apply(&set(id, NEW_NET, " ")).is_err());
+        // The form that tries it first shows the new one, and leaves the board alone. Pads have their own.
+        if !pieces::is_pad(id) {
+            let tried = doc.tried(id, &[(NEW_NET.into(), "B/C".into())]).unwrap();
+            assert!(doc.text().unwrap() == before && tried.iter().any(|p| p.0 == "Net" && p.1 == "B/C"), "{tried:?}");
+        }
         doc.apply(&set(id, NEW_NET, " B/C ")).unwrap();
         assert_eq!(net(&mut doc, id), "B/C");
         assert!(doc.nets().unwrap().iter().any(|n| n.0 == "B/C"));

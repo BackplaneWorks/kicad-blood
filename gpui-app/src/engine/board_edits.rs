@@ -1483,7 +1483,7 @@ impl Doc {
             field.1 = lock.into();
         }
         // The file may have a number for the net it is on.
-        if let Some(net) = fields.iter_mut().find(|f| f.0 == "Net").filter(|_| !changes.iter().any(|c| c.0 == "Net")) {
+        if let Some(net) = fields.iter_mut().find(|f| f.0 == "Net").filter(|_| !changes.iter().any(|c| c.0 == "Net" || c.0 == NEW_NET)) {
             let t = self.get(id)?;
             net.1 = self.text_at(t.net_off, t.net_len)?.into();
         }
