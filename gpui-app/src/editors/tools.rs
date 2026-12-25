@@ -51,6 +51,9 @@ pub struct Half {
     pub legs: Vec<Leg>,
     #[serde(default)]
     pub vias: Vec<XY>,
+    /// For each via that does not go all the way through, what it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<Option<Span>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -637,7 +640,7 @@ pub trait Picker {
         None
     }
     /// The way of the pair to `to`; with `vias`, ending on two of them.
-    fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
+    fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: Option<&Span>) -> PairLead {
         PairLead::default()
     }
     fn check_layer_change(&mut self, _tools: &Tools, next: &str, _toggle: bool, _span: Option<&Span>, _at: XY) -> Result<String, String> {
@@ -720,7 +723,7 @@ enum Phase {
     /// it began at the end of a track, which goes on from its last via.
     Stepping { net: String, stack: Box<Stack>, steps: usize, next: XY, clear: bool, routed: bool },
     /// The last leg is being drawn; `drawn` has the traces of the ones before, `vias` what is between.
-    Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
+    Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two>, spans: Vec<Option<Span>> },
 }
 
 /// What `R` and `F` find in the hand.
@@ -1361,7 +1364,7 @@ impl Tools {
                     self.phase = Phase::Idle;
                 }
             }
-            Phase::Pairing { legs, drawn, vias, .. } => {
+            Phase::Pairing { legs, drawn, vias, spans, .. } => {
                 self.pair_lead = None;
                 let leg = legs.last_mut().expect("a pair has a leg");
                 match leg.clicks.pop() {
@@ -1374,6 +1377,7 @@ impl Tools {
                         legs.pop();
                         drawn.pop();
                         vias.pop();
+                        spans.pop();
                     }
                 }
                 match legs.last() {
@@ -1498,7 +1502,7 @@ impl Tools {
         }
         Some((nets, [0, 1].map(|i| drawn.iter().chain(last).map(|t| pair::span(&t[i])).fold(0., |a, b| a + b))))
     }
-    fn guide_pair(&mut self, raw: XY, vias: bool, doc: &mut dyn Picker) {
+    fn guide_pair(&mut self, raw: XY, vias: Option<&Span>, doc: &mut dyn Picker) {
         let ask = match &self.phase {
             Phase::Pairing { nets, legs, .. } => legs.last().map(|l| (nets.clone(), l.clone())),
             _ => None,
@@ -1515,13 +1519,14 @@ impl Tools {
                 r.via_size = start.via_size.unwrap_or(r.via_size);
                 r.via_drill = start.via_drill.unwrap_or(r.via_drill);
             }
+            self.rules.micro = start.micro.unwrap_or(self.rules.micro);
             self.layer = start.layer.clone();
             let leg = PairLeg::new(start.layer, start.at);
-            self.phase = Phase::Pairing { nets: start.nets, legs: vec![leg], drawn: vec![], vias: vec![] };
-            self.guide_pair(raw, false, doc);
+            self.phase = Phase::Pairing { nets: start.nets, legs: vec![leg], drawn: vec![], vias: vec![], spans: vec![] };
+            self.guide_pair(raw, None, doc);
             return vec![];
         }
-        self.guide_pair(raw, false, doc);
+        self.guide_pair(raw, None, doc);
         let lead = self.pair_lead.take().unwrap_or_default();
         if lead.traces[0].is_empty() || !lead.clear {
             doc.refuse(PAIR_BLOCKED);
@@ -1538,35 +1543,37 @@ impl Tools {
             let leg = legs.last_mut().expect("a pair has a leg");
             if let Some(at) = lead.gathered {
                 (leg.from, leg.alone) = (at, Some(lead.traces));
-                self.guide_pair(raw, false, doc);
+                self.guide_pair(raw, None, doc);
                 return vec![];
             }
             leg.clicks.push(std::mem::replace(&mut leg.corners, lead.corners));
         }
-        self.guide_pair(raw, false, doc);
+        self.guide_pair(raw, None, doc);
         vec![]
     }
     /// Both halves of a pair down to `next` through a via each.
-    fn pair_to(&mut self, next: String, toggle: bool, raw: XY, doc: &mut dyn Picker) {
-        self.guide_pair(raw, true, doc);
+    fn pair_to(&mut self, next: String, span: Option<Span>, toggle: bool, raw: XY, doc: &mut dyn Picker) {
+        let whole = Span { ends: ["F.Cu", "B.Cu"].map(String::from), micro: false, size: self.rules.via_size, drill: self.rules.via_drill, stack: None };
+        self.guide_pair(raw, Some(span.as_ref().unwrap_or(&whole)), doc);
         let lead = self.pair_lead.take().unwrap_or_default();
         let (Some(at), true) = (lead.end, lead.clear) else {
             doc.refuse("Two vias do not fit here");
-            return self.guide_pair(raw, false, doc);
+            return self.guide_pair(raw, None, doc);
         };
         for centre in at {
-            if let Err(reason) = doc.check_layer_change(self, &next, toggle, None, centre) {
+            if let Err(reason) = doc.check_layer_change(self, &next, toggle, span.as_ref(), centre) {
                 doc.refuse(&reason);
-                return self.guide_pair(raw, false, doc);
+                return self.guide_pair(raw, None, doc);
             }
         }
-        if let Phase::Pairing { legs, drawn, vias, .. } = &mut self.phase {
+        if let Phase::Pairing { legs, drawn, vias, spans, .. } = &mut self.phase {
             legs.push(PairLeg::new(next.clone(), at));
             drawn.push(lead.traces);
             vias.push(at);
+            spans.push(span);
         }
         self.layer = next;
-        self.guide_pair(raw, false, doc);
+        self.guide_pair(raw, None, doc);
     }
 
     fn route_tail(&self, legs: &[Leg]) -> Vec<XY> {
@@ -1584,7 +1591,7 @@ impl Tools {
             return;
         }
         if matches!(self.phase, Phase::Pairing { .. }) {
-            return self.guide_pair(raw, false, doc);
+            return self.guide_pair(raw, None, doc);
         }
         if let Phase::Stepping { net, stack, next, clear, .. } = &mut self.phase {
             *next = stack.onward(raw, self.any_way);
@@ -1634,10 +1641,7 @@ impl Tools {
     }
     fn change_layer(&mut self, next: String, span: Option<Span>, toggle: bool, raw: XY, doc: &mut dyn Picker) {
         if matches!(self.phase, Phase::Pairing { .. }) && self.leg_layer() != next {
-            if span.is_some() {
-                return doc.refuse("A pair changes layers through vias that go all the way");
-            }
-            return self.pair_to(next, toggle, raw, doc);
+            return self.pair_to(next, span, toggle, raw, doc);
         }
         if !matches!(self.phase, Phase::Routing { .. }) {
             // The via tool keeps the layer in hand.
@@ -2285,7 +2289,7 @@ impl Tools {
                     _ => Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) },
                 }]
             }
-            (Phase::Pairing { legs, mut drawn, vias, .. }, _) => {
+            (Phase::Pairing { legs, mut drawn, vias, spans, .. }, _) => {
                 self.pair_lead = None;
                 let last = legs.last().expect("a pair has a leg");
                 let pitch = self.pair_sizes().pitch();
@@ -2299,6 +2303,7 @@ impl Tools {
                 let halves = [0, 1].map(|i| Half {
                     legs: legs.iter().zip(&drawn).map(|(l, t)| Leg { layer: l.layer.clone(), points: t[i].clone() }).collect(),
                     vias: vias.iter().map(|v| v[i]).collect(),
+                    spans: if spans.iter().any(Option::is_some) { spans.clone() } else { vec![] },
                 });
                 let r = &self.rules;
                 vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, keep_loops: self.keep_loops, shove: self.way == Way::Shove }]
@@ -2369,6 +2374,16 @@ impl Tools {
             points.windows(2).map(|p| item(color, Shape::Line(p[0], p[1], width))).collect()
         };
         let dot = |at: XY, size: f64, drill: f64, ring: u32| [item(ring, Shape::Circle(at, size / 2., 0.)), item(0x10161eff, Shape::Circle(at, drill / 2., 0.))];
+        // A via of a route. For one that joins only some layers, a ring in the colour of either end tells which.
+        let barrel = |at: XY, span: Option<&Span>| {
+            let (size, drill) = span.map_or((self.rules.via_size, self.rules.via_drill), |s| (s.size, s.drill));
+            let ring = (size - drill) / 6.;
+            let mut out = vec![item(0xe3b72eff, Shape::Circle(at, size / 2., 0.))];
+            out.extend(span.map(|s| item(color(&s.ends[0]), Shape::Circle(at, size / 2. - ring / 2., ring))));
+            out.extend(span.map(|s| item(color(&s.ends[1]), Shape::Circle(at, drill / 2. + ring / 2., ring))));
+            out.push(item(0x10161eff, Shape::Circle(at, drill / 2., 0.)));
+            out
+        };
         let giving_way = |p: &Pushed| {
             // In one stroke: the round ends of short ones would show through one another.
             let shape = match p.mid {
@@ -2500,7 +2515,7 @@ impl Tools {
                 out.extend(halves.iter().flat_map(|p| p.1.windows(2).flat_map(|w| [w[0][1], w[1][0]])).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
                 out
             }
-            Phase::Pairing { legs, drawn, vias, .. } => {
+            Phase::Pairing { legs, drawn, vias, spans, .. } => {
                 let last = legs.last().expect("a pair has a leg");
                 let width = self.rules.pair_width;
                 let mut out = Vec::new();
@@ -2516,9 +2531,8 @@ impl Tools {
                     // Nothing fits: say where it would have to come from.
                     None => out.extend(run(&[pair::middle(last.from), self.cursor], hair, 0xffe14dff)),
                 }
-                for &at in vias.iter().flatten() {
-                    out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
-                    out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
+                for (both, span) in vias.iter().zip(spans) {
+                    out.extend(both.iter().flat_map(|at| barrel(*at, span.as_ref())));
                 }
                 out
             }
@@ -2535,15 +2549,7 @@ impl Tools {
                 out.extend(run(&tail, self.rules.width, shade));
                 out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
                 for (&at, span) in vias.iter().zip(spans) {
-                    let (size, drill) = span.as_ref().map_or((self.rules.via_size, self.rules.via_drill), |s| (s.size, s.drill));
-                    out.push(item(0xe3b72eff, Shape::Circle(at, size / 2., 0.)));
-                    // A ring in the colour of either end tells which layers it joins.
-                    if let Some(s) = span {
-                        let ring = (size - drill) / 6.;
-                        out.push(item(color(&s.ends[0]), Shape::Circle(at, size / 2. - ring / 2., ring)));
-                        out.push(item(color(&s.ends[1]), Shape::Circle(at, drill / 2. + ring / 2., ring)));
-                    }
-                    out.push(item(0x10161eff, Shape::Circle(at, drill / 2., 0.)));
+                    out.extend(barrel(at, span.as_ref()));
                 }
                 out
             }
@@ -2986,10 +2992,10 @@ mod tests {
             let nets = ["D+".into(), "D-".into()];
             Some(PairStart { nets, at: [[0., 0.5], [0., -0.5]], layer: layer.into(), width: Some(0.2), gap: Some(0.1), ..Default::default() })
         }
-        fn pair_lead(&mut self, t: &Tools, _: &Two<String>, leg: &PairLeg, _: XY, to: XY, vias: bool) -> PairLead {
+        fn pair_lead(&mut self, t: &Tools, _: &Two<String>, leg: &PairLeg, _: XY, to: XY, vias: Option<&Span>) -> PairLead {
             let mut corners = if leg.corners.is_empty() { vec![[leg.from[0][0] + 0.6, leg.from[0][1] - 0.5]] } else { vec![] };
             corners.push(to);
-            let end = (vias || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
+            let end = (vias.is_some() || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
             let line: Vec<XY> = leg.corners.iter().chain(&corners).copied().collect();
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
             PairLead { corners: line, traces, clear: to[0] < 30., end, ..Default::default() }
@@ -3004,7 +3010,7 @@ mod tests {
             fn hit(&mut self, _: XY) -> Option<u64> { None }
             fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
             fn connects(&mut self, _: XY) -> bool { false }
-            fn pair_lead(&mut self, t: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+            fn pair_lead(&mut self, t: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: Option<&Span>) -> PairLead {
                 Paired.pair_lead(t, nets, leg, raw, to, vias)
             }
             fn check_layer_change(&mut self, _: &Tools, next: &str, toggle: bool, _: Option<&Span>, at: XY) -> Result<String, String> {
@@ -3040,6 +3046,37 @@ mod tests {
         t.go_to("In1.Cu".into(), [10., 0.], &mut flex);
         assert_eq!(t.leg_layer(), "In1.Cu");
         assert_eq!(flex.0.len(), 3);
+    }
+
+    #[test]
+    fn a_pair_goes_on_through_vias_of_any_kind() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Pair);
+        t.moved([0., 0.5], 0.1);
+        t.down([0., 0.5], [0., 0.5], 1, NONE, &mut Paired);
+        let micro = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1, stack: None };
+        let mut onto = |t: &mut Tools, x: f64, next: &str, span: Option<Span>| {
+            t.moved([x, 0.], 0.1);
+            t.go_through(next.into(), span, [x, 0.], &mut Paired);
+            assert_eq!(t.leg_layer(), next);
+        };
+        onto(&mut t, 5., "In1.Cu", Some(micro.clone()));
+        onto(&mut t, 10., "B.Cu", None);
+        // Taken back, the kinds stay with their vias.
+        t.step_back();
+        t.step_back();
+        assert_eq!(t.leg_layer(), "F.Cu");
+        onto(&mut t, 5., "B.Cu", None);
+        t.step_back();
+        onto(&mut t, 5., "In1.Cu", Some(micro.clone()));
+        onto(&mut t, 10., "B.Cu", None);
+        t.moved([20., 0.], 0.1);
+        let made = t.down([20., 0.], [20., 0.], 1, NONE, &mut Paired);
+        let [Edit::RoutePair { halves, .. }] = &made[..] else { panic!("{made:?}") };
+        for half in halves {
+            assert_eq!((half.vias.len(), &half.spans[..]), (2, &[Some(micro.clone()), None][..]));
+            assert_eq!(half.legs.iter().map(|l| l.layer.as_str()).collect::<Vec<_>>(), ["F.Cu", "In1.Cu", "B.Cu"]);
+        }
     }
 
     #[test]

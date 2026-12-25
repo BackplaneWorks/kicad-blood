@@ -210,6 +210,16 @@ fn tuning_patterns_go_with_their_tracks() {
     other.apply(&Edit::Flip { ids, center: [10., 10.], mirror: Default::default() }).unwrap();
     checked(&mut other, &|p| [20. - p[0], p[1]], "B.Cu", "right");
 
+    // Also where the line starts or ends with a curve, or is one.
+    let arc = "(arc (start 5 5) (mid 6 4) (end 7 5))";
+    let back = "(arc (start 8 5) (mid 9 5) (end 9 6))";
+    for (points, last) in [(format!("{arc} (xy 8 5) (xy 9 6)"), [9., 6.]), (format!("(xy 5 5) {back}"), [9., 6.]), (arc.to_owned(), [7., 5.])] {
+        let mut n = sexpr::parse(&format!(r#"(generated (type tuning_pattern) (layer "F.Cu") (base_line (pts {points})) (origin (xy 1 1)) (end (xy 2 2)))"#)).unwrap();
+        board_edits::move_to(&mut n, &|p| [20. - p[0], p[1]]);
+        turn_over(&mut n, 6);
+        near(&["origin", "end"].map(|k| n.get(k).unwrap().xy("xy").unwrap()), &[[15., 5.], [20. - last[0], last[1]]]);
+    }
+
     // One of its tracks stands for all when it is clicked, and they are not pulled apart.
     let mut all = doc.whole_stacks(&tracks[1..2]).unwrap();
     all.sort();
@@ -288,4 +298,45 @@ fn tuning_patterns_go_with_their_tracks() {
     assert!(left.get("group").is_none() && left.get("generated").is_none());
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == blank);
+}
+
+/// The group with the pattern lies in another one: cut, both go as one step, and the outer one keeps the rest.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the boards"]
+fn a_group_with_a_tuning_pattern_is_cut_out_of_another() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("inner.kicad_pcb");
+    let more = r#"(segment (start 40 2) (end 44 2) (width 0.2) (layer "F.Cu") (net "Q") (uuid "30000000-0000-4000-8000-000000000031"))
+	(group "Outer" (uuid "30000000-0000-4000-8000-000000000030") (members "30000000-0000-4000-8000-000000000026" "30000000-0000-4000-8000-000000000031")))"#;
+    std::fs::write(&path, format!("{}{}\n{more}", BOARD.strip_suffix(")").unwrap(), TUNED.trim_end().strip_suffix(")").unwrap())).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let blank = doc.text().unwrap();
+    let groups = |doc: &mut Document| -> Vec<(String, usize)> {
+        let all = sexpr::parse(&doc.text().unwrap()).unwrap();
+        all.all("group").map(|g| (g.arg(0), g.get("members").unwrap().items().len() - 1)).collect()
+    };
+    let inner: Vec<u64> = (21..25).map(|n| id(&mut doc, n)).collect();
+    // All of the inner group, then only its pattern.
+    for (ids, whole) in [(inner.clone(), true), (inner[..3].to_vec(), false)] {
+        let text = doc.copy_out(&ids, [0.; 2]).unwrap();
+        let mut gone = doc.cut_ids(&text, &ids).unwrap();
+        let many = gone.len();
+        gone.sort();
+        gone.dedup();
+        assert_eq!((many, gone.len()), if whole { (6, 6) } else { (4, 4) });
+        doc.apply(&Edit::Delete { ids: gone }).unwrap();
+        assert!(generated(&mut doc).is_empty());
+        assert_eq!(groups(&mut doc), if whole { vec![("Outer".to_owned(), 1)] } else { vec![("Both".to_owned(), 1), ("Outer".to_owned(), 2)] });
+        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0., 20.], numbers: None }).unwrap();
+        let now = generated(&mut doc);
+        assert_eq!((now.len(), members(&now[0]).len()), (1, 3));
+        let own: BTreeSet<Key> = made.iter().map(|m| uuid_words(&doc.uuid(*m).unwrap()).unwrap()).collect();
+        assert!(members(&now[0]).iter().all(|m| own.contains(m)));
+        assert_eq!(groups(&mut doc).len(), 2);
+        // The pattern that was pasted is known as one.
+        let first = doc.whole_stacks(&made[..1]).unwrap().len();
+        assert!(first == 3 || first == 1 && whole, "{first}");
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == blank);
+    }
 }

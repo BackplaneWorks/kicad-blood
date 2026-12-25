@@ -265,7 +265,7 @@ fn whole_group_cut_paste_and_undo() {
     let leaves: Vec<_> = (1..m.items().len()).map(|i| doc.find(&m.arg(i-1)).unwrap()).collect();
     if leaves.len() > 1 {
         let part = doc.copy_out(&leaves[..1], [0., 0.]).unwrap();
-        assert!(doc.cut_ids(&part, &leaves[..1]).is_err());
+        assert_eq!(doc.cut_ids(&part, &leaves[..1]).unwrap(), leaves[..1]);
     }
     let copied = doc.copy_out(&leaves, [0., 0.]).unwrap();
     let ids = doc.cut_ids(&copied, &leaves).unwrap();
@@ -303,6 +303,53 @@ fn whole_group_cut_paste_and_undo() {
     doc.undo().unwrap();
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn part_of_a_group_is_cut_and_the_rest_stays_one() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("cut.kicad_pcb");
+    let name = |n: u32| format!("30000000-0000-4000-8000-{n:012}");
+    let track = |n: u32| format!("(segment (start {n} 5) (end {n} 9) (width 0.2) (layer \"F.Cu\") (net \"\") (uuid \"{}\"))\n", name(n));
+    let group = |n: u32, of: &[u32]| format!("(group \"\" (uuid \"{}\") (members {}))\n", name(n), of.iter().map(|m| format!("\"{}\"", name(*m))).collect::<Vec<_>>().join(" "));
+    let body: String = (1..6).map(track).chain([group(10, &[3, 4, 11]), group(11, &[1, 2])]).collect();
+    std::fs::write(&path, format!("(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0))\n{body})")).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.text().unwrap();
+    let groups = |doc: &mut Document| -> Vec<(String, Vec<String>)> {
+        let all = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let mut all: Vec<_> = all.all("group").map(|g| {
+            let m = g.get("members").unwrap();
+            let mut names: Vec<_> = (1..m.items().len()).map(|i| m.arg(i - 1)).collect();
+            names.sort();
+            (identity(g).unwrap().arg(0), names)
+        }).collect();
+        all.sort();
+        all
+    };
+    let names = |of: &[u32]| of.iter().map(|n| name(*n)).collect::<Vec<_>>();
+    // One member; the group inside; one of its members; all that the outer one has.
+    let cases: [(&[u32], usize, Vec<(u32, &[u32])>); 4] = [
+        (&[3], 1, vec![(10, &[4, 11]), (11, &[1, 2])]),
+        (&[1, 2], 3, vec![(10, &[3, 4])]),
+        (&[2, 5], 2, vec![(10, &[3, 4, 11]), (11, &[1])]),
+        (&[1, 2, 3, 4], 6, vec![]),
+    ];
+    for (cut, many, left) in cases {
+        let ids: Vec<u64> = cut.iter().map(|n| doc.find(&name(*n)).unwrap()).collect();
+        let text = doc.copy_out(&ids, [0.; 2]).unwrap();
+        let gone = doc.cut_ids(&text, &ids).unwrap();
+        assert_eq!(gone.len(), many, "{cut:?}");
+        doc.apply(&Edit::Delete { ids: gone }).unwrap();
+        let want: Vec<_> = left.iter().map(|(g, of)| (name(*g), names(of))).collect();
+        assert_eq!(groups(&mut doc), want, "{cut:?}");
+        // What is put back is not in the group that it came from, as in KiCad.
+        assert_eq!(doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0., 20.], numbers: None }).unwrap().len(), cut.len());
+        assert_eq!(groups(&mut doc).len(), want.len() + many - cut.len(), "{cut:?}");
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before, "{cut:?}");
+    }
 }
 
 #[test]

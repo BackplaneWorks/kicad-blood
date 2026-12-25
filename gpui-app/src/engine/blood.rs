@@ -1309,7 +1309,7 @@ impl Session for Doc {
         self.pair_start(path, at, layer, reach)
     }
     fn pair_lead(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&crate::editors::tools::Span>,
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }

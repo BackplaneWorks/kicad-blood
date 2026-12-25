@@ -255,7 +255,7 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
+    fn pair_lead(&mut self, tools: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: Option<&super::tools::Span>) -> PairLead {
         let reach = self.tolerance.min(0.25);
         match self.doc.pair_lead(nets, leg, tools.pair_sizes(), to, raw, tools.straight(), tools.way, reach, vias) {
             Ok(lead) => lead,

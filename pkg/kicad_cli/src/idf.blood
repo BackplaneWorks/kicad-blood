@@ -50,9 +50,12 @@ priv fn quote_idf(s: str) -> str {
     "\"$clean\""
 }
 
-priv fn maybe_quote_ref(s: str) -> str {
-    let clean = s.replace("\"", "'").replace("\n", " ").replace("\r", " ")
-    if clean.contains(" ") || clean.is_empty() { "\"$clean\"" } else { clean }
+/// Whether two parts are on the same side and in the same place to a hundredth.
+priv fn together(b: pcbnew.board.Board, x: u64, y: u64) -> bool {
+    let p = b.items[b.fps[x].item]
+    let q = b.items[b.fps[y].item]
+    let (dx, dy, turn) = (mm_of(p.at.x - q.at.x), mm_of(p.at.y - q.at.y), p.deg - q.deg)
+    b.fps[x].back == b.fps[y].back && dx * dx + dy * dy <= 0.0001 && turn * turn <= 0.0001
 }
 
 priv fn ring_signed_area_yup(pts: [pcbnew.polygon.Point]) -> f64 {
@@ -76,8 +79,18 @@ priv fn push_library_loop(mut emp: std.bytes.Bytes, ring: [pcbnew.geom.P], thou:
     for p in ring { pts.push(pcbnew.polygon.point(p.x, p.y)) }
     let n = pts.len()
     let left = ring_signed_area_yup(pts) > 0.0
+    // Last point first, from the first side that has the leftmost point.
+    let first: u64 = 0
+    let least = 9223372036854775807i64
+    for i in 0..n {
+        let x = std.num.min(pts[n - 1 - i].x, pts[n - 1 - (i + 1) % n].x)
+        if x < least {
+            least = x
+            first = i
+        }
+    }
     for i in 0..n + 1 {
-        let p = pts[if left { i % n } else { (n - i % n) % n }]
+        let p = pts[if left { i % n } else { n - 1 - (first + i) % n }]
         emp.push_str("0 ${fmt_lib(p.x, thou)} ${fmt_lib(-p.y, thou)} 0\n")
     }
 }
@@ -207,21 +220,21 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
     let off_x: i64 = if opts.origin == "user" {
         opts.user_x_nm
     } else if opts.origin == "center" && has_edge {
-        (min_x + max_x) / 2
+        min_x + (max_x - min_x) / 2
     } else {
         0
     }
     let off_y: i64 = if opts.origin == "user" {
         opts.user_y_nm
     } else if opts.origin == "center" && has_edge {
-        (min_y + max_y) / 2
+        min_y + (max_y - min_y) / 2
     } else {
         0
     }
 
     let emn = std.bytes.Bytes.with_capacity(8192)
     emn.push_str(".HEADER\n")
-    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" ${opts.date} 1\n")
+    emn.push_str("BOARD_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4\" ${opts.date} 1\n")
     emn.push_str("${quote_idf(board_name)} $unit_str\n")
     emn.push_str(".END_HEADER\n\n")
 
@@ -234,19 +247,17 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
     if !outlines.is_empty() {
         for k in 0..outlines.len() { put_outline(mut emn, outlines[k], k, opts.thou) }
         next_loop = outlines.len()
-    } else if has_edge {
-        // KiCad takes the edges for lines of a tenth of a millimetre and leaves those out.
-        let x0 = mm_of(min_x + 50000) - mm_of(off_x)
-        let x1 = x0 + mm_of(max_x - min_x - 100000)
-        let y0 = mm_of(off_y) - mm_of(min_y + 50000)
-        let y1 = y0 - mm_of(max_y - min_y - 100000)
-        let k = if opts.thou { 1.0 / 0.0254 } else { 1.0 }
-        for p in [(x1, y0), (x0, y0), (x0, y1), (x1, y1), (x1, y0)] { emn.push_str("0 ${fmt_val_f(p.0 * k, opts.thou)} ${fmt_val_f(p.1 * k, opts.thou)} 0\n") }
     } else {
-        // Without any edges it does the same to a box of no size.
-        for p in [(1i64, 1i64), (-1i64, 1i64), (-1i64, -1i64), (1i64, -1i64), (1i64, 1i64)] {
-            emn.push_str("0 ${fmt_val(p.0 * 50000 - off_x, opts.thou)} ${fmt_val(p.1 * 50000 + off_y, opts.thou)} 0\n")
-        }
+        // Then a box: KiCad takes the edges for lines of a tenth of a millimetre and leaves those out, and forgets to
+        // turn the height over. Without any edges it does the same to a box of no size.
+        let (w, h) = if has_edge { (max_x - min_x, max_y - min_y) } else { (0i64, 0i64) }
+        let x0 = mm_of(if has_edge { min_x + 50000 } else { 50000 }) - mm_of(off_x)
+        let y0 = mm_of(if has_edge { min_y + 50000 } else { 50000 }) + mm_of(off_y)
+        let (x1, y1) = (x0 + mm_of(w - 100000), y0 + mm_of(h - 100000))
+        put_outline(mut emn, [
+            Seg { ax: x1, ay: y0, bx: x0, by: y0 }, Seg { ax: x0, ay: y0, bx: x0, by: y1 },
+            Seg { ax: x0, ay: y1, bx: x1, by: y1 }, Seg { ax: x1, ay: y1, bx: x1, by: y0 },
+        ], 0, opts.thou)
     }
     // What is cut out in footprints, and oblong pad slots (matching export_idf.cpp:851-876).
     for f in 0..b.fps.len() {
@@ -292,7 +303,9 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
         // KiCad has no hole under 0.3 mm.
         let wide = std.f64.max(0.3, p.drill.x.to_f64() * 0.000001)
         let dia = if opts.thou { fmt_val_f(wide / 0.0254, true) } else { kicad_plot.fixed_text(wide, 3) }
-        drills.push((crefdes.clone(),drills.len(),"$dia ${fmt_val_f(x, opts.thou)} ${fmt_val_f(y, opts.thou)} $plate $crefdes $pintype ECAD\n"))
+        // The board's own holes first, then those of each part by its name.
+        let owner = if crefdes == "BOARD" { "" } else if crefdes == "NOREFDES" { crefdes.clone() } else { b.fps[it.fp].reference.clone() }
+        drills.push((owner, drills.len(),"$dia ${fmt_val_f(x, opts.thou)} ${fmt_val_f(y, opts.thou)} $plate $crefdes $pintype ECAD\n"))
     }
     drills.sort_by { a,c => a.0.cmp(c.0).then(a.1.cmp(c.1)) }
     for row in drills { emn.push_str(row.2) }
@@ -301,7 +314,7 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
     // Placements & unique library entries (courtyard outlines in local coords).
     let emp = std.bytes.Bytes.with_capacity(8192)
     emp.push_str(".HEADER\n")
-    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4+blood\" ${opts.date} 1\n")
+    emp.push_str("LIBRARY_FILE 3.0 \"Created by KiCad 10.99.0-bp.17.4\" ${opts.date} 1\n")
     emp.push_str(".END_HEADER\n\n")
 
     // Footprints that share a name and a part number share the outline of the first of them in the file.
@@ -311,24 +324,39 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
         if opts.no_dnp && fp.dnp || opts.no_unspecified && !fp.attr.contains("through_hole") && !fp.attr.contains("smd") { continue }
         let .Some(body) = bodies.get_view(fi) else { continue }
         if body.ring.len() < 3 { continue }
-        let key = "${fp.lib_id}\u{0000}${field_of(fp, opts.part_number_field)}"
+        let key = "${fp.lib_id}_${field_of(fp, opts.part_number_field)}"
         if !first_of.contains(key) { first_of.insert(key, fi) }
     }
     let seen_pkg: Set<str> = Set.new()
+    let library: Vec<(str, str)> = []
     let places = std.bytes.Bytes.with_capacity(4096)
     let order: Vec<u64> = []
     for fi in 0..b.fps.len() { order.push(fi) }
-    order.sort_by { a,c => b.fps[a].reference.cmp(b.fps[c].reference).then(a.cmp(c)) }
+    let names: Vec<str> = []
+    // Where the part of each name stands: another of that name is left out unless it is in the same place.
+    let stands: Map<str, u64> = Map.new()
+    let left_out: Set<u64> = Set.new()
+    for fi in 0..b.fps.len() {
+        let name = b.fps[fi].reference.clone()
+        let shown = bodies.get_view(fi) is .Some(body) && body.ring.len() >= 3 && !(opts.no_dnp && b.fps[fi].dnp) &&
+            !(opts.no_unspecified && !b.fps[fi].attr.contains("through_hole") && !b.fps[fi].attr.contains("smd"))
+        if shown {
+            if name.is_empty() || name == "~" { name = "NOREFDESn${stands.len()}" }
+            if stands.lookup(name) is .Some(other) { if !together(b, other, fi) { let _ = left_out.insert(fi) } } else { stands.insert(name.clone(), fi) }
+        }
+        names.push(name)
+    }
+    order.sort_by { a,c => names[a].cmp(names[c]).then(a.cmp(c)) }
     for fi in order {
         let fp = b.fps[fi]
         if opts.no_dnp && fp.dnp { continue }
         let is_tht = fp.attr.contains("through_hole")
         let is_smd = fp.attr.contains("smd")
         if opts.no_unspecified && !is_tht && !is_smd { continue }
-        let f_it = b.items[fp.item]
+        let f_it = b.items[b.fps[stands.lookup(names[fi]) ?? fi].item]
         let .Some(body) = bodies.get_view(fi) else { continue }
         if body.ring.len() < 3 { continue }
-        let refdes = if fp.reference.is_empty() || fp.reference == "~" { "NOREF_$fi" } else { maybe_quote_ref(fp.reference) }
+        let refdes = if names[fi].starts_with("NOREFDES") { "NOREFDES" } else { names[fi].clone() }
         let pkg = fp.lib_id.clone()
         let pnum = field_of(fp, opts.part_number_field)
         // KiCad scales both positions before subtracting the origin.
@@ -336,21 +364,27 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, bodies: Map<u64, kicad
         let x = f_it.at.x.to_f64()*scale - off_x.to_f64()*scale
         let y = off_y.to_f64()*scale - f_it.at.y.to_f64()*scale
         let side = if fp.back { "BOTTOM" } else { "TOP" }
+        // Only parts that are placed get a library entry.
+        if left_out.contains(fi) { continue }
         places.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $refdes\n")
         places.push_str("${fmt_val_f(x, opts.thou)} ${fmt_val_f(y, opts.thou)} ${fmt_rise(body.gap, opts.thou)} ${fmt_deg(f_it.deg)} $side ECAD\n")
 
-        let key = "$pkg\u{0000}$pnum"
+        let key = "${pkg}_$pnum"
         let lead = first_of.lookup(key) ?? fi
-        if seen_pkg.insert(key) {
+        if seen_pkg.insert(key.clone()) {
             let drawn = b.fps[lead].attr.clone()
             let section = if drawn.contains("through_hole") || drawn.contains("smd") { "ELECTRICAL" } else { "MECHANICAL" }
             let .Some(shape) = bodies.get_view(lead) else { continue }
-            emp.push_str(".$section\n")
-            emp.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $unit_str ${fmt_lib(std.num.max(0, shape.height), opts.thou)}\n")
-            push_library_loop(mut emp, shape.ring, opts.thou)
-            emp.push_str(".END_$section\n\n")
+            let part = std.bytes.Bytes.new()
+            part.push_str(".$section\n")
+            part.push_str("${quote_idf(pkg)} ${quote_idf(pnum)} $unit_str ${fmt_lib(std.num.max(0, shape.height), opts.thou)}\n")
+            push_library_loop(mut part, shape.ring, opts.thou)
+            part.push_str(".END_$section\n\n")
+            library.push((key, part.into_str_lossy()))
         }
     }
+    library.sort_by { a, c => std.text.cmp(a.0, c.0) }
+    for x in library { emp.push_str(x.1) }
     if !places.is_empty() {
         emn.push_str(".PLACEMENT\n")
         emn.push_bytes(places.view_of())

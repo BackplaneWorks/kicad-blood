@@ -37,7 +37,7 @@ fn few(names: &[&str]) -> String {
 fn told(plan: &FootprintPlan, another: bool) -> Result<String, String> {
     let left: String = plan.skipped.iter().map(|(why, parts)| format!(". {} left as is: {why}", few(&parts.iter().map(String::as_str).collect::<Vec<_>>()))).collect();
     if plan.parts == 0 {
-        return Err("No footprint is meant".into());
+        return Err("No footprint matches".into());
     }
     if plan.lines.is_empty() {
         return Err(format!("Nothing to change: {} as in the library{left}", if plan.skipped.is_empty() { "the footprints meant are" } else { "the others are" }));
