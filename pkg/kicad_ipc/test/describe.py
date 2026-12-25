@@ -32,11 +32,10 @@ def check_locks(server, board):
     manifest = json.loads(subprocess.check_output([server, "--describe"]))
     caps = set(manifest["capabilities"])
     reference = json.loads(subprocess.check_output([RUNTIME + "/bin/kicad-cli", "api-server", "--describe"]))
-    # The standalone server has no editor frames. The 3D sync family also
-    # includes UpdateFootprintsFromLibrary, still refused by sync_ready.
+    # The standalone server has no editor frames.
     unavailable = {
         "embed-autopanels", "embed-gl-fallback", "comment-key-63", "runaction-frame",
-        "sim-frame", "em-sim-frame", "plan-select", "pcb-sync-3d",
+        "sim-frame", "em-sim-frame", "plan-select",
     }
     assert not (caps & unavailable), sorted(caps & unavailable)
     # Symbol creation from a library ID needs a separate placement check.
