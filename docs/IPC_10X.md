@@ -151,6 +151,27 @@ Zero child processes spawned; all exports execute directly against the loaded `B
 | `Render3DView` | Camera-controlled photoreal 3D render hook via SexyRendr | `gpui-app/src/viewer3d/` (`sexcrandr`) |
 | `DescribeApi` | Machine-readable schema, capabilities, RPC list, and latency telemetry | `pkg/kicad_ipc` |
 
+### 2.6 Selection & Cross-Probing (`pkg/kicad_ipc/src/selection.blood`)
+
+Capability `v2-selection`. Selections are not document edits: they do not modify a document, take claims or enter undo.
+
+| RPC (`kiapi.backplane.v2.*`) | Request | Response |
+| --- | --- | --- |
+| `SetSelection` | `doc_id`, `sheet_path`, `uuids`, `references`, `pins: ["U3.4"]`, `nets`, `hover`, `add`, `actor`, `ttl_ms`, `all` | `ok`, `epoch`, `revision`, `client`, `actor`, `cleared`, `selection`, `not_found` |
+| `GetSelection` | `doc_id`, `sheet_path`, `actor`, `epoch`, `since_revision`, `wait_ms` | `ok`, `epoch`, `revision`, `selections: [{client, actor, revision, expires_in_ms, target}]` |
+| `CrossProbe` | `doc_id`, `sheet_path`, `uuids`, `references`, `pins`, `nets`, `actor`, `to_doc_id` | `ok`, `source`, `targets: [target]`, `not_found`, `unread` |
+
+A **target** is `{document: {doc_id, kind, path, project}, sheet_path, sheet_file, uuids, references, pins, nets, counts, truncated}`, and `hover` in a selection.
+
+- **Documents.** `kind` is `sch`, `pcb`, `mbsch` or `mbasm`. A schematic is one document with all its sheets; the `doc_id` of an open sheet stands for it. Multi-board files are named by path and read from disk as saved. `doc_id` may be left out while one document is open; with several the request is refused and the refusal lists them. `GetSelection` without `doc_id` covers all.
+- **`sheet_path`** is the path of uuids from the root, `/root/sheet/...`, and empty for a board. `SetSelection` finds it from the items if they are all on one sheet, else it refuses and lists the sheets.
+- **Who.** A selection belongs to client, `actor`, document and sheet. `actor` is any name the client gives to one of the people it speaks for and defaults to the client. A client cannot change another client's selections. Two views of one sheet share the actor's selection: clear it when the last of them closes.
+- **Clearing.** Without items `SetSelection` clears that sheet, without `sheet_path` the document, with `all: true` alone everything of the actor. It also goes when the document closes or after `ttl_ms` (default 10 minutes, at most 24 hours), which setting it again renews. A dropped connection clears nothing, as clients reconnect between requests.
+- **Waiting.** `GetSelection` waits up to `wait_ms` (at most 25000) while `revision` of the document, or of all without `doc_id`, is still `since_revision`. Expiry counts as a change. When the document closes the wait ends with a refusal. Give back `epoch` too: another run of the server answers at once.
+- **Names.** Net names are whole, as `/Power/VBUS`. In a multi-board document names carry their board, `carrier:J1`, `carrier:J1.3`, `carrier:GND`; a plain `J1` means that of every board. Pins are symbol pins in a schematic and pads on a board; pin maps and stacked pins are followed. `hover` is kept as given.
+- **Cross-probing** matches parts by the footprint's link to its symbol, then by reference, and only within one project. Without `to_doc_id` it answers for every open document that has a match, and for the multi-board files a client has named since the server started; each sheet is a target of its own. A sheet symbol stands for all parts on and below it, a board in a system for the whole board (a target without items). Without items it probes what `actor` has selected. `unread` lists documents that could not be read.
+- **Limits.** Each list has at most 10000 entries; `counts` has the full numbers and `truncated` says that something is missing.
+
 ---
 
 ## 3. C-ABI Integration (`ffi/kicad_blood.h` & `pkg/kicad_ffi`)

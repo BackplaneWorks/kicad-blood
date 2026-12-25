@@ -55,6 +55,7 @@ fi
 python3 pkg/kicad_ipc/test/replicate_live.py "$BIN" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 python3 pkg/kicad_ipc/test/import_netlist.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/review.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/selection.py "$BIN" "${BOARDS[@]}"
 python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
 echo "==> The API descriptor, without KiCad's"
