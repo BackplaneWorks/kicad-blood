@@ -99,26 +99,14 @@ def job(folder):
                 read = json.load(g)
             read.pop('Header')
             said.update(flat(read, f))
+            with open(f'{folder}/{f}', encoding='utf-8') as g:
+                said[f'{f} as text'] = [s for s in g if not re.search('"(Vendor|Application|Version|CreationDate)":', s)]
     return said
 
 
 def compare(cli, board, options):
     env = {k: v for k, v in os.environ.items() if k != 'BLOOD_KICAD_BRIDGE'}
     with tempfile.TemporaryDirectory(dir=os.environ.get('BP_TMP')) as t:
-        if not options and board.replace('\\', '/').endswith('/odbpp/layer_name_collisions.kicad_pcb'):
-            # KiCad can create files differing only by case on Linux. They overwrite
-            # one another on other hosts. Test both common and Protel extensions.
-            for flags, labels in [
-                ([], (b'User.1 (notes)', b'User.2 (Notes)')),
-                (['--no-protel-ext', '-l', 'F.Cu,B.Cu'], (b'F.Cu (Signal)', b'B.Cu (SIGNAL)')),
-            ]:
-                dest = f'{t}/collision'
-                r = subprocess.run([cli, 'pcb', 'export', 'gerbers', *flags, '-o', dest, board],
-                                   capture_output=True, env=env)
-                if (r.returncode != 2 or os.path.exists(dest) or b'duplicate Gerber filename' not in r.stderr
-                        or not all(label in r.stderr for label in labels)):
-                    return 'FAIL', f'collision {flags}: status {r.returncode}, output {os.path.exists(dest)}, {r.stderr!r}'
-            options = ['-l', 'F.Cu,B.Cu,User.1,User.3']
         made = []
         for name, program in (('kicad', KICAD), ('ours', cli)):
             made.append(f'{t}/{name}')

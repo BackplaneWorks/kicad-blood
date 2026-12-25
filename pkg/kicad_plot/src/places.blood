@@ -1,0 +1,164 @@
+/// Placement files in Gerber format: where each part of a side goes, its courtyard and its pins.
+/// PLACEFILE_GERBER_WRITER::CreatePlaceFile.
+namespace kicad_plot
+
+/// What a placement file says of a part besides what the plot knows.
+pub struct PlacedPart {
+    /// Whether the file has it at all.
+    pub shown: bool
+    pub value: str
+    /// `SMD`, `TH` or `Other`.
+    pub mount: str
+    pub name: str
+    pub library: str
+}
+
+// A name with only the characters escaped that part the fields of an attribute.
+fn field_name(s: str) -> str {
+    let clean = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '%' || b == '*' || b == ',' { clean = false }
+    }
+    if clean { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '\\' => out.push_str("\\u005C")
+            '%' => out.push_str("\\u0025")
+            '*' => out.push_str("\\u002A")
+            ',' => out.push_str("\\u002C")
+            b => out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+// The way a part is turned, seen from its own side.
+fn placed_angle(angle: f64, back: bool) -> f64 {
+    if !back { return if angle > 180.0 { angle - 360.0 } else { angle } }
+    let a = 180.0 + angle
+    if a > 180.0 { a - 360.0 } else if a <= -180.0 { a + 360.0 } else { a }
+}
+
+// The box around the pads of a part as it lies on the board; empty without pads.
+fn BoardPlot.pads_ring(mut b: BoardPlot, k: u64) -> Vec<P> fails { Unsupported } {
+    let zero = P { x: 0, y: 0 }
+    let at = b.parts[k].at
+    let angle = b.parts[k].angle
+    b.parts[k].at = zero
+    b.parts[k].angle = 0.0
+    b.tight = true
+    let area: Option<Box> = .None
+    let trouble: Option<str> = .None
+    for t in b.parts[k].pads {
+        let one = b.pad_box(t.node, k, angle) catch { Unsupported { what } => { trouble = .Some(what); break } }
+        area = .Some(if area is .Some(q) { q.join(one) } else { one })
+    }
+    b.tight = false
+    b.parts[k].at = at
+    b.parts[k].angle = angle
+    if trouble is .Some(what) { fail Unsupported { what } }
+    let .Some(r) = area else { return [] }
+    // KiCad goes round the box as seen from the part's own side.
+    let (first, second) = if b.parts[k].back { (r.bottom(), r.y) } else { (r.y, r.bottom()) }
+    turned([P { x: r.x, y: first }, P { x: r.x, y: second }, P { x: r.right(), y: second }, P { x: r.right(), y: first }, P { x: r.x, y: first }], at, angle)
+}
+
+/// The placement file of the front or the back. `parts` has an entry for each part of the board; with `edges` the
+/// board's outline follows.
+pub fn BoardPlot.placements(mut b: BoardPlot, back: bool, parts: [PlacedPart], edges: bool) -> GerberParts fails { Unsupported } {
+    if parts.len() != b.parts.len() { fail Unsupported { what: "parts of this board" } }
+    let g = GerberPen {
+        o: GerberStyle {}, out: std.bytes.Bytes.with_capacity(65536), tools: [], known: Map.new(), now: NO_TOOL
+        now_form: "", now_sx: 0, now_sy: 0, now_r: 0, now_angle: 0, now_role: "", held_pad: "", held_net: "", held_part: "", free: []
+    }
+    let side = if back { B_CU } else { F_CU }
+    if b.yards.is_empty() { b.yards = courtyards(b.d.text)? }
+    for k in 0..parts.len() {
+        if !parts[k].shown || b.parts[k].back != back { continue }
+        let reference = gerber_name(field_name(b.parts[k].reference))
+        let t = Tag { role: "ComponentMain", part: "TO.C,$reference" }
+        let spot = P { x: 300000, y: 300000 }
+        let (hit, key) = g.try_tool("circle", spot, 0, 0.0, t.role)
+        if !hit { g.add_tool(key, "circle", spot, 0, 0.0, t.role, "C,${mm(300000)}") }
+        g.hold(t)
+        for (name, text) in [("CFtp", parts[k].name.clone()), ("CVal", parts[k].value.clone()), ("CLbN", parts[k].library.clone())] {
+            if !text.is_empty() { g.push_attr("TO.$name,${field_name(text)}") }
+        }
+        g.push_attr("TO.CMnt,${parts[k].mount}")
+        g.push_attr("TO.CRot,${general(placed_angle(b.parts[k].angle, back))}")
+        g.point(b.parts[k].at, "D03")
+        t.role = "ComponentOutline,Courtyard"
+        let rings: Vec<Vec<P>> = []
+        for poly in b.yards[k].polys {
+            if poly[0].is_empty() { continue }
+            let ring = poly[0].clone()
+            ring.push(poly[0][0])
+            rings.push(ring)
+        }
+        if rings.is_empty() {
+            t.role = "ComponentOutline,Footprint"
+            let ring = b.pads_ring(k)?
+            if !ring.is_empty() { rings.push(ring) }
+        }
+        for ring in rings { g.outline(ring, false, 100000, t) }
+        t.role = "ComponentPin"
+        // The first pins come before the others and have a mark of their own.
+        for first in [true, false] {
+            for x in 0..b.parts[k].pads.len() {
+                let pad = b.parts[k].pads[x]
+                let number = b.d.word(pad.node, 0)
+                if !pad.on.has(side) || (number == "1" || number == "A1") != first { continue }
+                let use_of = if number.is_empty() { "" } else { b.d.string(pad.node, "pinfunction") }
+                t.pad = "TO.P,$reference,${field_name(number)}${if use_of.is_empty() { "" } else { ",${field_name(use_of)}" }}"
+                let size = if first { P { x: 360000, y: 360000 } } else { P { x: 100000, y: 100000 } }
+                let form = if first { "diamond" } else { "circle" }
+                let (hit, key) = g.try_tool(form, size, 0, 0.0, t.role)
+                if !hit { g.add_tool(key, form, size, 0, 0.0, t.role, if first { "P,0.360000X4X0.000000" } else { "C,${mm(100000)}" }) }
+                g.hold(t)
+                g.point(b.placed(k, b.d.spot(pad.node, "at")), "D03")
+            }
+        }
+        g.release()
+    }
+    if edges {
+        let c = Canvas.new(1000000.0)
+        c.gerber = true
+        for x in 0..b.drawings.len() {
+            let t = b.drawings[x]
+            if !t.on.has(EDGE_CUTS) { continue }
+            if b.d.name(t.node) == "gr_text" {
+                let raw = b.d.said(t.node, 0)
+                b.draw_text(mut c, t.node, raw, NOWHERE, EDGE_CUTS)?
+            } else if b.d.name(t.node) == "dimension" { b.dimension(mut c, t.node, EDGE_CUTS)? } else { b.shape(mut c, t.node, t.on, NOWHERE, EDGE_CUTS)? }
+        }
+        for k in 0..parts.len() {
+            if !parts[k].shown || b.parts[k].back != back { continue }
+            for x in 0..b.parts[k].shapes.len() {
+                let t = b.parts[k].shapes[x]
+                let kind = b.d.name(t.node)
+                if !t.on.has(EDGE_CUTS) || kind == "dimension" || is_text_box(kind) { continue }
+                b.shape(mut c, t.node, t.on, k, EDGE_CUTS)?
+            }
+        }
+        for o in c.ops { g.op(o, c.tags[o.tag], mut b.font)? }
+    }
+    GerberParts { apertures: g.list(), body: g.out.into_str_lossy() }
+}
+
+test "placement file: attributes, the pads' box without a courtyard, first pins first" {
+    let text = r#"(kicad_pcb (version 20260901) (generator "pcbnew") (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_line (start 0 0) (end 9 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+        (footprint "lib:R,1" (layer "F.Cu") (at 10 10 90) (property "Reference" "R1" (at 0 0) (layer "F.Cu"))
+            (pad "2" smd rect (at 1 0 90) (size 1 1) (layers "F.Cu")) (pad "1" smd rect (at -1 0 90) (size 1 1) (layers "F.Cu") (pinfunction "K"))))"#
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        let b = board_from(text, "/x.kicad_pcb", BoardOptions { frame: false, drill: 0, gerber: true })?
+        let g = b.placements(false, [PlacedPart { shown: true, value: "1k%", mount: "SMD", name: "R,1", library: "lib" }], true)?
+        assert g.body.starts_with("D10*\n%TO.C,R1*%\n%TO.CFtp,R\\u002C1*%\n%TO.CVal,1k\\u0025*%\n%TO.CLbN,lib*%\n%TO.CMnt,SMD*%\n%TO.CRot,90*%\nX10000000Y-10000000D03*\n")
+        assert g.body.contains("%TO.P,R1,1,K*%\nX10000000Y-11000000D03*\nD13*\n%TO.P,R1,2*%\nX10000000Y-9000000D03*\n%TD*%\n")
+        assert g.body.contains("X9500000Y-11500000D02*") && g.body.ends_with("X0Y0D02*\nX9000000Y0D01*\n")
+        assert g.apertures.contains("ComponentOutline,Footprint*%") && g.apertures.contains("P,0.360000X4X0.000000*%")
+        assert b.placements(true, [PlacedPart { shown: true, value: "", mount: "SMD", name: "", library: "" }], false)?.body.is_empty()
+    }
+}

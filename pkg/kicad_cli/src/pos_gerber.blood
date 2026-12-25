@@ -1,163 +1,21 @@
+/// Placement files in Gerber format, for `pcb export pos --format gerber`.
 namespace kicad_cli.pos_gerber;
 
-fn escape(s: str) -> str {
-    kicad_cli.gerber.field(s).replace("\\", "\\u")
-}
-
-fn point(mut out: std.bytes.Bytes, x: i64, y: i64, op: str) {
-    out.push_byte(88)
-    out.push_i64(x)
-    out.push_byte(89)
-    out.push_i64(-y)
-    out.push_str(op)
-}
-
-fn outline(mut out: std.bytes.Bytes, ring: [pcbnew.geom.P]) {
-    let pts = pcbnew.outline.shrink(ring, 0)
-    let n = pts.len()
-    if n < 3 { return }
-    let sign = if pcbnew.outline.area2(pts) > 0.0 { 1.0 } else { -1.0 }
-    let inset = pcbnew.outline.shrink(pts, 5000)
-    for i in 0..n {
-        let a = pts[(i+n-1)%n]
-        let p = pts[i]
-        let b = pts[(i+1)%n]
-        let ux = (p.x-a.x).to_f64()
-        let uy = (p.y-a.y).to_f64()
-        let vx = (b.x-p.x).to_f64()
-        let vy = (b.y-p.y).to_f64()
-        let det = ux*vy-uy*vx
-        if sign*det <= 0.0 { continue }
-        let lu = pcbnew.geom.norm(a,p)
-        let lv = pcbnew.geom.norm(p,b)
-        // Clipper keeps the direct miter on shallow joins when rounding
-        // can move a tip across its neighbour and both edges have room.
-        let cos_turn = (ux*vx+uy*vy)/(lu*lv)
-        let reach = 5000.0*std.f64.abs(det)/(lu*lv)+1.0
-        if 5000.0*(1.0-cos_turn) < 2.0 && lu >= reach && lv >= reach {
-            let k = 5000.0*sign/(1.0+cos_turn)
-            inset[i] = pcbnew.geom.pt(p.x+pcbnew.geom.round((-uy/lu-vy/lv)*k),
-                p.y+pcbnew.geom.round((ux/lu+vx/lv)*k))
-        }
+/// The file for one side of the board. `variant` is the board with the fields and flags of the asked variant.
+pub fn export_positions(mut plot: kicad_plot.BoardPlot, variant: kicad_cli.model.BoardModel, back: bool, exclude_dnp: bool, exclude_bom: bool, edges: bool) -> str fails { kicad_plot.Unsupported } {
+    let side = if back { "B.Cu" } else { "F.Cu" }
+    let parts: Vec<kicad_plot.PlacedPart> = []
+    for fp in variant.footprints {
+        let shown = fp.layer == side && !fp.exclude_from_pos && !(exclude_dnp && fp.dnp) && !(exclude_bom && fp.exclude_from_bom)
+        let cut = fp.lib_id.find(":") ?? fp.lib_id.len()
+        let (library, name) = if cut < fp.lib_id.len() { (fp.lib_id[0..cut].clone(), fp.lib_id[cut + 1..fp.lib_id.len()].clone()) } else { ("", fp.lib_id.clone()) }
+        // Boards before version 6 said nothing of a part with pins.
+        let pins = fp.through_hole || variant.version < 20200826 && !(fp.smd || fp.exclude_from_pos || fp.exclude_from_bom || fp.dnp)
+        parts.push(kicad_plot.PlacedPart {
+            shown, value: kicad_doc.text_vars.unescaped(fp.value), mount: if pins { "TH" } else if fp.smd { "SMD" } else { "Other" }, name, library
+        })
     }
-    point(mut out, inset[n-1].x, inset[n-1].y, "D02*\n")
-    for p in inset { point(mut out, p.x, p.y, "D01*\n") }
-}
-
-fn pad_bounds(mut out: std.bytes.Bytes, fp: kicad_cli.model.Footprint) -> bool {
-    if fp.pads.is_empty() { return false }
-    let x0: i64 = 9999999999
-    let y0 = x0
-    let x1 = -x0
-    let y1 = -y0
-    for pad in fp.pads {
-        if pad.shape == "custom" || (pad.angle_mdeg-fp.angle_mdeg)%90000 != 0 { return false }
-        let c = kicad_cli.model.transform_fp_pt(0, 0, -fp.angle_mdeg, pad.x-fp.x, pad.y-fp.y)
-        let swap = (pad.angle_mdeg-fp.angle_mdeg)%180000 != 0
-        let w = if swap { pad.sy/2 } else { pad.sx/2 }
-        let h = if swap { pad.sx/2 } else { pad.sy/2 }
-        if c.x-w < x0 { x0 = c.x-w }
-        if c.x+w > x1 { x1 = c.x+w }
-        if c.y-h < y0 { y0 = c.y-h }
-        if c.y+h > y1 { y1 = c.y+h }
-    }
-    out.push_str("D14*\n")
-    for i in 0..5 {
-        let x = if i == 2 || i == 3 { x1 } else { x0 }
-        let y = if i == 1 || i == 2 { y1 } else { y0 }
-        let v = kicad_cli.model.transform_fp_pt(fp.x, fp.y, fp.angle_mdeg, x, y)
-        point(mut out, v.x, v.y, if i == 0 { "D02*\n" } else { "D01*\n" })
-    }
-    true
-}
-
-// KiCad converts a full turn into half-length end segments around the
-// exact start point, splitting the radial approximation error both ways.
-fn circle(mut out: std.bytes.Bytes, center: pcbnew.geom.P, radius: i64) {
-    let pi = 3.141592653589793
-    let r = radius.to_f64()
-    if r < 5000.0 { return }
-    let n = pcbnew.geom.round(std.f64.max(8.0, pi / std.f64.acos(1.0 - 5000.0/r))).to_u64()
-    let step = pi / n.to_f64()
-    let rr = r + pcbnew.geom.round(r * (1.0/step.cos() - 1.0)).to_f64()/2.0
-    let pts: Vec<pcbnew.geom.P> = [pcbnew.geom.pt(center.x + radius, center.y)]
-    for i in 0..n {
-        let t = (2*i+1).to_f64()*step
-        pts.push(pcbnew.geom.pt(pcbnew.geom.round(center.x.to_f64() + rr*t.cos()), pcbnew.geom.round(center.y.to_f64() + rr*t.sin())))
-    }
-    outline(mut out, pts)
-}
-
-fn courtyard(mut out: std.bytes.Bytes, b: pcbnew.board.Board, index: u64, back: bool) -> bool {
-    let fp = b.fps[index]
-    let ids: Vec<u64> = []
-    let layer = if back { pcbnew.board.B_CRTYD } else { pcbnew.board.F_CRTYD }
-    let drawn = false
-    out.push_str("D11*\n")
-    for i in fp.first..fp.first + fp.count {
-        let it = b.items[i]
-        if it.kind != .Shape || !pcbnew.board.has(it.layers, layer) { continue }
-        let sh = b.shapes[it.sub]
-        if sh.form == .Circle {
-            circle(mut out, it.at, sh.radius)
-            drawn = true
-        } else { ids.push(i) }
-    }
-    let loops = pcbnew.outline.courtyard(b, ids)
-    if !loops.open.is_empty() { return false }
-    for ring in loops.rings {
-        outline(mut out, ring)
-        drawn = true
-    }
-    drawn
-}
-
-fn rotation(mdeg: i64, back: bool) -> str {
-    let a = (mdeg + if back { 180000 } else { 0 }) % 360000
-    if a > 180000 { a -= 360000 }
-    if a <= -180000 { a += 360000 }
-    if a % 1000 == 0 { return "${a/1000}" }
-    let b = std.bytes.Bytes.new()
-    kicad_cli.model.push_mdeg_deg(mut b, a, 3)
-    let s = b.to_str() catch { std.Malformed { .. } => return "" }
-    let n = s.len()
-    while n > 0 && s.byte(n-1) == 48 { n -= 1 }
-    s[0..n].clone()
-}
-
-pub fn export_positions(src: str, board: kicad_cli.model.BoardModel, back: bool, exclude_dnp: bool, exclude_bom: bool, edges: bool) -> str {
-    let layer = if back { "B.Cu" } else { "F.Cu" }
-    let b = pcbnew.board.parse(src) catch { _ => return "" }
-    if b.fps.len() != board.footprints.len() { return "" }
-    let function = if back { "Component,L${board.copper_layers},Bot" } else { "Component,L1,Top" }
-    let out = std.bytes.Bytes.new()
-    let included: Vec<bool> = []
-    for index in 0..board.footprints.len() {
-        let fp = board.footprints[index]
-        if b.fps[index].reference != fp.refdes { return "" }
-        let selected = fp.layer == layer && !fp.exclude_from_pos && !(exclude_dnp && fp.dnp) && !(exclude_bom && fp.exclude_from_bom)
-        included.push(selected)
-        if !selected { continue }
-        let refdes = escape(fp.refdes)
-        let parts = fp.lib_id.split(":")
-        let mount = if fp.through_hole { "TH" } else if fp.smd { "SMD" } else { "Other" }
-        out.push_str("D10*\n%TO.C,$refdes*%\n")
-        if !fp.lib_id.is_empty() { out.push_str("%TO.CFtp,${escape(parts[parts.len()-1])}*%\n") }
-        if !fp.value.is_empty() { out.push_str("%TO.CVal,${escape(fp.value)}*%\n") }
-        if parts.len() > 1 { out.push_str("%TO.CLbN,${escape(parts[0])}*%\n") }
-        out.push_str("%TO.CMnt,$mount*%\n%TO.CRot,${rotation(fp.angle_mdeg, back)}*%\n")
-        point(mut out, fp.x, fp.y, "D03*\n")
-        if !courtyard(mut out, b, index, back) && !pad_bounds(mut out, fp) { return "" }
-        for pad in fp.pads {
-            if !kicad_cli.model.pad_on_layer(pad, layer) { continue }
-            out.push_str(if pad.num == "1" || pad.num == "A1" { "D12*\n" } else { "D13*\n" })
-            out.push_str("%TO.P,$refdes,${escape(pad.num)}")
-            if !pad.pin_function.is_empty() { out.push_str(",${escape(pad.pin_function)}") }
-            out.push_str("*%\n")
-            point(mut out, pad.x, pad.y, "D03*\n")
-        }
-        out.push_str("%TD*%\n")
-    }
-    let data = out.to_str() catch { std.Malformed { .. } => return "" }
-    kicad_cli.gerber.component_plot(board, function, data, edges, included)
+    let made = plot.placements(back, parts, edges)?
+    let role = if back { "Component,L${variant.copper_layers},Bot" } else { "Component,L1,Top" }
+    kicad_cli.gerber.placed_file(variant, role, made)
 }
