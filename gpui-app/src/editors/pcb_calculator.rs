@@ -575,6 +575,338 @@ pub fn solve_attenuator(
     }
 }
 
+// ---- Color Code (IEC 60062 4/5/6-band + SMD 3/4-digit & EIA-96)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BandCount {
+    Four,
+    Five,
+    Six,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorBand {
+    Black,
+    Brown,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Violet,
+    Grey,
+    White,
+    Gold,
+    Silver,
+    None,
+}
+
+impl ColorBand {
+    const DIGITS: [Self; 10] = [
+        Self::Black, Self::Brown, Self::Red, Self::Orange, Self::Yellow,
+        Self::Green, Self::Blue, Self::Violet, Self::Grey, Self::White,
+    ];
+    const MULTIPLIERS: [Self; 12] = [
+        Self::Black, Self::Brown, Self::Red, Self::Orange, Self::Yellow,
+        Self::Green, Self::Blue, Self::Violet, Self::Grey, Self::White,
+        Self::Gold, Self::Silver,
+    ];
+    const TOLERANCES: [Self; 9] = [
+        Self::Brown, Self::Red, Self::Green, Self::Blue, Self::Violet,
+        Self::Grey, Self::Gold, Self::Silver, Self::None,
+    ];
+    const TCRS: [Self; 7] = [
+        Self::Brown, Self::Red, Self::Orange, Self::Yellow,
+        Self::Blue, Self::Violet, Self::White,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Black => "Black",
+            Self::Brown => "Brown",
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+            Self::Violet => "Violet",
+            Self::Grey => "Grey",
+            Self::White => "White",
+            Self::Gold => "Gold",
+            Self::Silver => "Silver",
+            Self::None => "None",
+        }
+    }
+
+    fn rgb_hex(self) -> u32 {
+        match self {
+            Self::Black => 0x1e1e1e,
+            Self::Brown => 0x7a421d,
+            Self::Red => 0xcc2b2b,
+            Self::Orange => 0xe67e22,
+            Self::Yellow => 0xe5c100,
+            Self::Green => 0x2e8b57,
+            Self::Blue => 0x2563eb,
+            Self::Violet => 0x7c3aed,
+            Self::Grey => 0x7b8494,
+            Self::White => 0xf2f4f8,
+            Self::Gold => 0xc9a227,
+            Self::Silver => 0xb4bcc8,
+            Self::None => 0x4b5563,
+        }
+    }
+
+    fn digit(self) -> Option<u32> {
+        match self {
+            Self::Black => Some(0),
+            Self::Brown => Some(1),
+            Self::Red => Some(2),
+            Self::Orange => Some(3),
+            Self::Yellow => Some(4),
+            Self::Green => Some(5),
+            Self::Blue => Some(6),
+            Self::Violet => Some(7),
+            Self::Grey => Some(8),
+            Self::White => Some(9),
+            _ => None,
+        }
+    }
+
+    fn multiplier(self) -> Option<f64> {
+        match self {
+            Self::Black => Some(1.0),
+            Self::Brown => Some(10.0),
+            Self::Red => Some(100.0),
+            Self::Orange => Some(1_000.0),
+            Self::Yellow => Some(10_000.0),
+            Self::Green => Some(100_000.0),
+            Self::Blue => Some(1_000_000.0),
+            Self::Violet => Some(10_000_000.0),
+            Self::Grey => Some(100_000_000.0),
+            Self::White => Some(1_000_000_000.0),
+            Self::Gold => Some(0.1),
+            Self::Silver => Some(0.01),
+            Self::None => None,
+        }
+    }
+
+    fn tolerance_pct(self) -> Option<f64> {
+        match self {
+            Self::Brown => Some(1.0),
+            Self::Red => Some(2.0),
+            Self::Green => Some(0.5),
+            Self::Blue => Some(0.25),
+            Self::Violet => Some(0.1),
+            Self::Grey => Some(0.05),
+            Self::Gold => Some(5.0),
+            Self::Silver => Some(10.0),
+            Self::None => Some(20.0),
+            _ => None,
+        }
+    }
+
+    fn tcr_ppm_k(self) -> Option<u32> {
+        match self {
+            Self::Brown => Some(100),
+            Self::Red => Some(50),
+            Self::Orange => Some(15),
+            Self::Yellow => Some(25),
+            Self::Blue => Some(10),
+            Self::Violet => Some(5),
+            Self::White => Some(1),
+            _ => None,
+        }
+    }
+
+    fn next_in(self, list: &[Self]) -> Self {
+        let idx = list.iter().position(|&c| c == self).unwrap_or(0);
+        list[(idx + 1) % list.len()]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorCodeResult {
+    pub ohms: f64,
+    pub tolerance_pct: f64,
+    pub tcr_ppm_k: Option<u32>,
+}
+
+pub fn decode_color_code(
+    bands: BandCount,
+    b1: ColorBand,
+    b2: ColorBand,
+    b3: ColorBand,
+    mult: ColorBand,
+    tol: ColorBand,
+    tcr: ColorBand,
+) -> Option<ColorCodeResult> {
+    let d1 = b1.digit()?;
+    let d2 = b2.digit()?;
+    let sig = match bands {
+        BandCount::Four => (d1 * 10 + d2) as f64,
+        BandCount::Five | BandCount::Six => (d1 * 100 + d2 * 10 + b3.digit()?) as f64,
+    };
+    let m = mult.multiplier()?;
+    let tolerance_pct = tol.tolerance_pct()?;
+    let tcr_ppm_k = if bands == BandCount::Six {
+        Some(tcr.tcr_ppm_k()?)
+    } else {
+        None
+    };
+    Some(ColorCodeResult { ohms: sig * m, tolerance_pct, tcr_ppm_k })
+}
+
+const EIA96_VALUES: [f64; 96] = [
+    100., 102., 105., 107., 110., 113., 115., 118., 121., 124., 127., 130.,
+    133., 137., 140., 143., 147., 150., 154., 158., 162., 165., 169., 174.,
+    178., 182., 187., 191., 196., 200., 205., 210., 215., 221., 226., 232.,
+    237., 243., 249., 255., 261., 267., 274., 280., 287., 294., 301., 309.,
+    316., 324., 332., 340., 348., 357., 365., 374., 383., 392., 402., 412.,
+    422., 432., 442., 453., 464., 475., 487., 499., 511., 523., 536., 549.,
+    562., 576., 590., 604., 619., 634., 649., 665., 681., 698., 715., 732.,
+    750., 768., 787., 806., 825., 845., 866., 887., 909., 931., 953., 976.,
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmdResistorResult {
+    pub ohms: f64,
+    pub format: &'static str,
+}
+
+/// Decodes 3-digit, 4-digit, `R`/`K`/`M` decimal, jumper (`0`/`000`/`0000`), and EIA-96 SMD codes.
+pub fn decode_smd_resistor(raw: &str) -> Option<SmdResistorResult> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().all(|c| c == '0') && s.len() <= 4 {
+        return Some(SmdResistorResult { ohms: 0.0, format: "0 Ω jumper" });
+    }
+    // Check EIA-96 first: 2 digits (01..=96) + multiplier letter (Z, Y, R, X, S, A, B, H, C, D, E, F)
+    let bytes = s.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() && bytes[2].is_ascii_alphabetic() {
+        let code: usize = s[0..2].parse().ok()?;
+        if (1..=96).contains(&code) {
+            let mult = match bytes[2] as char {
+                'Z' => Some(0.001),
+                'Y' | 'R' => Some(0.01),
+                'X' | 'S' => Some(0.1),
+                'A' => Some(1.0),
+                'B' | 'H' => Some(10.0),
+                'C' => Some(100.0),
+                'D' => Some(1_000.0),
+                'E' => Some(10_000.0),
+                'F' => Some(100_000.0),
+                _ => None,
+            };
+            if let Some(m) = mult {
+                return Some(SmdResistorResult {
+                    ohms: EIA96_VALUES[code - 1] * m,
+                    format: "EIA-96 (1%)",
+                });
+            }
+        }
+    }
+    // Decimal letter notation: R (ohms), K (kΩ), M (MΩ)
+    for (letter, scale, fmt) in [('R', 1.0, "R-decimal"), ('K', 1_000.0, "K-decimal"), ('M', 1_000_000.0, "M-decimal")] {
+        if let Some(pos) = s.find(letter) {
+            if s[pos + 1..].contains(letter) {
+                return None;
+            }
+            let left = &s[..pos];
+            let right = &s[pos + 1..];
+            if (left.is_empty() && right.is_empty())
+                || !left.chars().all(|c| c.is_ascii_digit())
+                || !right.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            let num_str = if left.is_empty() {
+                format!("0.{right}")
+            } else if right.is_empty() {
+                left.to_owned()
+            } else {
+                format!("{left}.{right}")
+            };
+            let v: f64 = num_str.parse().ok()?;
+            return Some(SmdResistorResult { ohms: v * scale, format: fmt });
+        }
+    }
+    // 3-digit or 4-digit standard SMD
+    if s.chars().all(|c| c.is_ascii_digit()) && (s.len() == 3 || s.len() == 4) {
+        let sig: f64 = s[..s.len() - 1].parse().ok()?;
+        let exp: i32 = s[s.len() - 1..].parse().ok()?;
+        let format = if s.len() == 3 { "3-digit (5%)" } else { "4-digit (1%)" };
+        return Some(SmdResistorResult { ohms: sig * 10.0_f64.powi(exp), format });
+    }
+    None
+}
+
+// ---- Board Classes & Copper Fusing Current (KiCad panel_board_class.cpp & panel_fusing_current.cpp)
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardClassSpec {
+    pub class: u8,
+    pub min_track_mm: f64,
+    pub min_clearance_mm: f64,
+    pub via_diam_diff_mm: Option<f64>,
+    pub pad_diam_diff_plated_mm: f64,
+    pub pad_diam_diff_unplated_mm: Option<f64>,
+}
+
+/// Exact KiCad `panel_board_class.cpp` Classes 1–6 manufacturing minimums.
+pub const BOARD_CLASSES: [BoardClassSpec; 6] = [
+    BoardClassSpec { class: 1, min_track_mm: 0.80, min_clearance_mm: 0.68, via_diam_diff_mm: None, pad_diam_diff_plated_mm: 1.19, pad_diam_diff_unplated_mm: Some(1.57) },
+    BoardClassSpec { class: 2, min_track_mm: 0.50, min_clearance_mm: 0.50, via_diam_diff_mm: None, pad_diam_diff_plated_mm: 0.78, pad_diam_diff_unplated_mm: Some(1.13) },
+    BoardClassSpec { class: 3, min_track_mm: 0.31, min_clearance_mm: 0.31, via_diam_diff_mm: Some(0.45), pad_diam_diff_plated_mm: 0.60, pad_diam_diff_unplated_mm: Some(0.90) },
+    BoardClassSpec { class: 4, min_track_mm: 0.21, min_clearance_mm: 0.21, via_diam_diff_mm: Some(0.34), pad_diam_diff_plated_mm: 0.49, pad_diam_diff_unplated_mm: None },
+    BoardClassSpec { class: 5, min_track_mm: 0.15, min_clearance_mm: 0.15, via_diam_diff_mm: Some(0.24), pad_diam_diff_plated_mm: 0.39, pad_diam_diff_unplated_mm: None },
+    BoardClassSpec { class: 6, min_track_mm: 0.12, min_clearance_mm: 0.12, via_diam_diff_mm: Some(0.20), pad_diam_diff_plated_mm: 0.35, pad_diam_diff_unplated_mm: None },
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FusingCurrentResult {
+    pub fusing_current_a: f64,
+    pub area_mm2: f64,
+    pub long_time_warning: bool,
+}
+
+/// KiCad `panel_fusing_current.cpp` adiabatic copper trace fusing current (Tm = 1084 °C).
+pub fn solve_fusing_current(
+    width_mm: f64,
+    thickness_mm: f64,
+    ambient_c: f64,
+    time_s: f64,
+) -> Option<FusingCurrentResult> {
+    const ABS_ZERO: f64 = -273.15;
+    const TM_C: f64 = 1084.0;
+    if !(width_mm > 0.0 && thickness_mm > 0.0 && time_s > 0.0 && ambient_c > ABS_ZERO && ambient_c < TM_C) {
+        return None;
+    }
+    let area_m2 = (width_mm * 1e-3) * (thickness_mm * 1e-3);
+    let latent_heat = 205_350.0;
+    let cp = 385.0;
+    let density = 8_940.0;
+    let volumic_energy = density * ((TM_C - ambient_c) * cp + latent_heat);
+    let ra = ((ambient_c - ABS_ZERO - 293.0) * 0.00393 + 1.0) * 1.72e-8;
+    let rm = ((TM_C - ABS_ZERO - 293.0) * 0.00393 + 1.0) * 1.72e-8;
+    let r_avg = 0.5 * (rm + ra);
+    let coeff = volumic_energy / r_avg;
+    let fusing_current_a = area_m2 * (coeff / time_s).sqrt();
+
+    let radius_m = (area_m2 / std::f64::consts::PI).sqrt();
+    let epsilon = 5.67e-8;
+    let sigma = 0.5;
+    let tm_kelvin = TM_C - ABS_ZERO;
+    let frad = 0.5 * (tm_kelvin + 293.0).powi(3);
+    let tau = cp * density * radius_m / (epsilon * sigma * frad * 2.0);
+    Some(FusingCurrentResult {
+        fusing_current_a,
+        area_mm2: width_mm * thickness_mm,
+        long_time_warning: 2.0 * time_s >= tau,
+    })
+}
+
 // ---- GPUI Interactive PCB Calculator View
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,15 +916,19 @@ pub enum CalcTab {
     ViaSize,
     Spacing,
     RegulatorAtten,
+    ColorCode,
+    BoardClass,
 }
 
 impl CalcTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::TrackWidth,
         Self::Transline,
         Self::ViaSize,
         Self::Spacing,
         Self::RegulatorAtten,
+        Self::ColorCode,
+        Self::BoardClass,
     ];
 
     fn label(self) -> &'static str {
@@ -602,6 +938,8 @@ impl CalcTab {
             Self::ViaSize => "Via Size",
             Self::Spacing => "Spacing",
             Self::RegulatorAtten => "Reg / RF",
+            Self::ColorCode => "Color Code",
+            Self::BoardClass => "Board Class",
         }
     }
 }
@@ -639,6 +977,13 @@ enum FieldId {
     AttDb,
     AttZin,
     AttZout,
+    // Color Code (SMD)
+    SmdCode,
+    // Fusing current
+    FuseWidth,
+    FuseThick,
+    FuseAmbient,
+    FuseTime,
 }
 
 pub struct PcbCalculatorView {
@@ -685,6 +1030,23 @@ pub struct PcbCalculatorView {
     att_db: String,
     att_zin: String,
     att_zout: String,
+
+    // Color Code & SMD inputs
+    cc_bands: BandCount,
+    cc_b1: ColorBand,
+    cc_b2: ColorBand,
+    cc_b3: ColorBand,
+    cc_mult: ColorBand,
+    cc_tol: ColorBand,
+    cc_tcr: ColorBand,
+    smd_code: String,
+
+    // Board Classes & Fusing Current inputs
+    bc_mil: bool,
+    fuse_width: String,
+    fuse_thick: String,
+    fuse_ambient: String,
+    fuse_time: String,
 }
 
 impl Focusable for PcbCalculatorView {
@@ -734,6 +1096,21 @@ impl PcbCalculatorView {
             att_db: "6.0".into(),
             att_zin: "50.0".into(),
             att_zout: "50.0".into(),
+
+            cc_bands: BandCount::Four,
+            cc_b1: ColorBand::Yellow,
+            cc_b2: ColorBand::Violet,
+            cc_b3: ColorBand::Black,
+            cc_mult: ColorBand::Red,
+            cc_tol: ColorBand::Gold,
+            cc_tcr: ColorBand::Brown,
+            smd_code: "01C".into(),
+
+            bc_mil: false,
+            fuse_width: "0.1".into(),
+            fuse_thick: "0.035".into(),
+            fuse_ambient: "25".into(),
+            fuse_time: "0.01".into(),
         }
     }
 
@@ -770,6 +1147,11 @@ impl PcbCalculatorView {
             FieldId::AttDb => &mut self.att_db,
             FieldId::AttZin => &mut self.att_zin,
             FieldId::AttZout => &mut self.att_zout,
+            FieldId::SmdCode => &mut self.smd_code,
+            FieldId::FuseWidth => &mut self.fuse_width,
+            FieldId::FuseThick => &mut self.fuse_thick,
+            FieldId::FuseAmbient => &mut self.fuse_ambient,
+            FieldId::FuseTime => &mut self.fuse_time,
         }
     }
 
@@ -793,10 +1175,12 @@ impl PcbCalculatorView {
             }
             _ if !m.control && !m.alt && !m.platform && !m.function => {
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
-                    if ch
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
-                    {
+                    let allowed = if field == FieldId::SmdCode {
+                        ch.chars().all(|c| c.is_ascii_alphanumeric())
+                    } else {
+                        ch.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
+                    };
+                    if allowed {
                         self.field_mut(field).push_str(ch);
                     }
                 }
@@ -1208,6 +1592,228 @@ impl Render for PcbCalculatorView {
                             .when_some(a.r3_ohm, |d, r3| d.child(result_row("R3", fmt_ohm(r3))))
                     })
             }
+            CalcTab::ColorCode => {
+                let cc = decode_color_code(
+                    self.cc_bands,
+                    self.cc_b1,
+                    self.cc_b2,
+                    self.cc_b3,
+                    self.cc_mult,
+                    self.cc_tol,
+                    self.cc_tcr,
+                );
+                let smd = decode_smd_resistor(&self.smd_code);
+                let band_row = |id: &'static str, label: &'static str, band: ColorBand, on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(11.)).text_color(t.dim()).child(label))
+                        .child(
+                            div()
+                                .id(id)
+                                .w(px(150.))
+                                .px_2()
+                                .py(px(3.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(t.bg())
+                                .border_1()
+                                .border_color(t.line())
+                                .text_size(px(11.))
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .h(px(12.))
+                                        .bg(gpui::rgb(band.rgb_hex()))
+                                        .border_1()
+                                        .border_color(t.line()),
+                                )
+                                .child(band.name())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    on_click(this, cx);
+                                    cx.notify();
+                                })),
+                        )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("AXIAL RESISTOR COLOR CODE (IEC 60062)"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children([
+                                ("4-Band", BandCount::Four),
+                                ("5-Band", BandCount::Five),
+                                ("6-Band", BandCount::Six),
+                            ].into_iter().map(|(lbl, cnt)| {
+                                let sel = self.cc_bands == cnt;
+                                div()
+                                    .id(lbl)
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cc_bands = cnt;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(band_row("cc-b1", "Band 1 (click to cycle)", self.cc_b1, Box::new(|this, _| {
+                        this.cc_b1 = this.cc_b1.next_in(&ColorBand::DIGITS);
+                    })))
+                    .child(band_row("cc-b2", "Band 2", self.cc_b2, Box::new(|this, _| {
+                        this.cc_b2 = this.cc_b2.next_in(&ColorBand::DIGITS);
+                    })))
+                    .when(self.cc_bands != BandCount::Four, |d| {
+                        d.child(band_row("cc-b3", "Band 3", self.cc_b3, Box::new(|this, _| {
+                            this.cc_b3 = this.cc_b3.next_in(&ColorBand::DIGITS);
+                        })))
+                    })
+                    .child(band_row("cc-mult", "Multiplier", self.cc_mult, Box::new(|this, _| {
+                        this.cc_mult = this.cc_mult.next_in(&ColorBand::MULTIPLIERS);
+                    })))
+                    .child(band_row("cc-tol", "Tolerance", self.cc_tol, Box::new(|this, _| {
+                        this.cc_tol = this.cc_tol.next_in(&ColorBand::TOLERANCES);
+                    })))
+                    .when(self.cc_bands == BandCount::Six, |d| {
+                        d.child(band_row("cc-tcr", "Temp. coeff. (TCR)", self.cc_tcr, Box::new(|this, _| {
+                            this.cc_tcr = this.cc_tcr.next_in(&ColorBand::TCRS);
+                        })))
+                    })
+                    .when_some(cc, |d, r| {
+                        let summary = match r.tcr_ppm_k {
+                            Some(ppm) => format!("{} ±{}% · {} ppm/K", fmt_ohm(r.ohms), r.tolerance_pct, ppm),
+                            None => format!("{} ±{}%", fmt_ohm(r.ohms), r.tolerance_pct),
+                        };
+                        d.child(result_row("Resistance", summary))
+                    })
+                    .child(div().h(px(6.)))
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("SMD RESISTOR CODE (3/4-DIGIT, R/K/M, EIA-96)"))
+                    .child(input_row("smd-code", FieldId::SmdCode, "Marking", &self.smd_code, "", cx))
+                    .child(match smd {
+                        Some(r) => result_row(r.format, fmt_ohm(r.ohms)),
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter 3/4-digit (472, 1001), R/K/M (4R7), or EIA-96 (01C) code"),
+                    })
+            }
+            CalcTab::BoardClass => {
+                let unit_label = if self.bc_mil { "mil" } else { "mm" };
+                let fmt_dim = |mm: Option<f64>| match mm {
+                    Some(v) if self.bc_mil => format!("{:.1}", v / MIL_IN_MM),
+                    Some(v) => format!("{v:.2}"),
+                    None => "--".into(),
+                };
+                let fuse = (|| {
+                    solve_fusing_current(
+                        parse_f64_opt(&self.fuse_width)?,
+                        parse_f64_opt(&self.fuse_thick)?,
+                        parse_f64_opt(&self.fuse_ambient)?,
+                        parse_f64_opt(&self.fuse_time)?,
+                    )
+                })();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(10.)).text_color(t.faint()).child(format!("PCB BOARD CLASSES ({unit_label})")))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .children([("mm", false), ("mil", true)].into_iter().map(|(lbl, is_mil)| {
+                                        let sel = self.bc_mil == is_mil;
+                                        div()
+                                            .id(lbl)
+                                            .px_2()
+                                            .py(px(1.))
+                                            .cursor_pointer()
+                                            .bg(if sel { t.active() } else { t.raise() })
+                                            .border_1()
+                                            .border_color(if sel { t.accent() } else { t.line() })
+                                            .text_size(px(10.))
+                                            .child(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.bc_mil = is_mil;
+                                                cx.notify();
+                                            }))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .text_size(px(10.))
+                            .text_color(t.faint())
+                            .border_b_1()
+                            .border_color(t.line())
+                            .pb(px(3.))
+                            .child(div().w(px(52.)).child("Class"))
+                            .child(div().flex_1().child("Track"))
+                            .child(div().flex_1().child("Clear"))
+                            .child(div().flex_1().child("Via Δ∅"))
+                            .child(div().flex_1().child("Pad(P)"))
+                            .child(div().flex_1().child("Pad(NP)")),
+                    )
+                    .children(BOARD_CLASSES.into_iter().map(|c| {
+                        div()
+                            .flex()
+                            .text_size(px(11.))
+                            .py(px(2.))
+                            .border_b_1()
+                            .border_color(t.line())
+                            .child(div().w(px(52.)).text_color(t.dim()).child(format!("Class {}", c.class)))
+                            .child(div().flex_1().text_color(t.accent()).child(fmt_dim(Some(c.min_track_mm))))
+                            .child(div().flex_1().text_color(t.accent()).child(fmt_dim(Some(c.min_clearance_mm))))
+                            .child(div().flex_1().text_color(t.text()).child(fmt_dim(c.via_diam_diff_mm)))
+                            .child(div().flex_1().text_color(t.text()).child(fmt_dim(Some(c.pad_diam_diff_plated_mm))))
+                            .child(div().flex_1().text_color(t.text()).child(fmt_dim(c.pad_diam_diff_unplated_mm)))
+                    }))
+                    .child(div().h(px(6.)))
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("COPPER TRACE FUSING CURRENT (ADIABATIC, Tm = 1084 °C)"))
+                    .child(input_row("f-w", FieldId::FuseWidth, "Track width", &self.fuse_width, "mm", cx))
+                    .child(input_row("f-t", FieldId::FuseThick, "Copper thickness", &self.fuse_thick, "mm", cx))
+                    .child(input_row("f-ta", FieldId::FuseAmbient, "Ambient temp.", &self.fuse_ambient, "°C", cx))
+                    .child(input_row("f-time", FieldId::FuseTime, "Fusing time", &self.fuse_time, "s", cx))
+                    .child(match fuse {
+                        Some(r) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(result_row("Fusing current", format!("{:.2} A", r.fusing_current_a)))
+                            .child(result_row("Cross-section", format!("{:.4} mm²", r.area_mm2)))
+                            .when(r.long_time_warning, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.warn())
+                                        .child("Current calculation is underestimated due to long fusing time."),
+                                )
+                            }),
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter positive width, thickness, fusing time, and ambient < 1084 °C"),
+                    })
+            }
         };
 
         div()
@@ -1237,6 +1843,7 @@ impl Render for PcbCalculatorView {
                     .px_2()
                     .py_1()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .border_b_1()
                     .border_color(t.line())
@@ -1366,5 +1973,84 @@ mod tests {
         // Resistive splitter: 50 / 3 = 16.667 Ohm.
         let sp = solve_attenuator(AttenuatorKind::Splitter, 6.0, 50.0, 50.0).unwrap();
         assert!((sp.r1_ohm - 50.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn color_code_and_smd_resistor_decoders_match_iec60062() {
+        // 4-band Yellow-Violet-Red-Gold = 4.7 kOhm ±5%
+        let r4 = decode_color_code(
+            BandCount::Four,
+            ColorBand::Yellow,
+            ColorBand::Violet,
+            ColorBand::Black,
+            ColorBand::Red,
+            ColorBand::Gold,
+            ColorBand::Brown,
+        )
+        .unwrap();
+        assert!((r4.ohms - 4_700.0).abs() < 1e-9);
+        assert_eq!(r4.tolerance_pct, 5.0);
+        assert_eq!(r4.tcr_ppm_k, None);
+
+        // 5-band Brown-Black-Black-Red-Brown = 10.0 kOhm ±1%
+        let r5 = decode_color_code(
+            BandCount::Five,
+            ColorBand::Brown,
+            ColorBand::Black,
+            ColorBand::Black,
+            ColorBand::Red,
+            ColorBand::Brown,
+            ColorBand::Brown,
+        )
+        .unwrap();
+        assert!((r5.ohms - 10_000.0).abs() < 1e-9);
+        assert_eq!(r5.tolerance_pct, 1.0);
+
+        // 6-band Brown-Green-Black-Gold-Blue-Orange = 15.0 Ohm ±0.25% 15 ppm/K
+        let r6 = decode_color_code(
+            BandCount::Six,
+            ColorBand::Brown,
+            ColorBand::Green,
+            ColorBand::Black,
+            ColorBand::Gold,
+            ColorBand::Blue,
+            ColorBand::Orange,
+        )
+        .unwrap();
+        assert!((r6.ohms - 15.0).abs() < 1e-9);
+        assert_eq!(r6.tolerance_pct, 0.25);
+        assert_eq!(r6.tcr_ppm_k, Some(15));
+
+        // SMD 3-digit, 4-digit, R/K/M, jumper, and EIA-96
+        assert!((decode_smd_resistor("472").unwrap().ohms - 4_700.0).abs() < 1e-9);
+        assert!((decode_smd_resistor("1001").unwrap().ohms - 1_000.0).abs() < 1e-9);
+        assert!((decode_smd_resistor("4R7").unwrap().ohms - 4.7).abs() < 1e-9);
+        assert!((decode_smd_resistor("R010").unwrap().ohms - 0.01).abs() < 1e-9);
+        assert!((decode_smd_resistor("4K7").unwrap().ohms - 4_700.0).abs() < 1e-9);
+        assert!((decode_smd_resistor("000").unwrap().ohms - 0.0).abs() < 1e-9);
+        assert!((decode_smd_resistor("01C").unwrap().ohms - 10_000.0).abs() < 1e-9);
+        assert!((decode_smd_resistor("68X").unwrap().ohms - 49.9).abs() < 1e-9);
+        assert!((decode_smd_resistor("01Y").unwrap().ohms - 1.0).abs() < 1e-9);
+        assert!(decode_smd_resistor("99C").is_none());
+        assert!(decode_smd_resistor("4R7R").is_none());
+    }
+
+    #[test]
+    fn board_classes_and_fusing_current_match_kicad() {
+        assert_eq!(BOARD_CLASSES.len(), 6);
+        assert_eq!(BOARD_CLASSES[0].min_track_mm, 0.80);
+        assert_eq!(BOARD_CLASSES[0].via_diam_diff_mm, None);
+        assert_eq!(BOARD_CLASSES[5].min_track_mm, 0.12);
+        assert_eq!(BOARD_CLASSES[5].via_diam_diff_mm, Some(0.20));
+
+        // KiCad panel_fusing_current.cpp defaults: W=0.1 mm, T=0.035 mm, Ta=25 C, t=0.01 s -> 11.21922 A
+        let f = solve_fusing_current(0.1, 0.035, 25.0, 0.01).unwrap();
+        assert!((f.fusing_current_a - 11.219_221_9).abs() < 1e-4, "got {}", f.fusing_current_a);
+        assert!(!f.long_time_warning);
+
+        // Long fusing time (10 s) triggers KiCad's radiative underestimation warning.
+        let slow = solve_fusing_current(0.1, 0.035, 25.0, 10.0).unwrap();
+        assert!(slow.long_time_warning);
+        assert!(solve_fusing_current(0.1, 0.035, 1100.0, 0.01).is_none());
     }
 }
