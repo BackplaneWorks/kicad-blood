@@ -105,6 +105,51 @@ fn fmt_val(v: f64) -> String {
     format!("{clean:.2}")
 }
 
+fn invalidate_check_state(
+    check_seq: &mut u64,
+    checking: &mut bool,
+    collisions: &mut Option<MbCollisionReport>,
+) {
+    *check_seq = check_seq.wrapping_add(1);
+    *checking = false;
+    *collisions = None;
+}
+
+fn finish_check_state(
+    check_seq: u64,
+    seq: u64,
+    checking: &mut bool,
+    collisions: &mut Option<MbCollisionReport>,
+    message: &mut Option<String>,
+    result: Result<MbCollisionReport, String>,
+) -> bool {
+    if check_seq != seq {
+        return false;
+    }
+    *checking = false;
+    match result {
+        Ok(report) => {
+            let summary = if report.has_violations {
+                format!(
+                    "{} collision(s), {}/{} pins aligned",
+                    report.collisions.len() + report.solid_interferences.len(),
+                    report.aligned_pins,
+                    report.total_pins
+                )
+            } else {
+                format!(
+                    "Clean: 0 collisions ({}/{} pins aligned)",
+                    report.aligned_pins, report.total_pins
+                )
+            };
+            *collisions = Some(report);
+            *message = Some(summary);
+        }
+        Err(e) => *message = Some(e),
+    }
+    true
+}
+
 impl AssemblyView {
     /// Opens a `.kicad_mbasm` file as a standalone or embedded GPUI view.
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
@@ -181,6 +226,11 @@ impl AssemblyView {
     }
 
     fn sync_viewer(&mut self, cx: &mut Context<Self>) {
+        invalidate_check_state(
+            &mut self.check_seq,
+            &mut self.checking,
+            &mut self.editor.collisions,
+        );
         let summary = summary_for_assembly(&self.editor);
         self.viewer3d
             .update(cx, |v, cx| v.sync_board_live(summary, cx));
@@ -259,12 +309,12 @@ impl AssemblyView {
     pub fn toggle_selected_mate_flip(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.editor.selected_mate.clone() else { return };
         let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
-        let mut mate = self.editor.assembly.mates[idx].clone();
-        mate.flip = !mate.flip;
-        self.editor.remove_mate(&id);
-        let _ = self.editor.add_mate(mate);
-        self.sync_viewer(cx);
-        cx.notify();
+        let next = !self.editor.assembly.mates[idx].flip;
+        if self.editor.set_mate_flip(&id, next) {
+            self.message = None;
+            self.sync_viewer(cx);
+            cx.notify();
+        }
     }
 
     pub fn open_instance_pcb(&mut self, instance_id: &str, beside: bool, cx: &mut Context<Self>) {
@@ -318,31 +368,16 @@ impl AssemblyView {
         cx.spawn(async move |this, cx| {
             let result: Result<MbCollisionReport, String> = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.check_seq != seq {
-                    return;
+                if finish_check_state(
+                    this.check_seq,
+                    seq,
+                    &mut this.checking,
+                    &mut this.editor.collisions,
+                    &mut this.message,
+                    result,
+                ) {
+                    cx.notify();
                 }
-                this.checking = false;
-                match result {
-                    Ok(report) => {
-                        let summary = if report.has_violations {
-                            format!(
-                                "{} collision(s), {}/{} pins aligned",
-                                report.collisions.len() + report.solid_interferences.len(),
-                                report.aligned_pins,
-                                report.total_pins
-                            )
-                        } else {
-                            format!(
-                                "Clean: 0 collisions ({}/{} pins aligned)",
-                                report.aligned_pins, report.total_pins
-                            )
-                        };
-                        this.editor.collisions = Some(report);
-                        this.message = Some(summary);
-                    }
-                    Err(e) => this.message = Some(e),
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -1116,5 +1151,43 @@ mod tests {
         assert_eq!(next_step(DEG_STEPS.len() - 1, DEG_STEPS), 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn geometry_change_invalidates_inflight_and_completed_collision_reports() {
+        let mut seq = 1u64;
+        let mut checking = true;
+        let mut report: Option<MbCollisionReport> = None;
+        let mut msg: Option<String> = Some("Running 3D collision & pin alignment check…".into());
+
+        // Board nudged into collision while seq=1 check is still running.
+        invalidate_check_state(&mut seq, &mut checking, &mut report);
+        assert_eq!(seq, 2);
+        assert!(!checking);
+        assert!(report.is_none());
+
+        // Delayed Clean result from seq=1 must be discarded.
+        let clean = MbCollisionReport {
+            aligned_pins: 4,
+            total_pins: 4,
+            has_violations: false,
+            ..MbCollisionReport::default()
+        };
+        assert!(!finish_check_state(seq, 1, &mut checking, &mut report, &mut msg, Ok(clean)));
+        assert!(report.is_none());
+
+        // Fresh collision result for seq=2 is accepted, then cleared on next geometry change.
+        let dirty = MbCollisionReport {
+            aligned_pins: 2,
+            total_pins: 4,
+            has_violations: true,
+            ..MbCollisionReport::default()
+        };
+        assert!(finish_check_state(seq, 2, &mut checking, &mut report, &mut msg, Ok(dirty)));
+        assert!(report.as_ref().is_some_and(|r| r.has_violations));
+
+        invalidate_check_state(&mut seq, &mut checking, &mut report);
+        assert_eq!(seq, 3);
+        assert!(report.is_none());
     }
 }

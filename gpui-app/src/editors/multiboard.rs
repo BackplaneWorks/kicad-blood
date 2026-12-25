@@ -1473,6 +1473,13 @@ impl MbAssemblyEditor {
         true
     }
 
+    pub fn set_mate_flip(&mut self, id: &str, flip: bool) -> bool {
+        let Some(idx) = self.assembly.mate_index(id) else { return false };
+        self.checkpoint();
+        self.assembly.mates[idx].flip = flip;
+        true
+    }
+
     pub fn resolve_pcb_path(&self, instance_id: &str) -> Option<PathBuf> {
         let inst = self.assembly.instances.get(self.assembly.instance_index(instance_id)?)?;
         (!inst.pcb.is_empty()).then(|| resolve_rel(&self.assembly.base, &inst.pcb))
@@ -2028,6 +2035,14 @@ mod tests {
         assert_eq!(ed.assembly.instances[1].at, [15.0, 25.0, 14.0]);
         assert!(ed.undo());
         assert_eq!(ed.assembly.instances[1].at, [10.0, 20.0, 12.5]);
+
+        // Single-checkpoint mate flip: one Undo restores original flip without dropping the mate.
+        assert!(ed.assembly.mates[0].flip);
+        assert!(ed.set_mate_flip("m1", false));
+        assert!(!ed.assembly.mates[0].flip);
+        assert!(ed.undo());
+        assert_eq!(ed.assembly.mates.len(), 1);
+        assert!(ed.assembly.mates[0].flip);
 
         // 90 deg around Z maps (1, 0, 0) -> (0, 1, 0) plus translation (10, 20, 12.5).
         let m = world_transform_rows(&ed.assembly.instances[1]);
