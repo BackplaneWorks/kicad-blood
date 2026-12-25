@@ -2665,14 +2665,7 @@ impl KicadBloodPane {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
-            let extra: Vec<&str> = if verb == "gerbers" {
-                // Left to itself it writes outer copper only.
-                vec!["--layers", &layers]
-            } else if domain == "pcb" && verb == "dxf" {
-                vec!["--mode-single", "--layers", &layers]
-            } else {
-                vec![]
-            };
+            let extra = export_cli_extra_args(domain, verb, &layers);
             let run = cmd
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
@@ -4844,6 +4837,20 @@ fn export_output_target(
     }
 }
 
+fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&'a str> {
+    match (domain, verb) {
+        // Left to itself gerbers writes outer copper only.
+        ("pcb", "gerbers") => vec!["--layers", layers],
+        // PCB PDF writes one inspectable layer per page into a single .pcb.pdf.
+        ("pcb", "pdf") => vec!["--mode-multipage", "--layers", layers],
+        // Explicit --mode-single keeps .pcb.svg / .pcb.dxf as single files rather than directories.
+        ("pcb", "svg" | "dxf") => vec!["--mode-single", "--layers", layers],
+        // Boards whose footprints reference .wrl models fail non-mesh STEP/BREP export without --subst-models.
+        ("pcb", "step" | "brep") => vec!["--subst-models"],
+        _ => vec![],
+    }
+}
+
 type ExportSnapshot =
     std::collections::BTreeMap<std::ffi::OsString, (u64, Option<std::time::SystemTime>)>;
 
@@ -6226,6 +6233,38 @@ mod tests {
         assert_eq!(found_bundle, Some(bundled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cli_extra_args_passes_required_layers_and_subst_models() {
+        let layers = "F.Cu,B.Cu,Edge.Cuts";
+        assert_eq!(export_cli_extra_args("pcb", "gerbers", layers), vec!["--layers", layers]);
+        assert_eq!(
+            export_cli_extra_args("pcb", "pdf", layers),
+            vec!["--mode-multipage", "--layers", layers]
+        );
+        assert_eq!(
+            export_cli_extra_args("pcb", "svg", layers),
+            vec!["--mode-single", "--layers", layers]
+        );
+        assert_eq!(
+            export_cli_extra_args("pcb", "dxf", layers),
+            vec!["--mode-single", "--layers", layers]
+        );
+        assert_eq!(export_cli_extra_args("pcb", "step", layers), vec!["--subst-models"]);
+        assert_eq!(export_cli_extra_args("pcb", "brep", layers), vec!["--subst-models"]);
+        for verb in ["drill", "bom", "pos", "ipc2581", "ipcd356", "gencad", "vrml", "glb"] {
+            assert!(
+                export_cli_extra_args("pcb", verb, layers).is_empty(),
+                "unexpected extra args for pcb {verb}"
+            );
+        }
+        for verb in ["pdf", "svg", "dxf", "bom"] {
+            assert!(
+                export_cli_extra_args("sch", verb, layers).is_empty(),
+                "unexpected extra args for sch {verb}"
+            );
+        }
     }
 
     #[test]

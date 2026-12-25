@@ -284,15 +284,110 @@ priv fn accept_all(mut l: Loop, mut p: std.sys.Poller, listener: i32, is_tcp: bo
 
 /// Take the socket path. A path another server answers on is refused; one
 /// left by a server that ended is replaced.
-priv fn take(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Usage } {
-    if std.sys.Fs.exists(path)? {
-        let live = try { let c = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move c); true } catch { _ => false }
-        if live { fail Usage { why: "another server listens on $path" } }
-        let st = std.sys.Fs.lstat(path)?
-        if st.kind is std.sys.FileKind.File || st.kind is std.sys.FileKind.Dir { fail Usage { why: "$path is not a socket" } }
-        std.sys.Fs.remove(path)?
+priv fn is_live(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try { let c = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move c); true } catch { _ => false }
+}
+
+priv fn socket_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)).ok() {
+        .Some(st) => st.file_id(),
+        .None => .None,
     }
-    std.sys.Unix.listen(path, 64)?
+}
+
+priv fn remove_owned_socket(path: str, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    let mine = match id {
+        .Some(want) => socket_id(path) == .Some(want),
+        .None => true,
+    }
+    if mine { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn check_existing(path: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Usage } {
+    let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return false }
+    if is_live(path) { fail Usage { why: "another server listens on $path" } }
+    if st.kind is std.sys.FileKind.File || st.kind is std.sys.FileKind.Dir { fail Usage { why: "$path is not a socket" } }
+    true
+}
+
+priv fn temp_socket_path(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.parent(path) ?? "."
+    let pid = std.sys.Process.pid()
+    let tag = std.sys.Fs.temp_seed(path).1 % 10000
+    let base = ".k$pid.$tag"
+    let tmp = if dir == "/" { "/$base" } else { "$dir/$base" }
+    // Keep within POSIX sockaddr_un.sun_path limits (104 bytes on macOS, 108 on Linux).
+    if tmp.len() >= 100 { .None } else { .Some(move tmp) }
+}
+
+priv fn link_socket(tmp: str, path: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+}
+
+priv fn take(path: str) -> (std.os.Fd, Option<std.sys.FileId>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process } fails { std.sys.IoError, Usage } {
+    let existed = check_existing(path)?
+    if temp_socket_path(path) is .Some(tmp) {
+        std.sys.Fs.remove(tmp) ?? ()
+        let fd = std.sys.Unix.listen(tmp, 64)?
+        let id = socket_id(tmp)
+        match link_socket(tmp, path) {
+            .None => {
+                std.sys.Fs.remove(tmp) ?? ()
+                return (move fd, id)
+            }
+            .Some(e) => {
+                if e.kind == .Exists {
+                    let stale = try { check_existing(path)? } catch {
+                        u => {
+                            std.sys.Net.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp) ?? ()
+                            fail u
+                        }
+                    }
+                    if stale {
+                        std.sys.Fs.remove(path) ?? ()
+                        match link_socket(tmp, path) {
+                            .None => {
+                                std.sys.Fs.remove(tmp) ?? ()
+                                return (move fd, id)
+                            }
+                            .Some(e2) => {
+                                std.sys.Net.close_quiet(move fd)
+                                std.sys.Fs.remove(tmp) ?? ()
+                                if e2.kind == .Exists { fail Usage { why: "another server listens on $path" } }
+                                fail e2
+                            }
+                        }
+                    }
+                    // Path vanished between link_socket and check_existing; retry once.
+                    match link_socket(tmp, path) {
+                        .None => {
+                            std.sys.Fs.remove(tmp) ?? ()
+                            return (move fd, id)
+                        }
+                        .Some(e2) => {
+                            std.sys.Net.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp) ?? ()
+                            if e2.kind == .Exists { fail Usage { why: "another server listens on $path" } }
+                            fail e2
+                        }
+                    }
+                }
+                std.sys.Net.close_quiet(move fd)
+                std.sys.Fs.remove(tmp) ?? ()
+                fail e
+            }
+        }
+    }
+    if existed { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Unix.listen(path, 64)?
+    let id = socket_id(path)
+    (move fd, id)
 }
 
 /// An api.desc that replaces the server's own descriptor: the one named by
@@ -441,22 +536,24 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
     }
     let is_tcp = o.tcp_port.is_some()
     let listen_label = "ipc://${o.socket}"
-    let fd = match o.tcp_port {
+    let (fd, sock_id) = match o.tcp_port {
         .Some(port) => {
             let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
             let sock = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
             let bound = std.sys.Net.local_port(sock) ?? port
             listen_label = "tcp://127.0.0.1:$bound"
-            move sock
+            let no_id: Option<std.sys.FileId> = .None
+            (move sock, no_id)
         }
         .None => take(o.socket)?
     }
     let quiet = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
     let listener = std.os.into_raw(move fd)
-    let p = std.sys.Poll.open() catch { e => { shut(listener); fail e } }
+    let p = std.sys.Poll.open() catch { e => { shut(listener); if !is_tcp { remove_owned_socket(o.socket, sock_id) }; fail e } }
     if !quiet || !watch(mut p, listener, LISTENER, false, true) {
         shut(listener)
         std.sys.Poll.close(mut p) ?? ()
+        if !is_tcp { remove_owned_socket(o.socket, sock_id) }
         fail Usage { why: "cannot listen on $listen_label" }
     }
     say("KiCad API server listening at $listen_label")
@@ -517,7 +614,7 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
     std.sys.Poll.deregister(mut p, listener) ?? ()
     shut(listener)
     std.sys.Poll.close(mut p) ?? ()
-    if !is_tcp { std.sys.Fs.remove(o.socket) ?? () }
+    if !is_tcp { remove_owned_socket(o.socket, sock_id) }
     say("Shutting down")
 }
 
