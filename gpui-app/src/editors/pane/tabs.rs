@@ -507,7 +507,8 @@ impl KicadBloodPane {
     /// What is under the pointer or chosen here lights up in the others.
     fn show_probe(&mut self, cx: &mut Context<Self>) {
         // A mouse tells of more places than there are pictures.
-        if let Some(raw) = self.hover_at.take() {
+        let pointed = self.hover_at.take();
+        if let Some(raw) = pointed {
             self.hover = self.under_pointer(raw);
         }
         let copy = self.hierarchy.active_path.clone();
@@ -518,6 +519,10 @@ impl KicadBloodPane {
         };
         // Moving over a sheet shows what is there until something is chosen, by hand, key or agent.
         if self.probed.0.chosen != now.chosen || self.probed.0.copy != now.copy || self.probed.0.file != now.file {
+            self.hover = None;
+        }
+        // An edit may have taken the item from under a pointer that stands still.
+        if pointed.is_none() && self.probed.0.revision != now.revision {
             self.hover = None;
         }
         let chosen = self.probed.0 != now;
@@ -531,7 +536,7 @@ impl KicadBloodPane {
         self.probed = (now, self.hover);
         if self.hover.is_some() {
             // The pointer is here, so it is no longer over any of them.
-            cx.defer(move |cx| others.iter().for_each(|p| p.update(cx, |p, _| (p.hover, p.probed.1) = (None, None))));
+            cx.defer(move |cx| others.iter().for_each(|p| p.update(cx, |p, _| (p.hover, p.hover_at, p.probed.1) = (None, None, None))));
         }
         self.live_probe(self.hover, moved, cx);
     }
