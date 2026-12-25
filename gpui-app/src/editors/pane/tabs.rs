@@ -347,6 +347,9 @@ impl KicadBloodPane {
             Beside::File(path, instance) => {
                 if let Some(guest) = crate::editors::split::guest(&path, self.theme, cx) {
                     self.group.put(self.id(), down, Leaf::Guest(guest?), cx);
+                    // Its keys work at once, also when it was open already.
+                    let (group, shown) = (self.group.clone(), self.group.active.get());
+                    window.defer(cx, move |window, cx| group.focus(shown, window, cx));
                     return Ok(());
                 }
                 let mode = editor_for(&path)?;
