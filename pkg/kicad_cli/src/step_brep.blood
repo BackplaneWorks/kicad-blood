@@ -1,0 +1,1465 @@
+/// STEP text as OpenCASCADE's own text (`BRepTools::Write`). STEP says where the edges of a face are in space only; the
+/// other also has their pictures on every surface that is not flat, a second one where a surface closes, and an edge
+/// without a length where it comes to a point.
+namespace kicad_cli.step
+
+/// What stands in the way.
+pub struct NotDrawn { why: str }
+
+/// A curve of space. `kind` is its number in OpenCASCADE's text: 1 line, 2 circle, 3 ellipse, 7 spline.
+/// A line runs along `f.z`.
+struct Stroke { kind: u8, f: Frame, a: f64 = 0.0, b: f64 = 0.0, c: Spline = Spline { degree: 1, points: [], weights: [], mults: [], knots: [] }, knots: Vec<f64> = [] }
+
+fn Stroke.at(s: Stroke, t: f64) -> [f64; 3] {
+    if s.kind == 1 { return plus(s.f.at, s.f.z, t) }
+    if s.kind == 7 { return s.c.at(s.knots.view_of(), t) }
+    plus(plus(s.f.at, s.f.x, s.a * std.f64.cos(t)), s.f.y, s.b * std.f64.sin(t))
+}
+
+fn Stroke.ends(s: Stroke) -> (f64, f64) {
+    if s.kind == 1 { (-1000.0, 1000.0) } else if s.kind == 7 { (s.knots[s.c.degree], s.knots[s.c.points.len()]) } else { (0.0, TURN) }
+}
+
+/// How far the parameter goes until a curve is where it was, 0 for an open one.
+fn Stroke.round(s: Stroke) -> f64 {
+    if s.kind == 1 { return 0.0 }
+    let (p, q) = s.ends()
+    if s.kind == 7 && far3(s.at(p), s.at(q)) > 1e-7 { 0.0 } else { q - p }
+}
+
+priv fn far3(a: [f64; 3], b: [f64; 3]) -> f64 { long(plus(a, b, -1.0)) }
+
+priv fn spread(v: [f64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in v {
+        if std.f64.abs(x) < 1e-15 { out.push_byte('0') } else { out.push_str("$x") }
+        out.push_byte(' ')
+    }
+    out.into_str_lossy()
+}
+
+priv fn axes_text(f: Frame) -> str { "${spread(f.at)}${spread(f.z)}${spread(f.x)}${spread(f.y)}" }
+
+priv fn knot_text(mults: [u64], knots: [f64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..knots.len() { out.push_str("${knots[i]} ${mults[i]} ") }
+    out.into_str_lossy()
+}
+
+fn Spline.even(c: Spline) -> bool {
+    for w in c.weights { if w != c.weights[0] { return false } }
+    true
+}
+
+fn Stroke.text(s: Stroke) -> str {
+    if s.kind == 1 { return "1 ${spread(s.f.at)}${spread(s.f.z)}" }
+    if s.kind == 2 { return "2 ${axes_text(s.f)}${spread([s.a])}" }
+    if s.kind == 3 { return "3 ${axes_text(s.f)}${spread([s.a, s.b])}" }
+    let even = s.c.even()
+    let out = std.bytes.Bytes.new()
+    out.push_str("7 ${if even { "0" } else { "1" }} 0 ${s.c.degree} ${s.c.points.len()} ${s.c.knots.len()} ")
+    for i in 0..s.c.points.len() {
+        out.push_str(spread(s.c.points[i]))
+        if !even { out.push_str("${s.c.weights[i]} ") }
+    }
+    out.push_str(knot_text(s.c.mults, s.c.knots))
+    out.into_str_lossy()
+}
+
+/// The parameter of a curve nearest to a point, from `near` or from anywhere. `round` measures only the distance from an
+/// axis and the height along it; `flat` leaves out what lies along that axis.
+struct Sight { axis: Option<Frame>, round: bool }
+
+fn Sight.seen(s: Sight, p: [f64; 3]) -> [f64; 3] {
+    let .Some(f) = s.axis else { return p }
+    if s.round { let (d, h) = from_axis(f, p); return [d, h, 0.0] }
+    let d = plus(p, f.at, -1.0)
+    plus(d, f.z, -dot3(d, f.z))
+}
+
+fn Stroke.nearest(s: Stroke, eye: Sight, p: [f64; 3], near: Option<f64>) -> f64 {
+    let (lo, hi) = s.ends()
+    let to = eye.seen(p)
+    if near is .Some(t) {
+        let (found, left) = s.closing_in(eye, to, t)
+        if left < 1e-5 { return found }
+    }
+    if s.kind == 1 { return s.closing_in(eye, to, dot3(plus(p, s.f.at, -1.0), s.f.z)).0 }
+    // From every place that is nearer than those beside it. An axis may lie between two of them, so from both sides of it.
+    let n = if s.kind == 7 { std.num.min(16 * s.c.points.len(), 512) } else { 64u64 }
+    let step = (hi - lo) / n.to_f64()
+    let far: Vec<f64> = []
+    for i in 0..n + 1 { far.push(far3(eye.seen(s.at(lo + step * i.to_f64())), to)) }
+    let (found, best) = (lo, std.f64.INFINITY)
+    for i in 0..n + 1 {
+        if i > 0 && far[i - 1] < far[i] || i < n && far[i + 1] < far[i] { continue }
+        for by in [0.0f64, -0.6, 0.6] {
+            let (t, left) = s.closing_in(eye, to, std.num.clamp(lo + step * (i.to_f64() + by), lo, hi))
+            if left < best - 1e-9 { best = left; found = t }
+        }
+    }
+    found
+}
+
+/// Newton's steps from `first` on, and how far that is from the point then.
+fn Stroke.closing_in(s: Stroke, eye: Sight, to: [f64; 3], first: f64) -> (f64, f64) {
+    let (lo, hi) = s.ends()
+    let span = if s.kind == 1 { 1.0 } else { hi - lo }
+    let t = first
+    let left = far3(eye.seen(s.at(t)), to)
+    let step = span * 1e-5
+    for _ in 0..30 {
+        if left < 1e-13 { break }
+        let (a, b) = (t - step, t + step)
+        if s.kind == 7 { a = std.num.max(a, lo); b = std.num.min(b, hi) }
+        let (p1, p2) = (eye.seen(s.at(a)), eye.seen(s.at(b)))
+        let way = times(plus(p2, p1, -1.0), 1.0 / (b - a))
+        let size = dot3(way, way)
+        if size < 1e-24 { break }
+        let go = dot3(plus(to, eye.seen(s.at(t)), -1.0), way) / size
+        let better = false
+        for _ in 0..12 {
+            let next = t + go
+            if s.kind == 7 { next = std.num.clamp(next, lo, hi) }
+            let d = far3(eye.seen(s.at(next)), to)
+            if d < left { better = std.f64.abs(next - t) > span * 1e-15; t = next; left = d; break }
+            go = go * 0.5
+        }
+        if !better { break }
+    }
+    (t, left)
+}
+
+/// A surface by its number in OpenCASCADE's text: 1 plane, 2 cylinder, 3 cone, 4 ball, 5 ring, 6 a curve drawn along,
+/// 7 a curve turned round, 9 spline. `net` holds the poles of a spline row by row, times their weights.
+struct Skin {
+    kind: u8, f: Frame, a: f64 = 0.0, b: f64 = 0.0, line: Vec<Stroke> = [],
+    du: u64 = 0, dv: u64 = 0, nu: u64 = 0, nv: u64 = 0, net: Vec<[f64; 4]> = [], ku: Vec<f64> = [], kv: Vec<f64> = [], even: bool = true,
+    /// Knots and how often each comes, both ways.
+    rows: Vec<(f64, u64)> = [], columns: Vec<(f64, u64)> = [],
+    /// Whether it is written as one that goes on where it closes.
+    on_u: bool = false, on_v: bool = false, shut_u: bool = false, shut_v: bool = false, seen: Vec<([f64; 3], f64, f64)> = []
+}
+
+priv fn knot_span(knots: [f64], d: u64, n: u64, t: f64) -> u64 {
+    let (lo, hi) = (d, n - 1)
+    while lo < hi { let m = (lo + hi + 1) / 2; if t >= knots[m] { lo = m } else { hi = m - 1 } }
+    lo
+}
+
+/// The weights of the `d + 1` poles that make a point of a spline, in room for degree 25.
+priv fn blend(knots: [f64], d: u64, k: u64, t: f64, mut out: [f64; 26]) {
+    out[0] = 1.0
+    for j in 1..d + 1 {
+        let saved = 0.0f64
+        for r in 0..j {
+            let (right, left) = (knots[k + r + 1] - t, t - knots[k + 1 + r - j])
+            let x = if right + left == 0.0 { 0.0 } else { out[r] / (right + left) }
+            out[r] = saved + right * x
+            saved = left * x
+        }
+        out[j] = saved
+    }
+}
+
+fn Skin.pole(s: Skin, k: u64) -> [f64; 3] { let q = s.net[k]; [q[0] / q[3], q[1] / q[3], q[2] / q[3]] }
+
+fn Skin.home(s: Skin, t: f64, lo: f64, hi: f64) -> f64 { if t >= lo && t <= hi { t } else { t - (hi - lo) * std.f64.floor((t - lo) / (hi - lo)) } }
+
+fn Skin.at(s: Skin, u0: f64, v0: f64) -> [f64; 3] {
+    let f = s.f
+    let (u, v) = (u0, v0)
+    let round = plus(times(f.x, std.f64.cos(u)), f.y, std.f64.sin(u))
+    if s.kind == 1 { return plus(plus(f.at, f.x, u), f.y, v) }
+    if s.kind == 2 { return plus(plus(f.at, round, s.a), f.z, v) }
+    if s.kind == 3 { return plus(plus(f.at, round, s.a + v * std.f64.sin(s.b)), f.z, v * std.f64.cos(s.b)) }
+    if s.kind == 4 { return plus(plus(f.at, round, s.a * std.f64.cos(v)), f.z, s.a * std.f64.sin(v)) }
+    if s.kind == 5 { return plus(plus(f.at, round, s.a + s.b * std.f64.cos(v)), f.z, s.b * std.f64.sin(v)) }
+    if s.kind == 9 {
+        let (x, y): ([f64; 26], [f64; 26]) = ([0.0; 26], [0.0; 26])
+        // What closes goes on past its end.
+        if s.shut_u { u = s.home(u, s.ku[s.du], s.ku[s.nu]) }
+        if s.shut_v { v = s.home(v, s.kv[s.dv], s.kv[s.nv]) }
+        let (i, j) = (knot_span(s.ku.view_of(), s.du, s.nu, u), knot_span(s.kv.view_of(), s.dv, s.nv, v))
+        blend(s.ku.view_of(), s.du, i, u, mut x)
+        blend(s.kv.view_of(), s.dv, j, v, mut y)
+        let (px, py, pz, pw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for a in 0..s.du + 1 { for b in 0..s.dv + 1 {
+            let (q, w) = (s.net[(i - s.du + a) * s.nv + j - s.dv + b], x[a] * y[b])
+            px += q[0] * w; py += q[1] * w; pz += q[2] * w; pw += q[3] * w
+        } }
+        return [px / pw, py / pw, pz / pw]
+    }
+    let line = s.line[0]
+    if s.kind == 6 { return plus(line.at(u), f.z, v) }
+    // Turned round the axis by the rule of Rodrigues.
+    let d = plus(line.at(v), f.at, -1.0)
+    let h = dot3(d, f.z)
+    let (c, n) = (std.f64.cos(u), std.f64.sin(u))
+    plus(plus(plus(f.at, d, c), cross3(f.z, d), n), f.z, h * (1.0 - c))
+}
+
+/// After how much a surface is where it was, both ways. 0 for never.
+fn Skin.turns(s: Skin) -> (f64, f64) {
+    if s.kind == 1 { return (0.0, 0.0) }
+    if s.kind == 9 { return (if s.shut_u { s.ku[s.nu] - s.ku[s.du] } else { 0.0 }, if s.shut_v { s.kv[s.nv] - s.kv[s.dv] } else { 0.0 }) }
+    if s.kind == 5 { return (TURN, TURN) }
+    let own = if s.line.is_empty() { 0.0 } else { s.line[0].round() }
+    if s.kind == 6 { (own, 0.0) } else { (TURN, own) }
+}
+
+/// Where the parameters begin. Only a spline and what is made of one has an end to it.
+fn Skin.begin(s: Skin) -> (f64, f64) {
+    if s.kind == 9 { return (s.ku[s.du], s.kv[s.dv]) }
+    let own = if s.line.is_empty() || s.line[0].kind == 1 { 0.0 } else { s.line[0].ends().0 }
+    if s.kind == 6 { (own, 0.0) } else { (0.0, own) }
+}
+
+/// How far a box of parameters goes over the ends of a surface, as a share of its size.
+fn Skin.over(s: Skin, u: (f64, f64), v: (f64, f64)) -> f64 {
+    let out = 0.0f64
+    if s.kind == 9 {
+        let (a, b, c, d) = (s.ku[s.du], s.ku[s.nu], s.kv[s.dv], s.kv[s.nv])
+        if !s.on_u { out = std.num.max(a - u.0, u.1 - b) / (b - a) }
+        if !s.on_v { out = std.num.max(out, std.num.max(c - v.0, v.1 - d) / (d - c)) }
+    } else if (s.kind == 6 || s.kind == 7) && s.line[0].kind == 7 {
+        let (a, b) = s.line[0].ends()
+        let w = if s.kind == 6 { u } else { v }
+        out = std.num.max(a - w.0, w.1 - b) / (b - a)
+    }
+    out
+}
+
+/// The parameters of the point of a surface nearest to `p`.
+fn Skin.of(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) {
+    let f = s.f
+    let d = plus(p, f.at, -1.0)
+    if s.kind == 1 { return (dot3(d, f.x), dot3(d, f.y)) }
+    if s.kind == 9 { return s.of_spline(p, near) }
+    if s.kind == 6 {
+        let u = s.line[0].nearest(Sight { axis: .Some(f), round: false }, p, if near is .Some(n) { .Some(n.0) } else { .None })
+        return (u, dot3(plus(p, s.line[0].at(u), -1.0), f.z))
+    }
+    if s.kind == 7 {
+        let v = s.line[0].nearest(Sight { axis: .Some(f), round: true }, p, if near is .Some(n) { .Some(n.1) } else { .None })
+        return (round_axis(f, p) - round_axis(f, s.line[0].at(v)), v)
+    }
+    let (wide, h) = from_axis(f, p)
+    let u = std.f64.atan2(dot3(d, f.y), dot3(d, f.x))
+    if s.kind == 2 { return (u, h) }
+    if s.kind == 4 { return (u, std.f64.atan2(h, wide)) }
+    if s.kind == 5 {
+        // The inside of a ring without a hole is on the other side of its axis.
+        let (over, under) = (std.f64.abs(std.f64.hypot(h, wide - s.a) - s.b), std.f64.abs(std.f64.hypot(h, wide + s.a) - s.b))
+        if s.b > s.a && under + 1e-6 < over { return (u + TURN * 0.5, std.f64.atan2(h, -wide - s.a)) }
+        return (u, std.f64.atan2(h, wide - s.a))
+    }
+    // Beyond its tip a cone goes on, on the other side.
+    let v = h / std.f64.cos(s.b)
+    if s.a + v * std.f64.sin(s.b) < 0.0 { (u + TURN * 0.5, v) } else { (u, v) }
+}
+
+fn Skin.of_spline(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) {
+    if near is .Some(n) {
+        let (u, v) = s.of_spline_from(p, [n])
+        // Over the end of a closed way it goes on at the other one, which only a new look finds.
+        if far3(s.at(u, v), p) < 1e-5 { return (u, v) }
+    }
+    // The three nearest of a net of spots, so that a fold does not lead astray.
+    let starts: Vec<(f64, f64)> = []
+    let taken: Vec<u64> = []
+    for _ in 0..3 {
+        let (best, at) = (std.f64.INFINITY, 0u64)
+        for i in 0..s.seen.len() {
+            let q = far3(s.seen[i].0, p)
+            if q < best && !taken.contains(i) { best = q; at = i }
+        }
+        taken.push(at)
+        starts.push((s.seen[at].1, s.seen[at].2))
+    }
+    s.of_spline_from(p, starts)
+}
+
+fn Skin.of_spline_from(s: Skin, p: [f64; 3], starts: [(f64, f64)]) -> (f64, f64) {
+    let (u0, u1, v0, v1) = (s.ku[s.du], s.ku[s.nu], s.kv[s.dv], s.kv[s.nv])
+    let (found, best) = (starts[0], std.f64.INFINITY)
+    for start in starts {
+        let (u, v) = start
+        // A closed way goes on past its end.
+        if s.shut_u { while u > u1 { u -= u1 - u0 }; while u < u0 { u += u1 - u0 } }
+        if s.shut_v { while v > v1 { v -= v1 - v0 }; while v < v0 { v += v1 - v0 } }
+        let left = far3(s.at(u, v), p)
+        for _ in 0..40 {
+            if left < 1e-12 { break }
+            let (hu, hv) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6)
+            let (a, b) = (std.num.max(u - hu, u0), std.num.min(u + hu, u1))
+            let (c, d) = (std.num.max(v - hv, v0), std.num.min(v + hv, v1))
+            let x = times(plus(s.at(b, v), s.at(a, v), -1.0), 1.0 / (b - a))
+            let y = times(plus(s.at(u, d), s.at(u, c), -1.0), 1.0 / (d - c))
+            let r = plus(p, s.at(u, v), -1.0)
+            let (xx, xy, yy, xr, yr) = (dot3(x, x), dot3(x, y), dot3(y, y), dot3(x, r), dot3(y, r))
+            let whole = xx * yy - xy * xy
+            let (gu, gv) = if whole > 1e-14 * xx * yy { ((xr * yy - yr * xy) / whole, (yr * xx - xr * xy) / whole) } else { (if xx > 0.0 { xr / xx } else { 0.0 }, if yy > 0.0 { yr / yy } else { 0.0 }) }
+            // Held at an edge, the other way still goes on.
+            if (u <= u0 && gu < 0.0 || u >= u1 && gu > 0.0) && yy > 0.0 { gu = 0.0; gv = yr / yy }
+            if (v <= v0 && gv < 0.0 || v >= v1 && gv > 0.0) && xx > 0.0 { gv = 0.0; if !(u <= u0 && xr < 0.0 || u >= u1 && xr > 0.0) { gu = xr / xx } }
+            let better = false
+            for _ in 0..12 {
+                let (nu, nv) = (std.num.clamp(u + gu, u0, u1), std.num.clamp(v + gv, v0, v1))
+                let q = far3(s.at(nu, nv), p)
+                if q < left { better = left - q > 1e-15; u = nu; v = nv; left = q; break }
+                gu = gu * 0.5
+                gv = gv * 0.5
+            }
+            if !better { break }
+        }
+        if left < best { best = left; found = (u, v) }
+        if best < 1e-6 { break }
+    }
+    found
+}
+
+/// Whether a surface comes to a point at `p`: which way is without a length there (`true` the first), and where that is on the other.
+fn Skin.tip(s: Skin, p: [f64; 3]) -> Option<(bool, f64)> {
+    if s.kind == 3 || s.kind == 4 || s.kind == 7 || s.kind == 5 && s.b >= s.a {
+        if from_axis(s.f, p).0 > 1e-6 { return .None }
+        return Option.Some((true, s.of(p, .None).1))
+    }
+    if s.kind != 9 { return .None }
+    for (row, end) in [(0u64, s.ku[s.du]), (s.nu - 1, s.ku[s.nu])] {
+        let same = true
+        for j in 0..s.nv { if far3(s.pole(row * s.nv + j), p) > 1e-6 { same = false } }
+        if same { return Option.Some((false, end)) }
+    }
+    for (row, end) in [(0u64, s.kv[s.dv]), (s.nv - 1, s.kv[s.nv])] {
+        let same = true
+        for j in 0..s.nu { if far3(s.pole(j * s.nv + row), p) > 1e-6 { same = false } }
+        if same { return Option.Some((true, end)) }
+    }
+    .None
+}
+
+fn Skin.text(s: Skin) -> str {
+    if s.kind == 1 { return "1 ${axes_text(s.f)}" }
+    if s.kind == 2 || s.kind == 4 { return "${s.kind} ${axes_text(s.f)}${spread([s.a])}" }
+    if s.kind == 3 || s.kind == 5 { return "${s.kind} ${axes_text(s.f)}${spread([s.a, s.b])}" }
+    if s.kind == 9 {
+        let out = std.bytes.Bytes.new()
+        let w = if s.even { "0" } else { "1" }
+        // Of one that goes on, the last row is the first again, and the end is a knot like the others.
+        let (nu, nv) = (if s.on_u { s.nu - 1 } else { s.nu }, if s.on_v { s.nv - 1 } else { s.nv })
+        out.push_str("9 $w $w ${if s.on_u { "1" } else { "0" }} ${if s.on_v { "1" } else { "0" }} ${s.du} ${s.dv} $nu $nv ${s.rows.len()} ${s.columns.len()} ")
+        for i in 0..nu { for j in 0..nv {
+            out.push_str(spread(s.pole(i * s.nv + j)))
+            if !s.even { out.push_str("${s.net[i * s.nv + j][3]} ") }
+        } }
+        for (list, on, degree) in [(s.rows.clone(), s.on_u, s.du), (s.columns.clone(), s.on_v, s.dv)] {
+            for (at, times) in list { out.push_str("$at ${if on { std.num.min(times, degree) } else { times }} ") }
+        }
+        return out.into_str_lossy()
+    }
+    let drawn = if s.line.is_empty() { "" } else { s.line[0].text() }
+    if s.kind == 6 { "6 ${spread(s.f.z)}\n$drawn" } else { "7 ${spread(s.f.at)}${spread(s.f.z)}\n$drawn" }
+}
+
+/// An edge: its curve from one corner to the other, whether STEP means it that way round, and what is said of it on its faces.
+struct Rib { line: Stroke, from: f64, to: f64, a: u64, b: u64, ahead: bool, off: f64, pictures: str = "", short: bool = false }
+
+/// How an edge runs on a surface, over the parameter of the edge. `poles` of a spline, or the two ends when it is straight.
+struct Trail { straight: bool, poles: Vec<(f64, f64)>, knots: Vec<f64>, mults: Vec<u64>, off: f64, start: (f64, f64), next: (f64, f64), end: (f64, f64), last: (f64, f64) }
+
+fn Trail.text(t: Trail, by: (f64, f64)) -> str {
+    let (from, to) = (t.knots[0], t.knots[t.knots.len() - 1])
+    if t.straight {
+        let (du, dv) = ((t.poles[1].0 - t.poles[0].0) / (to - from), (t.poles[1].1 - t.poles[0].1) / (to - from))
+        if std.f64.abs(std.f64.hypot(du, dv) - 1.0) < 1e-10 {
+            return "1 ${spread([t.poles[0].0 + by.0 - du * from, t.poles[0].1 + by.1 - dv * from, du, dv])}"
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("7 0 0 ${if t.straight { "1" } else { "3" }} ${t.poles.len()} ${t.knots.len()} ")
+    for p in t.poles { out.push_str(spread([p.0 + by.0, p.1 + by.1])) }
+    out.push_str(knot_text(t.mults, t.knots))
+    out.into_str_lossy()
+}
+
+/// The turn of a closed way nearest to another place on it.
+priv fn to_turn(x: f64, by: f64, turn: f64) -> f64 { if turn == 0.0 { x } else { x + turn * std.f64.round((by - x) / turn) } }
+
+priv fn trace(s: Skin, r: Rib, n: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.filled(n + 1, (0.0, 0.0))
+    let turns = s.turns()
+    let step = (r.to - r.from) / n.to_f64()
+    let hint: Option<(f64, f64)> = .None
+    for i in 1..n {
+        let q = s.of(r.line.at(r.from + step * i.to_f64()), hint)
+        if i > 1 { q = (to_turn(q.0, out[i - 1].0, turns.0), to_turn(q.1, out[i - 1].1, turns.1)) }
+        out[i] = q
+        hint = .Some(q)
+    }
+    for (i, near, t) in [(0u64, 1u64, r.from), (n, n - 1, r.to)] {
+        let p = r.line.at(t)
+        let q = s.of(p, .Some(out[near]))
+        q = (to_turn(q.0, out[near].0, turns.0), to_turn(q.1, out[near].1, turns.1))
+        if s.tip(p) is .Some((first, end)) {
+            // At a point only the way it comes from tells the angle.
+            let small = if i == 0 { step * 0.01 } else { -step * 0.01 }
+            let one = s.of(r.line.at(t + small), .Some(out[near]))
+            let two = s.of(r.line.at(t + small * 2.0), .Some(out[near]))
+            let (u1, v1) = (to_turn(one.0, out[near].0, turns.0), to_turn(one.1, out[near].1, turns.1))
+            let (u2, v2) = (to_turn(two.0, out[near].0, turns.0), to_turn(two.1, out[near].1, turns.1))
+            q = if first { (2.0 * u1 - u2, to_turn(end, out[near].1, turns.1)) } else { (to_turn(end, out[near].0, turns.0), 2.0 * v1 - v2) }
+        }
+        out[i] = q
+    }
+    out
+}
+
+/// The slope at sample `i`, from five of them.
+priv fn slope(at: [(f64, f64)], i: u64, step: f64) -> (f64, f64) {
+    let n = at.len() - 1
+    let (from, w): (u64, [f64; 5]) = if i == 0 { (0, [-25.0, 48.0, -36.0, 16.0, -3.0]) } else if i == 1 { (0, [-3.0, -10.0, 18.0, -6.0, 1.0]) }
+        else if i == n { (n - 4, [3.0, -16.0, 36.0, -48.0, 25.0]) } else if i == n - 1 { (n - 4, [-1.0, 6.0, -18.0, 10.0, 3.0]) } else { (i - 2, [1.0, -8.0, 0.0, 8.0, -1.0]) }
+    let (x, y) = (0.0f64, 0.0f64)
+    for k in 0..5u64 { x += at[from + k].0 * w[k]; y += at[from + k].1 * w[k] }
+    (x / (12.0 * step), y / (12.0 * step))
+}
+
+fn trail(s: Skin, r: Rib) -> Trail {
+    let n: u64 = 16
+    let at = trace(s, r, n)
+    let step = (r.to - r.from) / n.to_f64()
+    let off = 0.0f64
+    let good = true
+    for i in 0..n + 1 {
+        let p = r.line.at(r.from + step * i.to_f64())
+        let base = far3(s.at(at[i].0, at[i].1), p)
+        let k = i.to_f64() / n.to_f64()
+        let d = far3(s.at(at[0].0 + (at[n].0 - at[0].0) * k, at[0].1 + (at[n].1 - at[0].1) * k), p)
+        if d > base * 1.5 + 1e-7 { good = false; break }
+        off = std.num.max(off, d)
+    }
+    if good {
+        for i in 0..48u64 {
+            let k = (i.to_f64() + 0.5) / 48.0
+            off = std.num.max(off, far3(s.at(at[0].0 + (at[n].0 - at[0].0) * k, at[0].1 + (at[n].1 - at[0].1) * k), r.line.at(r.from + (r.to - r.from) * k)))
+        }
+        return Trail { straight: true, poles: [at[0], at[n]], knots: [r.from, r.to], mults: [2, 2], off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
+    }
+    // A spline over more and more samples until it lies on the edge.
+    while true {
+        n = n * 2
+        at = trace(s, r, n)
+        step = (r.to - r.from) / n.to_f64()
+        let poles: Vec<(f64, f64)> = []
+        let (knots, mults): (Vec<f64>, Vec<u64>) = ([], [])
+        for i in 0..n + 1 {
+            let m = slope(at.view_of(), i, step)
+            let (x, y) = (m.0 * step / 3.0, m.1 * step / 3.0)
+            if i > 0 { poles.push((at[i].0 - x, at[i].1 - y)) } else { poles.push(at[0]) }
+            if i < n { poles.push((at[i].0 + x, at[i].1 + y)) } else { poles.push(at[n]) }
+            knots.push(if i == n { r.to } else { r.from + step * i.to_f64() })
+            mults.push(if i == 0 || i == n { 4 } else { 2 })
+        }
+        off = far3(s.at(at[n].0, at[n].1), r.line.at(r.to))
+        let extra = 0.0f64
+        for i in 0..n {
+            // The middle of a span, between its four poles.
+            let (a, b, c, d) = (poles[2 * i], poles[2 * i + 1], poles[2 * i + 2], poles[2 * i + 3])
+            if i > 0 { a = at[i] }
+            if i + 1 < n { d = at[i + 1] }
+            let q = ((a.0 + 3.0 * b.0 + 3.0 * c.0 + d.0) / 8.0, (a.1 + 3.0 * b.1 + 3.0 * c.1 + d.1) / 8.0)
+            let base = far3(s.at(at[i].0, at[i].1), r.line.at(knots[i]))
+            let half = far3(s.at(q.0, q.1), r.line.at(knots[i] + step * 0.5))
+            off = std.num.max(off, std.num.max(base, half))
+            extra = std.num.max(extra, half - base)
+        }
+        if extra < 1e-7 || n >= 256 {
+            // Curves with kinks are farther off between those spots.
+            for i in 0..n { for x in [0.15f64, 0.32, 0.68, 0.85] {
+                let (a, b, c, d) = (at[i], poles[2 * i + 1], poles[2 * i + 2], at[i + 1])
+                let y = 1.0 - x
+                let (p, q, r2, t) = (y * y * y, 3.0 * y * y * x, 3.0 * y * x * x, x * x * x)
+                off = std.num.max(off, far3(s.at(a.0 * p + b.0 * q + c.0 * r2 + d.0 * t, a.1 * p + b.1 * q + c.1 * r2 + d.1 * t), r.line.at(knots[i] + step * x)))
+            } }
+            return Trail { straight: false, poles, knots, mults, off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
+        }
+    }
+    Trail { straight: true, poles: [at[0], at[n]], knots: [r.from, r.to], mults: [2, 2], off, start: at[0], next: at[1], end: at[n], last: at[n - 1] }
+}
+
+/// A step along the outline of a face: an edge, or `tip` for the text of one without a length and the corner it is at.
+struct Pace { rib: u64, ahead: bool, tip: Option<(str, f64, u64)> = .None }
+
+/// A face on its surface, with its outlines as they run against the clock of the surface.
+struct Panel { surface: u64, same: bool, rings: Vec<Vec<Pace>> }
+
+struct Drawing {
+    r: Records, w: kicad_cli.brep.BrepWriter, places: Vec<str> = [],
+    mm: f64 = 1.0, turn: f64 = 1.0,
+    ribs: Vec<Rib> = [], rib_at: Map<u64, u64> = Map.new(),
+    /// Edges cut in two so that a seam can end on them, and whether one was just now.
+    halves: Map<u64, (u64, u64)> = Map.new(), again: bool = false,
+    spots: Vec<([f64; 3], f64)> = [], joined: Map<u64, u64> = Map.new(), spot_at: Map<u64, u64> = Map.new(),
+    /// What the shapes of a product consist of, and what it is made up of with the places of those.
+    inside: Map<u64, Vec<u64>> = Map.new(), under: Map<u64, Vec<(u64, u64)>> = Map.new(), shape_of: Map<u64, u64> = Map.new(), made: Map<u64, u64> = Map.new()
+}
+
+priv fn is_true(r: Records, p: Part) -> bool { r.text[p.from..p.to] == ".T." }
+
+fn Drawing.framed(d: Drawing, id: u64) -> Frame fails { NotDrawn } {
+    let f = d.r.frame(id) ?? fail NotDrawn { why: "a place without axes" }
+    Frame { at: times(f.at, d.mm), x: f.x, y: f.y, z: f.z }
+}
+
+fn Drawing.stroke(d: Drawing, raw: u64, ends: Option<([f64; 3], [f64; 3])>) -> Stroke fails { NotDrawn } {
+    let id = d.r.curve_in_space(raw)
+    let kind = d.r.kind_of(id)
+    if kind == "LINE" {
+        let (at, way) = d.r.line(id) ?? fail NotDrawn { why: "a line" }
+        let z = unit3(way)
+        return Stroke { kind: 1, f: Frame { at: times(at, d.mm), x: z, y: z, z } }
+    }
+    if d.r.conic(id) is .Some((f, a, b)) {
+        let g = Frame { at: times(f.at, d.mm), x: f.x, y: f.y, z: f.z }
+        if kind == "CIRCLE" { return Stroke { kind: 2, f: g, a: a * d.mm, b: a * d.mm } }
+        if a >= b { return Stroke { kind: 3, f: g, a: a * d.mm, b: b * d.mm } }
+        fail NotDrawn { why: "an ellipse that is higher than wide" }
+    }
+    let c = d.r.spline(id)
+    if c.is_none() && (kind == "PARABOLA" || kind == "HYPERBOLA") && ends is .Some((p, q)) { c = d.r.open_arc(id, times(p, 1.0 / d.mm), times(q, 1.0 / d.mm)) }
+    let .Some(s) = c else { fail NotDrawn { why: "a ${if kind.is_empty() { "curve of several kinds" } else { kind }}" } }
+    for i in 0..s.points.len() { s.points[i] = times(s.points[i], d.mm) }
+    let knots = s.flat_knots()
+    if knots.len() != s.points.len() + s.degree + 1 { fail NotDrawn { why: "a spline whose knots don't fit" } }
+    Stroke { kind: 7, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }, c: s, knots }
+}
+
+fn Drawing.skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
+    let kind = d.r.kind_of(id)
+    if kind == "B_SPLINE_SURFACE_WITH_KNOTS" || kind.is_empty() { return d.spline_skin(id)? }
+    let (v, a) = d.r.arguments(id, kind) ?? fail NotDrawn { why: "a $kind" }
+    if kind == "RECTANGULAR_TRIMMED_SURFACE" { return d.skin(v[a[1]].id)? }
+    if kind == "SURFACE_OF_LINEAR_EXTRUSION" {
+        let z = unit3(d.r.vector(v[a[2]].id) ?? fail NotDrawn { why: "a $kind" })
+        let line = d.stroke(v[a[1]].id, .None)?
+        return Skin { kind: 6, f: Frame { at: line.at(0.0), x: z, y: z, z }, line: [line] }
+    }
+    if kind == "SURFACE_OF_REVOLUTION" { return Skin { kind: 7, f: d.framed(v[a[2]].id)?, line: [d.stroke(v[a[1]].id, .None)?] } }
+    let number: u8 = if kind == "PLANE" { 1 } else if kind == "CYLINDRICAL_SURFACE" { 2 } else if kind == "CONICAL_SURFACE" { 3 } else if kind == "SPHERICAL_SURFACE" { 4 } else if kind == "TOROIDAL_SURFACE" { 5 } else { 0 }
+    if number == 0 { fail NotDrawn { why: "a $kind" } }
+    let s = Skin { kind: number, f: d.framed(v[a[1]].id)? }
+    if number > 1 { s.a = v[a[2]].num * d.mm }
+    if number == 3 { s.b = v[a[3]].num * d.turn }
+    if number == 5 { s.b = v[a[3]].num * d.mm }
+    s
+}
+
+fn Drawing.spline_skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
+    let bad = NotDrawn { why: "a surface of an unknown kind" }
+    let v = d.r.values_of(d.r.at.lookup(id) ?? fail bad)
+    let whole = d.r.args(v, "B_SPLINE_SURFACE_WITH_KNOTS")
+    if whole.len() < 5 { fail bad }
+    let own: Vec<u64> = if whole.len() >= 13 { whole[1..4].to_vec() } else { d.r.args(v, "B_SPLINE_SURFACE") }
+    let k: u64 = if whole.len() >= 13 { 8 } else { 0 }
+    if own.len() < 3 { fail bad }
+    let s = Skin { kind: 9, f: Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }, du: v[own[0]].num.to_u64(), dv: v[own[1]].num.to_u64() }
+    let i = own[2] + 1
+    while i < v[own[2]].after {
+        s.nu += 1
+        for j in i + 1..v[i].after { let p = times(d.r.point(v[j].id) ?? fail bad, d.mm); s.net.push([p[0], p[1], p[2], 1.0]) }
+        i = v[i].after
+    }
+    if s.nu == 0 || s.net.len() % s.nu != 0 { fail bad }
+    s.nv = s.net.len() / s.nu
+    let heavy = d.r.args(v, "RATIONAL_B_SPLINE_SURFACE")
+    let weights: Vec<f64> = []
+    if !heavy.is_empty() { for j in heavy[0] + 1..v[heavy[0]].after { if v[j].kind == 'n' { weights.push(v[j].num) } } }
+    if !weights.is_empty() && weights.len() != s.net.len() { fail bad }
+    for w in weights { if w != weights[0] { s.even = false } }
+    let lists: Vec<Vec<f64>> = []
+    for q in 0..4u64 {
+        let one: Vec<f64> = []
+        for j in whole[k + q] + 1..v[whole[k + q]].after { one.push(v[j].num) }
+        lists.push(one)
+    }
+    if lists[0].len() != lists[2].len() || lists[1].len() != lists[3].len() { fail bad }
+    for j in 0..lists[0].len() { for _ in 0..lists[0][j].to_u64() { s.ku.push(lists[2][j]) } }
+    for j in 0..lists[1].len() { for _ in 0..lists[1][j].to_u64() { s.kv.push(lists[3][j]) } }
+    if s.du == 0 || s.dv == 0 || s.du > 25 || s.dv > 25 || s.ku.len() != s.nu + s.du + 1 || s.kv.len() != s.nv + s.dv + 1 { fail NotDrawn { why: "a spline whose knots don't fit" } }
+    for j in 0..lists[0].len() { s.rows.push((lists[2][j], lists[0][j].to_u64())) }
+    for j in 0..lists[1].len() { s.columns.push((lists[3][j], lists[1][j].to_u64())) }
+    if !s.even { for j in 0..s.net.len() { let p = s.net[j]; s.net[j] = [p[0] * weights[j], p[1] * weights[j], p[2] * weights[j], weights[j]] } }
+    let (cu, cv) = (std.num.min(s.nu * 3, 40), std.num.min(s.nv * 3, 40))
+    let (u0, u1, v0, v1) = (s.ku[s.du], s.ku[s.nu], s.kv[s.dv], s.kv[s.nv])
+    let (shut_u, shut_v) = (true, true)
+    for k in 0..9u64 {
+        let (u, v) = (u0 + (u1 - u0) * k.to_f64() / 8.0, v0 + (v1 - v0) * k.to_f64() / 8.0)
+        if far3(s.at(u0, v), s.at(u1, v)) > 1e-5 { shut_u = false }
+        if far3(s.at(u, v0), s.at(u, v1)) > 1e-5 { shut_v = false }
+    }
+    s.shut_u = shut_u
+    s.shut_v = shut_v
+    for p in 0..cu + 1 { for q in 0..cv + 1 {
+        let (x, y) = (u0 + (u1 - u0) * p.to_f64() / cu.to_f64(), v0 + (v1 - v0) * q.to_f64() / cv.to_f64())
+        s.seen.push((s.at(x, y), x, y))
+    } }
+    s
+}
+
+fn Drawing.spot(mut d: Drawing, id: u64) -> u64 fails { NotDrawn } {
+    if d.spot_at.lookup(id) is .Some(k) { return k }
+    let p = d.r.vertex(id) ?? fail NotDrawn { why: "a corner without a place" }
+    d.spot_at.insert(id, d.spots.len())
+    d.spots.push((times(p, d.mm), 1e-7))
+    d.spots.len() - 1
+}
+
+fn Drawing.loosen(mut d: Drawing, k: u64, off: f64) { if off > d.spots[k].1 { d.spots[k] = (d.spots[k].0, off) } }
+
+fn Drawing.rib(mut d: Drawing, id: u64) -> u64 fails { NotDrawn } {
+    if d.rib_at.lookup(id) is .Some(k) { return k }
+    let (v, a) = d.r.arguments(id, "EDGE_CURVE") ?? fail NotDrawn { why: "an edge without a curve" }
+    if a.len() != 5 { fail NotDrawn { why: "an edge without a curve" } }
+    let ahead = is_true(d.r, v[a[4]])
+    let (p, q) = (d.spot(v[a[1]].id)?, d.spot(v[a[2]].id)?)
+    if !ahead { let was = p; p = q; q = was }
+    let (from, to) = (d.spots[p].0, d.spots[q].0)
+    let line = d.stroke(v[a[3]].id, .Some((from, to)))?
+    let (s, e) = (0.0f64, 0.0f64)
+    let short = false
+    if line.kind == 1 {
+        e = far3(from, to)
+        short = p == q || e < 1e-7
+        if !short { line.f.at = from; line.f.z = unit3(plus(to, from, -1.0)) }
+    } else if line.kind == 7 {
+        let (lo, hi) = line.ends()
+        let eye = Sight { axis: .None, round: false }
+        s = if far3(line.at(lo), from) < 1e-5 { lo } else if far3(line.at(hi), from) < 1e-5 { hi } else { line.nearest(eye, from, .None) }
+        e = if far3(line.at(hi), to) < 1e-5 { hi } else if far3(line.at(lo), to) < 1e-5 { lo } else { line.nearest(eye, to, .None) }
+        if s >= e && line.round() > 0.0 { if s == hi { s = lo } else if e == lo { e = hi } }
+        if s >= e { fail NotDrawn { why: "a piece of a spline over its end" } }
+    } else {
+        s = angle_on(line.f, line.a, line.b, from)
+        e = angle_on(line.f, line.a, line.b, to)
+        if p == q || e <= s + 1e-9 { e += TURN }
+    }
+    let off = std.num.max(1e-7, std.num.max(far3(line.at(s), from), far3(line.at(e), to)) * 1.01)
+    d.rib_at.insert(id, d.ribs.len())
+    d.ribs.push(Rib { line, from: s, to: e, a: p, b: q, ahead, off, short })
+    d.ribs.len() - 1
+}
+
+/// The outline of a face as STEP has it: its edges in order, and whether each runs along its curve.
+fn Drawing.outline(mut d: Drawing, bound: u64) -> Vec<(u64, bool)> fails { NotDrawn } {
+    let bad = NotDrawn { why: "an outline of an unknown kind" }
+    let (v, a) = d.r.arguments(bound, d.r.kind_of(bound)) ?? fail bad
+    if a.len() != 3 { fail bad }
+    let kept = is_true(d.r, v[a[2]])
+    let around = v[a[1]].id
+    if d.r.kind_of(around) != "EDGE_LOOP" { fail NotDrawn { why: "a ${d.r.kind_of(around)}" } }
+    let (w, c) = d.r.arguments(around, "EDGE_LOOP") ?? fail bad
+    let out: Vec<(u64, bool)> = []
+    for i in c[1] + 1..w[c[1]].after {
+        let (o, k) = d.r.arguments(w[i].id, "ORIENTED_EDGE") ?? fail bad
+        let rib = d.rib(o[k[3]].id)?
+        if d.ribs[rib].short { continue }
+        d.pieces(rib, (is_true(d.r, o[k[4]]) == d.ribs[rib].ahead) == kept, mut out)
+    }
+    if !kept { out.reverse() }
+    if !d.linked(out) { if d.relinked(out) is .Some(better) { out = better } }
+    // Some files give every edge corners of its own.
+    for i in 0..out.len() {
+        let ((k, ahead), (l, onward)) = (out[i], out[(i + 1) % out.len()])
+        let (p, q) = (d.root(if ahead { d.ribs[k].b } else { d.ribs[k].a }), d.root(if onward { d.ribs[l].a } else { d.ribs[l].b }))
+        if p != q && far3(d.spots[p].0, d.spots[q].0) < 0.001 {
+            d.joined.insert(q, p)
+            d.loosen(p, far3(d.spots[p].0, d.spots[q].0) * 1.01 + d.spots[q].1)
+        }
+    }
+    out
+}
+
+/// An edge as it runs through an outline, or the pieces it was cut into. An outline read from its end on is turned round later.
+fn Drawing.pieces(d: Drawing, rib: u64, ahead: bool, mut out: Vec<(u64, bool)>) {
+    let .Some((one, two)) = d.halves.lookup(rib) else { out.push((rib, ahead)); return }
+    d.pieces(if ahead { one } else { two }, ahead, mut out)
+    d.pieces(if ahead { two } else { one }, ahead, mut out)
+}
+
+fn Drawing.ends_of(d: Drawing, step: (u64, bool)) -> (u64, u64) {
+    let (a, b) = (d.ribs[step.0].a, d.ribs[step.0].b)
+    if step.1 { (a, b) } else { (b, a) }
+}
+
+fn Drawing.meet(d: Drawing, p: u64, q: u64) -> bool { p == q || far3(d.spots[p].0, d.spots[q].0) < 0.001 }
+
+/// Whether every edge of an outline begins where the one before it ends.
+fn Drawing.linked(d: Drawing, steps: [(u64, bool)]) -> bool {
+    for i in 0..steps.len() { if !d.meet(d.ends_of(steps[i]).1, d.ends_of(steps[(i + 1) % steps.len()]).0) { return false } }
+    true
+}
+
+/// The same edges one after the other, some turned round, where a file has them wrong.
+fn Drawing.relinked(d: Drawing, steps: [(u64, bool)]) -> Option<Vec<(u64, bool)>> {
+    for first in [true, false] {
+        let left = steps.to_vec()
+        let start = left.remove(0) ?? return .None
+        if !first { start = (start.0, !start.1) }
+        let out: Vec<(u64, bool)> = [start]
+        while !left.is_empty() {
+            let end = d.ends_of(out[out.len() - 1]).1
+            let next: Option<(u64, bool)> = .None
+            for turned in [false, true] { for k in 0..left.len() {
+                if next.is_some() { continue }
+                let one = (left[k].0, left[k].1 != turned)
+                if d.meet(end, d.ends_of(one).0) { next = .Some((k, one.1)) }
+            } }
+            let .Some((k, ahead)) = next else { break }
+            out.push((left[k].0, ahead))
+            let _ = try left.remove(k)
+        }
+        if left.is_empty() && d.linked(out) { return .Some(out) }
+    }
+    .None
+}
+
+/// The corner that stands for this one.
+fn Drawing.root(d: Drawing, k: u64) -> u64 {
+    let at = k
+    while d.joined.lookup(at) is .Some(to) { at = to }
+    at
+}
+
+fn Drawing.lone_corner(d: Drawing, bound: u64) -> bool {
+    let (v, a) = d.r.arguments(bound, d.r.kind_of(bound)) ?? return false
+    a.len() == 3 && d.r.kind_of(v[a[1]].id) == "VERTEX_LOOP"
+}
+
+/// An outline laid on its surface: its steps, how each lies there and by how much it is moved, the box of all and how often it goes round.
+struct Ring { paces: Vec<Pace>, way: Vec<(Trail, f64, f64)>, box: [f64; 4], wind: (i64, i64) }
+
+fn Drawing.chained(mut d: Drawing, skin: Skin, steps: [(u64, bool)], same: bool) -> Ring fails { NotDrawn } {
+    let turns = skin.turns()
+    let out = Ring { paces: [], way: [], box: [std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY], wind: (0, 0) }
+    let (cur, before) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64))
+    for i in 0..=steps.len() {
+        let closing = i == steps.len()
+        let (k, ahead) = if closing { steps[0] } else { steps[i] }
+        let t = if closing { out.way[0].0.clone() } else { trail(skin, d.ribs[k].clone()) }
+        let start = if ahead { t.start } else { t.end }
+        let corner = if ahead { d.ribs[k].a } else { d.ribs[k].b }
+        let (su, sv) = (0.0f64, 0.0f64)
+        if i > 0 {
+            if !closing { su = to_turn(start.0, cur.0, turns.0) - start.0; sv = to_turn(start.1, cur.1, turns.1) - start.1 }
+            let (gu, gv) = (start.0 + su - cur.0, start.1 + sv - cur.1)
+            if skin.tip(d.spots[corner].0) is .Some((over, _at)) {
+                // Material is to the left, so the point is passed one way only.
+                let high = if over { before.1 < cur.1 } else { before.0 < cur.0 }
+                let sign = if (high == over) == same { -1.0f64 } else { 1.0 }
+                let turn = if over { turns.0 } else { turns.1 }
+                let go = if over { gu } else { gv }
+                if !closing && turn > 0.0 {
+                    go = (go * sign) - turn * std.f64.floor(go * sign / turn)
+                    if go < 1e-7 { go = turn } else if go > turn + 1e-7 { go = go - turn }
+                    go = go * sign
+                    if over { su += go - gu } else { sv += go - gv }
+                }
+                if over { gu = 0.0 } else { gv = 0.0 }
+                if std.f64.abs(go) > 1e-9 {
+                    let way = if go > 0.0 { 1.0f64 } else { -1.0 }
+                    let text = if over { "1 @0 @1 ${way} 0 " } else { "1 @0 @1 0 ${way} " }
+                    out.paces.push(Pace { rib: 0, ahead: true, tip: .Some((text, std.f64.abs(go), corner)) })
+                    out.way.push((Trail { straight: true, poles: [cur, cur], knots: [0.0, 1.0], mults: [2, 2], off: 0.0, start: cur, next: cur, end: cur, last: cur }, 0.0, 0.0))
+                }
+            }
+            if closing {
+                if turns.0 > 0.0 { let n = std.f64.round(-gu / turns.0); out.wind = (n.to_i64(), 0); gu += n * turns.0 }
+                if turns.1 > 0.0 { let n = std.f64.round(-gv / turns.1); out.wind = (out.wind.0, n.to_i64()); gv += n * turns.1 }
+            }
+            let gap = far3(skin.at(cur.0, cur.1), skin.at(cur.0 + gu, cur.1 + gv))
+            if gap > 0.05 { fail NotDrawn { why: "an outline that is not closed" } }
+            if gap > 1e-7 { d.loosen(d.root(corner), gap * 1.01) }
+            if closing { break }
+        }
+        let (tail, last) = if ahead { (t.end, t.last) } else { (t.start, t.next) }
+        cur = (tail.0 + su, tail.1 + sv)
+        before = (last.0 + su, last.1 + sv)
+        for q in [t.start, t.next, t.last, t.end] {
+            out.box = [std.num.min(out.box[0], q.0 + su), std.num.max(out.box[1], q.0 + su), std.num.min(out.box[2], q.1 + sv), std.num.max(out.box[3], q.1 + sv)]
+        }
+        if t.off * 1.1 > d.ribs[k].off { d.ribs[k].off = t.off * 1.1 }
+        out.paces.push(Pace { rib: k, ahead })
+        out.way.push((t, su, sv))
+    }
+    out
+}
+
+/// `f` with its axes turned round the axis of `about`, and the place with them.
+priv fn about_axis(about: Frame, f: Frame, u: f64) -> Frame {
+    let (c, n) = (std.f64.cos(u), std.f64.sin(u))
+    let way = [f.x, f.y, f.z, plus(f.at, about.at, -1.0)]
+    for i in 0..4 { let w = way[i]; way[i] = plus(plus(times(w, c), cross3(about.z, w), n), about.z, dot3(w, about.z) * (1.0 - c)) }
+    Frame { at: plus(about.at, way[3]), x: way[0], y: way[1], z: way[2] }
+}
+
+/// The curve of a surface where one parameter stays: the first for `up`, else the second. It runs by the other one.
+fn Skin.across(s: Skin, up: bool, at: f64) -> Stroke {
+    let f = s.f
+    if s.kind == 9 {
+        let knots = if up { s.ku.clone() } else { s.kv.clone() }
+        let (d, n) = if up { (s.du, s.nu) } else { (s.dv, s.nv) }
+        let w: [f64; 26] = [0.0; 26]
+        let k = knot_span(knots.view_of(), d, n, at)
+        blend(knots.view_of(), d, k, at, mut w)
+        let c = Spline { degree: if up { s.dv } else { s.du }, points: [], weights: [], mults: [], knots: [] }
+        for j in 0..(if up { s.nv } else { s.nu }) {
+            let q: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for i in 0..d + 1 {
+                let p = s.net[if up { (k - d + i) * s.nv + j } else { j * s.nv + k - d + i }]
+                for m in 0..4 { q[m] = q[m] + p[m] * w[i] }
+            }
+            c.points.push([q[0] / q[3], q[1] / q[3], q[2] / q[3]])
+            c.weights.push(q[3])
+        }
+        let flat = if up { s.kv.clone() } else { s.ku.clone() }
+        for t in flat {
+            let last = c.knots.len()
+            if last > 0 && c.knots[last - 1] == t { c.mults[last - 1] = c.mults[last - 1] + 1 } else { c.knots.push(t); c.mults.push(1) }
+        }
+        return Stroke { kind: 7, f, c, knots: flat }
+    }
+    if s.kind == 6 && !up { return Stroke { kind: 1, f } }
+    if up && (s.kind == 2 || s.kind == 3 || s.kind == 6) {
+        let from = s.at(at, 0.0)
+        let z = unit3(plus(s.at(at, 1.0), from, -1.0))
+        return Stroke { kind: 1, f: Frame { at: from, x: z, y: z, z } }
+    }
+    if up && s.kind == 7 {
+        let line = s.line[0].clone()
+        line.f = about_axis(f, line.f, at)
+        for i in 0..line.c.points.len() { line.c.points[i] = about_axis(f, Frame { at: line.c.points[i], ..f }, at).at }
+        return line
+    }
+    if up {
+        let x = plus(times(f.x, std.f64.cos(at)), f.y, std.f64.sin(at))
+        let r = if s.kind == 4 { s.a } else { s.b }
+        return Stroke { kind: 2, f: Frame { at: if s.kind == 4 { f.at } else { plus(f.at, x, s.a) }, x, y: f.z, z: cross3(x, f.z) }, a: r, b: r }
+    }
+    let from = s.at(0.0, at)
+    let (wide, h) = from_axis(f, from)
+    let x = unit3(plus(plus(from, f.at, -1.0), f.z, -h))
+    Stroke { kind: 2, f: Frame { at: plus(f.at, f.z, h), x, y: cross3(f.z, x), z: f.z }, a: wide, b: wide }
+}
+
+/// Where a surface comes to a point beyond `v`, up or down.
+fn Skin.tip_from(s: Skin, v: f64, up: bool) -> Option<f64> {
+    if s.kind == 4 { return .Some(if up { TURN * 0.25 } else { -TURN * 0.25 }) }
+    if s.kind == 3 { let t = -s.a / std.f64.sin(s.b); return if (t > v) == up { .Some(t) } else { .None } }
+    if s.kind == 9 {
+        let t = if up { s.kv[s.nv] } else { s.kv[s.dv] }
+        return if s.tip(s.at(s.ku[s.du], t)) is .Some(_) { .Some(t) } else { .None }
+    }
+    if s.kind != 7 { return .None }
+    let line = s.line[0].clone()
+    if line.kind == 1 {
+        let (a, b) = (from_axis(s.f, line.at(v)).0, from_axis(s.f, line.at(v + 1.0)).0)
+        if a == b { return .None }
+        let t = v + a / (a - b)
+        return if (t > v) == up { .Some(t) } else { .None }
+    }
+    let (lo, hi) = line.ends()
+    if line.kind == 7 {
+        let t = if up { hi } else { lo }
+        return if from_axis(s.f, line.at(t)).0 < 1e-6 { .Some(t) } else { .None }
+    }
+    // The first place on a circle that is on the axis.
+    let step = TURN / 720.0 * (if up { 1.0 } else { -1.0 })
+    let eye = Sight { axis: .Some(s.f), round: true }
+    let (last, was) = (from_axis(s.f, line.at(v)).0, false)
+    for i in 1..721u64 {
+        let t = v + step * i.to_f64()
+        let d = from_axis(s.f, line.at(t)).0
+        if d > last && was {
+            let h = from_axis(s.f, line.at(t - step)).1
+            let (found, left) = line.closing_in(eye, [0.0, h, 0.0], t - step)
+            if left < 1e-2 && from_axis(s.f, line.at(found)).0 < 1e-6 { return .Some(found) }
+        }
+        was = d < last
+        last = d
+    }
+    .None
+}
+
+fn Drawing.new_spot(mut d: Drawing, p: [f64; 3]) -> u64 { d.spots.push((p, 1e-7)); d.spots.len() - 1 }
+
+/// An edge across a surface that no file has.
+fn Drawing.seam(mut d: Drawing, line: Stroke, from: f64, to: f64, a: u64, b: u64) -> u64 {
+    let off = std.num.max(1e-7, std.num.max(far3(line.at(from), d.spots[a].0), far3(line.at(to), d.spots[b].0)) * 1.01)
+    d.ribs.push(Rib { line: line.clone(), from, to, a, b, ahead: true, off })
+    d.ribs.len() - 1
+}
+
+/// The outline of a whole ball or ring, of which STEP only has a corner.
+fn Drawing.whole_way(mut d: Drawing, s: Skin) -> Vec<(u64, bool)> fails { NotDrawn } {
+    let turns = s.turns()
+    let begin = s.begin()
+    if turns.0 > 0.0 && turns.1 > 0.0 {
+        let corner = d.new_spot(s.at(begin.0, begin.1))
+        let round = d.seam(s.across(false, begin.1), begin.0, begin.0 + turns.0, corner, corner)
+        let up = d.seam(s.across(true, begin.0), begin.1, begin.1 + turns.1, corner, corner)
+        return [(round, true), (up, true), (round, false), (up, false)]
+    }
+    let middle = if s.kind == 4 { 0.0 } else if s.kind == 9 { (s.kv[s.dv] + s.kv[s.nv]) * 0.5 } else if s.kind == 7 { let (p, q) = s.line[0].ends(); (p + q) * 0.5 } else { 0.0 }
+    let (.Some(low), .Some(high)) = (s.tip_from(middle, false), s.tip_from(middle, true)) else { fail NotDrawn { why: "a face without edges" } }
+    let (a, b) = (d.new_spot(s.at(begin.0, low)), d.new_spot(s.at(begin.0, high)))
+    let up = d.seam(s.across(true, begin.0), low, high, a, b)
+    [(up, true), (up, false)]
+}
+
+/// The outline from corner `k` on.
+priv fn begun_at(steps: [(u64, bool)], k: u64) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for i in 0..steps.len() { out.push(steps[(k + i) % steps.len()]) }
+    out
+}
+
+/// Outlines that go round a surface joined by a seam, as OpenCASCADE wants them. None when an edge had to be cut for it:
+/// then all faces are drawn anew.
+fn Drawing.with_seam(mut d: Drawing, s: Skin, wound: [(Ring, Vec<(u64, bool)>)], same: bool) -> Option<Vec<(u64, bool)>> fails { NotDrawn } {
+    let turns = s.turns()
+    // Along the first parameter, or else the second. The seam goes the other way.
+    let along = wound[0].0.wind.0 != 0
+    let turn = if along { turns.0 } else { turns.1 }
+    let sides: Vec<bool> = []
+    for (ring, _steps) in wound {
+        let n = if along { ring.wind.0 } else { -ring.wind.1 }
+        if (ring.wind.0 != 0) != along || (ring.wind.1 != 0) == along || n * n != 1 { fail NotDrawn { why: "outlines that go round a surface both ways" } }
+        // Whether the face is where the other parameter grows.
+        sides.push((n > 0) == same)
+    }
+    let first = wound[0].0.corners(along)
+    if wound.len() == 1 {
+        let (x, from, _n) = first[0]
+        let (k, ahead) = wound[0].1[0]
+        let corner = if ahead { d.ribs[k].a } else { d.ribs[k].b }
+        let end = s.tip_from(from, sides[0])
+        let .Some(to) = end else { fail NotDrawn { why: "a round face with one end" } }
+        if !along { fail NotDrawn { why: "a round face with one end" } }
+        let tip = d.new_spot(s.at(x, to))
+        let up = if sides[0] { d.seam(s.across(true, x), from, to, corner, tip) } else { d.seam(s.across(true, x), to, from, tip, corner) }
+        let out = wound[0].1.clone()
+        out.push((up, sides[0]))
+        out.push((up, !sides[0]))
+        return .Some(out)
+    }
+    if wound.len() != 2 || sides[0] == sides[1] { fail NotDrawn { why: "a round face with ${wound.len()} ends" } }
+    let (low, high) = if sides[0] { (wound[0].clone(), wound[1].clone()) } else { (wound[1].clone(), wound[0].clone()) }
+    let (here, there) = (low.0.corners(along), high.0.corners(along))
+    for (x, y, i) in here { for (p, q, j) in there {
+        if std.f64.abs(to_turn(p, x, turn) - x) > turn * 1e-7 { continue }
+        let other = if along { turns.1 } else { turns.0 }
+        let to = q
+        if other > 0.0 { to = q - other * std.f64.floor((q - y) / other) }
+        if to <= y { fail NotDrawn { why: "a round face inside out" } }
+        let ((k, ahead), (l, onward)) = (low.1[i], high.1[j])
+        let up = d.seam(s.across(along, x), y, to, if ahead { d.ribs[k].a } else { d.ribs[k].b }, if onward { d.ribs[l].a } else { d.ribs[l].b })
+        let out = begun_at(low.1, i)
+        out.push((up, true))
+        for one in begun_at(high.1, j) { out.push(one) }
+        out.push((up, false))
+        return .Some(out)
+    } }
+    // No corners across from each other: an edge gets one.
+    let x = here[0].0
+    let n: u64 = 0
+    for m in 0..high.0.way.len() {
+        if high.0.paces[m].tip.is_some() { continue }
+        let (rib, _ahead) = high.1[n]
+        n += 1
+        let (t, su, sv) = high.0.way[m].clone()
+        let (p, q) = if along { (t.start.0 + su, t.end.0 + su) } else { (t.start.1 + sv, t.end.1 + sv) }
+        let to = x + turn * std.f64.ceil((std.num.min(p, q) - x) / turn)
+        if to >= std.num.max(p, q) || p == q { continue }
+        let r = d.ribs[rib].clone()
+        let (lo, hi) = (r.from, r.to)
+        for _ in 0..60 {
+            let mid = (lo + hi) * 0.5
+            let k = (mid - r.from) / (r.to - r.from)
+            let spot = s.of(r.line.at(mid), .None)
+            let here2 = to_turn(if along { spot.0 } else { spot.1 }, p + (q - p) * k, turn)
+            if (here2 < to) == (p < q) { lo = mid } else { hi = mid }
+        }
+        let corner = d.new_spot(r.line.at(lo))
+        d.ribs.push(Rib { to: lo, b: corner, pictures: "", ..r.clone() })
+        d.ribs.push(Rib { from: lo, a: corner, pictures: "", ..r.clone() })
+        d.halves.insert(rib, (d.ribs.len() - 2, d.ribs.len() - 1))
+        d.again = true
+        return .None
+    }
+    fail NotDrawn { why: "a round face without a seam" }
+}
+
+/// Where the steps of a ring begin: along the ring, across it, and which step it is.
+fn Ring.corners(r: Ring, along: bool) -> Vec<(f64, f64, u64)> {
+    let out: Vec<(f64, f64, u64)> = []
+    for m in 0..r.way.len() {
+        if r.paces[m].tip.is_some() { continue }
+        let (t, su, sv) = r.way[m].clone()
+        let q = if r.paces[m].ahead { t.start } else { t.end }
+        let (x, y) = (q.0 + su, q.1 + sv)
+        out.push(if along { (x, y, out.len()) } else { (y, x, out.len()) })
+    }
+    out
+}
+
+/// The rings of a face that run the wrong way: the widest goes with the face, those in it against it.
+priv fn turned_rings(rings: [Vec<(f64, f64)>], same: bool) -> Vec<u64> {
+    let areas: Vec<f64> = []
+    let wide: u64 = 0
+    for k in 0..rings.len() {
+        let r = rings[k].view_of()
+        let sum = 0.0f64
+        for i in 0..r.len() { let (p, q) = (r[i], r[(i + 1) % r.len()]); sum += (p.0 - r[0].0) * (q.1 - r[0].1) - (q.0 - r[0].0) * (p.1 - r[0].1) }
+        areas.push(sum)
+        if std.f64.abs(sum) > std.f64.abs(areas[wide]) { wide = k }
+    }
+    let out: Vec<u64> = []
+    for k in 0..rings.len() {
+        if areas[k] == 0.0 { continue }
+        if k == wide { if (areas[k] > 0.0) != same { out.push(k) }; continue }
+        if (areas[k] > 0.0) != same { continue }
+        // A ring beside the widest one is another piece of the face.
+        let (x, y) = ((rings[k][0].0 + rings[k][rings[k].len() / 2].0) * 0.5, (rings[k][0].1 + rings[k][rings[k].len() / 2].1) * 0.5)
+        let inside = false
+        for i in 0..rings[wide].len() {
+            let (p, q) = (rings[wide][i], rings[wide][(i + 1) % rings[wide].len()])
+            if (p.1 > y) != (q.1 > y) && x < p.0 + (q.0 - p.0) * (y - p.1) / (q.1 - p.1) { inside = !inside }
+        }
+        if inside { out.push(k) }
+    }
+    out
+}
+
+fn Drawing.panel(mut d: Drawing, id: u64) -> Option<Panel> fails { NotDrawn } {
+    let kind = d.r.kind_of(id)
+    let (v, a) = d.r.arguments(id, kind) ?? fail NotDrawn { why: "a face of an unknown kind" }
+    if a.len() != 4 { fail NotDrawn { why: "a $kind" } }
+    let same = is_true(d.r, v[a[3]])
+    let skin = d.skin(v[a[2]].id)?
+    let surface = d.w.add_surf(skin.text())
+    let out = Panel { surface, same, rings: [] }
+    let turns = skin.turns()
+    let begin = skin.begin()
+    let lists: Vec<Vec<(u64, bool)>> = []
+    let lone = false
+    for b in a[1] + 1..v[a[1]].after {
+        if d.lone_corner(v[b].id) { lone = true; continue }
+        let steps = d.outline(v[b].id)?
+        if !steps.is_empty() { lists.push(steps) }
+    }
+    if skin.kind == 1 {
+        for steps in lists {
+            let ring: Vec<Pace> = []
+            for (k, ahead) in steps {
+                let r = d.ribs[k].clone()
+                for i in 0..5u64 {
+                    let p = r.line.at(r.from + (r.to - r.from) * i.to_f64() / 4.0)
+                    let h = std.f64.abs(dot3(plus(p, skin.f.at, -1.0), skin.f.z)) * 1.1
+                    if h > d.ribs[k].off { d.ribs[k].off = h }
+                }
+                ring.push(Pace { rib: k, ahead })
+            }
+            out.rings.push(ring)
+        }
+        if out.rings.is_empty() { return .None }
+        let drawn: Vec<Vec<(f64, f64)>> = []
+        for ring in out.rings {
+            let line: Vec<(f64, f64)> = []
+            for p in ring {
+                let r = d.ribs[p.rib].clone()
+                let n: u64 = if r.line.kind == 1 { 1 } else { 16 }
+                for i in 0..n {
+                    let k = (if p.ahead { i.to_f64() } else { (n - i).to_f64() }) / n.to_f64()
+                    line.push(skin.of(r.line.at(r.from + (r.to - r.from) * k), .None))
+                }
+            }
+            drawn.push(line)
+        }
+        for k in turned_rings(drawn, same) {
+            out.rings[k].reverse()
+            for n in 0..out.rings[k].len() { out.rings[k][n].ahead = !out.rings[k][n].ahead }
+        }
+        return .Some(out)
+    }
+    if lists.is_empty() {
+        if !lone { return .None }
+        lists.push(d.whole_way(skin)?)
+    }
+    // How much every use of an edge is shifted, and the box of every ring.
+    let ways: Vec<Vec<(Trail, f64, f64)>> = []
+    let boxes: Vec<[f64; 4]> = []
+    // Rings that go once round the surface.
+    let wound: Vec<(Ring, Vec<(u64, bool)>)> = []
+    for steps in lists {
+        let ring = d.chained(skin, steps, same)?
+        if ring.wind.0 != 0 || ring.wind.1 != 0 { wound.push((ring, steps.clone())); continue }
+        out.rings.push(ring.paces); ways.push(ring.way); boxes.push(ring.box)
+    }
+    if !wound.is_empty() {
+        let .Some(steps) = d.with_seam(skin, wound, same)? else { return .None }
+        let ring = d.chained(skin, steps, same)?
+        if ring.wind.0 != 0 || ring.wind.1 != 0 { fail NotDrawn { why: "a round face that does not close" } }
+        out.rings.push(ring.paces); ways.push(ring.way); boxes.push(ring.box)
+    }
+    // The widest ring lies in the first turn, the others in it.
+    let wide: u64 = 0
+    for i in 0..boxes.len() { if (boxes[i][1] - boxes[i][0]) * (boxes[i][3] - boxes[i][2]) > (boxes[wide][1] - boxes[wide][0]) * (boxes[wide][3] - boxes[wide][2]) { wide = i } }
+    // Some files have the outline of a round face the wrong way round.
+    let area = 0.0f64
+    for n in 0..ways[wide].len() {
+        let (t, su, sv) = ways[wide][n].clone()
+        let sign = if out.rings[wide][n].ahead { 1.0f64 } else { -1.0 }
+        for q in 1..t.poles.len() { area += ((t.poles[q - 1].0 + su) * (t.poles[q].1 + sv) - (t.poles[q].0 + su) * (t.poles[q - 1].1 + sv)) * sign }
+        if out.rings[wide][n].tip is .Some((_x, _y, _z)) {
+            // It goes on to where the next one begins.
+            let (after, bu2, bv2) = ways[wide][(n + 1) % ways[wide].len()].clone()
+            let to = if out.rings[wide][(n + 1) % ways[wide].len()].ahead { after.start } else { after.end }
+            area += (t.start.0 + su) * (to.1 + bv2) - (to.0 + bu2) * (t.start.1 + sv)
+        }
+    }
+    let space = (boxes[wide][1] - boxes[wide][0]) * (boxes[wide][3] - boxes[wide][2])
+    if (area > 0.0) != same && std.f64.abs(area) > space * 0.01 {
+        out.rings[wide].reverse()
+        ways[wide].reverse()
+        for n in 0..out.rings[wide].len() { out.rings[wide][n].ahead = !out.rings[wide][n].ahead }
+    }
+    let (bu, bv) = (0.0f64, 0.0f64)
+    for i in 0..=boxes.len() {
+        let k = if i == 0 { wide } else { i - 1 }
+        if i > 0 && k == wide { continue }
+        let b = boxes[k]
+        let (mu, mv) = (0.0f64, 0.0f64)
+        if i == 0 {
+            if turns.0 > 0.0 { mu = -turns.0 * std.f64.floor((b[0] - begin.0) / turns.0 + 1e-4) }
+            if turns.1 > 0.0 { mv = -turns.1 * std.f64.floor((b[2] - begin.1) / turns.1 + 1e-4) }
+            // A spline cannot be drawn beyond its ends, even where they meet.
+            if skin.kind == 9 {
+                // It ends with as many knots as a spline that starts anew needs.
+                skin.on_u = skin.shut_u && skin.over((b[0] + mu, b[1] + mu), (begin.1, begin.1)) > 1e-6 && skin.rows[0].1 == skin.du + 1 && skin.rows[skin.rows.len() - 1].1 == skin.du + 1
+                skin.on_v = skin.shut_v && skin.over((begin.0, begin.0), (b[2] + mv, b[3] + mv)) > 1e-6 && skin.columns[0].1 == skin.dv + 1 && skin.columns[skin.columns.len() - 1].1 == skin.dv + 1
+                if skin.on_u || skin.on_v { d.w.surfaces[surface - 1] = skin.text() }
+            }
+            let over = skin.over((b[0] + mu, b[1] + mu), (b[2] + mv, b[3] + mv))
+            if over > 1e-3 { fail NotDrawn { why: "a face across the seam of a spline surface" } }
+            bu = (b[0] + b[1]) * 0.5 + mu
+            bv = (b[2] + b[3]) * 0.5 + mv
+        } else {
+            mu = to_turn((b[0] + b[1]) * 0.5, bu, turns.0) - (b[0] + b[1]) * 0.5
+            mv = to_turn((b[2] + b[3]) * 0.5, bv, turns.1) - (b[2] + b[3]) * 0.5
+        }
+        // What is said of the edges that come once, and twice.
+        let said: Map<u64, (str, bool)> = Map.new()
+        for n in 0..out.rings[k].len() {
+            let p = out.rings[k][n].clone()
+            let (t, su, sv) = (ways[k][n].0.clone(), ways[k][n].1 + mu, ways[k][n].2 + mv)
+            if p.tip is .Some((text, size, corner)) {
+                let at = t.start
+                out.rings[k][n].tip = .Some((text.replace("@0", spread([at.0 + mu]).trim()).replace("@1", spread([at.1 + mv]).trim()), size, corner))
+                continue
+            }
+            let picture = "${d.w.add_c2d(t.text((su, sv)))}"
+            let forward = p.ahead == same
+            if said.lookup(p.rib) is .Some((other, way)) {
+                if way == forward { fail NotDrawn { why: "an edge that goes round a face twice the same way" } }
+                let r = d.ribs[p.rib].clone()
+                let (one, two) = if forward { (picture, other) } else { (other, picture) }
+                d.ribs[p.rib].pictures = "${r.pictures}3  $one ${two}CN $surface 0 ${r.from} ${r.to}\n"
+                said.insert(p.rib, ("", way))
+            } else { said.insert(p.rib, (picture, forward)) }
+        }
+        for rib in said.keys() {
+            let (picture, _way) = said.lookup(rib) ?? continue
+            if picture.is_empty() { continue }
+            let r = d.ribs[rib].clone()
+            d.ribs[rib].pictures = "${r.pictures}2  $picture $surface 0 ${r.from} ${r.to}\n"
+        }
+    }
+    .Some(out)
+}
+
+priv fn mark(ahead: bool, at: u64) -> str { "${if ahead { "+" } else { "-" }}@${at}@" }
+
+/// The faces of a closed shell, with those turned round that look the other way than the faces around them:
+/// two faces run along the edge between them in opposite ways.
+priv fn one_way(from: [Panel], ribs: u64) -> Vec<Panel> {
+    let faces = from.to_vec()
+    for _pass in 0..=from.len() {
+        // The faces along every edge.
+        let along: Vec<Vec<(u64, bool)>> = Vec.filled(ribs, [])
+        for k in 0..faces.len() { for ring in faces[k].rings { for q in ring { if q.tip.is_none() { along[q.rib].push((k, q.ahead)) } } } }
+        let (good, bad): (Vec<u64>, Vec<u64>) = (Vec.filled(faces.len(), 0), Vec.filled(faces.len(), 0))
+        for pair in along {
+            if pair.len() != 2 || pair[0].0 == pair[1].0 { continue }
+            for (k, _ahead) in pair { if pair[0].1 == pair[1].1 { bad[k] += 1 } else { good[k] += 1 } }
+        }
+        let changed = false
+        for k in 0..faces.len() {
+            if bad[k] <= good[k] { continue }
+            // Of two that disagree the one with less behind it.
+            let lead = true
+            for pair in along { if pair.len() == 2 && pair[0].0 != pair[1].0 && pair[0].1 == pair[1].1 && (pair[0].0 == k || pair[1].0 == k) {
+                let other = if pair[0].0 == k { pair[1].0 } else { pair[0].0 }
+                if good[other] == 0 && bad[other] > 0 && other < k { lead = false }
+            } }
+            if !lead { continue }
+            faces[k].same = !faces[k].same
+            for r in 0..faces[k].rings.len() {
+                faces[k].rings[r].reverse()
+                for n in 0..faces[k].rings[r].len() { faces[k].rings[r][n].ahead = !faces[k].rings[r][n].ahead }
+            }
+            changed = true
+            break
+        }
+        if !changed { break }
+    }
+    faces
+}
+
+/// The faces of a shell, `true` for those that look the way their surface does.
+fn Drawing.shell_faces(d: Drawing, id: u64) -> (Vec<u64>, bool, bool) fails { NotDrawn } {
+    let kind = d.r.kind_of(id)
+    let (v, a) = d.r.arguments(id, kind) ?? fail NotDrawn { why: "a shell of an unknown kind" }
+    if kind == "ORIENTED_CLOSED_SHELL" || kind == "ORIENTED_OPEN_SHELL" {
+        let (faces, shut, way) = d.shell_faces(v[a[2]].id)?
+        return (faces, shut, way == is_true(d.r, v[a[3]]))
+    }
+    if kind != "CLOSED_SHELL" && kind != "OPEN_SHELL" { fail NotDrawn { why: "a $kind" } }
+    let faces: Vec<u64> = []
+    for i in a[1] + 1..v[a[1]].after { faces.push(v[i].id) }
+    (faces, kind == "CLOSED_SHELL", true)
+}
+
+/// The solids and shells of a representation, as references to what was written.
+fn Drawing.solids(mut d: Drawing, items: [u64]) -> Vec<str> fails { NotDrawn } {
+    // The shells of every solid; none for a shell alone.
+    let bodies: Vec<(bool, Vec<u64>)> = []
+    for id in items {
+        let kind = d.r.kind_of(id)
+        let (v, a) = d.r.arguments(id, kind) ?? continue
+        if kind == "MANIFOLD_SOLID_BREP" { bodies.push((true, [v[a[1]].id])) }
+        else if kind == "BREP_WITH_VOIDS" {
+            let all: Vec<u64> = [v[a[1]].id]
+            for i in a[2] + 1..v[a[2]].after { all.push(v[i].id) }
+            bodies.push((true, all))
+        } else if kind == "SHELL_BASED_SURFACE_MODEL" { for i in a[1] + 1..v[a[1]].after { bodies.push((false, [v[i].id])) } }
+        else if kind == "AXIS2_PLACEMENT_3D" || kind == "GEOMETRIC_CURVE_SET" || kind == "GEOMETRIC_SET" || kind == "CARTESIAN_POINT" { continue }
+        else { fail NotDrawn { why: "a $kind" } }
+    }
+    d.ribs = []
+    d.rib_at.clear()
+    d.spots = []
+    d.spot_at.clear()
+    d.halves.clear()
+    d.joined.clear()
+    let (skins, lines) = (d.w.surfaces.len(), d.w.curves2d.len())
+    let shells: Vec<Vec<(Vec<Panel>, bool, bool)>> = []
+    while true {
+        for (_solid, all) in bodies {
+            let own: Vec<(Vec<Panel>, bool, bool)> = []
+            for s in all {
+                let (faces, shut, way) = d.shell_faces(s)?
+                let panels: Vec<Panel> = []
+                for f in faces { if d.panel(f)? is .Some(p) { panels.push(p) } }
+                if shut { panels = one_way(panels, d.ribs.len()) }
+                own.push((panels, shut, way))
+            }
+            shells.push(own)
+        }
+        if !d.again { break }
+        // Faces beside a cut edge were drawn with it whole.
+        d.again = false
+        shells = []
+        d.w.surfaces.truncate(skins)
+        d.w.curves2d.truncate(lines)
+        for k in 0..d.ribs.len() { d.ribs[k].pictures = "" }
+    }
+    let used: Vec<bool> = Vec.filled(d.ribs.len(), false)
+    for own in shells { for (panels, _shut, _way) in own { for p in panels { for ring in p.rings { for q in ring { if q.tip.is_none() { used[q.rib] = true } } } } } }
+    for k in 0..d.ribs.len() { if !used[k] { d.ribs[k].short = true } }
+    for k in 0..d.ribs.len() {
+        let (a, b, off) = (d.ribs[k].a, d.ribs[k].b, d.ribs[k].off)
+        for i in [a, b] {
+            let to = d.root(i)
+            d.loosen(to, off + (if to == i { 0.0 } else { far3(d.spots[i].0, d.spots[to].0) * 1.01 }))
+        }
+        d.ribs[k].a = d.root(a)
+        d.ribs[k].b = d.root(b)
+    }
+    let stood: Vec<bool> = Vec.filled(d.spots.len(), false)
+    for r in d.ribs { if !r.short { stood[r.a] = true; stood[r.b] = true } }
+    let corners: Vec<u64> = []
+    for k in 0..d.spots.len() { if !stood[k] { corners.push(0); continue }; let (p, off) = d.spots[k]; corners.push(d.w.add_ts("Ve\n$off\n${spread(p)}\n0 0\n\n0101101\n*\n")) }
+    let edges: Vec<u64> = []
+    for k in 0..d.ribs.len() {
+        let r = d.ribs[k].clone()
+        if r.short { edges.push(0); continue }
+        let curve = d.w.add_c3d(r.line.text())
+        let ring = if r.a == r.b { "0101100" } else { "0101000" }
+        edges.push(d.w.add_ts("Ed\n ${r.off} 1 1 0\n1  $curve 0 ${r.from} ${r.to}\n${r.pictures}0\n\n$ring\n${mark(true, corners[r.a])} 0 ${mark(false, corners[r.b])} 0 *\n"))
+    }
+    let out: Vec<str> = []
+    for i in 0..bodies.len() {
+        let whole = "So\n\n0100000\n"
+        for (panels, shut, way) in shells[i] {
+            let shell = std.bytes.Bytes.new()
+            shell.push_str("Sh\n\n0101${if shut { "1" } else { "0" }}00\n")
+            for p in panels {
+                let wires: Vec<str> = []
+                for ring in p.rings {
+                    let run: Vec<str> = []
+                    for q in ring {
+                        if q.tip is .Some((text, size, corner)) {
+                            let line = d.w.add_c2d(text)
+                            run.push(mark(q.ahead, d.w.add_ts("Ed\n 1e-07 1 1 1\n2  $line ${p.surface} 0 0 $size\n0\n\n0101000\n${mark(true, corners[d.root(corner)])} 0 ${mark(false, corners[d.root(corner)])} 0 *\n")))
+                        } else { run.push(mark(q.ahead, edges[q.rib])) }
+                    }
+                    wires.push(mark(p.same, d.w.wire(run)))
+                }
+                shell.push_str(mark(p.same, d.w.face(p.surface, wires)))
+                shell.push_str(" 0 ")
+            }
+            shell.push_str("*\n")
+            let one = mark(way, d.w.add_ts(shell.into_str_lossy()))
+            if bodies[i].0 { whole.push("$one 0 ") } else { out.push(one) }
+        }
+        whole.push("*\n")
+        if bodies[i].0 { out.push(mark(true, d.w.add_ts(whole))) }
+    }
+    out
+}
+
+/// How long the lengths of a representation are in mm, and its angles in radians.
+fn Drawing.units(d: Drawing, rep: u64) -> (f64, f64) {
+    let (mm, turn) = (1.0f64, 1.0f64)
+    let (v, a) = d.r.arguments(rep, d.r.kind_of(rep)) ?? return (mm, turn)
+    let (w, c) = d.r.arguments(v[a[a.len() - 1]].id, "GLOBAL_UNIT_ASSIGNED_CONTEXT") ?? return (mm, turn)
+    for i in c[0] + 1..w[c[0]].after {
+        let k = d.r.at.lookup(w[i].id) ?? continue
+        let line = d.r.text[d.r.list[k].from..d.r.list[k].to]
+        if line.contains("LENGTH_UNIT") { mm = d.unit(w[i].id, 0) * 1000.0 }
+        if line.contains("PLANE_ANGLE_UNIT") { turn = d.unit(w[i].id, 0) }
+    }
+    (mm, turn)
+}
+
+/// A unit in metres or radians.
+fn Drawing.unit(d: Drawing, id: u64, depth: u64) -> f64 {
+    if depth > 4 { return 1.0 }
+    if d.r.arguments(id, "SI_UNIT") is .Some((v, a)) {
+        let name = d.r.text[v[a[0]].from..v[a[0]].to]
+        for (word, much) in [(".MILLI.", 1e-3f64), (".CENTI.", 1e-2), (".DECI.", 1e-1), (".MICRO.", 1e-6), (".NANO.", 1e-9), (".KILO.", 1e3), (".HECTO.", 1e2), (".DECA.", 1e1)] { if name == word { return much } }
+        return 1.0
+    }
+    let (v, a) = d.r.arguments(id, "CONVERSION_BASED_UNIT") ?? return 1.0
+    let k = d.r.at.lookup(v[a[1]].id) ?? return 1.0
+    let (much, base) = (1.0f64, 0u64)
+    for p in d.r.values_of(k) { if p.kind == 'n' { much = p.num } else if p.kind == '#' { base = p.id } }
+    much * d.unit(base, depth + 1)
+}
+
+/// The number of the place that carries one placement to another.
+fn Drawing.carried(mut d: Drawing, from: u64, here: f64, to: u64, there: f64) -> u64 fails { NotDrawn } {
+    let bad = NotDrawn { why: "a part without a place" }
+    let (f, t) = (d.r.frame(from) ?? fail bad, d.r.frame(to) ?? fail bad)
+    let o = plus(times(t.at, there), turned_with(f, t, times(f.at, here)), -1.0)
+    let (x, y, z) = (turned_with(f, t, [1.0, 0.0, 0.0]), turned_with(f, t, [0.0, 1.0, 0.0]), turned_with(f, t, [0.0, 0.0, 1.0]))
+    d.places.push("1\n${spread([x[0], y[0], z[0], o[0]])}\n${spread([x[1], y[1], z[1], o[1]])}\n${spread([x[2], y[2], z[2], o[2]])}\n")
+    d.places.len()
+}
+
+/// A product with what it is made up of, as one compound. A product that comes more than once is written once.
+fn Drawing.product(mut d: Drawing, pd: u64, depth: u64) -> u64 fails { NotDrawn } {
+    if d.made.lookup(pd) is .Some(k) { return k }
+    if depth > 64 { fail NotDrawn { why: "a part inside itself" } }
+    let whole = "Co\n\n1100000\n"
+    for rep in d.inside.lookup(pd) ?? [] {
+        let (v, a) = d.r.arguments(rep, d.r.kind_of(rep)) ?? continue
+        if a.len() < 3 { continue }
+        let items: Vec<u64> = []
+        for i in a[1] + 1..v[a[1]].after { items.push(v[i].id) }
+        let (mm, turn) = d.units(rep)
+        d.mm = mm
+        d.turn = turn
+        for s in d.solids(items.view_of())? { whole.push("$s 0 ") }
+    }
+    for (child, place) in d.under.lookup(pd) ?? [] {
+        let one = d.product(child, depth + 1)?
+        whole.push("${mark(true, one)} $place ")
+    }
+    whole.push("*\n")
+    let k = d.w.add_ts(whole)
+    d.made.insert(pd, k)
+    k
+}
+
+/// `text`, a STEP file with everything in place, as OpenCASCADE's own text.
+pub fn step_brep(text: str) -> str fails { NotDrawn } {
+    let d = Drawing { r: records(text), w: kicad_cli.brep.BrepWriter {} }
+    let r = d.r.clone()
+    // What a shape is of: a product, or its use in another.
+    let of_shape: Map<u64, u64> = Map.new()
+    let uses: Map<u64, (u64, u64)> = Map.new()
+    let rep_of: Map<u64, u64> = Map.new()
+    let owners: Vec<u64> = []
+    let beside: Map<u64, Vec<u64>> = Map.new()
+    for rec in r.list {
+        if rec.kind == "PRODUCT_DEFINITION_SHAPE" { let (v, a) = r.arguments(rec.id, rec.kind) ?? continue; of_shape.insert(rec.id, v[a[2]].id) }
+        else if rec.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" { let (v, a) = r.arguments(rec.id, rec.kind) ?? continue; uses.insert(rec.id, (v[a[3]].id, v[a[4]].id)) }
+        else if rec.kind == "SHAPE_REPRESENTATION_RELATIONSHIP" {
+            let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+            if a.len() < 4 { continue }
+            beside.push_entry(v[a[2]].id, v[a[3]].id)
+            beside.push_entry(v[a[3]].id, v[a[2]].id)
+        }
+    }
+    for rec in r.list {
+        if rec.kind != "SHAPE_DEFINITION_REPRESENTATION" { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        let pd = of_shape.lookup(v[a[0]].id) ?? continue
+        if r.kind_of(pd) != "PRODUCT_DEFINITION" || rep_of.contains(pd) { continue }
+        let rep = v[a[1]].id
+        rep_of.insert(pd, rep)
+        owners.push(pd)
+        let all: Vec<u64> = [rep]
+        let i: u64 = 0
+        while i < all.len() {
+            for other in beside.lookup(all[i]) ?? [] { if !all.contains(other) { all.push(other) } }
+            i += 1
+        }
+        d.inside.insert(pd, all)
+    }
+    let children: Set<u64> = Set.new()
+    for rec in r.list {
+        if rec.kind != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        let (parent, child) = uses.lookup(of_shape.lookup(v[a[1]].id) ?? continue) ?? continue
+        let (w, c) = r.arguments(v[a[0]].id, "REPRESENTATION_RELATIONSHIP") ?? continue
+        let (x, k) = r.arguments(v[a[0]].id, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") ?? continue
+        let (t, q) = r.arguments(x[k[0]].id, "ITEM_DEFINED_TRANSFORMATION") ?? continue
+        let (one, two) = (w[c[2]].id, w[c[3]].id)
+        let (from, to) = (t[q[2]].id, t[q[3]].id)
+        // Some write the whole before the part.
+        let known = d.inside.lookup(child) ?? []
+        if !known.contains(one) && known.contains(two) { let was = from; from = to; to = was; let r1 = one; one = two; two = r1 }
+        let place = d.carried(from, d.units(one).0, to, d.units(two).0)?
+        d.under.push_entry(parent, (child, place))
+        let _ = children.insert(child)
+    }
+    let whole = "Co\n\n1100000\n"
+    for pd in owners { if !children.contains(pd) { whole.push("${mark(true, d.product(pd, 0)?)} 0 ") } }
+    whole.push("*\n")
+    let _ = d.w.add_ts(whole)
+    d.w.places = d.places.clone()
+    d.w.finish()
+}

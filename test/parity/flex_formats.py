@@ -1,7 +1,7 @@
 """Flex and rigid-flex boards as GLB, STL, PLY, BREP and XAO against KiCad's: flex_formats.py BLOOD_CLI BOARD...
 
 Each board gets a part of KiCad's library on its first region and one on the back of its last. It is exported flat, 40 percent
-and fully folded, with and without the parts; BREP and XAO without them only. In GLB files every layer of the construction and
+and fully folded, with and without the parts. In GLB files every layer of the construction and
 every part has to have the same volume and box, in the others the whole. KiCad leaves gaps in bent strips, so volumes are held
 to 0.3 percent, boxes to a micrometre. Needs numpy, BACKPLANE_STEP2GLB, a C++ compiler and OCCT's headers.
 """
@@ -141,7 +141,7 @@ def main(ours, *boards):
         build(root / "verify")
         copies = [with_parts(Path(b), root / Path(b).name) for b in boards]
         jobs = [(b, form, fold, parts) for form in ("glb", "stl", "ply", "brep", "xao") for b in copies for fold in ("flat", "40", "100")
-                for parts in ((True, False) if form not in ("brep", "xao") else (False,))]
+                for parts in (True, False)]
         with cf.ThreadPoolExecutor(8) as pool:
             got = list(pool.map(lambda j: compare(root, ours, str(root / "verify"), *j), jobs))
         for fine, line in got:
