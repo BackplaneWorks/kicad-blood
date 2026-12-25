@@ -1718,6 +1718,73 @@ pub fn sample_waveform_at(x: &[f64], y: &[f64], target_x: f64) -> Option<f64> {
     Some(y0 + t * (y1 - y0))
 }
 
+/// Interpolate a Bode magnitude curve in display coordinates (`log10(freq)`, `dB`) so cursor
+/// readouts agree with the drawn straight segments between frequency samples.
+fn sample_bode_db_at(x: &[f64], mag: &[f64], target_x: f64) -> Option<f64> {
+    if x.is_empty() || x.len() != mag.len() || !target_x.is_finite() || target_x <= 0.0 {
+        return None;
+    }
+    if x.len() == 1 || target_x <= x[0] {
+        return Some(SpiceWaveform::mag_db(mag[0]));
+    }
+    let last = x.len() - 1;
+    if target_x >= x[last] {
+        return Some(SpiceWaveform::mag_db(mag[last]));
+    }
+    let idx = x.partition_point(|&v| v < target_x);
+    if idx == 0 {
+        return Some(SpiceWaveform::mag_db(mag[0]));
+    }
+    let (x0, x1) = (x[idx - 1], x[idx]);
+    let (db0, db1) = (SpiceWaveform::mag_db(mag[idx - 1]), SpiceWaveform::mag_db(mag[idx]));
+    if x0 <= 0.0 || x1 <= 0.0 {
+        return Some(db0);
+    }
+    let (lx0, lx1) = (x0.log10(), x1.log10());
+    let span = lx1 - lx0;
+    if span.abs() < 1e-18 {
+        return Some(db0);
+    }
+    let t = (target_x.log10() - lx0) / span;
+    Some(db0 + t * (db1 - db0))
+}
+
+/// Interpolate a Bode phase curve in `log10(freq)` using shortest-arc circular wrapping so
+/// transitions across `±180°` (e.g. `+179°` to `-179°`) stay near `±180°` instead of crossing `0°`.
+fn sample_bode_phase_at(x: &[f64], phase_deg: &[f64], target_x: f64) -> Option<f64> {
+    if x.is_empty() || x.len() != phase_deg.len() || !target_x.is_finite() || target_x <= 0.0 {
+        return None;
+    }
+    if x.len() == 1 || target_x <= x[0] {
+        return Some(phase_deg[0]);
+    }
+    let last = x.len() - 1;
+    if target_x >= x[last] {
+        return Some(phase_deg[last]);
+    }
+    let idx = x.partition_point(|&v| v < target_x);
+    if idx == 0 {
+        return Some(phase_deg[0]);
+    }
+    let (x0, x1) = (x[idx - 1], x[idx]);
+    let (p0, p1) = (phase_deg[idx - 1], phase_deg[idx]);
+    if x0 <= 0.0 || x1 <= 0.0 {
+        return Some(p0);
+    }
+    let (lx0, lx1) = (x0.log10(), x1.log10());
+    let span = lx1 - lx0;
+    if span.abs() < 1e-18 {
+        return Some(p0);
+    }
+    let t = (target_x.log10() - lx0) / span;
+    let delta = (p1 - p0 + 180.0).rem_euclid(360.0) - 180.0;
+    let mut wrapped = (p0 + t * delta + 180.0).rem_euclid(360.0) - 180.0;
+    if (wrapped - (-180.0)).abs() < 1e-9 && (p0 > 0.0 || p1 > 0.0) {
+        wrapped = 180.0;
+    }
+    Some(wrapped)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CursorSignalReadout {
     pub name: String,
@@ -1778,17 +1845,15 @@ pub fn compute_cursor_readout(
 
     let mut signals = Vec::new();
     for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
-        let Some(raw_y1) = sample_waveform_at(&wf.x, &wf.y, x1) else {
-            continue;
-        };
-        let Some(raw_y2) = sample_waveform_at(&wf.x, &wf.y, x2) else {
-            continue;
-        };
         if bode && wf.is_complex() {
-            let db1 = SpiceWaveform::mag_db(raw_y1);
-            let db2 = SpiceWaveform::mag_db(raw_y2);
-            let p1 = sample_waveform_at(&wf.x, &wf.phase_deg, x1);
-            let p2 = sample_waveform_at(&wf.x, &wf.phase_deg, x2);
+            let Some(db1) = sample_bode_db_at(&wf.x, &wf.y, x1) else {
+                continue;
+            };
+            let Some(db2) = sample_bode_db_at(&wf.x, &wf.y, x2) else {
+                continue;
+            };
+            let p1 = sample_bode_phase_at(&wf.x, &wf.phase_deg, x1);
+            let p2 = sample_bode_phase_at(&wf.x, &wf.phase_deg, x2);
             let dp = p1.zip(p2).map(|(a, b)| b - a);
             signals.push(CursorSignalReadout {
                 name: wf.name.clone(),
@@ -1801,6 +1866,12 @@ pub fn compute_cursor_readout(
                 dphase_deg: dp,
             });
         } else {
+            let Some(raw_y1) = sample_waveform_at(&wf.x, &wf.y, x1) else {
+                continue;
+            };
+            let Some(raw_y2) = sample_waveform_at(&wf.x, &wf.y, x2) else {
+                continue;
+            };
             signals.push(CursorSignalReadout {
                 name: wf.name.clone(),
                 color: wf.color,
@@ -3276,5 +3347,37 @@ C1 out 0 159.15494n
             "expected -45 deg, got {:?}",
             out_sig.phase2_deg
         );
+    }
+
+    #[test]
+    fn bode_cursor_interpolates_in_log_freq_db_and_shortest_arc_phase() {
+        // 1-point-per-decade AC sweep: 1 kHz (-3.01017 dB) to 10 kHz (-20.0429 dB).
+        // Halfway in log10(f) is 3162.28 Hz (frac=0.75 over 100..10k), where the drawn segment
+        // is at the dB midpoint (-11.5265 dB) rather than linear-freq/linear-mag interpolation (-5.02 dB).
+        let wf = SpiceWaveform {
+            name: "v(out)".into(),
+            x_label: "frequency".into(),
+            x: vec![100.0, 1000.0, 10000.0],
+            y: vec![
+                10.0_f64.powf(-0.0432 / 20.0),
+                10.0_f64.powf(-3.01017 / 20.0),
+                10.0_f64.powf(-20.0429 / 20.0),
+            ],
+            phase_deg: vec![-5.7, 179.0, -179.0],
+            color: 0x00ff00,
+            visible: true,
+        };
+        let cr = compute_cursor_readout(&[wf], 0.5, 0.75).unwrap();
+        assert!((cr.x2 - 3162.27766).abs() < 0.05, "x2={}", cr.x2);
+        let sig = &cr.signals[0];
+        let want_db = 0.5 * (-3.01017 + -20.0429);
+        assert!(
+            (sig.y2 - want_db).abs() < 1e-4,
+            "expected display-space dB midpoint {want_db}, got {}",
+            sig.y2
+        );
+        // Phase +179° -> -179° midpoint must stay at ±180°, never interpolating through 0°.
+        let p2 = sig.phase2_deg.unwrap();
+        assert!(p2.abs() > 179.9, "expected ±180° across wrap, got {p2}");
     }
 }
