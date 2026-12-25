@@ -340,6 +340,40 @@ fn three_tracks_push_a_fourth() {
     }
 }
 
+/// A corner of a quarter circle, dragged to a smaller radius over the track inside of it.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_curve_pushes_a_track() {
+    let edge = r#"(gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+    let m = 20. + 5. * std::f64::consts::FRAC_1_SQRT_2;
+    let own = format!(r#"(segment (start 10 15) (end 20 15) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222201"))
+        (arc (start 20 15) (mid {m:.6} {:.6}) (end 25 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222202"))
+        (segment (start 25 20) (end 25 35) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222203"))"#, 40. - m);
+    // Outside of the corner, where a smaller radius brings the curve.
+    let beside = r#"(segment (start 18 10) (end 30 22) (width 0.2) (layer "F.Cu") (net "B") (uuid "22222222-2222-4222-8222-222222222204"))"#;
+    let path = std::env::temp_dir().join(format!("curve-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {own} {beside})"#)).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let ids = vec![doc.find("22222222-2222-4222-8222-222222222202").unwrap()];
+    let (from, to) = ([m, 40. - m], [23.95, 16.05]);
+    let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
+    assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
+    let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+    assert!(lead.clear && !lead.pushed.is_empty(), "{lead:?}");
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!(tree.all("arc").count(), 1, "it stays a curve");
+    let line: Vec<XY> = lead.runs[0].2.clone();
+    for n in tree.all("segment").filter(|n| n.get("net").unwrap().arg(0) == "B") {
+        let b = [n.xy("start").unwrap(), n.xy("end").unwrap()];
+        assert!(line.windows(2).all(|w| between([w[0], w[1]], b) > 0.4 - 1e-3), "{b:?}");
+    }
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was, "one step takes it back");
+}
+
 /// Tracks side by side, two to four at a time, each of another net.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]

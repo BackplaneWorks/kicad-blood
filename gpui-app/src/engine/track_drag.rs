@@ -942,7 +942,7 @@ impl Doc {
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
             // Only at 45 degrees.
-            let way = if held.free || matches!(held.grip, Grip::Arc { .. }) { Way::Walk } else { way };
+            let way = if held.free { Way::Walk } else { way };
             if !out.clear && way == Way::Shove && via.is_some() {
                 let pushing = self.router_lead(held, out.to, true)?;
                 if pushing.clear {
