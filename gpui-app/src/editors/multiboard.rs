@@ -328,6 +328,21 @@ impl Default for MbMate {
     }
 }
 
+/// A number of an assembly that a person can set, by the id of its board or mate and its axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MbValue {
+    At(String, usize),
+    Deg(String, usize),
+    Standoff(String),
+    Offset(String, usize),
+    Turn(String),
+}
+impl MbValue {
+    pub fn is_angle(&self) -> bool {
+        matches!(self, Self::Deg(..) | Self::Turn(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MbAssembly {
     pub version: i64,
@@ -1148,6 +1163,58 @@ fn read_pcb_connectors(pcb_path: &Path) -> Result<PcbConnectors, String> {
     Ok(PcbConnectors { thickness, parts })
 }
 
+/// The connectors of each board of the assembly, by their references. It reads the boards.
+pub fn mate_connectors(a: &MbAssembly) -> Result<Vec<(String, Vec<String>)>, String> {
+    let of = |i: &MbInstance| Ok((i.id.clone(), read_pcb_connectors(&resolve_rel(&a.base, &i.pcb))?.parts.into_keys().collect()));
+    a.instances.iter().filter(|i| !i.pcb.is_empty()).map(of).collect()
+}
+
+/// A new mate between two connectors, each a board and a reference. The first board stays and the second goes
+/// to it; the other way round where only that works. Connectors on the same side of their boards meet face to
+/// face. It reads the boards.
+pub fn new_mate(a: &MbAssembly, one: &(String, String), two: &(String, String)) -> Result<MbMate, String> {
+    let bottom = |(id, part): &(String, String)| {
+        let i = a.instance_index(id).ok_or_else(|| format!("{id} is not in the assembly"))?;
+        let board = read_pcb_connectors(&resolve_rel(&a.base, &a.instances[i].pcb))?;
+        board.parts.get(part).map(|c| c.side_bottom).ok_or_else(|| format!("{id} has no connector {part}"))
+    };
+    let flip = bottom(one)? == bottom(two)?;
+    let ways = [(one, two), (two, one)].map(|(from, to)| {
+        if from.0 == to.0 {
+            return Err("Choose connectors of two boards".into());
+        }
+        if let Some(m) = a.mates.iter().find(|m| m.to_instance == to.0) {
+            return Err(format!("{} already goes where its mate {} puts it", to.0, m.id));
+        }
+        if a.instances.iter().any(|i| i.id == to.0 && i.fixed) {
+            return Err(format!("{} is fixed", to.0));
+        }
+        let name = format!("MATE_{}_{}", from.1, to.1);
+        let id = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name}_{n}") }).find(|id| a.mate_index(id).is_none());
+        let mate = MbMate {
+            id: id.unwrap_or_default(),
+            from_instance: from.0.clone(),
+            from_connector: from.1.clone(),
+            to_instance: to.0.clone(),
+            to_connector: to.1.clone(),
+            flip,
+            ..MbMate::default()
+        };
+        let mut with = a.clone();
+        with.mates.push(mate.clone());
+        // What was wrong before is not this mate's fault.
+        match resolve_assembly_poses(&with) {
+            Err(e) if resolve_assembly_poses(a).is_ok() => Err(e),
+            _ => Ok(mate),
+        }
+    });
+    match ways {
+        [Err(_), Ok(mate)] | [Ok(mate), _] => Ok(mate),
+        [Err(why), Err(other)] if why == other => Err(why),
+        [Err(why), Err(other)] => Err(format!("{why}, and {other}")),
+    }
+}
+
 /// Resolves connector-mated board poses from fixed anchor instances outward, matching
 /// `pkg/pcbnew/src/mb_mates.blood:20–62`. Returns the resolved assembly or an error listing
 /// any unresolved mates (missing PCB/connector, cycle, or disconnected anchor).
@@ -1798,77 +1865,71 @@ impl MbAssemblyEditor {
         Ok(self.detach_instance(instance_id, Some(pose)))
     }
 
-    /// Nudges `instance_id` along `axis` (0=X, 1=Y, 2=Z). For mate-driven target boards,
-    /// edits the driving mate's `offset` (X/Y) or `standoff` (Z) so `pcbnew.mb.resolve`
-    /// reflects the change instead of overwriting `translation`.
-    pub fn nudge_instance_translation(
-        &mut self,
-        instance_id: &str,
-        axis: usize,
-        delta: f64,
-    ) -> Result<(), String> {
-        let idx = self
-            .assembly
-            .instance_index(instance_id)
-            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
-        if self.assembly.instances[idx].fixed {
-            return Err(format!("Board instance '{instance_id}' is fixed"));
+    /// The first board and mate where the selected ones are gone.
+    pub fn select_what_is_there(&mut self) {
+        let a = &self.assembly;
+        if self.selected_instance.as_deref().is_none_or(|i| a.instance_index(i).is_none()) {
+            self.selected_instance = a.instances.first().map(|i| i.id.clone());
         }
-        if let Some(mate_idx) = self.assembly.mates.iter().position(|m| m.to_instance == instance_id)
-        {
-            self.checkpoint();
-            let mate = &mut self.assembly.mates[mate_idx];
-            match axis {
-                0 => mate.offset[0] += delta,
-                1 => mate.offset[1] += delta,
-                2 => mate.standoff = (mate.standoff + delta).max(0.0),
-                _ => return Err(format!("Invalid translation axis {axis}")),
-            }
-            return Ok(());
+        if self.selected_mate.as_deref().is_none_or(|m| a.mate_index(m).is_none()) {
+            self.selected_mate = a.mates.first().map(|m| m.id.clone());
         }
-        if axis > 2 {
-            return Err(format!("Invalid translation axis {axis}"));
-        }
-        self.checkpoint();
-        self.assembly.instances[idx].at[axis] += delta;
-        Ok(())
     }
 
-    /// Nudges `instance_id`'s rotation around `axis` (0=RX, 1=RY, 2=RZ). For mate-driven target
-    /// boards, Z-rotation updates the driving mate's `rotate`, while tilt axes require detaching.
-    pub fn nudge_instance_rotation(
-        &mut self,
-        instance_id: &str,
-        axis: usize,
-        delta: f64,
-    ) -> Result<(), String> {
-        let idx = self
-            .assembly
-            .instance_index(instance_id)
-            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
-        if self.assembly.instances[idx].fixed {
-            return Err(format!("Board instance '{instance_id}' is fixed"));
+    pub fn value(&self, of: &MbValue) -> Option<f64> {
+        let instance = |id: &str| self.assembly.instances.iter().find(|i| i.id == id);
+        let mate = |id: &str| self.assembly.mates.iter().find(|m| m.id == id);
+        match of {
+            MbValue::At(id, axis) => instance(id)?.at.get(*axis).copied(),
+            MbValue::Deg(id, axis) => instance(id)?.deg.get(*axis).copied(),
+            MbValue::Standoff(id) => Some(mate(id)?.standoff),
+            MbValue::Offset(id, axis) => mate(id)?.offset.get(*axis).copied(),
+            MbValue::Turn(id) => Some(mate(id)?.deg),
         }
-        if let Some(mate_idx) = self.assembly.mates.iter().position(|m| m.to_instance == instance_id)
+    }
+
+    /// One step to undo, and false when the value is that already. As in KiCad, a fixed board can be given
+    /// another place: the mates start from it there.
+    pub fn set(&mut self, of: &MbValue, v: f64) -> Result<bool, String> {
+        let now = self.value(of).ok_or("That is no longer in the assembly")?;
+        if let MbValue::At(id, _) | MbValue::Deg(id, _) = of
+            && let Some(mate) = self.driving_mate(id)
         {
-            if axis == 2 {
-                self.checkpoint();
-                let mate = &mut self.assembly.mates[mate_idx];
-                mate.deg = (mate.deg + delta) % 360.0;
-                return Ok(());
-            }
-            return Err(
-                "Tilt of a mated board is controlled by its mate; detach the mate to rotate RX/RY freely"
-                    .into(),
-            );
+            return Err(format!("{id} stands where its mate {} puts it. Detach it first", mate.id));
         }
-        if axis > 2 {
-            return Err(format!("Invalid rotation axis {axis}"));
+        let v = if of.is_angle() { v % 360. } else { v };
+        // As many decimals as the file keeps.
+        let v = (v * 10_000.).round() / 10_000. + 0.;
+        if !v.is_finite() || v.abs() > 10_000. {
+            return Err("That is too far".into());
+        }
+        if v == now {
+            return Ok(false);
         }
         self.checkpoint();
-        let cur = self.assembly.instances[idx].deg[axis];
-        self.assembly.instances[idx].deg[axis] = (cur + delta) % 360.0;
-        Ok(())
+        let (boards, mates) = (&mut self.assembly.instances, &mut self.assembly.mates);
+        let slot = match of {
+            MbValue::At(id, axis) => boards.iter_mut().find(|i| i.id == *id).map(|i| &mut i.at[*axis]),
+            MbValue::Deg(id, axis) => boards.iter_mut().find(|i| i.id == *id).map(|i| &mut i.deg[*axis]),
+            MbValue::Standoff(id) => mates.iter_mut().find(|m| m.id == *id).map(|m| &mut m.standoff),
+            MbValue::Offset(id, axis) => mates.iter_mut().find(|m| m.id == *id).map(|m| &mut m.offset[*axis]),
+            MbValue::Turn(id) => mates.iter_mut().find(|m| m.id == *id).map(|m| &mut m.deg),
+        };
+        if let Some(slot) = slot {
+            *slot = v;
+        }
+        Ok(true)
+    }
+
+    /// Like [`Self::set`], but a fixed board does not move by a click that may have missed.
+    pub fn nudge(&mut self, of: &MbValue, by: f64) -> Result<bool, String> {
+        if let MbValue::At(id, _) | MbValue::Deg(id, _) = of
+            && self.assembly.instances.iter().any(|i| i.id == *id && i.fixed)
+        {
+            return Err(format!("{id} is fixed. Click its value to type another, or let it move first"));
+        }
+        let now = self.value(of).ok_or("That is no longer in the assembly")?;
+        self.set(of, now + by)
     }
 
     pub fn resolve_pcb_path(&self, instance_id: &str) -> Option<PathBuf> {
@@ -2483,17 +2544,18 @@ mod tests {
 
         // Mate-driven target instance routes X/Y/Z/RZ nudges to the driving mate, and detaching restores free placement.
         assert_eq!(ed.driving_mate("sensor_1").map(|m| m.id.as_str()), Some("m1"));
-        ed.nudge_instance_translation("sensor_1", 0, 1.5).unwrap();
-        ed.nudge_instance_translation("sensor_1", 2, 2.0).unwrap();
-        ed.nudge_instance_rotation("sensor_1", 2, 90.0).unwrap();
+        assert!(ed.set(&MbValue::At("sensor_1".into(), 0), 3.).unwrap_err().contains("m1"));
+        ed.nudge(&MbValue::Offset("m1".into(), 0), 1.5).unwrap();
+        ed.nudge(&MbValue::Standoff("m1".into()), 2.0).unwrap();
+        ed.nudge(&MbValue::Turn("m1".into()), 90.0).unwrap();
         assert!((ed.assembly.mates[0].offset[0] - 1.75).abs() < 1e-9);
         assert!((ed.assembly.mates[0].standoff - 12.5).abs() < 1e-9);
         assert!((ed.assembly.mates[0].deg - 270.0).abs() < 1e-9);
-        assert!(ed.nudge_instance_rotation("sensor_1", 0, 15.0).is_err());
+        assert!(ed.nudge(&MbValue::Deg("sensor_1".into(), 0), 15.0).is_err());
 
         assert!(ed.remove_mate("m1"));
         assert!(ed.driving_mate("sensor_1").is_none());
-        ed.nudge_instance_translation("sensor_1", 0, 5.0).unwrap();
+        ed.nudge(&MbValue::At("sensor_1".into(), 0), 5.0).unwrap();
         assert!((ed.assembly.instances[1].at[0] - 15.0).abs() < 1e-9);
         assert!(ed.undo());
         assert!(ed.undo());

@@ -4,17 +4,19 @@
 //! and jumping straight into any child board's PCB or linked `.kicad_mbsch`.
 
 use super::multiboard::{
-    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, find_blood_cli, resolve_rel,
-    run_mb_collisions_for_mates,
+    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, MbValue, export_mb_step, find_blood_cli, mate_connectors,
+    new_mate, resolve_rel, run_mb_collisions_for_mates,
 };
+use super::board_setup::{Clip, TextBox};
+use super::multiboard_view::typed;
 use crate::{
     theme::Theme,
     ui::{Icon, icon, tooltip},
     viewer3d::{bridge::Board3dSummary, view::Viewer3dView},
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
-    PathPromptOptions, Window, canvas, div, prelude::*, px, relative,
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, SharedString,
+    PathPromptOptions, Stateful, Div, Window, canvas, div, prelude::*, px, relative,
 };
 use std::path::{Path, PathBuf};
 
@@ -54,6 +56,27 @@ pub struct AssemblyView {
     pose_seq: u64,
     /// Too narrow for the board list beside the 3D picture, so it goes below.
     narrow: bool,
+    typing: Option<(MbValue, TextBox)>,
+    mating: Option<Mating>,
+    exporting: bool,
+}
+
+/// A mate being made: one connector is chosen after the other.
+#[derive(Default)]
+struct Mating {
+    /// The boards and their connectors, once the boards are read.
+    offers: Option<Vec<(String, Vec<String>)>>,
+    first: Option<(String, String)>,
+}
+
+/// What was typed for a value: a length in mm or with its unit, or an angle in degrees.
+fn number(text: &str, angle: bool) -> Result<f64, String> {
+    let text = text.trim().replace('−', "-");
+    if !angle {
+        return crate::engine::length(&text);
+    }
+    let v = text.trim_end_matches('°').trim().parse().ok().filter(|v: &f64| v.is_finite());
+    v.ok_or_else(|| format!("{text} is not an angle"))
 }
 
 /// Below this width the list would leave the 3D picture less room than it takes itself.
@@ -281,12 +304,7 @@ impl AssemblyView {
         Ok(Self::of(MbAssemblyEditor::open(path)?, cx))
     }
     pub fn of(mut editor: MbAssemblyEditor, cx: &mut Context<Self>) -> Self {
-        if let Some(first) = editor.assembly.instances.first() {
-            editor.selected_instance = Some(first.id.clone());
-        }
-        if let Some(first) = editor.assembly.mates.first() {
-            editor.selected_mate = Some(first.id.clone());
-        }
+        editor.select_what_is_there();
         let summary = summary_for_assembly(&editor);
         let viewer3d = cx.new(|_| Viewer3dView::new(summary));
         // Agents and other windows write these files too.
@@ -315,6 +333,9 @@ impl AssemblyView {
             poses: None,
             pose_seq: 0,
             narrow: false,
+            typing: None,
+            mating: None,
+            exporting: false,
         };
         this.find_poses(cx);
         this
@@ -394,6 +415,7 @@ impl AssemblyView {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit(cx)?;
         self.editor.save()?;
         self.seen = written(&self.editor.path);
         self.message = Some(format!("Saved {}", self.editor.path.display()));
@@ -404,6 +426,7 @@ impl AssemblyView {
     pub fn reload(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let unsaved = self.editor.dirty;
         self.editor.reload()?;
+        (self.typing, self.mating) = (None, None);
         self.seen = written(&self.editor.path);
         self.sync_viewer(cx);
         // A board may have changed while the assembly's own text did not.
@@ -414,6 +437,7 @@ impl AssemblyView {
     }
 
     fn sync_viewer(&mut self, cx: &mut Context<Self>) {
+        self.editor.select_what_is_there();
         invalidate_check_state(
             &mut self.check_seq,
             &mut self.checking,
@@ -426,6 +450,7 @@ impl AssemblyView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.typing = None;
         if self.editor.undo() {
             self.message = None;
             self.sync_viewer(cx);
@@ -434,6 +459,7 @@ impl AssemblyView {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.typing = None;
         if self.editor.redo() {
             self.message = None;
             self.sync_viewer(cx);
@@ -441,36 +467,205 @@ impl AssemblyView {
         }
     }
 
-    pub fn nudge_selected_translation(
-        &mut self,
-        axis: usize,
-        delta: f64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(id) = self.editor.selected_instance.clone() else { return };
-        match self.editor.nudge_instance_translation(&id, axis, delta) {
-            Ok(()) => {
+    /// Shows what an edit did, or why it was refused.
+    fn edited(&mut self, r: Result<bool, String>, cx: &mut Context<Self>) {
+        match r {
+            Ok(changed) => {
                 self.message = None;
-                self.sync_viewer(cx);
+                if changed {
+                    self.sync_viewer(cx);
+                }
             }
             Err(e) => self.message = Some(e),
         }
         cx.notify();
     }
 
-    pub fn nudge_selected_rotation(&mut self, axis: usize, delta: f64, cx: &mut Context<Self>) {
-        let Some(id) = self.editor.selected_instance.clone() else { return };
-        match self.editor.nudge_instance_rotation(&id, axis, delta) {
-            Ok(()) => {
-                self.message = None;
-                self.sync_viewer(cx);
-            }
-            Err(e) => self.message = Some(e),
+    fn nudge(&mut self, of: &MbValue, by: f64, cx: &mut Context<Self>) {
+        if self.commit(cx).is_ok() {
+            let r = self.editor.nudge(of, by);
+            self.edited(r, cx);
         }
+    }
+
+    fn begin(&mut self, of: MbValue, cx: &mut Context<Self>) {
+        if self.typing.as_ref().is_some_and(|t| t.0 == of) || self.commit(cx).is_err() {
+            return;
+        }
+        let Some(v) = self.editor.value(&of) else { return };
+        // All decimals the file has, where the list shows two.
+        let shown = (v * 10_000.).round() / 10_000. + 0.;
+        self.typing = Some((of, TextBox::line(shown.to_string())));
+        cx.notify();
+    }
+
+    /// Takes what is being typed. What cannot be taken stays as it was typed, and the reason is shown.
+    fn commit(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some((of, text)) = &self.typing else { return Ok(()) };
+        let r = number(&text.text, of.is_angle()).and_then(|v| self.editor.set(of, v));
+        let done = r.as_ref().map(drop).map_err(String::clone);
+        // Its board or mate can be gone since.
+        if r.is_ok() || self.editor.value(of).is_none() {
+            self.typing = None;
+        }
+        self.edited(r, cx);
+        done
+    }
+
+    /// The values on show, from the top.
+    fn shown_values(&self) -> Vec<MbValue> {
+        let mate = match self.tab {
+            InspectorTab::Checks => return vec![],
+            InspectorTab::Mates => self.editor.selected_mate.clone().filter(|m| self.editor.assembly.mate_index(m).is_some()),
+            InspectorTab::Instances => self.editor.selected_instance.as_deref().and_then(|i| self.editor.driving_mate(i)).map(|m| m.id.clone()),
+        };
+        if let Some(m) = mate {
+            return vec![MbValue::Offset(m.clone(), 0), MbValue::Offset(m.clone(), 1), MbValue::Standoff(m.clone()), MbValue::Turn(m)];
+        }
+        let board = self.editor.selected_instance.clone().filter(|i| self.tab == InspectorTab::Instances && self.editor.assembly.instance_index(i).is_some());
+        board.map_or(vec![], |i| (0..3).map(|a| MbValue::At(i.clone(), a)).chain((0..3).map(|a| MbValue::Deg(i.clone(), a))).collect())
+    }
+
+    fn type_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let Some((of, text)) = &mut self.typing else { return };
+        let ctrl = k.modifiers.secondary();
+        match k.key.as_str() {
+            "enter" => drop(self.commit(cx)),
+            "tab" => {
+                let of = of.clone();
+                if self.commit(cx).is_ok() {
+                    let all = self.shown_values();
+                    let at = all.iter().position(|v| *v == of);
+                    let step = if k.modifiers.shift { all.len().saturating_sub(1) } else { 1 };
+                    if let Some(next) = at.map(|i| all[(i + step) % all.len()].clone()) {
+                        self.begin(next, cx);
+                    }
+                }
+            }
+            "escape" => (self.typing, self.message) = (None, None),
+            key => match text.key(key, ctrl, k.modifiers.shift, k.key_char.as_deref().filter(|_| !ctrl)) {
+                Some(Clip::Copy(t)) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
+                Some(Clip::Paste) => {
+                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        text.insert(&t);
+                    }
+                }
+                None => {}
+            },
+        }
+        cx.notify();
+    }
+
+    fn start_mating(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
+        self.message = None;
+        self.mating = Some(Mating::default());
+        cx.notify();
+        let asked = self.editor.assembly.clone();
+        let work = cx.background_executor().spawn(async move { mate_connectors(&asked) });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match (found, &mut this.mating) {
+                    (Ok(found), Some(m)) => m.offers = Some(found),
+                    (Err(e), Some(_)) => (this.mating, this.message) = (None, Some(e)),
+                    (_, None) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_connector(&mut self, chosen: (String, String), cx: &mut Context<Self>) {
+        let Some(mating) = &mut self.mating else { return };
+        let Some(first) = mating.first.clone() else {
+            mating.first = Some(chosen);
+            return cx.notify();
+        };
+        self.mating = None;
+        let asked = self.editor.assembly.clone();
+        let work = cx.background_executor().spawn(async move { (new_mate(&asked, &first, &chosen), asked) });
+        cx.spawn(async move |this, cx| {
+            let (made, asked) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let r = if this.editor.assembly == asked { made } else { Err("The assembly has changed. Add the mate again".into()) };
+                let r = r.and_then(|mate| this.editor.add_mate(mate)).map(|()| true);
+                this.edited(r, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The board that followed the mate stays where it is.
+    fn remove_mate(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.selected_mate.clone() else { return };
+        self.typing = None;
+        let Some(to) = self.editor.assembly.mate_index(&id).map(|i| self.editor.assembly.mates[i].to_instance.clone()) else { return };
+        let alone = self.editor.assembly.mates.iter().filter(|m| m.to_instance == to).count() == 1;
+        // Where the mates do not work out there is no place to keep.
+        let r = if alone && self.editor.detach_instance_resolved(&to).is_ok() { Ok(true) } else { Ok(self.editor.remove_mate(&id)) };
+        self.edited(r, cx);
+        self.message = Some(format!("Removed {id}. {to} stays where it is"));
+    }
+
+    /// Writes all boards as one STEP file, with the changes that are not saved yet.
+    fn export_step(&mut self, cx: &mut Context<Self>) {
+        if self.exporting || self.commit(cx).is_err() {
+            return;
+        }
+        let Some(cli) = find_blood_cli() else {
+            self.message = Some("blood-kicad-cli not found beside the editor (set KICAD_BLOOD_CLI)".into());
+            return cx.notify();
+        };
+        let name = format!("{}.step", assembly_title(&self.editor.assembly, &self.editor.path).replace(['/', '\\'], "_"));
+        let answer = cx.prompt_for_new_path(self.editor.path.parent().unwrap_or(Path::new(".")), Some(&name));
+        let text = assembly_with_resolved_paths(&self.editor.assembly).to_sexpr_text();
+        self.exporting = true;
+        cx.spawn(async move |this, cx| {
+            let r = match answer.await {
+                Ok(Ok(Some(mut to))) => {
+                    if to.extension().is_none_or(|e| !e.eq_ignore_ascii_case("step") && !e.eq_ignore_ascii_case("stp")) {
+                        to.as_mut_os_string().push(".step");
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        this.message = Some(format!("Writing {}…", to.display()));
+                        cx.notify();
+                    });
+                    let work = cx.background_executor().spawn(async move {
+                        let tmp = tempfile::Builder::new().prefix("kb-mbasm-step-").suffix(".kicad_mbasm").tempfile();
+                        let tmp = tmp.map_err(|e| format!("Cannot create temp assembly file: {e}"))?;
+                        std::fs::write(tmp.path(), text).map_err(|e| format!("Cannot write temp assembly file: {e}"))?;
+                        export_mb_step(&cli, tmp.path(), &to, false)?;
+                        if to.is_file() { Ok(Some(format!("Exported {}", to.display()))) } else { Err(format!("{} was not written", to.display())) }
+                    });
+                    work.await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err("No file chooser is available".to_owned()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.exporting = false;
+                match r {
+                    Ok(None) => {}
+                    Ok(said) => this.message = said,
+                    Err(e) => this.message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     pub fn detach_selected_instance(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
         let Some(id) = self.editor.selected_instance.clone() else { return };
         match self.editor.detach_instance_resolved(&id) {
             Ok(removed) if removed > 0 => {
@@ -487,30 +682,10 @@ impl AssemblyView {
         cx.notify();
     }
 
-    pub fn nudge_selected_mate_offset(&mut self, axis: usize, delta: f64, cx: &mut Context<Self>) {
-        let Some(id) = self.editor.selected_mate.clone() else { return };
-        let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
-        let mut offset = self.editor.assembly.mates[idx].offset;
-        offset[axis] += delta;
-        if self.editor.set_mate_offset(&id, offset) {
-            self.message = None;
-            self.sync_viewer(cx);
-            cx.notify();
-        }
-    }
-
-    pub fn nudge_selected_mate_rotate(&mut self, delta: f64, cx: &mut Context<Self>) {
-        let Some(id) = self.editor.selected_mate.clone() else { return };
-        let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
-        let next = (self.editor.assembly.mates[idx].deg + delta) % 360.0;
-        if self.editor.set_mate_rotate(&id, next) {
-            self.message = None;
-            self.sync_viewer(cx);
-            cx.notify();
-        }
-    }
-
     pub fn toggle_selected_fixed(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
         let Some(id) = self.editor.selected_instance.clone() else { return };
         let Some(idx) = self.editor.assembly.instance_index(&id) else { return };
         let next = !self.editor.assembly.instances[idx].fixed;
@@ -521,17 +696,10 @@ impl AssemblyView {
         cx.notify();
     }
 
-    pub fn nudge_selected_standoff(&mut self, delta: f64, cx: &mut Context<Self>) {
-        let Some(id) = self.editor.selected_mate.clone() else { return };
-        let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
-        let next = (self.editor.assembly.mates[idx].standoff + delta).max(0.0);
-        self.editor.set_mate_standoff(&id, next);
-        self.message = None;
-        self.sync_viewer(cx);
-        cx.notify();
-    }
-
     pub fn toggle_selected_mate_flip(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
         let Some(id) = self.editor.selected_mate.clone() else { return };
         let Some(idx) = self.editor.assembly.mate_index(&id) else { return };
         let next = !self.editor.assembly.mates[idx].flip;
@@ -599,12 +767,10 @@ impl AssemblyView {
     }
 
     fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        self.typing = None;
         let Some(id) = self.editor.selected_instance.clone() else { return };
         let mates = self.editor.assembly.mates.iter().filter(|m| m.from_instance == id || m.to_instance == id).count();
         if self.editor.remove_instance(&id) {
-            if self.editor.selected_mate.as_deref().is_some_and(|m| self.editor.assembly.mate_index(m).is_none()) {
-                self.editor.selected_mate = self.editor.assembly.mates.first().map(|m| m.id.clone());
-            }
             self.sync_viewer(cx);
             self.message = Some(match mates {
                 0 => format!("Removed {id} from the assembly. Its files stay"),
@@ -636,6 +802,9 @@ impl AssemblyView {
 
     /// Runs `blood-kicad-cli multiboard export-step --check-collisions` off the UI thread.
     pub fn run_collision_check(&mut self, cx: &mut Context<Self>) {
+        if self.commit(cx).is_err() {
+            return;
+        }
         let Some(cli) = find_blood_cli() else {
             self.message = Some(
                 "blood-kicad-cli not found beside the editor (set KICAD_BLOOD_CLI)".into(),
@@ -684,7 +853,17 @@ impl AssemblyView {
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let ctrl = k.modifiers.secondary();
+        // Saving takes what is being typed along.
+        if self.typing.is_some() && !(ctrl && k.key == "s") {
+            self.type_key(e, cx);
+            return cx.stop_propagation();
+        }
         match k.key.as_str() {
+            "escape" if self.mating.is_some() => {
+                self.mating = None;
+                cx.notify();
+            }
+            "delete" if self.tab == InspectorTab::Mates && self.mating.is_none() => self.remove_mate(cx),
             "s" if ctrl => {
                 if let Err(err) = self.save(cx) {
                     self.message = Some(err);
@@ -706,11 +885,124 @@ impl AssemblyView {
     }
 }
 
+impl AssemblyView {
+    fn steps(&self) -> [f64; 2] {
+        [MM_STEPS[self.step_mm_idx], DEG_STEPS[self.step_deg_idx]]
+    }
+
+    /// A value with its name, which a click lets type, between the buttons that change it by a step.
+    fn value_row(&self, of: &MbValue, cx: &Context<Self>) -> Stateful<Div> {
+        let t = self.theme;
+        let [mm, deg] = self.steps();
+        let (label, unit, step) = match of {
+            MbValue::At(_, a) => (["X", "Y", "Z"][*a], "mm", mm),
+            MbValue::Deg(_, a) => (["RX", "RY", "RZ"][*a], "°", deg),
+            MbValue::Offset(_, a) => (["Offset X", "Offset Y"][*a], "mm", mm),
+            MbValue::Standoff(_) => ("Standoff", "mm", mm),
+            MbValue::Turn(_) => ("Rotate", "°", deg),
+        };
+        let button = |sign: &'static str, by: f64| {
+            let of = of.clone();
+            div()
+                .id(sign)
+                .px(px(7.))
+                .py(px(1.))
+                .bg(t.raise())
+                .border_1()
+                .border_color(t.line())
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover()))
+                .child(sign)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window);
+                    this.nudge(&of, by, cx);
+                }))
+        };
+        let now = self.typing.as_ref().filter(|x| x.0 == *of).map(|x| typed(&x.1, &t));
+        let shown = format!("{} {unit}", fmt_val(self.editor.value(of).unwrap_or(0.)));
+        let value = div()
+            .id("value")
+            .w(px(86.))
+            .h(px(20.))
+            .px_1()
+            .flex()
+            .items_center()
+            .bg(t.bg())
+            .border_1()
+            .border_color(if now.is_some() { t.accent() } else { t.line() })
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener({
+                let of = of.clone();
+                move |this, _, window, cx| {
+                    this.focus.focus(window);
+                    this.begin(of.clone(), cx);
+                }
+            }))
+            .child(now.unwrap_or_else(|| div().child(shown)));
+        div()
+            .id(label)
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.))
+            .child(div().text_color(t.dim()).child(label))
+            .child(div().flex().items_center().gap_1().child(button("-", -step)).child(value).child(button("+", step)))
+    }
+
+    /// The connectors to choose from for a new mate.
+    fn render_mating(&self, cx: &Context<Self>) -> Div {
+        let t = self.theme;
+        let mut panel = div().flex().flex_col().flex_1().min_h_0().text_size(px(11.));
+        let Some(mating) = &self.mating else { return panel };
+        let ask = match &mating.first {
+            None => "Choose the connector on the board that stays".to_owned(),
+            Some((board, part)) => format!("Choose what goes to {board}:{part}"),
+        };
+        panel = panel.child(
+            div().p_2().flex().items_center().justify_between().gap_2().child(div().min_w_0().child(ask)).child(
+                div()
+                    .id("mating-cancel")
+                    .px_2()
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .bg(t.raise())
+                    .border_1()
+                    .border_color(t.line())
+                    .child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mating = None;
+                        cx.notify();
+                    })),
+            ),
+        );
+        let Some(offers) = &mating.offers else { return panel.child(div().px_2().text_color(t.dim()).child("Reading the boards…")) };
+        for (b, (board, parts)) in offers.iter().enumerate().filter(|(_, o)| mating.first.as_ref().is_none_or(|f| f.0 != o.0)) {
+            panel = panel.child(div().px_2().pt_2().text_color(t.dim()).child(SharedString::from(board.clone())));
+            if parts.is_empty() {
+                panel = panel.child(div().px_4().py_1().text_color(t.faint()).child("No connectors"));
+            }
+            for (i, part) in parts.iter().enumerate() {
+                let chosen = (board.clone(), part.clone());
+                panel = panel.child(
+                    div()
+                        .id(SharedString::from(format!("connector-{b}-{i}")))
+                        .px_4()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover()))
+                        .child(SharedString::from(part.clone()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_connector(chosen.clone(), cx))),
+                );
+            }
+        }
+        panel
+    }
+}
+
 impl Render for AssemblyView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let step_mm = MM_STEPS[self.step_mm_idx];
-        let step_deg = DEG_STEPS[self.step_deg_idx];
+        let [step_mm, step_deg] = self.steps();
         let title = self.title();
         let has_schematic = !self.editor.assembly.schematic.is_empty();
 
@@ -737,7 +1029,7 @@ impl Render for AssemblyView {
                 .hover(move |s| s.bg(t.hover()))
                 .tooltip(tooltip(tip, key, t))
                 .child(icon(glyph).size(px(13.)).text_color(t.accent()))
-                .child(SharedString::from(label))
+                .when(!label.is_empty(), |d| d.child(SharedString::from(label)))
         };
 
         let tab_btn = |id: &'static str, label: &'static str, active: bool, target: InspectorTab| {
@@ -758,7 +1050,10 @@ impl Render for AssemblyView {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus.focus(window);
-                    this.tab = target;
+                    if this.commit(cx).is_err() {
+                        return;
+                    }
+                    (this.tab, this.mating) = (target, None);
                     cx.notify();
                 }))
         };
@@ -794,6 +1089,9 @@ impl Render for AssemblyView {
                             .hover(move |s| s.bg(t.hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus.focus(window);
+                                if this.commit(cx).is_err() {
+                                    return;
+                                }
                                 this.editor.selected_instance = Some(id.clone());
                                 cx.notify();
                             }))
@@ -866,87 +1164,6 @@ impl Render for AssemblyView {
 
                 if let Some(inst) = selected_inst {
                     let driving_mate = self.editor.driving_mate(&inst.id).cloned();
-                    let axis_row = |label: &'static str,
-                                    val: f64,
-                                    unit: &'static str,
-                                    axis: usize,
-                                    is_rot: bool,
-                                    step: f64,
-                                    disabled: bool| {
-                        let minus_id: SharedString =
-                            format!("{}-minus-{}", if is_rot { "rot" } else { "pos" }, axis).into();
-                        let plus_id: SharedString =
-                            format!("{}-plus-{}", if is_rot { "rot" } else { "pos" }, axis).into();
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .py(px(2.))
-                            .child(
-                                div()
-                                    .w(px(64.))
-                                    .text_size(px(11.))
-                                    .text_color(t.dim())
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id(minus_id)
-                                            .px(px(7.))
-                                            .py(px(1.))
-                                            .bg(t.raise())
-                                            .border_1()
-                                            .border_color(t.line())
-                                            .text_color(if disabled { t.faint() } else { t.text() })
-                                            .cursor_pointer()
-                                            .child("-")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if is_rot {
-                                                    this.nudge_selected_rotation(axis, -step, cx);
-                                                } else {
-                                                    this.nudge_selected_translation(
-                                                        axis, -step, cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(78.))
-                                            .text_size(px(11.))
-                                            .text_color(t.text())
-                                            .child(SharedString::from(format!(
-                                                "{} {unit}",
-                                                fmt_val(val)
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(plus_id)
-                                            .px(px(7.))
-                                            .py(px(1.))
-                                            .bg(t.raise())
-                                            .border_1()
-                                            .border_color(t.line())
-                                            .text_color(if disabled { t.faint() } else { t.text() })
-                                            .cursor_pointer()
-                                            .child("+")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if is_rot {
-                                                    this.nudge_selected_rotation(axis, step, cx);
-                                                } else {
-                                                    this.nudge_selected_translation(axis, step, cx);
-                                                }
-                                            })),
-                                    ),
-                            )
-                    };
-
                     let mut details = div()
                         .p_2()
                         .bg(t.panel())
@@ -1039,52 +1256,10 @@ impl Render for AssemblyView {
                                                 this.detach_selected_instance(cx);
                                             })),
                                     ),
-                            )
-                            .child(axis_row(
-                                "Mate X",
-                                mate.offset[0],
-                                "mm",
-                                0,
-                                false,
-                                step_mm,
-                                inst.fixed,
-                            ))
-                            .child(axis_row(
-                                "Mate Y",
-                                mate.offset[1],
-                                "mm",
-                                1,
-                                false,
-                                step_mm,
-                                inst.fixed,
-                            ))
-                            .child(axis_row(
-                                "Standoff",
-                                mate.standoff,
-                                "mm",
-                                2,
-                                false,
-                                step_mm,
-                                inst.fixed,
-                            ))
-                            .child(axis_row(
-                                "Mate RZ",
-                                mate.deg,
-                                "°",
-                                2,
-                                true,
-                                step_deg,
-                                inst.fixed,
-                            ));
-                    } else {
-                        details = details
-                            .child(axis_row("X", inst.at[0], "mm", 0, false, step_mm, inst.fixed))
-                            .child(axis_row("Y", inst.at[1], "mm", 1, false, step_mm, inst.fixed))
-                            .child(axis_row("Z", inst.at[2], "mm", 2, false, step_mm, inst.fixed))
-                            .child(axis_row("RX", inst.deg[0], "°", 0, true, step_deg, inst.fixed))
-                            .child(axis_row("RY", inst.deg[1], "°", 1, true, step_deg, inst.fixed))
-                            .child(axis_row("RZ", inst.deg[2], "°", 2, true, step_deg, inst.fixed));
+                            );
                     }
+                    let rows = self.shown_values();
+                    details = details.children(rows.iter().map(|v| self.value_row(v, cx)));
 
                     panel = panel.child(
                         details.child(
@@ -1098,6 +1273,7 @@ impl Render for AssemblyView {
                 }
                 panel
             }
+            InspectorTab::Mates if self.mating.is_some() => self.render_mating(cx),
             InspectorTab::Mates => {
                 let selected_mate = self.editor.selected_mate.clone();
                 let mate_rows: Vec<_> = self
@@ -1133,6 +1309,9 @@ impl Render for AssemblyView {
                             .hover(move |s| s.bg(t.hover()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus.focus(window);
+                                if this.commit(cx).is_err() {
+                                    return;
+                                }
                                 this.editor.selected_mate = Some(id.clone());
                                 cx.notify();
                             }))
@@ -1161,7 +1340,16 @@ impl Render for AssemblyView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .children(mate_rows);
+                    .children(mate_rows)
+                    .child(
+                        div().p_2().flex().child(
+                            tool_btn("asm-add-mate", Icon::Plus, "Add mate…".into(), "Join two boards at their connectors", None)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window);
+                                    this.start_mating(cx);
+                                })),
+                        ),
+                    );
 
                 if let Some(mate) = sel_mate {
                     panel = panel.child(
@@ -1174,237 +1362,12 @@ impl Render for AssemblyView {
                             .flex_col()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(t.dim())
-                                            .child("Standoff"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("standoff-minus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("-")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_standoff(-step_mm, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(72.))
-                                                    .text_size(px(11.))
-                                                    .child(SharedString::from(format!(
-                                                        "{} mm",
-                                                        fmt_val(mate.standoff)
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("standoff-plus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("+")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_standoff(step_mm, cx);
-                                                    })),
-                                            ),
-                                    ),
+                                div().flex().items_center().justify_between().child(SharedString::from(mate.id.clone())).child(
+                                    tool_btn("remove-mate", Icon::Delete, "Remove".into(), "Remove this mate. The board stays where it is", Some("Del"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.remove_mate(cx))),
+                                ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(t.dim())
-                                            .child("Offset X"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("mate-ox-minus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("-")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_offset(
-                                                            0, -step_mm, cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(72.))
-                                                    .text_size(px(11.))
-                                                    .child(SharedString::from(format!(
-                                                        "{} mm",
-                                                        fmt_val(mate.offset[0])
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("mate-ox-plus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("+")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_offset(
-                                                            0, step_mm, cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(t.dim())
-                                            .child("Offset Y"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("mate-oy-minus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("-")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_offset(
-                                                            1, -step_mm, cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(72.))
-                                                    .text_size(px(11.))
-                                                    .child(SharedString::from(format!(
-                                                        "{} mm",
-                                                        fmt_val(mate.offset[1])
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("mate-oy-plus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("+")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_offset(
-                                                            1, step_mm, cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(t.dim())
-                                            .child("Rotate"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("mate-rot-minus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("-")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_rotate(
-                                                            -step_deg, cx,
-                                                        );
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(72.))
-                                                    .text_size(px(11.))
-                                                    .child(SharedString::from(format!(
-                                                        "{} °",
-                                                        fmt_val(mate.deg)
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("mate-rot-plus")
-                                                    .px(px(7.))
-                                                    .py(px(1.))
-                                                    .bg(t.raise())
-                                                    .border_1()
-                                                    .border_color(t.line())
-                                                    .cursor_pointer()
-                                                    .child("+")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.nudge_selected_mate_rotate(
-                                                            step_deg, cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    ),
-                            )
+                            .children(self.shown_values().iter().map(|v| self.value_row(v, cx)))
                             .child(
                                 div()
                                     .flex()
@@ -1572,11 +1535,11 @@ impl Render for AssemblyView {
                             })),
                     )
                     .child(
-                        tool_btn("asm-undo", Icon::Undo, "Undo".into(), "Undo", Some("Ctrl+Z"))
+                        tool_btn("asm-undo", Icon::Undo, String::new(), "Undo", Some("Ctrl+Z"))
                             .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
                     )
                     .child(
-                        tool_btn("asm-redo", Icon::Redo, "Redo".into(), "Redo", Some("Ctrl+Y"))
+                        tool_btn("asm-redo", Icon::Redo, String::new(), "Redo", Some("Ctrl+Y"))
                             .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
                     )
                     .child(
@@ -1614,6 +1577,10 @@ impl Render for AssemblyView {
                             None,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.run_collision_check(cx))),
+                    )
+                    .child(
+                        tool_btn("asm-step", Icon::Export, "STEP".into(), "Export all boards as one STEP file", None)
+                            .on_click(cx.listener(|this, _, _, cx| this.export_step(cx))),
                     )
                     .when(has_schematic, |d| {
                         d.child(
@@ -1856,7 +1823,7 @@ mod tests {
         let mut ed = MbAssemblyEditor::open(sample).unwrap();
         let before = summary_for_assembly(&ed);
         // daughter is driven by MATE_J1; nudging Z updates standoff and changes preview summary.
-        ed.nudge_instance_translation("daughter", 2, 2.5).unwrap();
+        ed.nudge(&MbValue::Standoff("MATE_J1".into()), 2.5).unwrap();
         assert!((ed.assembly.mates[0].standoff - 12.5).abs() < 1e-9);
         let after = summary_for_assembly(&ed);
         assert_ne!(before, after);
@@ -1872,7 +1839,7 @@ mod tests {
         }
         let mut ed = MbAssemblyEditor::open(sample).unwrap();
         // Change standoff from 10 to 12 on daughter, then detach via the UI button's helper.
-        ed.nudge_instance_translation("daughter", 2, 2.0).unwrap();
+        ed.nudge(&MbValue::Standoff("MATE_J1".into()), 2.0).unwrap();
         assert!((ed.assembly.mates[0].standoff - 12.0).abs() < 1e-9);
         let removed = ed.detach_instance_resolved("daughter").unwrap();
         assert_eq!(removed, 1);
@@ -1892,5 +1859,74 @@ mod tests {
         ed.assembly.instances[1].pcb = "missing/board.kicad_pcb".into();
         assert!(ed.detach_instance_resolved("daughter").is_err());
         assert_eq!(ed.assembly.mates.len(), 1);
+    }
+
+    #[test]
+    fn typed_values_are_exact_and_refused_with_a_reason() {
+        assert_eq!(number(" 2.54 ", false).unwrap(), 2.54);
+        assert_eq!(number("100 mil", false).unwrap(), 2.54);
+        assert_eq!(number("−3", false).unwrap(), -3.);
+        assert_eq!(number("22.5°", true).unwrap(), 22.5);
+        assert!(number("", false).is_err() && number("x", false).is_err());
+        assert!(number("5 mm", true).is_err() && number("inf", true).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.kicad_mbasm");
+        std::fs::write(&path, "(kicad_mbasm (version 20261208) (board_instance \"a\" (pcb \"a.kicad_pcb\") (fixed yes) (translation 0 0 0)))").unwrap();
+        let mut ed = MbAssemblyEditor::open(path).unwrap();
+        let x = MbValue::At("a".into(), 0);
+        // A fixed board is only moved on purpose.
+        assert!(ed.nudge(&x, 1.).unwrap_err().contains("fixed"));
+        assert!(!ed.dirty);
+        assert!(ed.set(&x, 0.1 + 0.2).unwrap());
+        assert_eq!(ed.assembly.instances[0].at[0], 0.3);
+        // The same value again is no step to undo.
+        assert!(!ed.set(&x, 0.3).unwrap());
+        assert!(ed.undo() && !ed.dirty && !ed.undo());
+        // A board that comes back with Undo is selected when nothing else is.
+        ed.select_what_is_there();
+        assert!(ed.remove_instance("a"));
+        ed.select_what_is_there();
+        assert_eq!(ed.selected_instance, None);
+        assert!(ed.undo());
+        ed.select_what_is_there();
+        assert_eq!(ed.selected_instance.as_deref(), Some("a"));
+        assert!(ed.set(&x, 1e9).is_err() && ed.set(&MbValue::Turn("gone".into()), 1.).is_err());
+        assert!(!ed.dirty);
+    }
+
+    #[test]
+    fn a_new_mate_moves_the_board_that_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = |name: &str, layer: &str| {
+            let part = |r: &str| format!("(footprint \"Conn:J\" (layer \"{layer}\") (at 10 10) (property \"Reference\" \"{r}\"))");
+            let text = format!("(kicad_pcb (general (thickness 1.6)) {} {} (footprint \"R:R\" (layer \"F.Cu\") (at 1 1) (property \"Reference\" \"R1\")))", part("J1"), part("J2"));
+            std::fs::write(dir.path().join(format!("{name}.kicad_pcb")), text).unwrap();
+        };
+        board("a", "F.Cu");
+        board("b", "B.Cu");
+        board("c", "F.Cu");
+        let on = |id: &str, fixed| MbInstance { id: id.into(), pcb: format!("{id}.kicad_pcb"), fixed, ..MbInstance::default() };
+        let mut a = MbAssembly { instances: vec![on("a", true), on("b", false), on("c", false)], base: dir.path().into(), ..MbAssembly::default() };
+        let parts = mate_connectors(&a).unwrap();
+        assert_eq!(parts[0], ("a".into(), vec!["J1".to_owned(), "J2".into()]));
+        let at = |i: &str, c: &str| (i.to_owned(), c.to_owned());
+
+        // Chosen in either order, the fixed board stays.
+        for (one, two) in [(at("a", "J1"), at("b", "J1")), (at("b", "J1"), at("a", "J1"))] {
+            let m = new_mate(&a, &one, &two).unwrap();
+            assert_eq!((m.id.as_str(), m.from_instance.as_str(), m.to_instance.as_str(), m.flip), ("MATE_J1_J1", "a", "b", false));
+        }
+        let m = new_mate(&a, &at("a", "J1"), &at("b", "J1")).unwrap();
+        a.mates.push(m);
+        // Both on top meet face to face, and the name is a free one.
+        let m = new_mate(&a, &at("a", "J1"), &at("c", "J1")).unwrap();
+        assert!(m.flip && m.id == "MATE_J1_J1_2");
+        let m = new_mate(&a, &at("b", "J2"), &at("c", "J2")).unwrap();
+        a.mates.push(m);
+        // No board goes to two places, and no ring is made.
+        assert!(new_mate(&a, &at("a", "J2"), &at("c", "J1")).is_err());
+        assert!(new_mate(&a, &at("a", "J1"), &at("a", "J2")).is_err());
+        assert!(new_mate(&a, &at("a", "J1"), &at("b", "R1")).unwrap_err().contains("no connector R1"));
     }
 }
