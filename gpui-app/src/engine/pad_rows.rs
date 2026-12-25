@@ -1,7 +1,7 @@
 //! The settings of one pad in the side panel. Each comes with what `KiCad` changes along with it, by the same way
 //! into the file as Pad Properties.
 use super::super::board_edits::{self, length, positive};
-use super::super::pads::{self, CHAMFERED, CIRCLE, CUSTOM, Look, MIXED, Place, ROUNDED, THROUGH};
+use super::super::pads::{self, CHAMFERED, Look, MIXED, Place, ROUNDED, THROUGH};
 use super::super::padstack::Machining;
 use super::super::{teardrops, *};
 use crate::editors::sexpr::{Sexpr, num, quote};
@@ -32,8 +32,7 @@ pub fn choices(key: &str) -> Vec<String> {
     let of = |all: &[&str]| all.iter().map(|c| c.to_string()).collect();
     match key {
         TYPE => pads::KINDS.iter().map(|k| k.1.to_owned()).collect(),
-        // A custom one is drawn in the footprint editor.
-        SHAPE => of(&pads::SHAPES[..CUSTOM]),
+        SHAPE => of(&pads::SHAPES),
         BORE => of(&BORES),
         USE => pads::PROPERTIES.iter().map(|k| k.1.to_owned()).collect(),
         SIMULATED => of(&pads::SIMULATED),
@@ -85,7 +84,7 @@ pub(super) fn rows(pad: &Sexpr, look: &Look, turn: f64) -> Properties {
     if look.stack == 0 {
         add(SHAPE, pads::SHAPES[look.shape].into());
         add(SIZE[0], plain(look.size[0]));
-        if look.shape != CIRCLE {
+        if !pads::round(look.shape) {
             add(SIZE[1], plain(look.size[1]));
         }
         if matches!(look.shape, ROUNDED | MIXED) {
@@ -140,7 +139,7 @@ fn reshape(look: &mut Look, shape: usize) {
         return;
     }
     let was = look.shape;
-    if was == CIRCLE {
+    if pads::round(was) {
         look.size[1] = look.size[0];
     }
     let least = look.size[0].min(look.size[1]);
@@ -150,9 +149,8 @@ fn reshape(look: &mut Look, shape: usize) {
     if matches!(shape, CHAMFERED | MIXED) && look.corners == [false; 4] {
         look.corners = [true; 4];
     }
-    let usual = |s| if s == CIRCLE { 45. } else { 90. };
-    if was != CUSTOM && look.spoke_angle == usual(was) {
-        look.spoke_angle = usual(shape);
+    if look.spoke_angle == pads::usual_spoke_angle(was) {
+        look.spoke_angle = pads::usual_spoke_angle(shape);
     }
     look.shape = shape;
 }

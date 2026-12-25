@@ -27,8 +27,9 @@ pub const HOLE: usize = 3;
 pub const APERTURE: usize = 4;
 pub const FREE: usize = 5;
 
-pub const SHAPES: [&str; 8] = ["circle", "oval", "rectangle", "trapezoid", "rounded rectangle", "chamfered rectangle", "chamfered and rounded", "custom"];
-const SHAPE_WORDS: [&str; 8] = ["circle", "oval", "rect", "trapezoid", "roundrect", "roundrect", "roundrect", "custom"];
+pub const SHAPES: [&str; 9] = ["circle", "oval", "rectangle", "trapezoid", "rounded rectangle", "chamfered rectangle", "chamfered and rounded", "custom, round base",
+    "custom, rectangular base"];
+const SHAPE_WORDS: [&str; 9] = ["circle", "oval", "rect", "trapezoid", "roundrect", "roundrect", "roundrect", "custom", "custom"];
 pub const CIRCLE: usize = 0;
 pub const OVAL: usize = 1;
 pub const RECT: usize = 2;
@@ -36,7 +37,20 @@ pub const TRAPEZOID: usize = 3;
 pub const ROUNDED: usize = 4;
 pub const CHAMFERED: usize = 5;
 pub const MIXED: usize = 6;
+/// What is drawn in the footprint editor joins a base, which is a circle here and a rectangle in the next.
 pub const CUSTOM: usize = 7;
+pub const CUSTOM_RECT: usize = 8;
+/// As wide as it is high.
+pub fn round(shape: usize) -> bool {
+    matches!(shape, CIRCLE | CUSTOM)
+}
+pub fn custom(shape: usize) -> bool {
+    shape >= CUSTOM
+}
+/// `PADSTACK::DefaultThermalSpokeAngleForShape`.
+pub fn usual_spoke_angle(shape: usize) -> f64 {
+    if round(shape) { 45. } else { 90. }
+}
 
 pub const CORNERS: [&str; 4] = ["top_left", "top_right", "bottom_left", "bottom_right"];
 pub const PROPERTIES: [(&str, &str); 9] = [
@@ -81,6 +95,9 @@ pub struct Look {
     pub radius: f64,
     pub chamfer: f64,
     pub corners: [bool; 4],
+    /// Something is drawn on the base of a custom one.
+    #[serde(default)]
+    pub drawn: bool,
     pub slot: bool,
     pub hole: XY,
     pub die: f64,
@@ -118,6 +135,8 @@ pub struct Face {
     pub radius: f64,
     pub chamfer: f64,
     pub corners: [bool; 4],
+    #[serde(default)]
+    pub drawn: bool,
 }
 impl Face {
     /// `n` is a pad or a layer of its stack.
@@ -130,6 +149,7 @@ impl Face {
         Self {
             shape: match SHAPE_WORDS.iter().position(|s| *s == word).unwrap_or(CUSTOM) {
                 ROUNDED if n.get("chamfer").is_some() => if radius > 0. { MIXED } else { CHAMFERED },
+                CUSTOM if n.at(&["options", "anchor"]).is_some_and(|a| a.arg(0) == "rect") => CUSTOM_RECT,
                 s => s,
             },
             size: n.xy("size").unwrap_or_default(),
@@ -138,12 +158,13 @@ impl Face {
             radius,
             chamfer: of("chamfer_ratio").unwrap_or(0.2),
             corners,
+            drawn: n.get("primitives").is_some_and(|p| p.items().len() > 1),
         }
     }
     /// Without what its shape does not have.
     fn tidied(&self) -> Self {
         let mut new = self.clone();
-        if new.shape == CIRCLE {
+        if round(new.shape) {
             new.size[1] = new.size[0];
         }
         if new.shape == CHAMFERED {
@@ -152,6 +173,7 @@ impl Face {
         if new.shape != TRAPEZOID {
             new.delta = [0.; 2];
         }
+        new.drawn &= custom(new.shape);
         new
     }
     /// Changes `n`, which was `was`, into this.
@@ -162,9 +184,11 @@ impl Face {
         if now.shape != was.shape {
             let word = atom(SHAPE_WORDS[now.shape]);
             if pad { n.items_mut()[3] = word } else { put(n, order, "shape", Some(list("shape", [word]))) }
-            if now.shape != CUSTOM {
+            if !custom(now.shape) {
                 put(n, order, "options", None);
                 put(n, order, "primitives", None);
+            } else if n.get("primitives").is_none() {
+                put(n, order, "primitives", Some(list("primitives", [])));
             }
         }
         if now.size != was.size || place.size_scale(now.shape, rel_angle) != place.size_scale(was.shape, rel_angle) {
@@ -193,7 +217,7 @@ impl Face {
             units(x)?;
         }
         let wrong = |is: bool, what: &str| if is { Err(what.to_owned()) } else { Ok(()) };
-        wrong(self.shape != CUSTOM && (w <= 0. || h <= 0.), "The pad must have a size")?;
+        wrong(!self.drawn && (w <= 0. || h <= 0.), "The pad must have a size")?;
         wrong(matches!(self.shape, ROUNDED | MIXED) && !(0. ..=0.5).contains(&self.radius), "The corner radius is from 0 to 50 % of the shorter side")?;
         wrong(matches!(self.shape, CHAMFERED | MIXED) && !(0. ..=0.5).contains(&self.chamfer), "The chamfer is from 0 to 50 % of the shorter side")?;
         wrong(self.delta[0].abs() > h || self.delta[1].abs() > w, "The trapezoid is too slanted for its size")?;
@@ -293,11 +317,6 @@ fn covers(names: &[String], layer: &str) -> bool {
     names.iter().any(|n| n == layer || n.split_once('.').is_some_and(|(side, kind)| {
         layer.split_once('.').is_some_and(|(on, k)| k == kind && (side == "*" || side == "F&B" && matches!(on, "F" | "B")))
     }))
-}
-/// `PADSTACK::DefaultThermalSpokeAngleForShape`.
-fn usual_spoke_angle(n: &Sexpr, shape: usize) -> f64 {
-    let round = shape == CIRCLE || shape == CUSTOM && n.at(&["options", "anchor"]).is_none_or(|a| a.arg(0) == "circle");
-    if round { 45. } else { 90. }
 }
 fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < 5e-7
@@ -406,7 +425,7 @@ impl Look {
             word => KINDS.iter().position(|k| k.0 == word).unwrap_or(SMD),
         };
         let angle = turned(n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) - place.turn);
-        let Face { shape, size, offset, delta, radius, chamfer, corners } = place.board_face(Face::read(n), angle);
+        let Face { shape, size, offset, delta, radius, chamfer, corners, drawn } = place.board_face(Face::read(n), angle);
         let drill = n.get("drill");
         let slot = drill.is_some_and(|d| d.arg(0) == "oval");
         let bore = |i: usize| drill.and_then(|d| d.num(i + usize::from(slot)));
@@ -432,6 +451,7 @@ impl Look {
             radius,
             chamfer,
             corners,
+            drawn,
             slot,
             hole: bore(0).map_or([0.; 2], |x| Place::scale_xy([x, bore(1).unwrap_or(x)], place.drill_scale(slot, angle))),
             die: of("die_length").unwrap_or(0.),
@@ -447,7 +467,7 @@ impl Look {
             join: of("zone_connect").map(|v| v as usize).filter(|v| *v < JOINS.len()),
             gap: of("thermal_gap"),
             spoke: of("thermal_bridge_width"),
-            spoke_angle: of("thermal_bridge_angle").unwrap_or_else(|| usual_spoke_angle(n, shape)),
+            spoke_angle: of("thermal_bridge_angle").unwrap_or_else(|| usual_spoke_angle(shape)),
             hull: n.at(&["options", "clearance"]).is_some_and(|c| c.arg(0) == "convexhull"),
             drops: Style::read(n),
             stack: super::padstack::mode(n),
@@ -462,6 +482,7 @@ impl Look {
             Some(l) => l.1.clone(),
             None => Face {
                 shape: self.shape, size: self.size, offset: self.offset, delta: self.delta, radius: self.radius, chamfer: self.chamfer, corners: self.corners,
+                drawn: self.drawn,
             },
         }
     }
@@ -470,6 +491,7 @@ impl Look {
             Some(l) => l.1 = f,
             None => Face {
                 shape: self.shape, size: self.size, offset: self.offset, delta: self.delta, radius: self.radius, chamfer: self.chamfer, corners: self.corners,
+                drawn: self.drawn,
             } = f,
         }
     }
@@ -524,6 +546,8 @@ impl Look {
         for i in 0..=new.layers.len() {
             new.set_face(i, new.face(i).tidied());
         }
+        // Each custom layer has it in the file, but KiCad reads only that of the front.
+        new.hull &= custom(new.shape);
         if !new.slot {
             new.hole[1] = new.hole[0];
         }
@@ -559,7 +583,8 @@ impl Look {
         let mut odd = vec![];
         let mut say = |is: bool, what| if is { odd.push(what) };
         let least = w.min(h);
-        if holed && metal && v.shape != CUSTOM {
+        // What is drawn on a base may be anywhere.
+        if holed && metal && !v.drawn {
             // Exact for a round one; the corners of others may still be cut.
             let over = |i: usize| v.offset[i].abs() + v.hole[i] / 2. > v.size[i] / 2. + 1e-9;
             let gone = v.kind == THROUGH && v.hole[0] >= w && v.hole[1] >= h;
@@ -568,9 +593,9 @@ impl Look {
         }
         say(v.kind == THROUGH && !metal, "a plated hole usually has copper on an outer layer");
         say(v.clearance.is_some_and(|c| c < 0.), "a clearance below zero does nothing");
-        say(v.shape != CUSTOM && v.mask.is_some_and(|m| m < 0. && -m > least), "the mask expansion closes the mask");
+        say(!v.drawn && v.mask.is_some_and(|m| m < 0. && -m > least), "the mask expansion closes the mask");
         let paste = v.paste.unwrap_or(0.);
-        say(v.shape != CUSTOM && [w, h].iter().any(|s| s + paste + s * v.paste_share.unwrap_or(0.) <= 0.), "no paste is left");
+        say(!v.drawn && [w, h].iter().any(|s| s + paste + s * v.paste_share.unwrap_or(0.) <= 0.), "no paste is left");
         if matches!(v.kind, SMD | EDGE | FREE) {
             let cross = |what: [&str; 2]| v.copper == "F.Cu" && v.on(what[1]) || v.copper == "B.Cu" && v.on(what[0]);
             say(cross(["F.Mask", "B.Mask"]), "its mask is on the other side");
@@ -631,6 +656,18 @@ impl Look {
         list("layers", out.iter().map(|l| quote(l)))
     }
 
+    /// The base of a custom pad or of a layer of its stack, and what zones keep away from.
+    fn base(&self, was: &Self, n: &mut Sexpr, order: &[&str]) {
+        let at = if n.key() == "pad" { Some(0) } else { self.layers.iter().position(|l| l.0 == n.arg(0)).map(|i| i + 1) };
+        let Some(shape) = at.map(|i| self.face(i).shape).filter(|s| custom(*s)) else { return };
+        if n.get("options").is_some() && Face::read(n).shape == shape && self.hull == was.hull {
+            return;
+        }
+        let one = |key: &str, word: &str| list(key, [atom(word)]);
+        let clearance = one("clearance", if self.hull { "convexhull" } else { "outline" });
+        put(n, order, "options", Some(list("options", [clearance, one("anchor", if round(shape) { "circle" } else { "rect" })])));
+    }
+
     /// Changes `n`, which was `was`, into this.
     fn write(&self, was: &Self, n: &mut Sexpr, place: &Place, copper: &[String]) {
         let now = self.tidied();
@@ -657,12 +694,16 @@ impl Look {
                 let old = place.board_face(Face::read(l), was.angle);
                 f.write(&old, l, place, now.angle);
                 if f.shape != old.shape {
-                    let usual = usual_spoke_angle(l, f.shape);
+                    let usual = usual_spoke_angle(f.shape);
                     put(l, &IN_LAYER, "thermal_bridge_angle", one("thermal_bridge_angle", Some(now.spoke_angle).filter(|a| !same(*a, usual))));
                 }
             }
         }
         now.face(0).write(&was.face(0), n, place, now.angle);
+        for l in stack(n) {
+            now.base(was, l, &IN_LAYER);
+        }
+        now.base(was, n, &ORDER);
         if now.at != was.at || now.angle != was.angle {
             // The board's place of an unmoved pad has been rounded.
             let at = if now.at == was.at { n.xy("at").unwrap_or_default() } else { place.into(now.at) };
@@ -737,23 +778,13 @@ impl Look {
             }
         }
         if now.shape != was.shape || !same(now.spoke_angle, was.spoke_angle) {
-            let usual = usual_spoke_angle(n, now.shape);
+            let usual = usual_spoke_angle(now.shape);
             put(n, &ORDER, "thermal_bridge_angle", one("thermal_bridge_angle", Some(now.spoke_angle).filter(|a| !same(*a, usual))));
             if !same(now.spoke_angle, was.spoke_angle) {
                 for l in stack(n) {
-                    let shape = l.get("shape").map(|s| s.arg(0));
-                    let shape = SHAPE_WORDS.iter().position(|s| Some(*s) == shape.as_deref()).unwrap_or(CUSTOM);
-                    let usual = usual_spoke_angle(l, shape);
+                    let usual = usual_spoke_angle(Face::read(l).shape);
                     put(l, &IN_LAYER, "thermal_bridge_angle", one("thermal_bridge_angle", Some(now.spoke_angle).filter(|a| !same(*a, usual))));
                 }
-            }
-        }
-        if now.hull != was.hull {
-            for o in std::iter::once(&mut *n).chain([]).filter_map(|n| n.get_mut("options")) {
-                o.set(list("clearance", [atom(if now.hull { "convexhull" } else { "outline" })]));
-            }
-            for o in stack(n).filter_map(|l| l.get_mut("options")) {
-                o.set(list("clearance", [atom(if now.hull { "convexhull" } else { "outline" })]));
             }
         }
         if now.drops != was.drops {
@@ -845,14 +876,8 @@ impl Doc {
                 self.known_layer(l)?;
             }
         }
-        if to.shape == CUSTOM && was.shape != CUSTOM {
-            return Err("Draw a custom shape in the footprint editor".into());
-        }
         let mut new = source.clone();
         to.write(was, &mut new, place, copper);
-        if stack_of(&new).any(|l| l.get("shape").is_some_and(|s| s.arg(0) == "custom") && l.get("primitives").is_none()) {
-            return Err("Draw a custom shape in the footprint editor".into());
-        }
         if to.machining != was.machining || to.hole != was.hole {
             to.machining.check(to.hole[0].max(to.hole[1]), copper)?;
         }

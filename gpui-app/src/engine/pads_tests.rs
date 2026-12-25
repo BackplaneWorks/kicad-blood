@@ -1,4 +1,4 @@
-use super::{Face, Finish, ALL, APERTURE, BOTH, CHAMFERED, CIRCLE, CUSTOM, Document, EDGE, ENDS, Edit, FREE, HOLE, Look, MIXED, NONE, PathBuf, Place, Push, ROUNDED, SMD, THROUGH, TRAPEZOID, USED, fs, like, sexpr};
+use super::{Face, Finish, ALL, APERTURE, BOTH, CHAMFERED, CIRCLE, CUSTOM, CUSTOM_RECT, Document, EDGE, ENDS, Edit, FREE, HOLE, Look, MIXED, NONE, PathBuf, Place, Push, ROUNDED, SMD, THROUGH, TRAPEZOID, USED, fs, like, sexpr};
 
 const TWO: [&str; 2] = ["F.Cu", "B.Cu"];
 fn copper(n: &[&str]) -> Vec<String> {
@@ -107,8 +107,66 @@ fn a_pad_takes_settings_but_not_the_net_of_another() {
     assert!(new.contains(r#"(at 3 4 90)"#) && new.contains(r#"(layers "B.Cu" "B.Mask" "B.Paste")"#), "{new}");
 }
 
+#[test]
+fn a_custom_pad_has_a_round_or_a_rectangular_base() {
+    let read = |t: &str| Look::read(&sexpr::parse(t).unwrap(), &part(0.), &copper(&TWO));
+    // KiCad writes both of these, also when nothing is drawn yet.
+    let round = after(PAD, 90., |v| (v.shape, v.spoke_angle) = (CUSTOM, 45.));
+    assert_eq!(round, r#"(pad "1" smd custom (at 1 0 90) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (pintype "passive") (options (clearance outline) (anchor circle)) (primitives) (uuid "a"))"#);
+    let hull = after(PAD, 90., |v| (v.shape, v.hull) = (CUSTOM_RECT, true));
+    assert!(hull.contains("(size 1 2)") && hull.contains("(options (clearance convexhull) (anchor rect)) (primitives) (uuid") && !hull.contains("spoke") && !hull.contains("thermal"), "{hull}");
+    assert_eq!(after(&hull, 0., |v| v.shape = super::RECT), PAD.replace("roundrect (", "rect (").replace(" (roundrect_rratio 0.25)", ""));
+
+    // What is drawn stays with another base. The spokes are as they are shown, whether that is usual for the base or not.
+    let drawn = "(primitives (gr_circle (center 2 0) (end 2.5 0) (width 0) (fill yes)))";
+    let own = hull.replace("(primitives)", drawn);
+    assert_eq!((read(&own).shape, read(&own).spoke_angle, read(&own).drawn, read(&hull).drawn), (CUSTOM_RECT, 90., true, false));
+    assert_eq!(after(&own, 0., |_| {}), own);
+    for (angle, written) in [(45., false), (90., true), (30., true)] {
+        let new = after(&own, 0., |v| (v.shape, v.spoke_angle) = (CUSTOM, angle));
+        assert!(new.contains(drawn) && new.contains("(clearance convexhull) (anchor circle)"), "{new}");
+        assert_eq!((read(&new).shape, read(&new).spoke_angle, new.contains("thermal_bridge_angle")), (CUSTOM, angle, written));
+        let back = after(&new, 0., |v| (v.shape, v.spoke_angle) = (CUSTOM_RECT, 90.));
+        assert_eq!((read(&back).spoke_angle, back.contains("thermal_bridge_angle")), (90., false));
+    }
+
+    // Each layer of a stack has a base of its own.
+    let hole = r#"(pad "1" thru_hole custom (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") (options (clearance outline) (anchor circle)) (primitives) (uuid "a") (padstack (mode front_inner_back) (layer "Inner" (shape custom) (size 2 2) (options (clearance outline) (anchor circle)) DRAWN) (layer "B.Cu" (shape rect) (size 2 2))))"#.replace("DRAWN", drawn);
+    let new = after(&hole, 0., |v| {
+        v.layers[0].1.shape = CUSTOM_RECT;
+        v.layers[1].1.shape = CUSTOM;
+        v.hull = true;
+    });
+    let v = read(&new);
+    assert_eq!((v.shape, v.layers[0].1.shape, v.layers[1].1.shape, v.hull, v.spoke_angle), (CUSTOM, CUSTOM_RECT, CUSTOM, true, 45.));
+    assert_eq!((new.matches(drawn).count(), new.matches("(clearance convexhull)").count()), (1, 3), "{new}");
+    // KiCad forgets the hull when the front is an ordinary one.
+    let inner = after(&new, 0., |v| v.shape = CIRCLE);
+    assert!(!read(&inner).hull && !inner.contains("convexhull") && inner.contains("(clearance outline)") && inner.contains("thru_hole circle"), "{inner}");
+    let none = after(&inner, 0., |v| (v.layers[0].1.shape, v.layers[1].1.shape) = (CIRCLE, CIRCLE));
+    assert!(!none.contains("options") && !none.contains("primitives"), "{none}");
+    // The angle shown is for all layers, so it is written where it is not the usual one.
+    assert_eq!(new.matches("(thermal_bridge_angle 45)").count(), 1, "{new}");
+}
+
+#[test]
+fn a_bare_base_is_checked_as_the_copper_it_is() {
+    let pad = r#"(pad "1" thru_hole rect (at 0 0) (size 2 4) (drill 0.6 (offset 0 1.4)) (layers "*.Cu"))"#;
+    let mut v = Look::read(&sexpr::parse(pad).unwrap(), &part(0.), &copper(&TWO));
+    assert!(v.check().unwrap().is_empty());
+    v.shape = CUSTOM_RECT;
+    assert!(v.check().unwrap().is_empty());
+    v.shape = CUSTOM;
+    assert_eq!(v.check().unwrap(), ["the hole reaches out of the copper"]);
+    // What is drawn may lie around it.
+    v.drawn = true;
+    assert!(v.check().unwrap().is_empty());
+    (v.drawn, v.size) = (false, [0.; 2]);
+    assert!(v.check().is_err());
+}
+
 type Change = fn(&mut Look, &[String]);
-const CHANGES: [Change; 32] = [
+const CHANGES: [Change; 36] = [
     |v, _| v.clearance = Some(0.31),
     |v, _| (v.mask, v.paste, v.paste_share) = (Some(0.05), Some(-0.02), Some(-0.1)),
     |v, _| (v.join, v.gap, v.spoke, v.spoke_angle) = (Some(1), Some(0.4), Some(0.35), 30.),
@@ -164,6 +222,19 @@ const CHANGES: [Change; 32] = [
         v.machining.ends[0] = Some(Finish { bore: false, size: super::rounded(v.hole[0].max(v.hole[1]) * 2.5), depth: 0., angle: 90.5 });
     },
     |v, _| v.machining = Default::default(),
+    // Bases of custom ones.
+    |v, _| (v.shape, v.spoke_angle) = (CUSTOM, 45.),
+    |v, _| (v.shape, v.hull, v.size) = (CUSTOM_RECT, true, [1.2, 0.8]),
+    |v, all| {
+        *v = Look { shape: CUSTOM_RECT, size: [2., 2.5], hull: true, ..v.of_kind(THROUGH, false) }.stacked(2, all);
+        let other = Face { shape: CUSTOM, size: [1.8; 2], drawn: false, ..v.face(1) };
+        v.set_face(1, other);
+    },
+    |v, all| {
+        *v = Look { shape: ROUNDED, size: [2., 2.5], radius: 0.2, ..v.of_kind(THROUGH, false) }.stacked(1, all);
+        let other = Face { shape: CUSTOM_RECT, drawn: false, ..v.face(1) };
+        v.set_face(1, other);
+    },
 ];
 
 /// `KICAD_TEST_BOARDS`, `:` between them: each kind of change on pads all over the board, undone to
@@ -186,7 +257,7 @@ fn pads_of_boards() {
             let pad = i % looks.len();
             // A pad is where the engine finds it.
             let (at, here) = (looks[pad].at, |l: &Look| (l.at, l.offset) == (looks[pad].at, [0.; 2]));
-            if looks.iter().filter(|l| here(l)).count() == 1 && looks[pad].shape != CUSTOM && looks[pad].copper != NONE {
+            if looks.iter().filter(|l| here(l)).count() == 1 && !super::custom(looks[pad].shape) && looks[pad].copper != NONE {
                 let layer = if looks[pad].copper == "B.Cu" { "B.Cu" } else { "F.Cu" };
                 let (of, n) = doc.pad_at(at, 0.001, layer).unwrap().unwrap();
                 if (of, n) != (*id, pad) {
@@ -219,7 +290,7 @@ fn pads_of_boards() {
                     assert_eq!(new, to, "{} change {}", path.display(), i % CHANGES.len());
                     done += 1;
                 }
-                Err(e) => refused.push(e),
+                Err(e) => refused.push(format!("{e} (change {})", i % CHANGES.len())),
             }
         }
         fs::write(out.join(path.file_name().unwrap()), doc.text().unwrap()).unwrap();

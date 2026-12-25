@@ -1,11 +1,11 @@
 use super::super::tests::{blank, set};
-use super::{CUT, DRILLED, END, END_ANGLE, END_SIZE, LAYER, STACK, WIDE, ACROSS, ANGLE, BORE, BORED, COPPER, CORNERS, DROPS, Edit, FIGURES, Form, HOLE, Kind, LIKE, LOCAL, Look, NET, NUMBER, PAD, Pads, Push, RADIUS, SHAPE, SIZE, TYPE, WHO, WHOM};
+use super::{CUT, DRILLED, END, END_ANGLE, END_SIZE, LAYER, STACK, WIDE, HULL, SPOKES, ACROSS, ANGLE, BORE, BORED, COPPER, CORNERS, DROPS, Edit, FIGURES, Form, HOLE, Kind, LIKE, LOCAL, Look, NET, NUMBER, PAD, Pads, Push, RADIUS, SHAPE, SIZE, TYPE, WHO, WHOM};
 use crate::engine::pads;
 
 fn look(number: &str, net: &str) -> Look {
     Look {
         number: number.into(), net: net.into(), kind: pads::SMD, shape: pads::ROUNDED, at: [1., 2.], angle: 0., size: [1., 2.], offset: [0.; 2],
-        delta: [0.; 2], radius: 0.25, chamfer: 0.2, corners: [false; 4], slot: false, hole: [0.; 2], die: 0., delay: 0., property: 0, simulated: 0,
+        delta: [0.; 2], radius: 0.25, chamfer: 0.2, corners: [false; 4], drawn: false, slot: false, hole: [0.; 2], die: 0., delay: 0., property: 0, simulated: 0,
         copper: "F.Cu".into(), others: pads::OTHERS.map(|l| l == "F.Mask" || l == "F.Paste"), clearance: None, mask: None, paste: None,
         paste_share: None, join: None, gap: None, spoke: None, spoke_angle: 90., hull: false, drops: Default::default(),
         stack: 0, layers: vec![], machining: Default::default(),
@@ -102,6 +102,23 @@ fn the_rows_follow_the_type_and_shape() {
     assert!(f.typed(NUMBER).is_err() && f.index_of(NET).is_none());
     let (_, to, _) = made(&f);
     assert_eq!((to.number.as_str(), to.net.as_str(), to.size[0]), ("", "", 1.5));
+}
+
+#[test]
+fn a_pad_can_get_a_custom_shape() {
+    let mut f = form();
+    assert!(!f.fields.iter().any(|x| x.name == HULL));
+    turn(&mut f, SHAPE, pads::SHAPES[pads::CUSTOM]);
+    // A round base has a diameter and its own spokes.
+    assert!(f.typed(ACROSS).is_ok() && f.typed(SIZE[1]).is_err() && f.typed(SPOKES).unwrap() == "45");
+    set(&mut f, ACROSS, "1.5");
+    set(&mut f, HULL, "yes");
+    turn(&mut f, SHAPE, pads::SHAPES[pads::CUSTOM_RECT]);
+    assert_eq!((f.typed(SIZE[0]).unwrap(), f.typed(SIZE[1]).unwrap(), f.typed(SPOKES).unwrap(), f.is(HULL)), ("1.5", "1.5", "90", true));
+    let (_, to, _) = made(&f);
+    assert_eq!((to.shape, to.size, to.hull), (pads::CUSTOM_RECT, [1.5; 2], true));
+    turn(&mut f, SHAPE, "oval");
+    assert!(!f.fields.iter().any(|x| x.name == HULL));
 }
 
 #[test]

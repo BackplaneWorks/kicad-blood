@@ -144,10 +144,8 @@ impl Form {
             let names = v.layers.iter().map(|l| if l.0 == pads::INNER { "all inner layers".to_owned() } else { l.0.clone() });
             self.pick_of(LAYER, std::iter::once(FRONT.to_owned()).chain(names).collect(), layer);
         }
-        // One is drawn in the footprint editor.
-        let shapes = if f.shape == pads::CUSTOM { 8 } else { 7 };
-        self.pick_of(SHAPE, pads::SHAPES[..shapes].iter().map(|s| s.to_string()).collect(), f.shape);
-        if f.shape == pads::CIRCLE {
+        self.pick_of(SHAPE, pads::SHAPES.iter().map(|s| s.to_string()).collect(), f.shape);
+        if pads::round(f.shape) {
             self.write(ACROSS, text(f.size[0]));
         } else {
             for i in 0..2 {
@@ -227,7 +225,7 @@ impl Form {
         }
         self.pick_of(JOIN, ["as the footprint or the zone has it"].iter().chain(&pads::JOINS).map(|s| s.to_string()).collect(), v.join.map_or(0, |j| j + 1));
         self.write(SPOKES, text(v.spoke_angle));
-        if v.shape == pads::CUSTOM {
+        if pads::custom(v.shape) {
             self.tick(HULL, v.hull);
         }
         if joined || v.kind == pads::HOLE {
@@ -381,9 +379,8 @@ impl Form {
         }
         if now[4] != was[4] && now[3] == was[3] {
             let mut f = v.face(now[3]);
-            let usual = |shape| if shape == pads::CIRCLE { 45. } else { 90. };
-            if now[3] == 0 && v.spoke_angle == usual(was[4]) {
-                v.spoke_angle = usual(now[4]);
+            if now[3] == 0 && v.spoke_angle == pads::usual_spoke_angle(was[4]) {
+                v.spoke_angle = pads::usual_spoke_angle(now[4]);
             }
             if matches!(now[4], pads::ROUNDED | pads::MIXED) && f.radius <= 0. {
                 f.radius = 0.25;
@@ -391,7 +388,7 @@ impl Form {
             if matches!(now[4], pads::CHAMFERED | pads::MIXED) && f.corners == [false; 4] {
                 f.corners = [true; 4];
             }
-            if was[4] == pads::CIRCLE {
+            if pads::round(was[4]) {
                 f.size[1] = f.size[0];
             }
             f.shape = now[4];

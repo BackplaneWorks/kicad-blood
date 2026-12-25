@@ -126,10 +126,12 @@ fn settings_of_a_pad_change_in_the_panel() {
     assert!(doc.text().unwrap() == before);
 
     // One by one, with what follows, each taken back at once.
-    let steps: [(&str, &str, &str, &str); 17] = [
+    let steps: [(&str, &str, &str, &str); 19] = [
         ("Number", "7", "(pad \"7\" smd", ""), ("Net", "B", "(net \"B\")", ""), ("Net", "", "", "(net \"A\")"),
         ("Pin type", "power_in", "(pintype \"power_in\")", ""), ("Angle", "120", "(at 2 1 120)", ""),
         ("Pad shape", "rounded rectangle", "(roundrect_rratio 0.25)", "smd rect (at 2 1"), ("Pad shape", "circle", "smd circle", ""),
+        ("Pad shape", "custom, round base", "(options (clearance outline) (anchor circle)) (primitives)", "thermal_bridge_angle"),
+        ("Pad shape", "custom, rectangular base", "smd custom (at 2 1 90) (size 2 1)", "thermal_bridge_angle"),
         ("Size X", "80 mil", "(size 2.032 1)", ""), ("Used as", "test point", "(property pad_prop_testpoint)", ""),
         ("In simulations", "sink", "(sim_electrical_type sink)", ""), ("Clearance", "0.3", "(clearance 0.3)", ""),
         ("Paste expansion, %", "-5", "(solder_paste_margin_ratio -0.05)", ""), ("Joins zones by", "solid", "(zone_connect 2)", ""),
