@@ -153,6 +153,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
     if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(a, path, map) }
     if a.format == "auto" && kicad_import.is_easy_name(a.file) { return run_easyeda(a, path, map) }
+    if (a.format == "auto" && lower(a.file).ends_with(".asc")) || a.format == "pads" { return run_pads(a, path, map) }
     if a.format != "auto" && a.format != "altium" { return 254 }
     let maker: u64 = 0
     let kind = "Altium Designer"
@@ -198,6 +199,29 @@ fn run_eagle(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs
     finish(a, move b, [], "Eagle", start, mut pens)
 }
 
+/// A PADS board in text. 254 for what is another program's, or only KiCad reads.
+fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    if !kicad_import.is_pads(data) { return 254 }
+    let start = "Importing '${a.file}' using PADS format...\n"
+    let b = kicad_import.read_pads(data, map, a.report != "none" || !map.is_empty()) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { return 254 }
+        say(start)
+        std.sys.Stdio.eprintln("Failed to load board: $what")
+        return 3
+    } }
+    // These rules stand beside the file that was read, and never in place of others.
+    if !b.dru.is_empty() {
+        let shown = with_ending(a.file, "kicad_dru")
+        let rules = kicad_cli.paths.portable(shown)
+        if (try std.sys.Fs.stat(rules)).ok().is_some() { b.tell(1, "Design rules for the imported differential pairs were not written; '$shown' already exists.") }
+        else { std.sys.Fs.write(rules, std.bytes.of_str(b.dru)) catch { _ => b.tell(1, "Could not write design rules to '$shown'.") } }
+        b.dru = ""
+    }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    finish(a, move b, [], "PADS", start, mut pens, false)
+}
+
 fn easy_board(version: u64, name: str, data: Vec<u8>) -> kicad_import.Board fails { kicad_import.Broken } {
     if version == 2 { return kicad_import.read_easyeda_pro(name, data)? }
     if version == 3 { return kicad_import.read_easyeda_pro3(name, data)? }
@@ -223,10 +247,10 @@ fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.
 }
 
 /// Writes the board with its library and tells of it, as `a` asks.
-fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
-    let made = library(mut b, out, a.file, kept, mut pens)
+    let made = if shelf { library(mut b, out, a.file, kept, mut pens) } else { [] }
     let raw = kicad_sexpr.tree(b.text(kicad_cli.upgrade.plot_settings(), kept)) catch { _ => return 254 }
     let board = kicad_cli.upgrade.saved_board(raw, b.nets, "import ${stem_of(a.file)}").pretty()
     let beside = std.sys.Fs.read_text(with_ending(out, "kicad_pro")) ?? ""

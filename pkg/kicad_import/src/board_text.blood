@@ -102,6 +102,31 @@ fn Sheet.groups(mut s: Sheet, groups: [Group], place: str) {
     }
 }
 
+/// The ids of all that is in a bundle: `kind` 0 a part, 1 a track, 2 a via.
+fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
+    let out: Map<(u64, u64), str> = Map.new()
+    for g in b.bundles {
+        for i in g.foots { out.insert((0, i), id_of("part $i ${b.foots[i].reference.text} ${mm2(b.foots[i].at)}")) }
+        for i in g.tracks { out.insert((1, i), track_id(b, i)) }
+        for i in g.vias { out.insert((2, i), id_of("via $i ${mm2(b.vias[i].at)} ${b.nets[b.vias[i].net]}")) }
+    }
+    out
+}
+
+fn Sheet.bundles(mut s: Sheet, b: Board, held: Map<(u64, u64), str>) {
+    for g in b.bundles {
+        let ids: Vec<str> = []
+        for i in g.foots { ids.push(held.lookup((0, i)) ?? "") }
+        for i in g.tracks { ids.push(held.lookup((1, i)) ?? "") }
+        for i in g.vias { ids.push(held.lookup((2, i)) ?? "") }
+        if ids.is_empty() { continue }
+        ids.sort()
+        s.put("(group ${quoted(g.name)} (members")
+        for id in ids { s.put(" ${quoted(id)}") }
+        s.put("))")
+    }
+}
+
 fn effects(w: Words) -> str {
     let out = "(effects (font "
     if !w.face.is_empty() { out.push("(face ${quoted(w.face)})") }
@@ -177,7 +202,9 @@ fn Sheet.layer_land(mut s: Sheet, l: Land) {
     s.put(corners_text(l))
     s.shape(l)
     s.put(spokes_text(l))
-    if l.full { s.put("(zone_connect 2)") }
+    if l.gap is .Some(v) { s.put("(thermal_gap ${mm(v)})") }
+    if l.bridge is .Some(v) { s.put("(thermal_bridge_width ${mm(v)})") }
+    if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { s.put("(zone_connect $v)") }
 }
 
 fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64) {
@@ -202,8 +229,10 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64) 
     if p.die_delay != 0 { s.put("(die_delay ${kicad_sexpr.unfixed(p.die_delay, 6)})") }
     if p.mask is .Some(v) { s.put("(solder_mask_margin ${mm(v)})") }
     if p.paste is .Some(v) { s.put("(solder_paste_margin ${mm(v)})") }
-    if l.full { s.put("(zone_connect 2)") }
+    if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { if v >= 0 { s.put("(zone_connect $v)") } }
+    if l.bridge is .Some(v) { s.put("(thermal_bridge_width ${mm(v)})") }
     s.put(spokes_text(l))
+    if l.gap is .Some(v) { s.put("(thermal_gap ${mm(v)})") }
     s.shape(l)
     if p.tent_front is .Some(a) { if p.tent_back is .Some(b) { s.put("(tenting (front ${yes_no(a)}) (back ${yes_no(b)}))") } }
     if p.mode == 1 {
@@ -232,6 +261,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str]) {
     let list = layers.list()
     // A zone on one layer has it also where the board does not.
     if list.len() > 1 { s.put(layers_text(layers, 2, copper)) } else { for k in (if list.is_empty() { z.layers.list() } else { list.clone() }) { s.put("(layer ${quoted(layer_text(k))})"); break } }
+    if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.edge { "edge" } else { "none" }} 0.5)")
     if z.priority > 0 { s.put("(priority ${z.priority})") }
     if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
@@ -264,7 +294,7 @@ fn p3(v: P3) -> str { "(xyz ${real_text(v.x)} ${real_text(v.y)} ${real_text(v.z)
 pub struct Kept { name: str, sum: str, data: str }
 
 /// A footprint. In a library it stands alone, with its files' contents and without its place on a board.
-fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false) {
+fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false, id: str = "") {
     let own = f.clone()
     own.baked = !alone
     let me: Option<Foot> = .Some(own.clone())
@@ -272,6 +302,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(footprint ${quoted(name)}")
     if f.locked { s.put("(locked yes)") }
     s.put("(layer ${quoted(layer_text(if f.back { B_CU } else { F_CU }))})")
+    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
     s.put("(transform (translate ${mm2(f.at)}) (rotate ${real_text(f.angle)}) (scale 1 1))")
     if !f.about.is_empty() { s.put("(descr ${quoted(f.about)})") }
     if f.height != 0 { s.put("(height ${mm(f.height)})") }
@@ -288,7 +319,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     if !f.sheet.is_empty() { s.put("(sheetname ${quoted(f.sheet)})") }
     if !f.sheet_file.is_empty() { s.put("(sheetfile ${quoted(f.sheet_file)})") }
     if f.smd || f.through || f.board_only {
-        s.put("(attr${if f.smd { " smd" } else { "" }}${if f.through { " through_hole" } else { "" }}${if f.board_only { " board_only exclude_from_pos_files exclude_from_bom" } else { "" }})")
+        s.put("(attr${if f.smd { " smd" } else { "" }}${if f.through { " through_hole" } else { "" }}${if f.board_only { if f.listed { " board_only" } else { " board_only exclude_from_pos_files exclude_from_bom" } } else { "" }})")
     }
     if !f.stack.is_empty() { s.put("(stackup"); for k in f.stack { s.put("(layer ${quoted(layer_text(k))})") }; s.put(")") }
     s.put("(duplicate_pad_numbers_are_jumpers no)")
@@ -323,7 +354,7 @@ fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     s.put("(dimension (type ${match d.kind { 0 => "aligned", 1 => "radial", 3 => "leader", _ => "center" }})$layer(pts (xy ${mm2(d.a)}) (xy ${mm2(d.b)}))")
     if d.kind == 0 { s.put("(height ${mm(d.height)})") }
     if d.kind == 1 { s.put("(leader_length ${mm(d.leader)})") }
-    if d.kind != 2 { s.put("(format (prefix ${quoted(d.prefix)}) (suffix ${quoted(d.suffix)}) (units ${d.unit}) (units_format ${d.unit_text}) (precision ${d.precision})${if d.kind == 3 { "(override_value ${quoted(d.words.text)})" } else { "" }})") }
+    if d.kind != 2 { s.put("(format (prefix ${quoted(d.prefix)}) (suffix ${quoted(d.suffix)}) (units ${d.unit}) (units_format ${d.unit_text}) (precision ${d.precision})${if d.kind == 3 { "(override_value ${quoted(d.words.text)})" } else if d.says is .Some(t) { "(override_value ${quoted(t)})" } else { "" }})") }
     s.put("(style (thickness ${mm(d.line)}) (arrow_length 1.27) (text_position_mode 0)")
     if d.kind == 0 { s.put("(arrow_direction ${if d.inward { "inward" } else { "outward" }})(extension_height 0.58642)") }
     if d.kind == 3 { s.put("(text_frame 0)") }
@@ -334,9 +365,10 @@ fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     s.put(")")
 }
 
-fn Sheet.via(mut s: Sheet, v: Via, nets: [str]) {
-    s.put("(via${match v.kind { 1 => " blind", 2 => " buried", _ => "" }} (at ${mm2(v.at)}) (size ${mm(v.size)}) (drill ${mm(v.drill)}) (layers ${quoted(layer_text(v.from))} ${quoted(layer_text(v.to))})")
+fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str) {
+    s.put("(via${match v.kind { 1 => " blind", 2 => " buried", 3 => " micro", _ => "" }} (at ${mm2(v.at)}) (size ${mm(v.size)}) (drill ${mm(v.drill)}) (layers ${quoted(layer_text(v.from))} ${quoted(layer_text(v.to))})")
     if v.locked { s.put("(locked yes)") }
+    if !v.tents.is_empty() { s.put("(tenting ${v.tents})") }
     if !v.usual_tents { s.put("(tenting (front ${yes_no(v.tent_front)}) (back ${yes_no(v.tent_back)}))") }
     if v.mode == 1 { s.put("(padstack (mode front_inner_back) (layer \"Inner\" (size ${mm(v.sizes[1].1)})) (layer \"B.Cu\" (size ${mm(v.sizes[2].1)})))") }
     if v.mode == 2 {
@@ -344,7 +376,7 @@ fn Sheet.via(mut s: Sheet, v: Via, nets: [str]) {
         for z in v.sizes { if z.0 != F_CU { s.put("(layer ${quoted(layer_text(z.0))} (size ${mm(z.1)}))") } }
         s.put(")")
     }
-    s.put("(net ${quoted(nets[v.net])}))")
+    s.put("(net ${quoted(nets[v.net])})${if id.is_empty() { "" } else { "(uuid ${quoted(id)})" }})")
 }
 
 fn Sheet.track(mut s: Sheet, t: Track, nets: [str], id: str) {
@@ -377,7 +409,8 @@ fn Sheet.layers(mut s: Sheet, b: Board) {
 }
 
 fn Sheet.stack(mut s: Sheet, b: Board) {
-    s.put("(stackup (layer \"F.SilkS\" (type \"Top Silk Screen\"))(layer \"F.Paste\" (type \"Top Solder Paste\"))(layer \"F.Mask\" (type \"Top Solder Mask\") (thickness 0.01))")
+    let (silk, mask) = if b.tinted { (" (color \"White\")", " (color \"Green\")") } else { ("", "") }
+    s.put("(stackup (layer \"F.SilkS\" (type \"Top Silk Screen\")$silk)(layer \"F.Paste\" (type \"Top Solder Paste\"))(layer \"F.Mask\" (type \"Top Solder Mask\")$mask (thickness 0.01))")
     let copper = copper_of(b.copper)
     for i in 0..b.stack.len() {
         let t = b.tiers[b.stack[i] - 1].clone()
@@ -389,7 +422,7 @@ fn Sheet.stack(mut s: Sheet, b: Board) {
         }
         s.put(")")
     }
-    s.put("(layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness 0.01))(layer \"B.Paste\" (type \"Bottom Solder Paste\"))(layer \"B.SilkS\" (type \"Bottom Silk Screen\"))(copper_finish \"None\")(dielectric_constraints no))")
+    s.put("(layer \"B.Mask\" (type \"Bottom Solder Mask\")$mask (thickness 0.01))(layer \"B.Paste\" (type \"Bottom Solder Paste\"))(layer \"B.SilkS\" (type \"Bottom Silk Screen\")$silk)(copper_finish \"None\")(dielectric_constraints no))")
 }
 
 /// The whole board as one list. `plot` are KiCad's usual plot settings, `kept` the files of its models.
@@ -405,15 +438,17 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     if b.origin.x != 0 || b.origin.y != 0 { s.put("(aux_axis_origin ${mm2(b.origin)})${if b.grid_too { "(grid_origin ${mm2(b.origin)})" } else { "" }}") }
     s.put(plot)
     s.put(")")
-    for f in b.foots { s.foot(f, b, kept) }
+    let held = b.bundled()
+    for i in 0..b.foots.len() { s.foot(b.foots[i], b, kept, false, held.lookup((0, i)) ?? "") }
     s.drawings(b.drawn, b.groups, .None, b.nets, "")
     for t in b.words { s.text(t, .None) }
     for d in b.dimensions { s.dimension(d) }
-    for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { "" }) }
+    for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { held.lookup((1, i)) ?? "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
-    for v in b.vias { s.via(v, b.nets) }
+    for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "") }
     for z in b.zones { s.zone(z, .None, b.enabled, b.nets) }
     s.groups(b.groups, "")
+    s.bundles(b, held)
     s.put("(embedded_fonts no)")
     if !kept.is_empty() { s.put(files_text(kept)) }
     s.put(")")
