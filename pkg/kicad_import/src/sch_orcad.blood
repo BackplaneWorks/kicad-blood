@@ -1,0 +1,368 @@
+namespace kicad_import
+
+// Capture 3.x stores pages as nested length-prefixed records in a compound
+// document. Reject unsupported objects before returning any part of a page.
+fn Reader.ora_string(mut r: Reader) -> str fails { Broken } {
+    let n = r.word()
+    if r.left() <= n || r.d[r.pos+n] != 0 { fail broken("") }
+    let value = narrow(r.d[r.pos..r.pos+n])
+    r.skip(n+1)
+    move value
+}
+
+fn Reader.ora_prefix(mut r: Reader, kind: u64, limit: u64) -> u64 fails { Broken } {
+    if r.byte() != kind { fail broken("") }
+    let n = r.uint(4)
+    if r.uint(4) != 0 || r.pos+n > limit || r.bad { fail broken("") }
+    r.pos+n
+}
+
+fn Reader.ora_record(mut r: Reader, kind: u64, limit: u64) -> u64 fails { Broken } {
+    let end = r.ora_prefix(kind,limit)?
+    let header = r.ora_prefix(kind,end)?
+    if r.byte() != kind { fail broken("") }
+    let count = r.word()
+    if count != 65535 { r.skip(count*8) }
+    if r.uint(4) != 0x395ce4ff { fail broken("") }
+    let extra = r.uint(4)
+    r.skip(extra)
+    if r.bad || r.pos != header { fail broken("") }
+    end
+}
+
+fn ora_xy(x: i64, y: i64) -> str { "${mm(x*254000)} ${mm(y*254000)}" }
+
+fn SchSheet.ora_add(mut sh: SchSheet, s: str) fails { Broken } {
+    let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
+    sh.items.push(move t)
+}
+
+fn SchSheet.ora_line(mut sh: SchSheet, pts: str) fails { Broken } {
+    sh.ora_add("(polyline (pts $pts) (stroke (width 0.127) (type solid) (color 0 0 0 1)) (fill (type none)))")?
+}
+
+fn SchSheet.ora_border(mut sh: SchSheet, x: i64, y: i64, w: i64, h: i64) fails { Broken } {
+    let a = ora_xy(x,y)
+    sh.ora_line("(xy $a) (xy ${ora_xy(w-x,y)}) (xy ${ora_xy(w-x,h-y)}) (xy ${ora_xy(x,h-y)}) (xy $a)")?
+}
+
+fn ora_axis(vertical: bool, a: i64, b: i64) -> str {
+    if vertical { ora_xy(b,a) } else { ora_xy(a,b) }
+}
+
+fn SchSheet.ora_grid(mut sh: SchSheet, vertical: bool, extent: i64, cross: i64, band: i64, count: u64, letters: bool, ascending: bool) fails { Broken } {
+    if count > 1024 { fail broken("") }
+    for i in 0..count {
+        let a = nearest(extent.to_f64()*i.to_f64()/count.to_f64())
+        let b = nearest(extent.to_f64()*(i+1).to_f64()/count.to_f64())
+        let index = if ascending { i } else { count-i-1 }
+        let value = if letters {
+            let buf = std.bytes.Bytes.new()
+            put_letter(mut buf,65+index)
+            buf.into_str_lossy()
+        } else { "${index+1}" }
+        for j in 0..2 {
+            let start = if j == 0 { 0i64 } else { cross-band }
+            if i > 0 {
+                sh.ora_line("(xy ${ora_axis(vertical,a,start)}) (xy ${ora_axis(vertical,a,start+band)})")?
+            }
+            let y = if j == 0 { band/2 } else { cross-band/2 }
+            let pos = ora_axis(vertical,(a+b)/2,y)
+            sh.ora_add("(text ${quoted(value)} (at $pos 0) (effects (font (face \"Arial\") (size 1.27 1.27) (color 0 0 0 1))))")?
+        }
+    }
+}
+
+fn SchSheet.ora_frame(mut sh: SchSheet, settings: [u8]) fails { Broken } {
+    if settings.len() != 156 { fail broken("") }
+    let factor = if little(settings,124,4) != 0 { 1000i64 } else { 25400i64 }
+    let width = little(settings,24,4).to_i64()*factor
+    let height = little(settings,28,4).to_i64()*factor
+    if width <= 0 || height <= 0 || width > 2147483647 || height > 2147483647 { fail broken("") }
+    sh.ora_add("(paper \"User\" ${mm(width)} ${mm(height)})")?
+    let grid = little(settings,140,4) != 0
+    if !grid && little(settings,132,4) == 0 { return }
+    let w = nearest(width.to_f64()/254000.0)
+    let h = nearest(height.to_f64()/254000.0)
+    sh.ora_border(0,0,w,h)?
+    if !grid { return }
+    let hb = nearest((little(settings,44,4).to_i64()*factor).to_f64()/254000.0)
+    let vb = nearest((little(settings,48,4).to_i64()*factor).to_f64()/254000.0)
+    if hb > h/2 { hb = h/2 }
+    if vb > w/2 { vb = w/2 }
+    if hb > 0 && vb > 0 { sh.ora_border(vb,hb,w,h)? }
+    sh.ora_grid(false,w,h,hb,little(settings,38,2),little(settings,100,4)!=0,little(settings,108,4)!=0)?
+    sh.ora_grid(true,h,w,vb,little(settings,40,2),little(settings,112,4)!=0,little(settings,120,4)!=0)?
+}
+
+struct OraWire {
+    net: u64
+    a: kicad_plot.P
+    b: kicad_plot.P
+    width: str = "0.254"
+    style: str = "default"
+    alias: str = ""
+    place: str = ""
+    anchor: kicad_plot.P = kicad_plot.P { x:0, y:0 }
+}
+
+fn Reader.ora_names(mut r: Reader) -> Map<u64,str> fails { Broken } {
+    let names: Map<u64,str> = Map.new()
+    for group in 0..2 {
+        let n = r.word()
+        for i in 0..n {
+            r.skip(13)
+            let name = r.ora_string()?
+            r.skip(16)
+            if group == 1 { let count = r.word(); r.skip(4*count) }
+        }
+    }
+    let n = r.word()
+    for i in 0..n {
+        let name = r.ora_string()?
+        let id = r.uint(4)
+        let numeric = name.starts_with("N") && name.len() > 1
+        for k in 1..name.len() { if !digit(name.byte(k)) { numeric = false; break } }
+        if numeric { continue }
+        if names.contains(id) && (names.lookup(id) ?? "") != name { names.insert(id,"") }
+        else { names.insert(id,move name) }
+    }
+    move names
+}
+
+fn Reader.ora_point(mut r: Reader) -> kicad_plot.P fails { Broken } {
+    let x = r.long()
+    let y = r.long()
+    if x < -8454 || x > 8454 || y < -8454 || y > 8454 { fail broken("") }
+    pt(x,y)
+}
+
+fn Reader.ora_wire(mut r: Reader, limit: u64, lib: [u8]) -> OraWire fails { Broken } {
+    let end = r.ora_record(20,limit)?
+    r.skip(4)
+    let net = r.uint(4)
+    if r.uint(4) != 48 { fail broken("") }
+    let a = r.ora_point()?
+    let b = r.ora_point()?
+    r.skip(1)
+    let aliases = r.word()
+    let alias = ""
+    let place = ""
+    let anchor = a
+    if aliases > 1 { fail broken("") }
+    if aliases == 1 {
+        let stop = r.ora_record(49,end)?
+        anchor = r.ora_point()?
+        if r.uint(4) != 48 { fail broken("") }
+        let angle = (r.uint(4) & 1)*90
+        let font = ora_font(lib,r.uint(4))?
+        alias = trimmed(r.ora_string()?)
+        if r.pos != stop || alias.is_empty() { fail broken("") }
+        place = "(at ${ora_xy(anchor.x,anchor.y)} $angle) (effects $font (justify left bottom))"
+    }
+    if r.word() != 0 { fail broken("") }
+    let width = match r.uint(4) {
+        0 | 3 => "0.254", 1 => "0.762", 2 => "1.27", _ => fail broken(""),
+    }
+    let style = match r.uint(4) {
+        0 => "solid", 1 => "dash", 2 => "dot", 3 => "dash_dot", 4 => "dash_dot_dot", 5 => "default", _ => fail broken(""),
+    }
+    if r.bad || r.pos != end { fail broken("") }
+    OraWire { net,a,b,width,style,alias,place,anchor }
+}
+
+fn OraWire.covers(w: OraWire, p: kicad_plot.P) -> bool {
+    (p.x-w.a.x)*(w.b.y-w.a.y) == (p.y-w.a.y)*(w.b.x-w.a.x)
+        && (p.x-w.a.x)*(p.x-w.b.x) <= 0 && (p.y-w.a.y)*(p.y-w.b.y) <= 0
+}
+
+// Endpoints on segments connect. An interior crossing alone does not.
+fn SchSheet.ora_wiring(mut sh: SchSheet, wires: [OraWire], names: Map<u64,str>, source: str = "") fails { Broken } {
+    let seen: Vec<bool> = []
+    let degrees: Map<str,u64> = Map.new()
+    for w in wires {
+        seen.push(false)
+        let a = ora_xy(w.a.x,w.a.y)
+        let b = ora_xy(w.b.x,w.b.y)
+        sh.ora_add("(wire (pts (xy $a) (xy $b)) (stroke (width ${w.width}) (type ${w.style})))")?
+        for pos in [a,b] {
+            let count = degrees.lookup(pos) ?? 0
+            if count == 2 { sh.ora_add("(junction (at $pos))")? }
+            degrees.insert(pos.clone(),count+1)
+        }
+    }
+    for i in 0..wires.len() {
+        if seen[i] { continue }
+        let w = wires[i]
+        let name = names.lookup(w.net) ?? ""
+
+        let todo: Vec<u64> = [i]
+        seen[i] = true
+        let at = 0u64
+        while at < todo.len() {
+            let u = wires[todo[at]]
+            at += 1
+            for j in 0..wires.len() {
+                if seen[j] || wires[j].net != w.net { continue }
+                let v = wires[j]
+                if u.covers(v.a) || u.covers(v.b) || v.covers(u.a) || v.covers(u.b) {
+                    seen[j] = true
+                    todo.push(j)
+                }
+            }
+        }
+        let named = false
+        for j in todo {
+            let v = wires[j]
+            if v.alias.is_empty() { continue }
+            if !v.covers(v.anchor) || !ora_clear(wires,v.anchor) { fail broken("") }
+            let note = v.alias != name && called(v.alias,name)
+            let kind = if note { "text" } else { "label" }
+            sh.ora_add("($kind ${quoted(v.alias)} ${v.place})")?
+            if !note { named = true }
+        }
+        if named || name.is_empty() { continue }
+        let anchor = ora_anchor(wires,todo,source)?
+        sh.ora_add("(label ${quoted(name)} (at ${ora_xy(anchor.x,anchor.y)} 0) (effects (font (size 1.27 1.27))))")?
+    }
+}
+
+fn ora_page(move data: Vec<u8>, source: str, lib: [u8]) -> SchSheet fails { Broken } {
+    let r = Reader { d: move data }
+    let len = r.d.len()
+    let end = r.ora_record(10,len)?
+    let name = r.ora_string()?
+    let size = r.ora_string()?
+    if r.pos+156 > end { fail broken("") }
+    let sh = SchSheet { file:"", page:"1", items:[] }
+    sh.ora_frame(r.d[r.pos..r.pos+156])?
+    r.skip(156)
+    if r.word() != 0 { fail broken("") } // title blocks
+    let names = r.ora_names()?
+    let wires: Vec<OraWire> = []
+    let n = r.word()
+    if n > 4096 { fail broken("") }
+    for i in 0..n {
+        let w = r.ora_wire(end,lib)?
+        if !alike(w.a,w.b) { wires.push(w) }
+    }
+    // Instances, ports, globals, off-page connectors, ERC symbols, bus entries and graphics.
+    for i in 0..7 { if r.word() != 0 { fail broken("") } }
+    if r.bad || r.pos > end { fail broken("") }
+    sh.ora_wiring(wires,names,source)?
+    move sh
+}
+
+fn ora_library(c: Compound) -> bool {
+    let lib = c.stream("Library") ?? return false
+    lib.len() >= 36 && trimmed(narrow(lib[0..32])) == "OrCAD Windows Design" && little(lib,32,2) == 3
+}
+
+pub fn is_orcad(data: [u8]) -> bool {
+    let c = open_compound(data.to_vec()) catch { _ => return false }
+    ora_library(c)
+}
+
+pub fn read_orcad(move data: Vec<u8>) -> SchDesign fails { Broken } {
+    let c = open_compound(move data) catch { _ => fail broken("") }
+    if !ora_library(c) { fail broken("") }
+    let page = ""
+    for key in c.places.keys() {
+        let parts = key.split("\\")
+        if parts.len() == 4 && called(parts[0],"Views") && called(parts[2],"Pages") {
+            if !page.is_empty() { fail broken("") }
+            page = key.clone()
+        }
+    }
+    if page.is_empty() { fail broken("") }
+    let stream = c.stream(page) ?? fail broken("")
+    let design = SchDesign.new()
+    let lib = c.stream("Library") ?? fail broken("")
+    design.sheets.push(ora_page(move stream,pcbnew.embedded_codec.murmur128(c.data,0x68AF835D,false),lib)?)
+    move design
+}
+
+// KiCad's minimizeNetLabels chooses the first SCH_LINE_T (type 61)
+// by KIID::FromName, independently of the eventual output UUIDs.
+fn ora_rank(source: str, i: u64) -> u64 {
+    let ns: [u8;16] = [0x8b,0x8b,0x58,0xe2,0x3d,0x21,0x4a,0x24,0x9d,0xcf,0x42,0xe0,0xf1,0x40,0x01,0xa2]
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(ns)
+    let name = "orcad-import:${source}:page:0:item:61:$i"
+    let raw: [u8] = name
+    buf.push_bytes(raw)
+    big_end(std.crypto.sha1(buf.view_of()),0) & 0xffffffffffff0fff
+}
+
+fn ora_clear(wires: [OraWire], p: kicad_plot.P) -> bool {
+    let count = 0u64
+    for w in wires {
+        if w.covers(p) {
+            count += 1
+            if count > 1 { return false }
+        }
+    }
+    count == 1
+}
+
+fn ora_anchor(wires: [OraWire], island: [u64], source: str) -> kicad_plot.P fails { Broken } {
+    let best = island[0]
+    let rank = ora_rank(source,best)
+    for i in island {
+        let key = ora_rank(source,i)
+        if key < rank { rank = key; best = i }
+    }
+    let origin = wires[best].a
+    if ora_clear(wires,origin) { return origin }
+    // At a junction prefer 50 mils of clearance, with ties in XY order.
+    let found = false
+    let answer = origin
+    let distance = 0i64
+    for i in island {
+        let w = wires[i]
+        let dx = w.b.x-w.a.x
+        let dy = w.b.y-w.a.y
+        if dx != 0 && dy != 0 { continue }
+        let extent = if dx != 0 { dx } else { dy }
+        let step = if extent < 0 { -1i64 } else { 1i64 }
+        let base = if dx != 0 { origin.x-w.a.x } else { origin.y-w.a.y }
+        for delta in [0i64,extent,extent/2,base-5,base+5,base-1,base+1] {
+            if delta*step < 0 || delta*step > extent*step { continue }
+            let p = if dx != 0 { pt(w.a.x+delta,w.a.y) } else { pt(w.a.x,w.a.y+delta) }
+            let d = (p.x-origin.x)*(p.x-origin.x)+(p.y-origin.y)*(p.y-origin.y)
+            if d < 25 { d += 1000000000 }
+            if found && (d > distance || (d == distance && (p.x > answer.x || (p.x == answer.x && p.y >= answer.y)))) { continue }
+            if ora_clear(wires,p) { distance = d; answer = p; found = true }
+        }
+    }
+    if !found { fail broken("") }
+    answer
+}
+
+// The Library stream starts with a table of 60-byte LOGFONTA records.
+// Alias font numbers index the design template, whose entries are one-based.
+fn ora_font(lib: [u8], raw: u64) -> str fails { Broken } {
+    let count = little(lib,48,2)
+    if count == 0 { fail broken("") }
+    let at = 50+60*(count-1)
+    let slots = little(lib,at,2)
+    if at+2+2*slots > lib.len() { fail broken("") }
+    let slot = if slots != 0 && (raw == 0 || raw >= slots) { 5u64 } else { raw }
+    let index = slot
+    if slot < slots {
+        index = little(lib,at+2+2*slot,2)
+        if index == 0 { index = little(lib,at+2,2) }
+    }
+    if index == 0 || index >= count { fail broken("") }
+    let offset = 50+60*(index-1)
+    let r = Reader { d: lib[offset..offset+60].to_vec() }
+    let h = std.f64.abs(r.long().to_f64())
+    let w = std.f64.abs(r.long().to_f64())
+    let face = narrow(r.d[28..60])
+    if h == 0.0 || !called(face,"Arial") || little(r.d,16,4) >= 600 || r.d[20] != 0 { fail broken("") }
+    let height = nearest(h*2540.0/(96.0*1.4))
+    let width = if w == 0.0 { height }
+        else if (r.d[27] & 3) == 1 { nearest(w*2540.0*0.9/96.0) }
+        else { nearest(height.to_f64()*w/(h*0.5)) }
+    "(font (face ${quoted(face)}) (size ${mm(height*10000)} ${mm(width*10000)}))"
+}
