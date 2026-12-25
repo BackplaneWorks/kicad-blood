@@ -123,9 +123,9 @@ impl KicadBloodPane {
                     }
                     made
                 });
-                // What was measured is no longer so once the board or the groups are others.
+                // What was measured is no longer so once the board or what was compared with it is another.
                 let revision = sheet.doc.revision();
-                self.ui.plan.checked.take_if(|c| c.revision != revision || c.board != sheet.doc.path() || view.as_ref().is_none_or(|v| v.plan.groups != c.groups));
+                self.ui.plan.checked.take_if(|c| c.revision != revision || c.board != sheet.doc.path() || view.as_ref().is_none_or(|v| v.plan.subject() != c.about));
                 self.ui.plan.alone &= view.is_some();
                 (self.ui.plan.view, self.ui.plan.error) = (view, sheet.plan.error.clone());
             }

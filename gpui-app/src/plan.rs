@@ -457,17 +457,28 @@ pub struct Found {
     pub low: f64,
     pub high: f64,
 }
+/// What of a plan is compared with the board: its groups, and the ID, net, layer and outline of the planes that were poured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subject {
+    groups: Vec<Group>,
+    planes: Vec<(String, String, String, Vec<Vec<XY>>)>,
+}
 /// A plan compared with the board, as both were then.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Checked {
     pub board: PathBuf,
     pub revision: u64,
-    pub groups: Vec<Group>,
+    pub about: Subject,
     pub found: HashMap<String, Found>,
     /// Why a plane that was poured could not be confirmed.
     pub planes: HashMap<String, &'static str>,
 }
 impl Plan {
+    pub fn subject(&self) -> Subject {
+        let planes = self.planes.iter().filter(|p| p.status.done());
+        Subject { groups: self.groups.clone(), planes: planes.map(|p| (p.id.clone(), p.net.clone(), p.layer.clone(), p.outline.clone())).collect() }
+    }
+
     /// Of these the ones to route, or all that is approved when none is picked. The first are
     /// those that were routed before or failed, and need a new start.
     pub fn to_route(&self, picked: &BTreeSet<String>) -> Result<(BTreeSet<String>, Vec<String>), String> {

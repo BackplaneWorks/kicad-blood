@@ -284,8 +284,8 @@ impl KicadBloodPane {
         next
     }
     fn check_plan(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        // The report is about the groups as they are now. Someone may change them meanwhile.
-        let groups = self.ui.plan.view.as_ref().ok_or("This board has no routing plan")?.plan.groups.clone();
+        // The report is about the groups and planes as they are now. Someone may change them meanwhile.
+        let about = self.ui.plan.view.as_ref().ok_or("This board has no routing plan")?.plan.subject();
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
         let (path, revision) = (sheet.doc.path().to_owned(), sheet.doc.revision());
         let body = agents::field(1, &agents::board_spec(&path));
@@ -302,14 +302,14 @@ impl KicadBloodPane {
                 this.message = Some(match report {
                     Err(e) => e,
                     Ok(_) if sheet.doc.revision() != revision => "The board changed while it was being checked. Check again".into(),
-                    Ok(_) if this.ui.plan.view.as_ref().is_none_or(|v| v.plan.groups != groups) => "The plan changed while it was being checked. Check again".into(),
+                    Ok(_) if this.ui.plan.view.as_ref().is_none_or(|v| v.plan.subject() != about) => "The plan changed while it was being checked. Check again".into(),
                     Ok(found) => match this.ui.plan.view.as_ref().map(|v| Ok((v, poured_planes(&mut sheet.doc, &v.plan)?))).transpose() {
                         Err(e) => e,
                         Ok(now) => {
                             let planes = now.as_ref().map(|(v, present)| unconfirmed(&v.plan, present)).unwrap_or_default();
                             let poured = now.map_or(0, |(v, _)| v.plan.planes.iter().filter(|p| p.status.done()).count());
                             let say = verdict(&found, poured, planes.len());
-                            this.ui.plan.checked = Some(Arc::new(Checked { board: path, revision, groups, found, planes }));
+                            this.ui.plan.checked = Some(Arc::new(Checked { board: path, revision, about, found, planes }));
                             say
                         }
                     },
@@ -410,6 +410,18 @@ mod tests {
         let found = found(&agents::field(2, report)).unwrap();
         assert_eq!(found["g-1"], Found { ok: true, open: 0, errors: 0, low: 11., high: 12.5 });
         assert_eq!((found["g-2"].open, found["g-2"].errors), (1, 2));
+        // The check itself moves a plane between routed and verified. Anything else about it makes the report an old one.
+        let mut plan = crate::plan::Plan::parse(crate::plan::tests::SAMPLE).unwrap();
+        plan.planes[0].status = crate::plan::Status::Routed;
+        let about = plan.subject();
+        plan.planes[0].status = crate::plan::Status::Verified;
+        assert_eq!(plan.subject(), about);
+        let changes: [fn(&mut crate::plan::Plane); 4] = [|p| p.layer = "B.Cu".into(), |p| p.net = "other".into(), |p| p.outline[0][0][0] += 1., |p| p.status = crate::plan::Status::Proposed];
+        for change in changes {
+            let mut other = plan.clone();
+            change(&mut other.planes[0]);
+            assert_ne!(other.subject(), about);
+        }
         assert_eq!(verdict(&found, 0, 0), "Checked 2 groups. 1 group is not as planned yet");
         assert_eq!(verdict(&found, 3, 2), "Checked 2 groups and 3 planes. 1 group and 2 planes are not as planned yet");
         assert_eq!(verdict(&Default::default(), 1, 0), "Checked 1 plane. The board is as planned");
