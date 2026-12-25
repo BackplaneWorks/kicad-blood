@@ -1338,8 +1338,6 @@ priv fn line_property(style: str) -> str {
     ""
 }
 
-priv fn other_net(wanted: Option<str>, net: str) -> bool { if wanted is .Some(w) { w != net } else { false } }
-
 /// Two decimals, or one if both are zero.
 priv fn two_places(v: f64) -> str {
     let s = kicad_plot.fixed_text(v, 2)
@@ -1354,33 +1352,6 @@ priv fn text_turn(fp: kicad_cli.model.Footprint, t: kicad_cli.model.GrText, unfl
     }
     let a = if unflip { 180.0 - t.part_angle } else { t.part_angle }
     kicad_plot.near(kicad_cli.model.upright(a) * 1000.0)
-}
-
-/// The board's own lines, arcs and curves on a layer, of one net if it is given, in file order.
-priv fn board_strokes(board: kicad_cli.model.BoardModel, lay: str, net: Option<str>, prec: Dimensions) -> std.bytes.Bytes {
-    let rows: Vec<(u64, str)> = []
-    for l in board.gr_lines {
-        if canon_layer(l.layer) != lay || other_net(net, l.net) { continue }
-        let b = std.bytes.Bytes.new()
-        push_line_xml(mut b, l.x1, l.y1, l.x2, l.y2, drawn_width(l.width_nm), prec)
-        rows.push((l.seq, styled(b, l.style)))
-    }
-    for a in board.gr_arcs {
-        if canon_layer(a.layer) != lay || other_net(net, a.net) { continue }
-        let b = std.bytes.Bytes.new()
-        push_arc_xml(mut b, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, drawn_width(a.width_nm), prec)
-        rows.push((a.seq, styled(b, a.style)))
-    }
-    for c in board.gr_curves {
-        if canon_layer(c.layer) != lay || c.pts.len() != 4 || other_net(net, c.net) { continue }
-        let b = std.bytes.Bytes.new()
-        push_curve_xml(mut b, c.pts, drawn_width(c.width_nm), prec)
-        rows.push((c.seq, styled(b, c.style)))
-    }
-    rows.sort_by_key(|x: (u64, str)| x.0)
-    let out = std.bytes.Bytes.new()
-    for x in rows { out.push_str(x.1) }
-    move out
 }
 
 priv fn styled(b: std.bytes.Bytes, style: str) -> str {
@@ -1408,110 +1379,11 @@ priv fn push_curve_xml(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], widt
     out.push_str("\" lineEnd=\"ROUND\"/></Polyline>")
 }
 
-/// Puts what `made` holds into `out`, its set belonging to a net. Only copper has nets.
-priv fn on_net(mut out: std.bytes.Bytes, made: std.bytes.Bytes, mut n: Nets, mut d: Dicts, net: str, lay: str) {
-    if !n.shown || net.is_empty() || !lay.ends_with(".Cu") { out.push_bytes(made.view_of()); return }
-    let b = std.bytes.Bytes.new()
-    b.push_str("<Set net=\""); push_net(mut b, mut n.aliases, mut d, n.anonymous, net); b.push_str("\">")
-    out.push_str((made.to_str() ?? "").replace("<Set>", b.to_str() ?? "<Set>"))
-}
-
 /// What nets are called in the file, and whether they are named at all.
 priv struct Nets {
     aliases: Map<str, str>
     anonymous: bool
     shown: bool
-}
-
-priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad_cli.model.BoardModel, lay: str, mut nets: Nets, prec: Dimensions) {
-    // Copper puts these with the tracks that have no net.
-    let strokes = if lay.ends_with(".Cu") { std.bytes.Bytes.new() } else { board_strokes(board, lay, .None, prec) }
-    if !lay.ends_with(".Cu") {
-        for x in board.segments { if x.mask == lay { push_line_xml(mut strokes, x.x1, x.y1, x.x2, x.y2, x.width_nm + 2 * x.mask_margin, prec) } }
-        for x in board.arcs { if x.mask == lay { push_arc_xml(mut strokes, x.x1, x.y1, x.mx, x.my, x.x2, x.y2, x.width_nm + 2 * x.mask_margin, prec) } }
-        for z in board.zones {
-            if canon_layer(z.layer) != lay { continue }
-            for poly in z.polys {
-                if poly.len() < 3 { continue }
-                strokes.push_str("<Contour>"); push_polygon_xml(mut strokes, poly, prec, true); strokes.push_str("</Contour>")
-            }
-        }
-    }
-    if !strokes.is_empty() {
-        out.push_str("          <Set><Features><UserSpecial>")
-        out.push_bytes(strokes.view_of())
-        out.push_str("</UserSpecial></Features></Set>\n")
-    }
-    for r in board.gr_rects {
-        if canon_layer(r.layer) != lay { continue }
-        let made = std.bytes.Bytes.new()
-        emit_rect_feat(mut made, mut d, "", r, prec)
-        on_net(mut out, made, mut nets, mut d, r.net, lay)
-    }
-    for c in board.gr_circles {
-        if canon_layer(c.layer) != lay { continue }
-        let made = std.bytes.Bytes.new()
-        emit_circle_feat(mut made, mut d, "", c, prec)
-        on_net(mut out, made, mut nets, mut d, c.net, lay)
-    }
-    for p in board.gr_polys {
-        if canon_layer(p.layer) != lay { continue }
-        let made = std.bytes.Bytes.new()
-        emit_poly_feat(mut made, mut d, "", p, prec)
-        on_net(mut out, made, mut nets, mut d, p.net, lay)
-    }
-    for t in board.gr_texts {
-        if canon_layer(t.layer) != lay { continue }
-        emit_text_feat(mut out, mut d, "", "", "", t, prec)
-    }
-    for fp in board.footprints {
-        for l in fp.lines {
-            if canon_layer(l.layer) != lay { continue }
-            emit_gr_set_open(mut out, fp.refdes, d.include_refdes)
-            out.push_str("<Location x=\"0.0\" y=\"0.0\"/>")
-            let b = std.bytes.Bytes.new()
-            push_line_xml(mut b, l.x1, l.y1, l.x2, l.y2, drawn_width(l.width_nm), prec)
-            out.push_str(styled(b, l.style))
-            out.push_str("</Features></Set>\n")
-        }
-        for c in fp.curves {
-            if canon_layer(c.layer) != lay || c.pts.len() != 4 { continue }
-            emit_gr_set_open(mut out, fp.refdes, d.include_refdes)
-            out.push_str("<Location x=\"0.0\" y=\"0.0\"/>")
-            push_curve_xml(mut out, c.pts, drawn_width(c.width_nm), prec)
-            out.push_str("</Features></Set>\n")
-        }
-        for a in fp.arcs {
-            if canon_layer(a.layer) != lay { continue }
-            emit_gr_set_open(mut out, fp.refdes, d.include_refdes)
-            out.push_str("<Location x=\"0.0\" y=\"0.0\"/>")
-            let b = std.bytes.Bytes.new()
-            push_arc_xml(mut b, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, drawn_width(a.width_nm), prec)
-            out.push_str(styled(b, a.style))
-            out.push_str("</Features></Set>\n")
-        }
-        for r in fp.rects {
-            if canon_layer(r.layer) != lay { continue }
-            if fp.angle_mdeg % 90000 != 0 && r.radius_nm == 0 {
-                let p = kicad_cli.model.GrPoly { pts: rect_corners(fp, r), width_nm: r.width_nm, layer: r.layer.clone(), fill: r.fill, hatch: r.hatch, style: r.style.clone() }
-                emit_poly_feat(mut out, mut d, fp.refdes, p, prec)
-                continue
-            }
-            emit_rect_feat(mut out, mut d, fp.refdes, r, prec)
-        }
-        for c in fp.circles {
-            if canon_layer(c.layer) != lay { continue }
-            emit_circle_feat(mut out, mut d, fp.refdes, c, prec)
-        }
-        for p in fp.polys {
-            if canon_layer(p.layer) != lay { continue }
-            emit_poly_feat(mut out, mut d, fp.refdes, p, prec)
-        }
-        for t in fp.texts {
-            if canon_layer(t.layer) != lay { continue }
-            emit_text_feat(mut out, mut d, fp.refdes, fp.shown_ref, fp.value, t, prec)
-        }
-    }
 }
 
 priv fn push_polygon_xml(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: Dimensions, flip_y: bool) {
@@ -1792,11 +1664,6 @@ priv fn via_copper(board: kicad_cli.model.BoardModel, via: kicad_cli.model.Via, 
         if has_ring(board, via, lay) { out.push(lay.clone()) }
     }
     move out
-}
-
-/// A colour written for the first sheet has already taken the name the second would get.
-priv fn sheet_name(n: u64, sheet: u64, coloured: bool) -> str {
-    if sheet == 0 { "DIELECTRIC_$n" } else if sheet == 1 && coloured { "DIELECTRIC_${n}_1_1" } else { "DIELECTRIC_${n}_$sheet" }
 }
 
 priv fn has_color(m: kicad_cli.model.StackMaterial) -> bool { !m.color.is_empty() && m.color != "Not specified" }
@@ -2935,16 +2802,6 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
         let pname = pin_names[pi]
         let rel_ang = norm_deg_mdeg(placed.angle_mdeg - fp.angle_mdeg)
         if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
-        // A package definition uses the pad in the footprint's local frame.
-        if !dedup_mode && (unflip || sharp || pad.shape == "custom") {
-            let npad = pad.clone()
-            if unflip {
-                let nlays: Vec<str> = []
-                for l in pad.layers { nlays.push(swap_fb_layer(l)) }
-                npad.layers = move nlays
-            }
-            let _ = intern_pad_padstack(mut d, npad, ps_layers, rel_ang, prec)
-        }
         if dedup_mode {
             // Turns that leave the pad as it was don't make another package.
             let round = pad.shape == "circle"
@@ -2953,7 +2810,17 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
             let even = pad.shape == "rect" || pad.shape == "oval" || pad.shape == "roundrect" && !kicad_cli.model.has_cuts(pad)
             if even && pad.lands.is_empty() && pad.offset_x == 0 && pad.offset_y == 0 { rel_ang = rel_ang % 180000 }
         }
-        if pin_seen.lookup(pname) is .Some(_) { continue }
+        let stacked = pad.clone()
+        if unflip {
+            let over: Vec<str> = []
+            for l in pad.layers { over.push(swap_fb_layer(l)) }
+            stacked.layers = move over
+        }
+        let turn = if unflip || sharp || pad.shape == "custom" { rel_ang } else { placed.angle_mdeg }
+        if pin_seen.lookup(pname) is .Some(_) {
+            if !dedup_mode { let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec) }
+            continue
+        }
         pin_seen.insert(pname.clone(), true)
         let lp = fp_local_pt(fp, placed.x, placed.y, unflip)
         let (is_usr, pid) = if pad.kind == "np_thru_hole" {
@@ -2987,6 +2854,8 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
         }
         pb.push_str("</Pin>\n")
         pin_rows.push((pname.clone(), pb.to_str() ?? ""))
+        // The padstack is named after the pin's own shape.
+        if !dedup_mode { let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec) }
     }
     for pr in pin_rows { out.push_str(pr.1) }
 
@@ -3141,13 +3010,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for i in 0..sm.sheets.len() { stack.push(sm.sheets[i].clone()); sheet_of.push(i + 1) }
     }
     let sheet_names: Vec<str> = []
+    let colour_names: Vec<str> = []
+    let spec_names: Vec<str> = []
     let sheets: u64 = 0
-    let coloured = false
-    for si in 0..stack.len() {
-        if !stack[si].layer.starts_with("dielectric ") { sheet_names.push(""); continue }
-        if sheet_of[si] == 0 { sheets += 1; coloured = has_color(stack[si]) }
-        sheet_names.push(sheet_name(sheets, sheet_of[si], coloured))
-    }
     dicts.copper = cu_layers.clone()
     let between: i64 = 0
     for sm in stack {
@@ -3158,16 +3023,36 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             between = if outer { sm.thickness } else { sm.thickness / 2 }
         } else { between += sm.thickness }
     }
-    let in_stack: Vec<str> = []
-    for sm in stack { in_stack.push(canon_layer(sm.layer)) }
+    // Names are given in KiCad's order: the board, the stack and its colours, its specs, the other layers.
     for l in layers {
         let cn = canon_layer(l.name)
         let label = if l.id < 0 { cn.clone() } else if l.label.is_empty() { if board.version < 20200922 { l.name.clone() } else { cn.clone() } } else { l.label.clone() }
-        dicts.names.insert(label.clone(), true)
-        // The layer's Spec takes the next name.
-        if in_stack.contains(cn) { dicts.names.insert("${label}_1", true) }
         identity.labels.insert(cn.clone(), label.clone())
         dicts.labels.insert(move cn, move label)
+    }
+    let board_name = fresh_name(mut dicts, board.name)
+    let named: Map<str, bool> = Map.new()
+    for si in 0..stack.len() {
+        let name = ""
+        if stack[si].layer.starts_with("dielectric ") {
+            if sheet_of[si] == 0 { sheets += 1 }
+            name = fresh_name(mut dicts, if sheet_of[si] == 0 { "DIELECTRIC_$sheets" } else { "DIELECTRIC_${sheets}_${sheet_of[si]}" })
+        } else {
+            let cn = canon_layer(stack[si].layer)
+            name = fresh_name(mut dicts, label_of(dicts, cn))
+            named.insert(cn.clone(), true)
+            dicts.labels.insert(move cn, name.clone())
+        }
+        colour_names.push(if has_color(stack[si]) { fresh_name(mut dicts, name) } else { "" })
+        sheet_names.push(move name)
+    }
+    for name in sheet_names { spec_names.push(fresh_name(mut dicts, name)) }
+    for l in layers {
+        let cn = canon_layer(l.name)
+        if named.lookup(cn) is .Some(_) { continue }
+        named.insert(cn.clone(), true)
+        let name = fresh_name(mut dicts, label_of(dicts, cn))
+        dicts.labels.insert(move cn, move name)
     }
     // One drill layer per span, then routing, filling and capping.
     let holes: Vec<HoleLayers> = []
@@ -3180,11 +3065,19 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             if is_drill_slot(pad) { has_slots = true } else if pad.drill_nm > 0 { pad_holes = true }
         }
     }
-    if has_slots || pad_holes { holes.push(HoleLayers { span: through, name: "" }) }
+    let spans_of: Vec<(i64, i64)> = []
     for via in board.vias {
         // via_span counts from one.
         let (first, last) = kicad_cli.model.via_span(via, board.copper_layers)
-        let span = (std.num.max(first - 1, 0), std.num.clamp(last - 1, 0, through.1))
+        spans_of.push((std.num.max(first - 1, 0), std.num.clamp(last - 1, 0, through.1)))
+    }
+    let every: Vec<(i64, i64)> = []
+    if has_slots || pad_holes { every.push(through) }
+    for x in spans_of { if !every.contains(x) { every.push(x) } }
+    // By KiCad's layer numbers, where the back comes before the inner layers.
+    every.sort_by_key(|x: (i64, i64)| (if x.0 == through.1 { 1i64 } else { x.0 * 2 }, if x.1 == through.1 { 1i64 } else { x.1 * 2 }))
+    for x in every { holes.push(HoleLayers { span: x, name: "" }) }
+    for span in spans_of {
         let at = holes.len()
         for i in 0..holes.len() { if holes[i].span == span { at = i; break } }
         if at == holes.len() { holes.push(HoleLayers { span, name: "" }) }
@@ -3194,19 +3087,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         let (lo, hi) = holes[i].span
         let name = "${label_of(dicts, cu_layers[lo.to_u64()])}_${label_of(dicts, cu_layers[hi.to_u64()])}"
         if holes[i].span == through && pad_holes || via_hole.contains(i) { holes[i].drill = fresh_name(mut dicts, name) }
-        if holes[i].span == through && has_slots { holes[i].rout = fresh_name(mut dicts, name) }
         holes[i].name = move name
     }
-    for vi in 0..board.vias.len() {
-        let hi = via_hole[vi]
-        let name = holes[hi].name.clone()
-        if board.vias[vi].filling && holes[hi].fill.is_empty() { holes[hi].fill = fresh_name(mut dicts, name) }
-    }
-    for vi in 0..board.vias.len() {
-        let hi = via_hole[vi]
-        let name = holes[hi].name.clone()
-        if board.vias[vi].capping && holes[hi].cap.is_empty() { holes[hi].cap = fresh_name(mut dicts, name) }
-    }
+    for i in 0..holes.len() { if holes[i].span == through && has_slots { holes[i].rout = fresh_name(mut dicts, holes[i].name.clone()) } }
     let front = label_of(dicts, "F.Cu")
     let back = label_of(dicts, "B.Cu")
     let sides: Vec<str> = []
@@ -3214,6 +3097,17 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         let any = false
         for via in board.vias { if side_size(via, k) >= 0 { any = true; break } }
         sides.push(if !any { "" } else if k % 2 == 0 { fresh_name(mut dicts, front) } else { fresh_name(mut dicts, back) })
+    }
+
+    for i in 0..holes.len() {
+        let used = false
+        for vi in 0..via_hole.len() { if via_hole[vi] == i && board.vias[vi].filling { used = true } }
+        if used { holes[i].fill = fresh_name(mut dicts, holes[i].name.clone()) }
+    }
+    for i in 0..holes.len() {
+        let used = false
+        for vi in 0..via_hole.len() { if via_hole[vi] == i && board.vias[vi].capping { used = true } }
+        if used { holes[i].cap = fresh_name(mut dicts, holes[i].name.clone()) }
     }
 
     // Reserve package padstacks before via and placed custom padstacks.
@@ -3226,10 +3120,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     for fp in board.footprints {
         let pnames = pad_pin_names(fp)
         let row: Vec<str> = []
-        for pad in fp.pads {
-            if pad.shape == "custom" { row.push("") }
-            else { row.push(intern_pad_padstack(mut dicts, pad, ps_layers, pad.angle_mdeg, prec)) }
-        }
+        for _ in fp.pads { row.push("") }
         let sname = fp_short_name(fp.lib_id)
         // Package identity is independent of output rounding.
         // A part on the back is the same package as one on the front.
@@ -3270,300 +3161,27 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         if pkg_map.lookup(pkey.to_str() ?? "") is .Some(pname) {
             fp_pkg_refs.push(move pname)
         } else {
+            let pname = fresh_name(mut dicts, "${sname}_${pkg_entries.len() + 1}")
             let body = build_package_body(mut dicts, fp, pnames, ps_layers, prec, false)
-            let pname = "${sname}_${pkg_entries.len() + 1}"
             pkg_entries.push((pname.clone(), move body))
             pkg_first.push(pin_one(fp))
-            dicts.names.insert(pname.clone(), true)
             pkg_map.insert(pkey.to_str() ?? "", pname.clone())
             fp_pkg_refs.push(move pname)
         }
         fp_pad_ps.push(move row)
         fp_pin_names.push(move pnames)
     }
-    // Intern via padstacks in sorted net-name order (matching KiCad's std::map<wxString, ...> in generateLayerSetNet)
-    let via_ps: Vec<(str, str)> = []
     let via_cu: Vec<Vec<str>> = []
-    for via in board.vias { via_ps.push(("", "")); via_cu.push(via_copper(board, via, cu_layers)) }
-    let via_nets: Vec<str> = []
-    let via_net_seen: Map<str, bool> = Map.new()
-    for via in board.vias {
-        if via_net_seen.lookup(via.net) is .None {
-            via_net_seen.insert(via.net.clone(), true)
-            via_nets.push(via.net.clone())
-        }
-    }
-    if via_nets.len() >= 2 {
-        for i in 1..via_nets.len() {
-            let j = i
-            while j > 0 && via_nets[j] < via_nets[j - 1] {
-                let tmp = via_nets[j].clone()
-                via_nets[j] = via_nets[j - 1].clone()
-                via_nets[j - 1] = move tmp
-                j -= 1
-            }
-        }
-    }
-    for vn in via_nets {
-        for vi in 0..board.vias.len() {
-            if board.vias[vi].net != vn { continue }
-            let via = board.vias[vi]
-            via_ps[vi] = intern_via_padstack(mut dicts, via, via_cu[vi], holes[via_hole[vi]], sides, via_open[vi], prec)
-        }
-    }
-
-    // Placed custom shapes can introduce new definitions after the vias.
-    // Keep these separate from the local package frame to preserve hole IDs.
-    for fi in 0..board.footprints.len() {
-        let fp = board.footprints[fi]
-        for pi in 0..fp.pads.len() {
-            if fp.pads[pi].shape == "custom" {
-                fp_pad_ps[fi][pi] = intern_pad_padstack(mut dicts, fp.pads[pi], ps_layers, fp.pads[pi].angle_mdeg, prec)
-            }
-        }
-    }
-
-    // Build LayerFeatures buffer
+    let via_ps: Vec<str> = []
+    for via in board.vias { via_ps.push(""); via_cu.push(via_copper(board, via, cu_layers)) }
+    // Padstacks after these stand before them in the file.
+    let early = dicts.ps_entries.len()
+    let bom_name = if board.footprints.is_empty() { "" } else { fresh_name(mut dicts, board.name) }
+    let assembly_name = if board.footprints.is_empty() { "" } else { fresh_name(mut dicts, board.name) }
+    let stacks = Holes { pads: move fp_pad_ps, pins: move fp_pin_names, vias: move via_ps, copper: move via_cu, open: move via_open, layer_of: via_hole.clone(), layers: holes.clone(), sides: sides.clone(), order: ps_layers.clone() }
+    board.layers = layers.clone()
     let lf_buf = std.bytes.Bytes.with_capacity(65536)
-
-    // 1) Copper LayerFeatures
-    for cu_name in cu_layers {
-        let before_layer = lf_buf.len()
-        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, cu_name)); lf_buf.push_str("\">\n")
-        let empty_layer = lf_buf.len()
-
-        // Footprint pads on this copper layer, grouped by net (empty net -> empty-attr Set)
-        let fp_pad_nets: Map<str, std.bytes.Bytes> = Map.new()
-        let fp_pad_order: Vec<str> = []
-        for fi in 0..board.footprints.len() {
-            let fp = board.footprints[fi]
-            for pi in 0..fp.pads.len() {
-                let pad = fp.pads[pi]
-                if bare_hole(pad) || !pad_on_layer(pad, cu_name) || pad.bare.contains(cu_name) { continue }
-                let nkey = if opts.include_nets { pad.net.clone() } else { "" }
-                if fp_pad_nets.remove(nkey) is .Some(b) {
-                    emit_pad_instance(mut b, mut dicts, fp, pad, fp_pin_names[fi][pi], cu_name, fp_pad_ps[fi][pi], opts.include_refdes, prec)
-                    fp_pad_nets.insert(nkey.clone(), move b)
-                } else {
-                    let b = std.bytes.Bytes.new()
-                    emit_pad_instance(mut b, mut dicts, fp, pad, fp_pin_names[fi][pi], cu_name, fp_pad_ps[fi][pi], opts.include_refdes, prec)
-                    fp_pad_order.push(nkey.clone())
-                    fp_pad_nets.insert(nkey.clone(), move b)
-                }
-            }
-        }
-        for nkey in fp_pad_order {
-            if fp_pad_nets.get_view(nkey) is .Some(b) {
-                if nkey.is_empty() {
-                    lf_buf.push_str("          <Set>")
-                } else {
-                    lf_buf.push_str("          <Set net=\""); push_net(mut lf_buf, mut nets.aliases, mut dicts, opts.anonymize, nkey); lf_buf.push_str("\">")
-                }
-                lf_buf.push_bytes(b.view_of())
-                lf_buf.push_str("</Set>\n")
-            }
-        }
-
-        // Graphic shapes & texts on this copper layer
-        emit_layer_graphics(mut lf_buf, mut dicts, board, cu_name, mut nets, prec)
-
-        // Net-grouped segments, arcs, zones, and vias
-        let net_list: Vec<str> = []
-        let net_seen: Map<str, bool> = Map.new()
-        for seg in board.segments {
-            if seg.layer != cu_name { continue }
-            if net_seen.lookup(seg.net) is .None { net_seen.insert(seg.net.clone(), true); net_list.push(seg.net.clone()) }
-        }
-        for arc in board.arcs {
-            if arc.layer != cu_name { continue }
-            if net_seen.lookup(arc.net) is .None { net_seen.insert(arc.net.clone(), true); net_list.push(arc.net.clone()) }
-        }
-        for zf in board.zones {
-            if zf.layer != cu_name { continue }
-            if net_seen.lookup(zf.net) is .None { net_seen.insert(zf.net.clone(), true); net_list.push(zf.net.clone()) }
-        }
-        for vi in 0..board.vias.len() {
-            let via = board.vias[vi]
-            if !via_cu[vi].contains(cu_name) { continue }
-            if net_seen.lookup(via.net) is .None { net_seen.insert(via.net.clone(), true); net_list.push(via.net.clone()) }
-        }
-
-        let drawn_on: Vec<str> = []
-        for l in board.gr_lines { if canon_layer(l.layer) == cu_name { drawn_on.push(l.net.clone()) } }
-        for a in board.gr_arcs { if canon_layer(a.layer) == cu_name { drawn_on.push(a.net.clone()) } }
-        for c in board.gr_curves { if canon_layer(c.layer) == cu_name { drawn_on.push(c.net.clone()) } }
-        for n in drawn_on { if net_seen.lookup(n) is .None { net_seen.insert(n.clone(), true); net_list.push(n.clone()) } }
-        for nname in net_list {
-            let feat_buf = std.bytes.Bytes.new()
-            let drops = std.bytes.Bytes.new()
-            let has_drops = false
-            let via_buf = std.bytes.Bytes.new()
-            if !drawn_on.is_empty() { feat_buf.push_bytes(board_strokes(board, cu_name, .Some(nname.clone()), prec).view_of()) }
-            for seg in board.segments {
-                if seg.layer == cu_name && seg.net == nname {
-                    push_line_xml(mut feat_buf, seg.x1, seg.y1, seg.x2, seg.y2, seg.width_nm, prec)
-                }
-            }
-            for arc in board.arcs {
-                if arc.layer == cu_name && arc.net == nname {
-                    push_arc_xml(mut feat_buf, arc.x1, arc.y1, arc.mx, arc.my, arc.x2, arc.y2, arc.width_nm, prec)
-                }
-            }
-            for zf in board.zones {
-                if zf.layer == cu_name && zf.net == nname {
-                    if zf.teardrop { has_drops = true }
-                    for poly in zf.polys {
-                        if poly.len() < 3 { continue }
-                        let b = std.bytes.Bytes.new()
-                        b.push_str("<Contour>")
-                        push_polygon_xml(mut b, poly, prec, true)
-                        b.push_str("</Contour>")
-                        if !zf.teardrop { feat_buf.push_bytes(b.view_of()); continue }
-                        drops.push_bytes(b.view_of())
-                    }
-                }
-            }
-            if has_drops {
-                lf_buf.push_str("          <Set geometryUsage=\"TEARDROP\"")
-                if opts.include_nets && !nname.is_empty() {
-                    lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut nets.aliases, mut dicts, opts.anonymize, nname); lf_buf.push_str("\"")
-                }
-                lf_buf.push_str("><Features><Location x=\"0.0\" y=\"0.0\"/><UserSpecial>")
-                lf_buf.push_bytes(drops.view_of())
-                lf_buf.push_str("</UserSpecial></Features></Set>\n")
-            }
-            for vi in 0..board.vias.len() {
-                let via = board.vias[vi]
-                if via.net != nname || !via_cu[vi].contains(cu_name) { continue }
-                let (ps_id, _) = via_ps[vi]
-                let std_circ = intern_pad_std_prim(mut dicts, "circle", kicad_cli.model.via_size_on(via, cu_name), kicad_cli.model.via_size_on(via, cu_name), 0, prec)
-                via_buf.push_str("<Pad padstackDefRef=\""); via_buf.push_str(ps_id)
-                via_buf.push_str("\"><Location x=\""); push_length(mut via_buf, via.x, prec)
-                via_buf.push_str("\" y=\""); push_length(mut via_buf, -via.y, prec)
-                via_buf.push_str("\"/><StandardPrimitiveRef id=\""); via_buf.push_str(std_circ); via_buf.push_str("\"/></Pad>")
-            }
-            if feat_buf.is_empty() && via_buf.is_empty() { continue }
-            lf_buf.push_str("          <Set")
-            if opts.include_nets && !nname.is_empty() {
-                lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut nets.aliases, mut dicts, opts.anonymize, nname); lf_buf.push_str("\"")
-            }
-            if !via_buf.is_empty() {
-                lf_buf.push_str(" padUsage=\"VIA\"")
-            }
-            lf_buf.push_str(">")
-            if !feat_buf.is_empty() {
-                lf_buf.push_str("<Features><UserSpecial>")
-                lf_buf.push_bytes(feat_buf.view_of())
-                lf_buf.push_str("</UserSpecial></Features>")
-            }
-            lf_buf.push_bytes(via_buf.view_of())
-            lf_buf.push_str("</Set>\n")
-        }
-
-        if lf_buf.len() == empty_layer { lf_buf.truncate(before_layer); continue }
-        lf_buf.push_str("        </LayerFeature>\n")
-    }
-
-    // 2) Mask & Paste LayerFeatures
-    for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Adhesive", "B.Adhesive"] {
-        if dicts.labels.lookup(lay) is .None { continue }
-        let pad_set = std.bytes.Bytes.new()
-        for fi in 0..board.footprints.len() {
-            let fp = board.footprints[fi]
-            for pi in 0..fp.pads.len() {
-                let pad = fp.pads[pi]
-                if !pad_on_layer(pad, lay) { continue }
-                emit_pad_instance(mut pad_set, mut dicts, fp, pad, fp_pin_names[fi][pi], lay, fp_pad_ps[fi][pi], opts.include_refdes, prec)
-            }
-        }
-        let gr_set = std.bytes.Bytes.new()
-        emit_layer_graphics(mut gr_set, mut dicts, board, lay, mut nets, prec)
-        // Vias the mask leaves open share a set with the tracks it does.
-        let holes_in = std.bytes.Bytes.new()
-        if lay == "F.Mask" || lay == "B.Mask" {
-            let k: u64 = if lay == "F.Mask" { 0 } else { 1 }
-            for vi in 0..board.vias.len() {
-                if !via_open[vi][k] { continue }
-                let via = board.vias[vi]
-                let size = mask_opening(via, if k == 0 { "F.Cu" } else { "B.Cu" })
-                holes_in.push_str("<Pad padstackDefRef=\""); holes_in.push_str(via_ps[vi].0)
-                holes_in.push_str("\"><Location x=\""); push_length(mut holes_in, via.x, prec)
-                holes_in.push_str("\" y=\""); push_length(mut holes_in, -via.y, prec)
-                holes_in.push_str("\"/><StandardPrimitiveRef id=\""); holes_in.push_str(intern_pad_std_prim(mut dicts, "circle", size, size, 0, prec)); holes_in.push_str("\"/></Pad>")
-            }
-        }
-        if !holes_in.is_empty() {
-            let had = gr_set.to_str() ?? ""
-            let opened = "          <Set><Features><UserSpecial>"
-            let all = std.bytes.Bytes.new()
-            if had.starts_with(opened) {
-                let end = had.find("</Set>") ?? 0
-                all.push_str("          <Set padUsage=\"VIA\">"); all.push_str(had[15..end]); all.push_bytes(holes_in.view_of()); all.push_str(had[end..had.len()])
-            } else {
-                all.push_str("          <Set padUsage=\"VIA\">"); all.push_bytes(holes_in.view_of()); all.push_str("</Set>\n"); all.push_str(had)
-            }
-            gr_set = move all
-        }
-        if !pad_set.is_empty() || !gr_set.is_empty() {
-            lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, lay)); lf_buf.push_str("\">\n")
-            if !pad_set.is_empty() {
-                lf_buf.push_str("          <Set>"); lf_buf.push_bytes(pad_set.view_of()); lf_buf.push_str("</Set>\n")
-            }
-            lf_buf.push_bytes(gr_set.view_of())
-            lf_buf.push_str("        </LayerFeature>\n")
-        }
-    }
-
-    // 3) What covers, plugs and tents vias
-    for k in 0u64..6 {
-        if sides[k].is_empty() { continue }
-        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, sides[k]); lf_buf.push_str("\">\n          <Set>")
-        for vi in 0..board.vias.len() {
-            let via = board.vias[vi]
-            let size = side_size(via, k)
-            if size < 0 { continue }
-            let prim_id = intern_hollow_circle(mut dicts, size, prec)
-            lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(via_ps[vi].0)
-            lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
-            lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
-            lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
-        }
-        lf_buf.push_str("</Set>\n        </LayerFeature>\n")
-    }
-
-    // 4) Edge.Cuts LayerFeature (emit arcs and lines in exact board file order)
-    let edge = std.bytes.Bytes.new()
-    emit_layer_graphics(mut edge, mut dicts, board, "Edge.Cuts", mut nets, prec)
-    if !edge.is_empty() {
-        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, "Edge.Cuts")); lf_buf.push_str("\">\n")
-        lf_buf.push_bytes(edge.view_of())
-        lf_buf.push_str("        </LayerFeature>\n")
-    }
-
-    // 5) Graphic non-copper LayerFeatures (Silkscreen, Courtyard, Fab, User.*)
-    for l in layers {
-        let glay = canon_layer(l.name)
-        if glay.ends_with(".Cu") || glay.ends_with(".Mask") || glay.ends_with(".Paste") || glay.ends_with(".Adhesive") || glay == "Edge.Cuts" { continue }
-        let gbuf = std.bytes.Bytes.new()
-        for fi in 0..board.footprints.len() {
-            let fp = board.footprints[fi]
-            for pi in 0..fp.pads.len() {
-                if !pad_on_layer(fp.pads[pi], glay) { continue }
-                emit_pad_instance(mut gbuf, mut dicts, fp, fp.pads[pi], fp_pin_names[fi][pi], glay, fp_pad_ps[fi][pi], opts.include_refdes, prec)
-            }
-        }
-        if !gbuf.is_empty() {
-            let pads = gbuf
-            gbuf = std.bytes.Bytes.new()
-            gbuf.push_str("          <Set>"); gbuf.push_bytes(pads.view_of()); gbuf.push_str("</Set>\n")
-        }
-        emit_layer_graphics(mut gbuf, mut dicts, board, glay, mut nets, prec)
-        if !gbuf.is_empty() {
-            lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, glay)); lf_buf.push_str("\">\n")
-            lf_buf.push_bytes(gbuf.view_of())
-            lf_buf.push_str("        </LayerFeature>\n")
-        }
-    }
+    push_layers(mut lf_buf, mut dicts, board, mut stacks, mut nets, prec)
 
     // 6) Drill LayerFeature (F.Cu_B.Cu) & Rout LayerFeature (F.Cu_B.Cu_1)
     let hid: u64 = 1
@@ -3572,8 +3190,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, holes[hi].drill); lf_buf.push_str("\">\n")
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
-            if via_hole[vi] != hi { continue }
-            let (ps_id, _) = via_ps[vi]
+            // One with no ring anywhere has no padstack, and KiCad leaves its hole out.
+            if via_hole[vi] != hi || stacks.vias[vi].is_empty() { continue }
+            let ps_id = stacks.vias[vi].clone()
             lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(ps_id); lf_buf.push_str("\"")
             if opts.include_nets && !via.net.is_empty() {
                 lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut nets.aliases, mut dicts, opts.anonymize, via.net); lf_buf.push_str("\"")
@@ -3589,10 +3208,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             let fp = board.footprints[fi]
             for pi in 0..fp.pads.len() {
                 let pad = fp.pads[pi]
-                if pad.drill_nm <= 0 || is_drill_slot(pad) { continue }
+                if pad.drill_nm <= 0 || is_drill_slot(pad) || stacks.pads[fi][pi].is_empty() { continue }
                 let diam = round_drill(pad)
                 let plated = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
-                lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(fp_pad_ps[fi][pi]); lf_buf.push_str("\"")
+                lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(stacks.pads[fi][pi]); lf_buf.push_str("\"")
                 if opts.include_nets && !pad.net.is_empty() {
                     lf_buf.push_str(" net=\""); push_net(mut lf_buf, mut nets.aliases, mut dicts, opts.anonymize, pad.net); lf_buf.push_str("\"")
                 }
@@ -3601,7 +3220,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 lf_buf.push_str("\" platingStatus=\""); lf_buf.push_str(plated)
                 lf_buf.push_str("\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"")
                 push_length(mut lf_buf, pad.x, prec); lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -pad.y, prec)
-                close_hole(mut lf_buf, mut dicts, fp_pad_ps[fi][pi], pad.front_cut, pad.back_cut, prec)
+                close_hole(mut lf_buf, mut dicts, stacks.pads[fi][pi], pad.front_cut, pad.back_cut, prec)
                 hid += 1
             }
         }
@@ -3647,7 +3266,25 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         lf_buf.push_str("        </LayerFeature>\n")
     }
 
-    // 7) Filled and capped holes
+    // 7) What covers, plugs and tents vias
+    for k in 0u64..6 {
+        if sides[k].is_empty() { continue }
+        lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, sides[k]); lf_buf.push_str("\">\n          <Set>")
+        for vi in 0..board.vias.len() {
+            let via = board.vias[vi]
+            let size = side_size(via, k)
+            if size < 0 { continue }
+            let stack = via_stack(mut stacks, mut dicts, vi, via, prec)
+            let prim_id = intern_hollow_circle(mut dicts, size, prec)
+            lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(stack)
+            lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
+            lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
+            lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
+        }
+        lf_buf.push_str("</Set>\n        </LayerFeature>\n")
+    }
+
+    // 8) Filled and capped holes
     for capped in [false, true] {
         for hi in 0..holes.len() {
             let name = if capped { holes[hi].cap.clone() } else { holes[hi].fill.clone() }
@@ -3656,8 +3293,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             for vi in 0..board.vias.len() {
                 let via = board.vias[vi]
                 if via_hole[vi] != hi || !(if capped { via.capping } else { via.filling }) { continue }
+                let stack = via_stack(mut stacks, mut dicts, vi, via, prec)
                 let prim = intern_hollow_circle(mut dicts, via.drill_nm, prec)
-                lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(via_ps[vi].0)
+                lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(stack)
                 lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
                 lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
                 lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim); lf_buf.push_str("\"/></Pad>")
@@ -3702,15 +3340,19 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     }
     for i in 0..holes.len() {
         if !holes[i].drill.is_empty() { declared_layers.push((holes[i].drill.clone(), "DRILL", "ALL", spans[i].clone())) }
-        if !holes[i].rout.is_empty() { declared_layers.push((holes[i].rout.clone(), "ROUT", "ALL", spans[i].clone())) }
     }
+    for i in 0..holes.len() { if !holes[i].rout.is_empty() { declared_layers.push((holes[i].rout.clone(), "ROUT", "ALL", spans[i].clone())) } }
     for k in 0u64..6 {
         if !sides[k].is_empty() { declared_layers.push((sides[k].clone(), if k == 2 || k == 3 { "HOLEFILL" } else { "COATINGNONCOND" }, if k % 2 == 0 { "TOP" } else { "BOTTOM" }, "")) }
     }
     for i in 0..holes.len() {
         let (lo, hi) = holes[i].span
         let side = if lo == 0 && hi == through.1 { "ALL" } else if lo == 0 { "TOP" } else if hi == through.1 { "BOTTOM" } else { "INTERNAL" }
-        if !holes[i].fill.is_empty() { declared_layers.push((holes[i].fill.clone(), "HOLEFILL", side.clone(), spans[i].clone())) }
+        if !holes[i].fill.is_empty() { declared_layers.push((holes[i].fill.clone(), "HOLEFILL", side, spans[i].clone())) }
+    }
+    for i in 0..holes.len() {
+        let (lo, hi) = holes[i].span
+        let side = if lo == 0 && hi == through.1 { "ALL" } else if lo == 0 { "TOP" } else if hi == through.1 { "BOTTOM" } else { "INTERNAL" }
         if !holes[i].cap.is_empty() { declared_layers.push((holes[i].cap.clone(), "COATINGCOND", side, spans[i].clone())) }
     }
 
@@ -3731,24 +3373,51 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         flex_tail = flex_step(opts.structure, bend_line, strip_line, prec)
     }
 
+    // Profile (Polygon CW in Y-up, Cutouts CCW in Y-up, directly inside Profile)
+    let loops = one_outline(extract_edge_loops(board), board)
+    // A pair of intersecting internal contours makes one cutout. Keep
+    // the original vertices when no contours merge.
+    if loops.len() > 2 {
+        let holes = kicad_plot.PolySet.new()
+        for i in 1..loops.len() {
+            let points: Vec<kicad_plot.P> = []
+            for pt in loops[i] { points.push(kicad_plot.P { x: pt.x, y: pt.y }) }
+            holes.add(points)
+        }
+        let joined = (move holes).simplified()
+        if joined.polys.len()+1 < loops.len() {
+            let merged: Vec<Vec<kicad_cli.model.Pt>> = [loops[0].clone()]
+            for poly in joined.polys {
+                let hole: Vec<kicad_cli.model.Pt> = []
+                for pt in poly[0] { hole.push(kicad_cli.model.Pt { x: pt.x, y: pt.y }) }
+                merged.push(move hole)
+            }
+            loops = move merged
+        }
+    }
+    let declared_kinds: Vec<(str, str)> = []
+    for dl in declared_layers { declared_kinds.push((dl.1.clone(), dl.2.clone())) }
+
     // Assemble final IPC-2581C XML document
     let out = std.bytes.Bytes.with_capacity(lf_buf.len() + 32768)
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push_str("<IPC-2581 revision=\"C\" xmlns=\"http://webstds.ipc.org/2581\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xsi:schemaLocation=\"http://webstds.ipc.org/2581 http://webstds.ipc.org/2581/IPC-2581C.xsd\">\n")
 
     out.push_str("  <Content roleRef=\"Owner\">\n")
-    out.push_str("    <FunctionMode mode=\"USERDEF\" sectionKey=\"KBCASUMPLRDOEF\"/>\n")
-    out.push_str("    <StepRef name=\""); push_xml_esc(mut out, board.name); out.push_str("\"/>\n")
+    out.push_str("    <FunctionMode mode=\"USERDEF\" sectionKey=\"")
+    out.push_str(section_key(declared_kinds, !dicts.ps_entries.is_empty(), !board.footprints.is_empty(), !loops.is_empty())); out.push_str("\"/>\n")
+    out.push_str("    <StepRef name=\""); push_xml_esc(mut out, board_name); out.push_str("\"/>\n")
     for dl in declared_layers {
         out.push_str("    <LayerRef name=\""); push_xml_esc(mut out, dl.0); out.push_str("\"/>\n")
     }
-    if !board.footprints.is_empty() { out.push_str("    <BomRef name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\"/>\n    <AvlRef name=\"Primary_Vendor_List\"/>\n") }
+    if !board.footprints.is_empty() { out.push_str("    <BomRef name=\""); push_xml_esc(mut out, bom_name); out.push_str("\"/>\n    <AvlRef name=\"Primary_Vendor_List\"/>\n") }
     out.push_str("    <DictionaryColor>\n")
     for si in 0..stack.len() {
-        let sheet = stack[si].layer.starts_with("dielectric ")
-        let .Some((red, green, blue)) = stack_rgb(stack[si].color, sheet) else { continue }
-        out.push_str("      <EntryColor id=\""); push_xml_esc(mut out, if sheet { sheet_names[si].clone() } else { label_of(dicts, canon_layer(stack[si].layer)) })
-        out.push_str("_1\"><Color r=\"$red\" g=\"$green\" b=\"$blue\"/></EntryColor>\n")
+        if colour_names[si].is_empty() { continue }
+        out.push_str("      <EntryColor id=\""); push_xml_esc(mut out, colour_names[si]); out.push_str("\"><Color")
+        // A name KiCad does not know has no colour.
+        if stack_rgb(stack[si].color, stack[si].layer.starts_with("dielectric ")) is .Some((red, green, blue)) { out.push_str(" r=\"$red\" g=\"$green\" b=\"$blue\"") }
+        out.push_str("/></EntryColor>\n")
     }
     out.push_str("    </DictionaryColor>\n")
     out.push_str("    <DictionaryLineDesc units=\"$unit\">\n")
@@ -3773,9 +3442,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("  </Content>\n")
 
     out.push_str("  <LogisticHeader>\n")
-    out.push_str("    <Role id=\"Owner\" roleFunction=\"OWNER\"/>\n")
-    out.push_str("    <Enterprise id=\"Backplane\" code=\"BP\"/>\n")
-    out.push_str("    <Person name=\"kicad-blood\" enterpriseRef=\"Backplane\" roleRef=\"Owner\"/>\n")
+    out.push_str("    <Role id=\"Owner\" roleFunction=\"SENDER\"/>\n")
+    out.push_str("    <Enterprise id=\"UNKNOWN\" code=\"NONE\"/>\n")
+    out.push_str("    <Person name=\"UNKNOWN\" enterpriseRef=\"UNKNOWN\" roleRef=\"Owner\"/>\n")
     out.push_str("  </LogisticHeader>\n")
     out.push_str("  <HistoryRecord number=\"1\" origination=\"2026-01-01T00:00:00\" software=\"KiCad EDA\" lastChange=\"2026-01-01T00:00:00\">\n")
     out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"NO COMMENT\" label=\"NO LABEL\">\n")
@@ -3786,10 +3455,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     // BOM (grouped by OEMDesignNumberRef = fp_part_name)
     let rev_str = if !opts.bom_rev.is_empty() { opts.bom_rev } else if !board.revision.is_empty() { board.revision } else { "1.0" }
     let before_bom = out.len()
-    out.push_str("  <Bom name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\">\n")
-    out.push_str("    <BomHeader assembly=\""); push_xml_esc(mut out, board.name)
-    out.push_str("_2\" revision=\""); push_xml_esc(mut out, rev_str)
-    out.push_str("\">\n      <StepRef name=\""); push_xml_esc(mut out, board.name); out.push_str("\"/>\n    </BomHeader>\n")
+    out.push_str("  <Bom name=\""); push_xml_esc(mut out, bom_name); out.push_str("\">\n")
+    out.push_str("    <BomHeader revision=\""); push_xml_esc(mut out, rev_str)
+    out.push_str("\" assembly=\""); push_xml_esc(mut out, assembly_name)
+    out.push_str("\">\n      <StepRef name=\""); push_xml_esc(mut out, board_name); out.push_str("\"/>\n    </BomHeader>\n")
     // KiCad assigns aliases while collecting connected pins, then on the
     // BOM pass for footprints without a net (including mounting holes).
     let ordinals: Vec<u64> = []
@@ -3819,7 +3488,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             bom_groups.insert(key.clone(), [fi])
         }
     }
-    for key in bom_order {
+    let by_name = bom_order.clone()
+    by_name.sort()
+    for key in by_name {
         if bom_groups.get_view(key) is .Some(idxs) {
             let first = board.footprints[idxs[0]]
             let cat = if first.pads.is_empty() || first.exclude_from_bom { "DOCUMENT" } else { "ELECTRICAL" }
@@ -3852,6 +3523,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 }
             }
             out.push_str("      <Characteristics category=\""); out.push_str(cat); out.push_str("\">\n")
+            props_keys.sort()
             for pk in props_keys {
                 let pv = props_map.lookup(pk) ?? ""
                 out.push_str("        <Textual definitionSource=\"KICAD\" textualCharacteristicName=\"")
@@ -3874,12 +3546,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     if !stack.is_empty() {
         for si in 0..stack.len() {
             let sm = stack[si]
-            let sref = if sm.layer.starts_with("dielectric ") {
-                sheet_names[si].clone()
-            } else {
-                canon_layer(sm.layer)
-            }
-            out.push_str("      <Spec name=\"SPEC_"); push_xml_esc(mut out, sref); out.push_str("\">\n")
+            let sref = canon_layer(sm.layer)
+            out.push_str("      <Spec name=\""); push_xml_esc(mut out, spec_names[si]); out.push_str("\">\n")
             if sm.layer.ends_with(".Cu") || sm.kind == "copper" {
                 out.push_str("        <General type=\"MATERIAL\"><Property text=\"COPPER\"/></General>\n")
                 out.push_str("        <Conductor type=\"CONDUCTIVITY\"><Property unit=\"SIEMENS/M\" value=\"5.959E7\"/></Conductor>\n")
@@ -3926,9 +3594,18 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("    </CadHeader>\n")
     out.push_str("    <CadData>\n")
     for dl in declared_layers {
-        out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0)
-        out.push_str("\" layerFunction=\""); out.push_str(dl.1)
-        out.push_str("\" polarity=\"POSITIVE\" side=\""); out.push_str(dl.2); out.push_str("\"")
+        // Each kind of layer has its attributes in KiCad's own order.
+        let over = sides.contains(dl.0)
+        if over || dl.1 == "HOLEFILL" || dl.1 == "COATINGCOND" && !dl.3.is_empty() {
+            out.push_str("      <Layer layerFunction=\""); out.push_str(dl.1); out.push_str("\" polarity=\"POSITIVE\" name=\""); push_xml_esc(mut out, dl.0)
+            out.push_str("\" side=\""); out.push_str(dl.2); out.push_str("\"")
+        } else if dl.1 == "COATINGCOND" {
+            out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0); out.push_str("\" layerFunction=\"COATINGCOND\" side=\""); out.push_str(dl.2); out.push_str("\" polarity=\"POSITIVE\"")
+        } else {
+            out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0)
+            out.push_str("\" layerFunction=\""); out.push_str(dl.1)
+            out.push_str("\" polarity=\"POSITIVE\" side=\""); out.push_str(dl.2); out.push_str("\"")
+        }
         if dl.3.is_empty() {
             out.push_str("/>\n")
         } else {
@@ -3955,20 +3632,16 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     if !stack.is_empty() {
         for si in 0..stack.len() {
             let sm = stack[si]
-            let sref = if sm.layer.starts_with("dielectric ") {
-                sheet_names[si].clone()
-            } else {
-                canon_layer(sm.layer)
-            }
+            let sref = canon_layer(sm.layer)
             if has_coating && sref == "F.Cu" {
                 out.push_str("          <StackupLayer layerOrGroupRef=\"COATING_TOP\" thickness=\"0.0\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\"")
                 out.push_u64(seq); out.push_str("\"><SpecRef id=\"SURFACE_FINISH\"/></StackupLayer>\n")
                 seq += 1
             }
-            out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, label_of(dicts, sref))
+            out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, sheet_names[si])
             out.push_str("\" thickness=\""); push_length(mut out, sm.thickness, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq)
-            out.push_str("\"><SpecRef id=\"SPEC_"); push_xml_esc(mut out, sref); out.push_str("\"/></StackupLayer>\n")
+            out.push_str("\"><SpecRef id=\""); push_xml_esc(mut out, spec_names[si]); out.push_str("\"/></StackupLayer>\n")
             seq += 1
             if has_coating && sref == "B.Cu" {
                 out.push_str("          <StackupLayer layerOrGroupRef=\"COATING_BOTTOM\" thickness=\"0.0\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\"")
@@ -3982,35 +3655,21 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str(flex_stackups(opts.structure, dicts, prec))
 
     // Step
-    out.push_str("      <Step name=\""); push_xml_esc(mut out, board.name); out.push_str("\" type=\"BOARD\">\n")
-    out.push_str("        <Datum x=\"0.0\" y=\"0.0\"/>\n")
+    out.push_str("      <Step name=\""); push_xml_esc(mut out, board_name); out.push_str("\" type=\"BOARD\">\n")
     if opts.include_refdes {
         out.push_str("        <NonstandardAttribute name=\"FOOTPRINT_COUNT\" type=\"INTEGER\" value=\"")
         out.push_u64(board.footprints.len()); out.push_str("\"/>\n")
     }
 
-    // Profile (Polygon CW in Y-up, Cutouts CCW in Y-up, directly inside Profile)
-    let loops = one_outline(extract_edge_loops(board), board)
-    // A pair of intersecting internal contours makes one cutout. Keep
-    // the original vertices when no contours merge.
-    if loops.len() > 2 {
-        let holes = kicad_plot.PolySet.new()
-        for i in 1..loops.len() {
-            let points: Vec<kicad_plot.P> = []
-            for pt in loops[i] { points.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-            holes.add(points)
-        }
-        let joined = (move holes).simplified()
-        if joined.polys.len()+1 < loops.len() {
-            let merged: Vec<Vec<kicad_cli.model.Pt>> = [loops[0].clone()]
-            for poly in joined.polys {
-                let hole: Vec<kicad_cli.model.Pt> = []
-                for pt in poly[0] { hole.push(kicad_cli.model.Pt { x: pt.x, y: pt.y }) }
-                merged.push(move hole)
-            }
-            loops = move merged
-        }
+    let stacks_made = dicts.ps_entries.len()
+    for k in 0..stacks_made {
+        // Those the layers brought up come before the packages' own, right after the count.
+        let i = if !opts.include_refdes { k } else if k < stacks_made - early { early + k } else { k - (stacks_made - early) }
+        out.push_str("        <PadStackDef name=\""); out.push_str(dicts.ps_entries[i].0); out.push_str("\">\n")
+        out.push_str(dicts.ps_entries[i].1)
+        out.push_str("        </PadStackDef>\n")
     }
+    out.push_str("        <Datum x=\"0.0\" y=\"0.0\"/>\n")
     if !loops.is_empty() {
         out.push_str("        <Profile>")
         let outer = loops[0].clone()
@@ -4034,13 +3693,6 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             out.push_str("</Cutout>")
         }
         out.push_str("</Profile>\n")
-    }
-
-    // PadStackDefs
-    for i in 0..dicts.ps_entries.len() {
-        out.push_str("        <PadStackDef name=\""); out.push_str(dicts.ps_entries[i].0); out.push_str("\">\n")
-        out.push_str(dicts.ps_entries[i].1)
-        out.push_str("        </PadStackDef>\n")
     }
 
     // Packages
@@ -4097,7 +3749,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("  </Avl>\n")
     }
     out.push_str("</IPC-2581>\n")
-    out.to_str() ?? ""
+    set_in(out.to_str() ?? "")
 }
 
 test "ipc2581 emits PadStackDefs, rotation Xform, SlotCavity, and real Edge.Cuts polygon" {
