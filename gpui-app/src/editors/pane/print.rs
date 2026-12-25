@@ -630,7 +630,7 @@ pub(super) fn render(p: &Printing, c: &Choice, t: &Theme, cx: &mut Context<Kicad
             .child(button("print-go", Icon::Print, "Print", Some("Enter"), true, able, Act::Print));
     }
     div().absolute().inset_0().p(px(28.)).flex().items_center().justify_center().occlude().bg(t.overlay_backdrop()).child(
-        div().w(px(640.)).max_w_full().h(px(560.)).max_h_full().flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule()).text_size(px(11.)).text_color(t.text())
+        div().w(px(640.)).max_w_full().h(px(640.)).max_h_full().flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule()).text_size(px(11.)).text_color(t.text())
             .child(div().flex().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_b_1().border_color(t.line())
                 .child(icon(Icon::Print).size(px(15.)).text_color(t.accent()))
                 .child(div().text_size(px(12.)).child("Print"))

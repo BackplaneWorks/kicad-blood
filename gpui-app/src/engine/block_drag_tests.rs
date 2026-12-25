@@ -217,12 +217,13 @@ fn groups_hear_of_what_a_batch_does() {
 fn pads_keep_to_custom_rules_and_keepouts() {
     let area = |pads: &str| format!(r#"(zone (net "") (layer "F.Cu") (uuid "{}") (hatch edge 0.5) (keepout (tracks allowed) (vias allowed) (pads {pads}) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 42 17) (xy 46 17) (xy 46 23) (xy 42 23))))"#, id(40));
     let ask = |rule: &str, pads: &str, y: f64, to: XY| {
-        let text = open("ruled", &[track(8, "D", [14., y], [18., y]), area(pads)].concat()).text().unwrap();
+        let text = open("ruled", &[track(1, "A", [17., 20.], [12., 20.]), track(8, "D", [14., y], [18., y]), area(pads)].concat()).text().unwrap();
         let folder = std::env::temp_dir().join(format!("ruled-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let at = folder.join("ruled.kicad_pcb");
         std::fs::write(&at, text).unwrap();
-        std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{}}},"meta":{"filename":"ruled.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
+        // The tracks are thinner than the project allows, which must not switch its rules off.
+        std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_track_width":0.3}}},"meta":{"filename":"ruled.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
         std::fs::write(at.with_extension("kicad_dru"), format!("(version 1)\n{rule}")).unwrap();
         let mut doc = Document::open(&at).unwrap();
         let part = doc.find(&id(50)).unwrap();
@@ -360,7 +361,10 @@ fn largest_parts_take_so_long() {
             (ms(clock), clear)
         }).collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
-        println!("time: {pads} pads, {before} pairs too close before; hold {hold:.0} ms, moves {:.1} middle, {:.1} most, {} clear", all[12].0, all[23].0, all.iter().filter(|a| a.1).count());
+        // Back where it was nothing new is in the way, so all of it has to be asked about.
+        let clock = std::time::Instant::now();
+        let clear = doc.drag_lead(&held, [0.; 2], Way::Walk).unwrap().clear;
+        println!("time: {pads} pads, {before} pairs too close before; hold {hold:.0} ms, back where it was {:.1} ms ({clear}), moves {:.1} middle, {:.1} most, {} clear", ms(clock), all[12].0, all[23].0, all.iter().filter(|a| a.1).count());
     }
 }
 fn held_before(held: &Held) -> usize {

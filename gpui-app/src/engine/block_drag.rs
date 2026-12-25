@@ -101,6 +101,8 @@ struct Rigid {
     before: HashSet<(String, String)>,
     /// The portion that something was in the way of last time, which is asked about first.
     stuck: std::cell::Cell<usize>,
+    /// The project's settings and custom rules, as they were when it was picked up.
+    rules: [String; 2],
 }
 /// How many of them are asked about at a time: one that has no room ends the search.
 const PORTION: usize = 128;
@@ -389,6 +391,8 @@ impl Doc {
         let net = nets.first().cloned().unwrap_or_default();
         let board = self.folder.join(format!("{}.kicad_pcb", self.project));
         self.load_rules(&board, &net)?;
+        let (project, dru) = self.rules.texts();
+        let rules = [project.to_owned(), dru.to_owned()];
         // The engine gets a board ready for questions once for each state of it, 0.4 s on a big one.
         // Better now than in the middle of the drag. What it answers does not matter yet.
         if let Some(run) = runs.iter().find(|r| r.points.windows(2).any(|w| key(w[0]) != key(w[1]))) {
@@ -399,7 +403,7 @@ impl Doc {
         let named = |i: usize| Some(&self.items[i]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|t| uuid_text(t.uuid_hi, t.uuid_lo));
         let rigid: Option<Vec<String>> = (0..self.items.len()).filter(|i| all.contains(&self.ids[*i]) && matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
         let going = runs.iter().flat_map(|r| &r.from).map(|id| self.uuid(*id)).collect::<R<Vec<_>>>()?;
-        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default() });
+        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new(), stuck: Default::default(), rules: rules.clone() });
         rigid = match rigid {
             // An older engine does not know the question, and one that cannot read the project does not answer it.
             Some(r) => self.rigid_hits(&r, &r.moved, [0.; 2]).ok().flatten().map(|before| Rigid { before, ..r }),
@@ -506,7 +510,7 @@ impl Doc {
     /// What comes too close to what when all of it is moved by this much, by their UUIDs. None where
     /// the engine cannot say: an older one, a project that it does not read, or pads without a UUID.
     fn rigid_hits(&mut self, rigid: &Rigid, some: &[String], by: XY) -> R<Option<HashSet<(String, String)>>> {
-        let (project, rules) = self.rules.texts();
+        let [project, rules] = &rigid.rules;
         if project.is_empty() || some.is_empty() {
             return Ok(None);
         }
@@ -639,13 +643,18 @@ impl Doc {
         let fits = match &block.rigid {
             // It could say so where all was as it is.
             Some(r) => {
-                let portions: Vec<&[String]> = r.moved.chunks(PORTION).collect();
+                // First those that something was in the way of last time, then all others at once.
+                let first = r.stuck.get().min(r.moved.len() / PORTION) * PORTION;
+                let end = (first + PORTION).min(r.moved.len());
+                let rest = [&r.moved[..first], &r.moved[end..]].concat();
                 let mut fits = true;
-                for k in 0..portions.len() {
-                    let k = (r.stuck.get() + k) % portions.len();
-                    let hits = self.rigid_hits(r, portions[k], by)?.ok_or("What is dragged has changed meanwhile")?;
-                    if !(hits.is_subset(&r.before) && self.no_closer(block, by, &hits)?) {
-                        r.stuck.set(k);
+                for some in [&r.moved[first..end], &rest[..]].into_iter().filter(|s| !s.is_empty()) {
+                    let hits = self.rigid_hits(r, some, by)?.ok_or("What is dragged has changed meanwhile")?;
+                    let new = hits.difference(&r.before).next();
+                    if new.is_some() || !self.no_closer(block, by, &hits)? {
+                        if let Some(k) = new.and_then(|h| r.moved.iter().position(|m| *m == h.0)) {
+                            r.stuck.set(k / PORTION);
+                        }
                         fits = false;
                         break;
                     }
