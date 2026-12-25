@@ -70,6 +70,19 @@ def make(rng, folder):
     settings = {}
     if rng.random() < 0.3:
         settings = {"schematic": {"reuse_designators": False, "used_designators": "R1-6,U2,C1,C3-4"}}
+    # Suffixes tell the instances of a reused sheet apart: R1_A and R1_B.
+    suffixed = "SUFFIX" in os.environ
+    tails = {}
+    if suffixed:
+        settings.setdefault("schematic", {})["annotation"] = {"reused_sheet_suffixes": rng.random() < 0.85}
+        words = rng.choice([["_A", "_B", "_C", "_D", "_E"], ["_A", "_B", "_C", "_D", "_E"], ["1", "2", "A", "B", "_B"], ["", "_X", "_X_X", "X", "0"], ["_A", "_A", "", "_B", "_B"]])
+        turn = 0
+        for n in names:
+            for kid, _ in children[n]:
+                tails[kid] = words[turn % 5] if rng.random() < 0.9 else rng.choice(words)
+                turn += 1
+    tail = lambda p: "".join(tails.get(k, "") for k in p.split("/"))
+    known = rng.random() < 0.8
     (folder / "p.kicad_pro").write_text(json.dumps(settings))
     grid = [n * 1.27 for n in range(20, 60, 4)]
     pool = ["?", "?", "1", "2", "3", "4", "7", "12", "007", "101", ""]
@@ -87,6 +100,11 @@ def make(rng, folder):
             at = []
             for p in paths[n]:
                 at.append((p, prefix + rng.choice(pool), rng.randint(1, PARTS[kind])))
+            if suffixed:
+                if rng.random() < 0.8:
+                    at = [(p, at[0][1], at[0][2] if rng.random() < 0.95 else u) for p, _, u in at]
+                if known:
+                    at = [(p, q if q.endswith("?") or rng.random() < 0.05 else q + tail(p), u) for p, q, u in at]
             # KiCad renames a second one in a file while it loads, so at most one a file.
             sid = dup if i == 0 and rng.random() < 0.2 else new_id(rng)
             inst = " ".join(f'(path "{p}" (reference "{r}") (unit {u}))' for p, r, u in at if rng.random() < 0.95)
@@ -99,7 +117,9 @@ def make(rng, folder):
             inst = " ".join(f'(path "{p}" (page "{pages[p + "/" + kid]}"))' for p in paths[n])
             out.append(f'(sheet (at {30 + 10 * (i % 3)} {40 + 20 * i}) (size 20 15) (stroke (width 0) (type solid)) '
                        f'(fill (color 0 0 0 0)) (uuid "{kid}") (property "Sheetname" "N{rng.randint(0, 3)}{i}" (at 0 0 0) {FONT}) '
-                       f'(property "Sheetfile" "{target}.kicad_sch" (at 0 0 0) {FONT}) (instances (project "p" {inst})))')
+                       f'(property "Sheetfile" "{target}.kicad_sch" (at 0 0 0) {FONT}) '
+                       + (f'(property "Reference Suffix" "{tails[kid]}" (at 0 0 0) {FONT}) ' if kid in tails else "")
+                       + f'(instances (project "p" {inst})))')
         if n == "p":
             out.append(f'(sheet_instances (path "/" (page "{pages[paths["p"][0]] or 1}")))')
         (folder / f"{n}.kicad_sch").write_text("\n".join(out) + "\n)\n")
@@ -173,9 +193,17 @@ def their_annotate(server, doc, ask):
     r.algo = {"incremental": w.AA_INCREMENTAL, "sheet_x100": w.AA_SHEET_X100, "sheet_x1000": w.AA_SHEET_X1000}[ask["algo"]]
     for k in ("reset_existing", "regroup_units", "recursive", "repair_timestamps"):
         setattr(r, k, ask.get(k, False))
+    c, t = base.module("common.commands.editor_commands"), base.module("common.types.enums")
+    items = c.GetItems(types=[t.KOT_SCH_SYMBOL])
+    items.header.document.CopyFrom(doc)
+    ids = []
+    for x in server.ask(items, c.GetItemsResponse).items:
+        one = base.module("schematic.schematic_types").SchematicSymbolInstance()
+        x.Unpack(one)
+        ids.append(one.id.value)
     a = server.ask(r, w.AnnotateSchematicResponse)
-    return dict(ids={c.symbol_id.value for c in a.changes}, changes=sorted(([c.sheet_path, c.value, c.unit, c.old_reference, c.new_reference] for c in a.changes), key=str),
-                total=a.total_symbols_checked, count=a.annotated_count, warnings=list(a.warnings))
+    return dict(give=dict(symbol_order=ids), ids={c.symbol_id.value for c in a.changes}, changes=sorted(([c.sheet_path, c.value, c.unit, c.old_reference, c.new_reference] for c in a.changes), key=str),
+                total=a.total_symbols_checked, count=a.annotated_count, warnings=sorted(a.warnings))
 
 
 def our_annotate(a):
@@ -183,7 +211,7 @@ def our_annotate(a):
         return dict(error=a["error"])
     return dict(changes=sorted(([c["sheet_path"], c["value"], c["unit"], c["old_reference"], c["new_reference"]]
                                 for c in a["changes"]), key=str),
-                total=a["total_symbols_checked"], count=a["annotated_count"], warnings=a["warnings"])
+                total=a["total_symbols_checked"], count=a["annotated_count"], warnings=sorted(a["warnings"]))
 
 
 # ---- Library symbols on sheets ----
@@ -242,7 +270,13 @@ def make_placed(rng, folder):
     lib = " ".join(f'(symbol "{n}" ' + new[n][0].replace("%s", n) + ")" for n in names)
     (folder / "L.kicad_sym").write_text(f'(kicad_symbol_lib (version 20251024) (generator "x") {lib})')
     (folder / "sym-lib-table").write_text('(sym_lib_table (version 7) (lib (name "L") (type "KiCad") (uri "${KIPRJMOD}/L.kicad_sym") (options "") (descr "")))')
-    (folder / "p.kicad_pro").write_text("{}")
+    settings = {}
+    tails = {}
+    if "SUFFIX" in os.environ:
+        settings = {"schematic": {"annotate_start_num": rng.choice([0, 0, 3]), "annotation": {"reused_sheet_suffixes": rng.random() < 0.85, "method": rng.choice([0, 0, 1, 2])}}}
+        tails = dict(zip(kids, rng.choice([["_A", "_B"], ["_A", "_B"], ["7", "_B"], ["", "_B"], ["_B", "_A_B"], ["_A", "_A"]])))
+    tail = lambda p: "".join(tails.get(k, "") for k in p.split("/"))
+    (folder / "p.kicad_pro").write_text(json.dumps(settings))
     for f in ("p", "kid") if kids else ("p",):
         copies = {n: ("L:" + n, n, old[n]) for n in names}
         copies["A_1"] = ("A_1", "A_1", library_part(rng, "A_1"))
@@ -257,6 +291,8 @@ def make_placed(rng, folder):
             style = 1
             x, y = rng.randint(20, 80) * 1.27, rng.randint(20, 80) * 1.27
             at = [(p, f"{prefix.rstrip('?1')}{rng.randint(1, 5)}", rng.randint(1, units)) for p in paths[f]]
+            if tails and rng.random() < 0.8:
+                at = [(p, at[0][1] + tail(p), at[0][2]) for p, _, _ in at]
             props = [("Reference", at[0][1]), ("Value", rng.choice(["mine", key])), ("Footprint", ""), ("Datasheet", ""), ("Description", "")]
             props += [(f"F{i}", "own") for i in rng.sample(range(6), rng.randint(0, 2))]
             rows = []
@@ -278,7 +314,8 @@ def make_placed(rng, folder):
         if f == "p":
             sheets = " ".join(f'(sheet (at {30 + 30 * i} 40) (size 20 15) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{k}") '
                               f'(property "Sheetname" "K{i}" (at 0 0 0) {FONT}) (property "Sheetfile" "kid.kicad_sch" (at 0 0 0) {FONT}) '
-                              f'(instances (project "p" (path "/{ids["p"]}" (page "{i + 2}")))))' for i, k in enumerate(kids)) + ' (sheet_instances (path "/" (page "1")))'
+                              + (f'(property "Reference Suffix" "{tails[k]}" (at 0 0 0) {FONT}) ' if tails else "")
+                              + f'(instances (project "p" (path "/{ids["p"]}" (page "{i + 2}")))))' for i, k in enumerate(kids)) + ' (sheet_instances (path "/" (page "1")))'
         (folder / f"{f}.kicad_sch").write_text(
             f'(kicad_sch (version 20251024) (generator "eeschema") (generator_version "9.99") (uuid "{ids[f]}") (paper "A4")\n(lib_symbols {libs})\n'
             + "\n".join(body) + f"\n{sheets})\n")
@@ -318,7 +355,7 @@ def placed_state(folder, ids):
             if not (fresh and any("body_styles" == z[0] for z in libs.get(key) or [])):
                 row.append(sorted(pins, key=str))
             if fresh and any("power" == z[0] for z in libs.get(key) or []) or fresh and "#PWR" in str(row):
-                row = json.loads(re.sub(r'"(#PWR|U|R|IC|J)\d+"', '"P"', json.dumps(row)))
+                row = json.loads(re.sub(r'"(#PWR|U|R|IC|J)(0?)\d+', r'"P\2', json.dumps(row)))
             rows.append(row)
         out[f.name] = rows
     return out
@@ -333,6 +370,13 @@ def place_request(rng, root):
         ask["reference"] = rng.choice(["U7", "bad ref", "Q?"])
     if ids and rng.random() < 0.3:
         ask["sheet"] = ids[0]
+    if "SUFFIX" in os.environ:
+        kids = re.findall(r'\(uuid "([^"]+)"\) \(property "Sheetname"', root.read_text())
+        top = re.search(r'\(uuid "([^"]+)', root.read_text())[1]
+        if kids and rng.random() < 0.7:
+            ask["sheet"] = f"/{top}/{rng.choice(kids)}"
+        if "reference" in ask:
+            ask["reference"] = rng.choice(["U7", "U1", "U2", "R3", "Q?", "bad ref"]) + rng.choice(["", "_A", "_B", "_A_B", "7"])
     return ask
 
 
@@ -350,7 +394,18 @@ def their_place(server, doc, ask):
     a = server.ask(q, base.module("common.commands.library_commands").PlaceFromLibraryResponse)
     item = y.SchematicSymbolInstance()
     a.item.Unpack(item)
-    return dict(give=dict(id=item.id.value))
+    # KiCad gives power symbols numbers that are taken.
+    return dict(give=dict(id=item.id.value), reference=unnumbered(item.reference_field.text.text))
+
+
+def unnumbered(name):
+    return re.sub(r"^(#\D+0?|\D+0)\d+", r"\1", name)
+
+
+def our_place(a):
+    if a["error"]:
+        return dict(error=a["error"])
+    return dict(reference=unnumbered(a["reference"]))
 
 
 def update_request(rng, root):
@@ -557,7 +612,7 @@ def pins_state(folder, _ids):
 OPS = {"SyncSheetPins": (pins_request, their_pins, our_pins, pins_state, make_pins),
        "SetSchematicErcRules": (rules_request, their_rules, our_rules, rules_state, make_rules),
        "AnnotateSchematic": (annotate_request, their_annotate, our_annotate, references, make),
-       "PlaceSymbolFromLibrary": (place_request, their_place, lambda a: dict(error=a["error"]) if a["error"] else {}, placed_state, make_placed),
+       "PlaceSymbolFromLibrary": (place_request, their_place, our_place, placed_state, make_placed),
        "UpdateSymbolsFromLibrary": (update_request, their_update, our_update, placed_state, make_placed)}
 
 
@@ -577,6 +632,32 @@ def apart(x, y):
 
 WROTE = []
 KEEP = os.environ.get("KEEP")
+
+
+def fill_in(a, b, symbol):
+    """KiCad leaves the other instances of the sheet out of a new symbol, and they take what the one it writes has. But
+    suffixes the project doesn't use come off that one when the file is read again, and so off the others."""
+    pro = a / "p.kicad_pro"
+    if json.loads(pro.read_text()).get("schematic", {}).get("annotation", {}).get("reused_sheet_suffixes", True):
+        return
+    start = lambda text: text.index("(instances", text.index(f'(uuid "{symbol}")'))
+    for f in a.rglob("*.kicad_sch"):
+        x, y = f.read_text(), (b / f.relative_to(a)).read_text()
+        if f'(uuid "{symbol}")' not in x or f'(uuid "{symbol}")' not in y:
+            continue
+        i, j = start(x), start(y)
+        row = re.compile(r'\s*\(path ("[^"]+")\s*\(reference ("(?:[^"\\]|\\.)*")\)\s*\(unit (\d+)\)\s*\)')
+        rows = lambda text, at: {m[1]: (m[2], m[3]) for m in iter_rows(row, text, text.index("(path", at))}
+        at = x.index("(path", i)
+        have = rows(x, i)
+        name = next(iter(have.values()))[0]
+        f.write_text(x[:at] + "".join(f"(path {p} (reference {name}) (unit {u})) " for p, (_, u) in rows(y, j).items() if p not in have) + x[at:])
+
+
+def iter_rows(row, text, at):
+    while m := row.match(text, at):
+        yield m
+        at = m.end()
 
 
 def bad_so_far(a, b, state, ids):
@@ -640,10 +721,13 @@ def run(server, probe, op, rng, given, work):
     if "not supported yet" in reply["error"] or "saved by KiCad 6" in reply["error"]:
         return ask, "refused"
     bad = []
+    mine, theirs = (json.loads(json.dumps(x).replace(str(side), "")) for x, side in ((mine, b), (theirs, a)))
     if mine != theirs:
         bad.append(("reply", theirs, mine))
     if state in (placed_state, pins_state) and "error" not in theirs:
         # KiCad puts both in its own words.
+        if state is placed_state and "id" in ask:
+            fill_in(a, b, ask["id"])
         for side in (a, b):
             doc = server.ask(projects.OpenDocument(type=types.DOCTYPE_SCHEMATIC, path=str(side / root)), projects.OpenDocumentResponse).document
             server.ask(projects.SaveDocument(document=doc), empty_pb2.Empty)
@@ -699,7 +783,7 @@ def main():
                     if bad:
                         different += 1
                         if different <= o.show:
-                            print(op, n, given or "", json.dumps(ask))
+                            print(op, n, given or "", json.dumps({k: v for k, v in ask.items() if k != "symbol_order"}))
                             for what, x, y in bad:
                                 print("  ", what, "\n    kicad", json.dumps(only(x, y))[:1500], "\n    ours ", json.dumps(only(y, x))[:1500])
     finally:

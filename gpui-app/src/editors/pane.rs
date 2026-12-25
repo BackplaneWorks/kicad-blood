@@ -2629,6 +2629,7 @@ impl KicadBloodPane {
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
             let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+            let before = export_snapshot(&out, is_dir_output, format);
             let mut cmd = std::process::Command::new(&cli);
             #[cfg(windows)]
             {
@@ -2653,7 +2654,7 @@ impl KicadBloodPane {
                 .map_err(|e| format!("{}: {e}", cli.display()))?;
             // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
             let said = String::from_utf8_lossy(&run.stderr);
-            let written = fresh_export_written(&out, is_dir_output, began);
+            let written = fresh_export_written(&out, is_dir_output, format, &before, began);
             if run.status.success() && !said.contains("exited with status") && written {
                 Ok(())
             } else {
@@ -4775,7 +4776,7 @@ fn export_output_target(
         Pdf => (
             "pdf",
             if domain == "pcb" {
-                dir.join(format!("{stem}-pcb.pdf"))
+                dir.join(format!("{stem}.pcb.pdf"))
             } else {
                 dir.join(format!("{stem}.pdf"))
             },
@@ -4783,14 +4784,14 @@ fn export_output_target(
         ),
         Svg => {
             if domain == "pcb" {
-                ("svg", dir.join(format!("{stem}-pcb.svg")), false)
+                ("svg", dir.join(format!("{stem}.pcb.svg")), false)
             } else {
                 ("svg", dir.to_path_buf(), true)
             }
         }
         Dxf => {
             if domain == "pcb" {
-                ("dxf", dir.join(format!("{stem}-pcb.dxf")), false)
+                ("dxf", dir.join(format!("{stem}.pcb.dxf")), false)
             } else {
                 ("dxf", dir.to_path_buf(), true)
             }
@@ -4803,16 +4804,73 @@ fn export_output_target(
     }
 }
 
-fn fresh_export_written(out: &Path, is_dir: bool, began: std::time::SystemTime) -> bool {
-    if !is_dir {
-        return std::fs::metadata(out)
-            .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|at| at >= began));
+type ExportSnapshot =
+    std::collections::BTreeMap<std::ffi::OsString, (u64, Option<std::time::SystemTime>)>;
+
+fn export_matches_ext(format: ui::ExportFormat, path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match format {
+        ui::ExportFormat::Gerbers => {
+            matches!(
+                ext.as_str(),
+                "gbr" | "gbrjob" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp"
+            ) || ext
+                .strip_prefix("gm")
+                .or_else(|| ext.strip_prefix('g'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }
+        ui::ExportFormat::ExcellonDrill => matches!(ext.as_str(), "drl" | "xln" | "txt"),
+        ui::ExportFormat::Svg => ext == "svg",
+        ui::ExportFormat::Dxf => ext == "dxf",
+        _ => true,
     }
-    std::fs::read_dir(out).is_ok_and(|entries| {
-        entries.flatten().any(|e| {
-            e.metadata()
-                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|at| at >= began))
-        })
+}
+
+fn export_snapshot(out: &Path, is_dir: bool, format: ui::ExportFormat) -> ExportSnapshot {
+    let mut snap = ExportSnapshot::new();
+    if !is_dir {
+        if let Ok(m) = std::fs::metadata(out) {
+            if m.is_file() {
+                if let Some(name) = out.file_name() {
+                    snap.insert(name.to_os_string(), (m.len(), m.modified().ok()));
+                }
+            }
+        }
+        return snap;
+    }
+    if let Ok(entries) = std::fs::read_dir(out) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !export_matches_ext(format, &path) {
+                continue;
+            }
+            if let Ok(m) = entry.metadata() {
+                if m.is_file() {
+                    snap.insert(entry.file_name(), (m.len(), m.modified().ok()));
+                }
+            }
+        }
+    }
+    snap
+}
+
+fn fresh_export_written(
+    out: &Path,
+    is_dir: bool,
+    format: ui::ExportFormat,
+    before: &ExportSnapshot,
+    began: std::time::SystemTime,
+) -> bool {
+    let after = export_snapshot(out, is_dir, format);
+    after.iter().any(|(name, &(len, mtime))| match before.get(name) {
+        None => true,
+        Some(&(old_len, old_mtime)) => {
+            len != old_len || (mtime != old_mtime && mtime.is_some_and(|t| t >= began))
+        }
     })
 }
 
@@ -6075,29 +6133,40 @@ mod tests {
         let (_, pcb_pdf, _) = export_output_target(ui::ExportFormat::Pdf, "pcb", "amp", out_dir);
         let (_, sch_pdf, _) = export_output_target(ui::ExportFormat::Pdf, "sch", "amp", out_dir);
         assert_ne!(pcb_pdf, sch_pdf, "PCB and Schematic PDFs must not collide");
-        assert!(pcb_pdf.ends_with("amp-pcb.pdf"));
+        assert!(pcb_pdf.ends_with("amp.pcb.pdf"));
         assert!(sch_pdf.ends_with("amp.pdf"));
 
         let (_, pcb_svg, pcb_svg_dir) = export_output_target(ui::ExportFormat::Svg, "pcb", "amp", out_dir);
         let (_, sch_svg, sch_svg_dir) = export_output_target(ui::ExportFormat::Svg, "sch", "amp", out_dir);
         assert!(!pcb_svg_dir && sch_svg_dir);
-        assert!(pcb_svg.ends_with("amp-pcb.svg"));
+        assert!(pcb_svg.ends_with("amp.pcb.svg"));
         assert_eq!(sch_svg, out_dir);
 
         let (_, pcb_dxf, pcb_dxf_dir) = export_output_target(ui::ExportFormat::Dxf, "pcb", "amp", out_dir);
         let (_, sch_dxf, sch_dxf_dir) = export_output_target(ui::ExportFormat::Dxf, "sch", "amp", out_dir);
         assert!(!pcb_dxf_dir && sch_dxf_dir);
-        assert!(pcb_dxf.ends_with("amp-pcb.dxf"));
+        assert!(pcb_dxf.ends_with("amp.pcb.dxf"));
+        assert_ne!(pcb_dxf, out_dir.join("amp-pcb.dxf"), "must not collide with child sheet named pcb");
         assert_eq!(sch_dxf, out_dir);
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
         let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        // Preexisting Gerber and unchanged recent drill file must NOT satisfy a zero-output drill run
+        std::fs::write(tmp.path().join("amp-F_Cu.gbr"), "%FSLAX46Y46*%\n").unwrap();
+        std::fs::write(tmp.path().join("amp.drl"), "M48\nM30\n").unwrap();
+        let before_drill = export_snapshot(tmp.path(), true, ui::ExportFormat::ExcellonDrill);
         assert!(
-            !fresh_export_written(tmp.path(), true, began),
-            "empty pre-created directory must not count as a successful export"
+            !fresh_export_written(tmp.path(), true, ui::ExportFormat::ExcellonDrill, &before_drill, began),
+            "unchanged preexisting drill and unrelated Gerber must not count as a fresh drill export"
         );
-        std::fs::write(tmp.path().join("amp.dxf"), "0\nEOF\n").unwrap();
-        assert!(fresh_export_written(tmp.path(), true, began));
+        std::fs::write(tmp.path().join("amp-NPTH.drl"), "M48\nT1C0.8\nM30\n").unwrap();
+        assert!(fresh_export_written(
+            tmp.path(),
+            true,
+            ui::ExportFormat::ExcellonDrill,
+            &before_drill,
+            began
+        ));
     }
 }
 

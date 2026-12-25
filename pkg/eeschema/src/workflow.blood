@@ -38,6 +38,8 @@ struct Symbol {
 struct Book {
     root: str, project: str, files: Vec<File>, places: Vec<Place>, symbols: Vec<Symbol>, settings: eeschema.erc.Settings,
     pro: str = "", pro_text: str = "",
+    /// References in memory have no suffix: `open` takes them off and `set_references` puts them back.
+    suffixes: eeschema.erc.SuffixFacts = eeschema.erc.SuffixFacts {},
 }
 
 // ---- Reading ----
@@ -281,6 +283,17 @@ fn open(root: str, texts: Map<str, str>) -> Book needs { std.sys.Fs } fails { Re
             if book.files[i].head(k) == "symbol" { book.symbols.push(read_symbol(book.files[i], i, k)) }
         }
     }
+    book.suffixes = eeschema.erc.suffix_facts(top, texts, settings, stem(top))
+    if !book.suffixes.bases.is_empty() {
+        for i in 0..book.symbols.len() {
+            for p in book.places {
+                if p.file != book.symbols[i].file { continue }
+                let .Some(base) = book.suffixes.bases.lookup(eeschema.erc.use_key(p.path, book.symbols[i].id)) else { continue }
+                let unit = (book.symbols[i].at.lookup(p.path) ?? ("", 1)).1
+                book.symbols[i].at.insert(p.path.clone(), (base, unit))
+            }
+        }
+    }
     for p in book.places {
         for i in 0..book.symbols.len() { if book.symbols[i].file == p.file { book.symbols[i].fill(p.path, book.project) } }
     }
@@ -426,6 +439,24 @@ fn Book.shown(b: Book, s: Symbol, reference: str, unit: i64) -> str {
     "$reference${b.settings.unit_text(unit.to_u64())}"
 }
 
+/// The same on a sheet, with its suffix.
+fn Book.shown_on(b: Book, s: Symbol, path: str, reference: str, unit: i64) -> str {
+    let out = b.shown(s, reference, unit)
+    if reference.ends_with("?") { out } else { "$out${b.suffix(path)}" }
+}
+
+/// The suffix of a sheet, if the project uses them.
+fn Book.suffix(b: Book, path: str) -> str { if b.settings.reused_sheet_suffixes { b.suffixes.sheets.lookup(path) ?? "" } else { "" } }
+
+/// The suffix of the whole part, which can be that of another unit's sheet.
+fn Book.package_suffix(b: Book, s: Symbol, path: str) -> str { b.suffixes.packages.lookup(eeschema.erc.use_key(path, s.id)) ?? b.suffix(path) }
+
+/// The reference of the whole part on a sheet.
+fn Book.part_on(b: Book, s: Symbol, path: str) -> str {
+    let base = s.on(path).0
+    if base.ends_with("?") { base } else { "$base${b.package_suffix(s, path)}" }
+}
+
 /// Power symbols and all others whose reference starts with `#`.
 fn Book.is_pseudo(b: Book, s: Symbol, path: str) -> bool {
     let p = b.part(s)
@@ -439,6 +470,14 @@ fn Book.set_references(mut b: Book, s: Symbol, given: Map<str, (str, i64)>) {
     let items: Vec<kicad_sexpr.Tree> = []
     let left = given.clone()
     for p in s.filled { if !left.contains(p) { left.insert(p.clone(), s.on(p)) } }
+    if !b.suffixes.sheets.is_empty() {
+        for p in b.places {
+            if p.file != s.file { continue }
+            let on = left.lookup(p.path) ?? s.on(p.path)
+            if !on.0.ends_with("?") { on.0 = "${on.0}${b.suffix(p.path)}" }
+            left.insert(p.path.clone(), on)
+        }
+    }
     let ordinal: Option<(str, i64)> = .None
     for p in b.places {
         if p.file == s.file {
@@ -554,7 +593,7 @@ fn Book.variable(b: Book, token: str, s: Symbol, place: u64, depth: u64) -> Opti
     let f = b.files[s.file]
     let key = eeschema.erc.upper(token)
     let here = b.places[place]
-    if key == "REFERENCE" { return .Some(b.shown(s, s.on(here.path).0, s.on(here.path).1)) }
+    if key == "REFERENCE" { return .Some(b.shown_on(s, here.path, s.on(here.path).0, s.on(here.path).1)) }
     for k in f.kids(s.node) {
         if f.head(k) != "property" { continue }
         let words = f.kids(k)
