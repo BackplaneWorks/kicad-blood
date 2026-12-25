@@ -334,7 +334,7 @@ fn a_pair_turns_away_from_its_vias() {
             for i in 0..16 {
                 let angle = f64::from(i) * std::f64::consts::PI / 8.;
                 let on = [to[0] + 6. * angle.cos(), to[1] + 6. * angle.sin()];
-                let leg = PairLeg { vias: Some((at, 0.6, 0.3)), ..PairLeg::new("B.Cu".into(), at) };
+                let leg = PairLeg { before: Before { traces: vec![], vias: vec![(at, whole.clone())] }, ..PairLeg::new("B.Cu".into(), at) };
                 let lead = doc.pair_lead(&s.nets, &leg, z, on, on, true, way, 0.05, None).unwrap();
                 if !lead.clear {
                     continue;
@@ -349,4 +349,84 @@ fn a_pair_turns_away_from_its_vias() {
     }
     println!("result: {seen} of 96 ways on");
     assert!(seen > 80, "{seen}");
+}
+
+/// A pair that comes back past its own earlier vias and traces, none of which is on the board yet.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn a_pair_keeps_off_what_it_drew_before() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("pair-loop.kicad_pcb");
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+(gr_rect (start 0 0) (end 60 60) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "40000000-0000-4000-8000-000000000099"))
+(segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
+(segment (start 5 30.45) (end 8 30.45) (width 0.2) (layer "F.Cu") (net "D-") (uuid "40000000-0000-4000-8000-000000000002")))"#).unwrap();
+    let rules = |holes: f64| std::fs::write(path.with_extension("kicad_pro"), format!(r#"{{"board":{{"design_settings":{{"rules":{{"min_hole_clearance":0.25,"min_hole_to_hole":{holes}}}}}}},"meta":{{"version":3}}}}"#)).unwrap();
+    rules(0.25);
+    let mut doc = Document::open(&path).unwrap();
+    let z = PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 };
+    let kind = |a: &str, b: &str, micro| Span { ends: [a.into(), b.into()], micro, size: if micro { 0.3 } else { 0.6 }, drill: if micro { 0.1 } else { 0.3 }, stack: None };
+    let (whole, micro, buried) = (kind("F.Cu", "B.Cu", false), kind("F.Cu", "In1.Cu", true), kind("In1.Cu", "In2.Cu", false));
+    let s = doc.pair_start([8., 30.], "F.Cu", 0.05).unwrap();
+    // The last leg goes right to left on `layer`, straight at the first via, whose place is `a`.
+    let a: Two = [[20., 30.], [20., 30.7]];
+    let b: Two = [[30., 30.], [30., 30.7]];
+    let mut ask = |vias: Vec<(Two, Span)>, traces: Vec<(String, Two<Vec<XY>>)>, layer: &str, to: XY, onto: Option<&Span>| {
+        let leg = PairLeg { before: Before { traces, vias }, ..PairLeg::new(layer.into(), b) };
+        doc.pair_lead(&s.nets, &leg, z, to, to, true, Way::Walk, 0.05, onto).unwrap()
+    };
+    // Only what the leg would run into: straight on past it at the height of the middle of the pair.
+    let past = [12., 30.35];
+    let plain = ask(vec![(b, buried.clone())], vec![], "In2.Cu", past, None);
+    assert!(plain.clear);
+    let hits = |lead: &PairLead| (0..2).map(|i| apart(&[a[i], a[i]], &lead.traces[1 - i])).fold(f64::MAX, f64::min);
+    // Askew, so that the trace of one goes over the via of the other.
+    let over: Two = [a[1], a[0]];
+    let crossed = |lead: &PairLead| (0..2).map(|i| apart(&[over[i], over[i]], &lead.traces[1 - i])).fold(f64::MAX, f64::min);
+    assert!(crossed(&plain) < 0.5 && hits(&plain) >= 0.);
+    let lead = ask(vec![(over, whole.clone()), (b, buried.clone())], vec![], "In2.Cu", past, None);
+    assert!(!lead.clear || crossed(&lead) >= 0.5 - 1e-5, "through a via that is there: {}", crossed(&lead));
+    // Micro vias that end on the layer above are not in its way.
+    let lead = ask(vec![(over, micro.clone()), (b, buried.clone())], vec![], "In2.Cu", past, None);
+    assert!(lead.clear && lead.traces == plain.traces);
+    // Its own earlier traces, on this layer and on another.
+    let across: Two<Vec<XY>> = [vec![[20., 25.], [20., 36.]], vec![[20.3, 25.], [20.3, 36.]]];
+    assert!(!ask(vec![(b, buried.clone())], vec![("In2.Cu".into(), across.clone())], "In2.Cu", past, None).clear);
+    assert!(ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone())], "In2.Cu", past, None).clear);
+    // New vias come down on those of another layer only where they reach it.
+    let onto = [20.1, 30.35];
+    let reach = |ask: &mut dyn FnMut(Vec<(Two, Span)>, Vec<(String, Two<Vec<XY>>)>, &str, XY, Option<&Span>) -> PairLead, span: &Span| {
+        let lead = ask(vec![(b, buried.clone())], vec![("F.Cu".into(), across.clone())], "In2.Cu", onto, Some(span));
+        let ends = lead.end.unwrap();
+        (lead.clear, (0..2).map(|i| apart(&[ends[i], ends[i]], &across[1 - i])).fold(f64::MAX, f64::min))
+    };
+    let (clear, off) = reach(&mut ask, &whole);
+    assert!(!clear || off >= 0.5 - 1e-5, "{off}");
+    let (clear, _) = reach(&mut ask, &buried);
+    assert!(clear);
+}
+
+/// Two vias of one net after another: their copper may touch, their holes keep the board's distance.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn holes_of_a_pair_keep_apart_on_one_net() {
+    let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for (holes, close, enough) in [(0.25, 0.5, 0.55), (0.4, 0.699_99, 0.7)] {
+        let path = folder.join(format!("pair-holes-{holes}.kicad_pcb"));
+        std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (setup (pad_to_mask_clearance 0))
+(segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
+(segment (start 5 31) (end 8 31) (width 0.2) (layer "F.Cu") (net "D-") (uuid "40000000-0000-4000-8000-000000000002")))"#).unwrap();
+        std::fs::write(path.with_extension("kicad_pro"), format!(r#"{{"board":{{"design_settings":{{"rules":{{"min_hole_to_hole":{holes}}}}}}},"meta":{{"version":3}}}}"#)).unwrap();
+        let mut doc = Doc::drawn_from(&std::fs::read(&path).unwrap()).unwrap();
+        doc.load_rules(&path, "D+").unwrap();
+        let whole = Span { ends: ["F.Cu".into(), "B.Cu".into()], micro: false, size: 0.6, drill: 0.3, stack: None };
+        let nets = ["D+".to_owned(), "D-".to_owned()];
+        let was: Two = [[20., 30.], [20., 31.5]];
+        let before = Before { traces: vec![], vias: vec![(was, whole.clone())] };
+        let ask = Ask { nets: &nets, layer: "B.Cu", sizes: PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 }, span: Some(&whole), before: &before, holes: doc.hole_rules() };
+        for (d, good) in [(close, false), (enough, true)] {
+            let to = was.map(|p| [p[0] + d, p[1]]);
+            let traces = [0, 1].map(|i| vec![was[i], to[i]]);
+            assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{holes} {d}");
+        }
+    }
 }
