@@ -128,6 +128,17 @@ fn routing_toggle_respects_the_local_stack() {
     let outer = ["F.Cu".into(), "B.Cu".into()];
     let inner = ["In1.Cu".into(), "In2.Cu".into()];
     let at = [12.5, 5.];
+    // A resolved destination alone would also pass with an engine that ignores via_kind.
+    let query = json!({
+        "from": 0, "toggle": {"top": 0, "bottom": 2},
+        "at": at_nm(at).unwrap(), "via_kind": "micro"
+    });
+    let reply = doc.engine.zone_read("route.layer_change", &query).unwrap();
+    let result: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(result["ok"], true, "{reply}");
+    assert_eq!(result["layer"], 4, "{reply}");
+    assert_eq!(result["via_kind"], "micro", "{reply}");
+
     let structure = json!({
         "schema_version":1,
         "stacks":[{"id":"f","name":"Flex","kind":"flex","copper_layers":[4,6],
