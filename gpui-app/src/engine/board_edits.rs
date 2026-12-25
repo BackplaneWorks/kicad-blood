@@ -844,6 +844,7 @@ impl Doc {
             Edit::SheetPins { id, labels } if !board => batch = self.sheet_pins(*id, labels)?,
             Edit::Graphic { shape, width, .. } if !board => batch = self.sheet_shape(shape, *width)?,
             Edit::ChangeText { ids, to, grid } if !board => batch = self.change_texts(ids, *to, *grid)?,
+            Edit::SwapLabels { rows } if !board => batch.put = self.swap_labels(rows)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
                 batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn, "")];
