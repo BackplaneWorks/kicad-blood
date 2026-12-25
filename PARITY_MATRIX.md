@@ -175,6 +175,16 @@ From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fi
 | usb test board | 2/2 | 3 | 2/2 | 1 | 0.0454% | 19.8 ms | 415.0 ms | **0** (all 4 F.Cu zones refilled; 0 triangulation warnings) |
 | MVAVE FM1 | 1/1 | 59 | 1/1 | 0 | 0.0729% | 486.0 ms (154 ms pre-`preDeflate` in-process fill) | 516.3 ms | **0** (F.Cu GND refilled; 0 triangulation warnings) |
 
+#### Refill against KiCad 17.4 at `e6759f8b`
+
+`pcb drc --refill-zones --save-board` of both programs on copies of the boards, three runs in turn on a busy machine, best wall seconds. "Refill alone" is that less a plain `pcb drc`. Copper is compared by `test/parity/refill_check.py`: KiCad checks both saved boards without a refill of its own.
+
+| Project | KiCad / ours, refill + DRC + save | KiCad / ours, refill alone | KiCad DRC findings after KiCad's / our refill | Fills | Copper mm², KiCad / ours | Worst fill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| usb test board | 0.54 / 0.14 | 0.10 / 0.04 | 42 / 42, same by type | 13, same pieces | 14322.4765 / 14322.4765 | 0.000001 mm² |
+| MVAVE FM1 | 0.73 / 0.20 | 0.18 / 0.13 | 46 / 46, same by type | 5, same pieces | 47147.6448 / 47147.6448 | 0.0000001 mm² |
+| Quad Power Profiler | 5.41 / 1.80 | 2.83 / 1.38 | 199 / 199, same by type | 110, same pieces | 159061.1933 / 159061.1974 | 0.0020 mm² of 6691 |
+
 #### FM1 in-process fill at `230d330`
 
 The table above records an earlier board batch and CLI export. The following measurements time only `pcbnew.polygon.fill`, including the minimum-thickness opening. Parsing, indexing, preparation, fracture and serialization are outside the timer. KiCad area and region counts come from 10.99.0-bp.17.4 Gerbers exported with `--check-zones`.
