@@ -126,8 +126,8 @@ fn scope(root: &Path, browser: Option<&project::Project>) -> PathBuf {
 }
 
 /// A late clear from one split must not erase another split's newer probe.
-fn clear_from<'a>(owner: &mut Option<EntityId>, source: Option<EntityId>, scenes: impl Iterator<Item = &'a mut Scene>) -> bool {
-    if *owner != source { return false }
+fn clear_from<'a>(owner: &mut Option<(Option<EntityId>, ProbeEvent)>, source: Option<EntityId>, scenes: impl Iterator<Item = &'a mut Scene>) -> bool {
+    if owner.as_ref().map(|(id, _)| *id) != Some(source) { return false }
     *owner = None;
     let mut changed = false;
     for scene in scenes {
@@ -172,7 +172,7 @@ impl KicadBloodPane {
         }
         for sheet in self.parked_schematics.values_mut() { sheet.scene.set_probe(&[], &[]); }
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };
-        self.probe_from = source;
+        self.probe_from = Some((source, event.clone()));
         let ids = match mode {
             EditorMode::Schematic => event.schematic(&mut sheet.doc),
             EditorMode::Pcb => event.board(sheet),
@@ -212,9 +212,22 @@ impl KicadBloodPane {
 
     /// The tab may already have lost its document. Keep its last address for the embedder.
     pub(super) fn clear_live_probe(&mut self, cx: &mut Context<Self>) {
-        self.remove_probe(self.probe_from, cx);
+        // The peer's selection can outlive this tab. Clear its local IDs immediately.
+        let incoming = self.probe_from.take();
+        for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
+            sheet.scene.set_probe(&[], &[]);
+        }
+        self.probe_from = incoming.filter(|(source, event)| source.is_some() && event.hover.is_none());
         if let Some(clear) = self.probe_clear.take() {
             self.send_probe(clear, false, cx);
+        }
+    }
+
+    /// Resolve the same logical selection against the newly displayed copy or edit.
+    /// A replay must never move the viewport or send a selection back.
+    pub(super) fn refresh_received_probe(&mut self, cx: &mut Context<Self>) {
+        if let Some((source, event)) = self.probe_from.clone() {
+            self.probe_from_view(source, &event, false, cx);
         }
     }
 
@@ -258,9 +271,11 @@ mod tests {
             scene.lit_nets.insert(6);
             scene.set_probe(&[7], &[]);
         }
-        let mut owner = Some(EntityId::from(2u64));
+        let event = ProbeEvent { references: vec!["R1".into()], ..Default::default() };
+        let mut owner = Some((Some(EntityId::from(2u64)), event.clone()));
         assert!(!clear_from(&mut owner, Some(EntityId::from(1u64)), scenes.iter_mut()));
         assert!(!clear_from(&mut owner, None, scenes.iter_mut()));
+        assert_eq!(owner.as_ref().unwrap().1, event);
         assert!(scenes.iter_mut().all(|s| !s.set_probe(&[7], &[])));
         assert!(clear_from(&mut owner, Some(EntityId::from(2u64)), scenes.iter_mut()));
         assert_eq!(owner, None);

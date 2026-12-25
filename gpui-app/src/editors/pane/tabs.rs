@@ -657,8 +657,12 @@ impl KicadBloodPane {
             return;
         }
         let moved = self.probed.0.chosen != now.chosen;
-        if self.probed.0.file != now.file || self.probed.0.copy != now.copy {
+        let switched = self.probed.0.file != now.file || self.probed.0.copy != now.copy;
+        if switched {
             self.clear_live_probe(cx);
+        }
+        if switched || self.probed.0.revision != now.revision {
+            self.refresh_received_probe(cx);
         }
         self.probed = (now, self.hover);
         if self.hover.is_some() {

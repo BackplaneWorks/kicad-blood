@@ -989,7 +989,7 @@ pub struct KicadBloodPane {
     hover_at: Option<XY>,
     /// What the other panes light up.
     probed: (tabs::Shown, Option<u64>),
-    probe_from: Option<EntityId>,
+    probe_from: Option<(Option<EntityId>, live_probe::ProbeEvent)>,
     probe_clear: Option<live_probe::ProbeEvent>,
     focus: FocusHandle,
     theme: Theme,
