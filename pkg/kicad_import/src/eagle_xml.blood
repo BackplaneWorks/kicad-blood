@@ -1,0 +1,187 @@
+namespace kicad_import
+
+// The XML that Eagle keeps its designs in, as much of it as those files use.
+
+/// An element: its attributes, the first text in it, the elements in it, and its line in the file.
+pub struct Tag { name: str, attrs: Vec<(str, str)>, text: str, kids: Vec<Tag>, line: i64 = -1 }
+
+fn Tag.get(t: Tag, name: str) -> Option<str> {
+    for a in t.attrs { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+
+/// What an attribute says, nothing when it is not there or empty.
+fn Tag.some(t: Tag, name: str) -> Option<str> {
+    let v = t.get(name) ?? ""
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+fn Tag.word(t: Tag, name: str) -> str { t.get(name) ?? "" }
+
+/// The last element of a name, as KiCad finds them.
+fn Tag.kid(t: Tag, name: str) -> Option<Tag> {
+    let at: Option<u64> = .None
+    for i in 0..t.kids.len() { if t.kids[i].name == name { at = .Some(i) } }
+    if at is .Some(i) { return .Some(t.kids[i].clone()) }
+    .None
+}
+
+struct Markup { text: str, at: u64, line: i64 = 1, counted: u64 = 0 }
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn Markup.byte(m: Markup) -> u8 fails { Broken } { if m.at >= m.text.len() { fail broken("") }; m.text.byte(m.at) }
+fn Markup.blanks(mut m: Markup) { while m.at < m.text.len() && is_blank(m.text.byte(m.at)) { m.at += 1 } }
+fn Markup.sees(m: Markup, s: str) -> bool { m.at + s.len() <= m.text.len() && m.text[m.at..m.at + s.len()] == s }
+
+fn Markup.past(mut m: Markup, s: str) fails { Broken } {
+    while !m.sees(s) { if m.at >= m.text.len() { fail broken("") }; m.at += 1 }
+    m.at += s.len()
+}
+
+fn Markup.name(mut m: Markup) -> str fails { Broken } {
+    let from = m.at
+    while m.at < m.text.len() {
+        let c = m.text.byte(m.at)
+        if is_blank(c) || c == '>' || c == '/' || c == '=' || c == '<' { break }
+        m.at += 1
+    }
+    if m.at == from { fail broken("") }
+    m.text[from..m.at].clone()
+}
+
+/// Steps over what is no element: comments, instructions and the kind of document.
+fn Markup.asides(mut m: Markup) -> bool fails { Broken } {
+    if m.sees("<!--") { m.past("-->")?; return true }
+    if m.sees("<?") { m.past("?>")?; return true }
+    if m.sees("<!DOCTYPE") {
+        let deep: i64 = 0
+        while true {
+            let c = m.byte()?
+            m.at += 1
+            if c == '[' { deep += 1 } else if c == ']' { deep -= 1 } else if c == '>' && deep <= 0 { return true }
+        }
+    }
+    false
+}
+
+/// Text with its entities put in. In an attribute every blank is a space.
+fn plain_text(s: str, in_attribute: bool) -> str fails { Broken } {
+    if !s.contains("&") && !s.contains("\r") && !(in_attribute && (s.contains("\n") || s.contains("\t"))) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\r' { if i + 1 < s.len() && s.byte(i + 1) == '\n' { i += 1 }; c = '\n' }
+        if in_attribute && (c == '\n' || c == '\t') { c = ' ' }
+        if c != '&' { out.push_byte(c); i += 1; continue }
+        let end = i
+        while end < s.len() && s.byte(end) != ';' { end += 1 }
+        if end == s.len() { fail broken("") }
+        let code = s[i + 1..end].clone()
+        i = end + 1
+        if code == "amp" { out.push_byte('&') } else if code == "lt" { out.push_byte('<') } else if code == "gt" { out.push_byte('>') }
+        else if code == "quot" { out.push_byte('"') } else if code == "apos" { out.push_byte('\'') }
+        else if code.starts_with("#") {
+            let n = code_point(code[1..code.len()]) ?? 0
+            if n == 0 { fail broken("") }
+            push_code(mut out, n)
+        } else { fail broken("") }
+    }
+    out.into_str_lossy()
+}
+
+/// The number of `65` or `x41`.
+fn code_point(s: str) -> Option<u64> {
+    let (n, base, i): (u64, u64, u64) = (0, 10, 0)
+    if s.starts_with("x") { base = 16; i = 1 }
+    if i >= s.len() || s.len() > 9 { return .None }
+    while i < s.len() {
+        let c = s.byte(i)
+        let d: u64 = 99
+        if c >= '0' && c <= '9' { d = (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { d = (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { d = (c - 'A').to_u64() + 10 }
+        if d >= base { return .None }
+        n = n * base + d
+        i += 1
+    }
+    if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { return .None }
+    .Some(n)
+}
+
+fn push_code(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0x80 { out.push_byte(n.to_u8()); return }
+    if n < 0x800 { out.push_byte((0xc0 | (n >> 6)).to_u8()) }
+    else if n < 0x10000 { out.push_byte((0xe0 | (n >> 12)).to_u8()); out.push_byte((0x80 | ((n >> 6) & 63)).to_u8()) }
+    else { out.push_byte((0xf0 | (n >> 18)).to_u8()); out.push_byte((0x80 | ((n >> 12) & 63)).to_u8()); out.push_byte((0x80 | ((n >> 6) & 63)).to_u8()) }
+    out.push_byte((0x80 | (n & 63)).to_u8())
+}
+
+fn Markup.element(mut m: Markup, deep: u64) -> Tag fails { Broken } {
+    if deep > 200 || m.byte()? != '<' { fail broken("") }
+    while m.counted < m.at { if m.text.byte(m.counted) == '\n' { m.line += 1 }; m.counted += 1 }
+    m.at += 1
+    let out = Tag { name: m.name()?, attrs: [], text: "", kids: [], line: m.line }
+    while true {
+        m.blanks()
+        let c = m.byte()?
+        if c == '/' { m.at += 1; if m.byte()? != '>' { fail broken("") }; m.at += 1; return out }
+        if c == '>' { m.at += 1; break }
+        let key = m.name()?
+        m.blanks()
+        if m.byte()? != '=' { fail broken("") }
+        m.at += 1
+        m.blanks()
+        let q = m.byte()?
+        if q != '"' && q != '\'' { fail broken("") }
+        m.at += 1
+        let from = m.at
+        while m.byte()? != q { m.at += 1 }
+        let raw = m.text[from..m.at].clone()
+        out.attrs.push((move key, plain_text(raw, true)?))
+        m.at += 1
+    }
+    while true {
+        let from = m.at
+        while m.byte()? != '<' { m.at += 1 }
+        // Text that is only blanks does not count.
+        let real = false
+        for i in from..m.at { if !is_blank(m.text.byte(i)) { real = true; break } }
+        if real && out.text.is_empty() { let raw = m.text[from..m.at].clone(); out.text = plain_text(raw, false)? }
+        if m.sees("</") {
+            m.at += 2
+            if m.name()? != out.name { fail broken("") }
+            m.blanks()
+            if m.byte()? != '>' { fail broken("") }
+            m.at += 1
+            return out
+        }
+        if m.sees("<![CDATA[") {
+            m.at += 9
+            let start = m.at
+            m.past("]]>")?
+            if out.text.is_empty() { out.text = m.text[start..m.at - 3].clone() }
+            continue
+        }
+        if m.asides()? { continue }
+        out.kids.push(m.element(deep + 1)?)
+    }
+    out
+}
+
+/// The element that a document is. A failure without words is something only KiCad reads.
+pub fn read_markup(text: str) -> Tag fails { Broken } {
+    let m = Markup { text: text.clone(), at: if text.starts_with("\u{feff}") { 3 } else { 0 } }
+    while true {
+        m.blanks()
+        if !m.asides()? { break }
+    }
+    m.element(0)?
+}
+
+test "elements, attributes, entities and what stands between them" {
+    let t = read_markup("<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<a x='1' y=\"&quot;&#956;&#x41;\nb\"><!-- <c> --><b/>\n <b z=\"2\">5 &lt; 6</b></a>")?
+    assert t.name == "a" && t.word("x") == "1" && t.word("y") == "\"μA b" && t.text.is_empty() && t.kids.len() == 2
+    assert t.kids[1].text == "5 < 6" && (t.kid("b") is .Some(b) && b.word("z") == "2")
+    assert (try read_markup("<a><b></a>")).is_err()
+    assert (try read_markup("<a>")).is_err()
+}

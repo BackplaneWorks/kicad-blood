@@ -1,0 +1,304 @@
+namespace kicad_import
+
+// What the attributes in an Eagle file mean.
+
+/// The whole number a text starts with, 0 when it does not.
+fn lead_int(s: str) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && is_blank(s.byte(i)) { i += 1 }
+    let minus = false
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { minus = s.byte(i) == '-'; i += 1 }
+    let n: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && n < 100000000000 { n = n * 10 + (s.byte(i) - '0').to_i64(); i += 1 }
+    if minus { -n } else { n }
+}
+
+/// A length in nanometres: millimetres, or mils with `mil`.
+fn eagle_length(s: str) -> i64 fails { Broken } {
+    let unit: i64 = if s.contains("mil") { 25400 } else { 1000000 }
+    let i: u64 = 0
+    let minus = s.starts_with("-")
+    if minus || s.starts_with("+") { i = 1 }
+    let from = i
+    let whole: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { whole = whole * 10 + (s.byte(i) - '0').to_i64(); i += 1; if whole > 2147483647 { fail broken("") } }
+    if i == from { fail if s.is_empty() || is_blank(s.byte(0)) { broken("") } else { misread("Invalid coordinate") } }
+    let v = whole * unit
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let (n, digits, scale): (i64, u64, i64) = (0, 0, 1)
+        // KiCad keeps eight digits.
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { if digits < 8 { n = n * 10 + (s.byte(i) - '0').to_i64(); scale *= 10 }; digits += 1; i += 1 }
+        if digits > 0 { v += n * unit / scale }
+    }
+    if minus { -v } else { v }
+}
+
+fn eagle_real(s: str) -> f64 fails { Broken } { std.num.parse_f64(s) catch { _ => fail misread("Conversion to double failed. Original value: '$s'.") } }
+
+const MISREAD: str = "XML parser failed - "
+
+/// What KiCad says of a value it cannot read. `in_path` adds where that is.
+fn misread(what: str) -> Broken { broken("$MISREAD$what") }
+
+fn in_path(b: Broken, path: str) -> Broken { if b.what.starts_with(MISREAD) && !b.what.contains("\n@ ") { broken("${b.what}\n@ eagle.drawing.$path") } else { broken(b.what) } }
+
+fn Tag.lacks(t: Tag, name: str) -> Broken { misread("The required attribute $name is missing at line ${t.line}.") }
+
+fn Tag.length(t: Tag, name: str) -> i64 fails { Broken } { if t.get(name) is .Some(v) { return eagle_length(v)? }; fail t.lacks(name) }
+fn Tag.maybe_length(t: Tag, name: str) -> Option<i64> fails { Broken } { if t.some(name) is .Some(v) { return .Some(eagle_length(v)?) }; .None }
+fn Tag.real(t: Tag, name: str) -> Option<f64> fails { Broken } { if t.some(name) is .Some(v) { return .Some(eagle_real(v)?) }; .None }
+fn Tag.number(t: Tag, name: str) -> i64 fails { Broken } {
+    let v = t.get(name) ?? fail t.lacks(name)
+    if v.is_empty() { fail misread("Conversion to int failed. Original value is empty.") }
+    lead_int(v)
+}
+fn Tag.need(t: Tag, name: str) -> str fails { Broken } { if t.get(name) is .Some(v) { return v }; fail t.lacks(name) }
+
+fn Tag.yes(t: Tag, name: str) -> Option<bool> fails { Broken } {
+    let v = t.some(name) ?? return .None
+    if v == "yes" { return .Some(true) }
+    if v == "no" { return .Some(false) }
+    fail misread("Conversion to bool failed. Original value, '$v', is neither 'yes' nor 'no'.")
+}
+
+/// A place, with KiCad's Y axis.
+fn Tag.place(t: Tag, x: str = "x", y: str = "y") -> kicad_plot.P fails { Broken } { pt(t.length(x)?, -t.length(y)?) }
+
+/// How a thing is turned: `MR90`.
+@derive(Copy)
+struct Turn { angle: f64, mirror: bool, spin: bool }
+
+fn turn_of(s: str) -> Turn {
+    let out = Turn { angle: 0.0, mirror: s.contains("M"), spin: s.contains("S") }
+    if !s.contains("R") { return out }
+    let i: u64 = 0
+    while i < s.len() && !(s.byte(i) >= '0' && s.byte(i) <= '9') { i += 1 }
+    out.angle = std.num.parse_f64(s[i..s.len()]) catch { _ => 0.0 }
+    out
+}
+
+fn Tag.turn(t: Tag) -> Option<Turn> { if t.some("rot") is .Some(v) { .Some(turn_of(v)) } else { .None } }
+
+const FLAT_TURN: Turn = Turn { angle: 0.0, mirror: false, spin: false }
+
+/// Where a text stands by its place, as `(across, down)` of a text.
+fn aligned(s: str) -> (i64, i64) {
+    match s {
+        "center" => (0, 0), "center-left" => (-1, 0), "center-right" => (1, 0), "top-left" => (-1, -1), "top-center" => (0, -1), "top-right" => (1, -1),
+        "bottom-center" => (0, 1), "bottom-right" => (1, 1), _ => (-1, 1),
+    }
+}
+
+/// The centre of an arc between two points, `angle` degrees around.
+fn arc_middle(a: kicad_plot.P, b: kicad_plot.P, angle: f64) -> kicad_plot.P fails { Broken } {
+    let (dx, dy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d == 0.0 || angle == 0.0 { fail broken("Invalid Arc with radius ${kicad_plot.fixed_text(d, 2)} and angle ${kicad_plot.fixed_text(angle, 2)}") }
+    let far = d / (2.0 * std.f64.tan(radians(angle) / 2.0))
+    let m = pt(nearest((a.x + b.x).to_f64() / 2.0), nearest((a.y + b.y).to_f64() / 2.0))
+    pt((m.x.to_f64() + far * (dy / d)).to_i64(), (m.y.to_f64() - far * (dx / d)).to_i64())
+}
+
+/// The lines an arc is made of when `error` is as far as they may be off.
+fn steps_around(radius: i64, error: i64, degrees: f64) -> i64 {
+    let off = error.to_f64() / std.num.max(radius, 1).to_f64()
+    let by = std.num.min(360.0 / 8.0, 180.0 / 3.14159265358979323846 * std.f64.acos(1.0 - off) * 2.0)
+    std.num.max(nearest(std.f64.abs(degrees) / by), 2)
+}
+
+/// A circle as a ring of corners.
+fn round_ring(at: kicad_plot.P, radius: i64) -> Ring {
+    let step = 360.0 / steps_around(radius, FINE, 360.0).to_f64()
+    let out: Vec<kicad_plot.P> = []
+    let a: f64 = 0.0
+    while a < 360.0 { out.push(plus(at, kicad_plot.spin_about(pt(radius, 0), pt(0, 0), a))); a += step }
+    ring_of(out)
+}
+
+/// The corners of a polygon, its bent sides in short lines.
+fn Tag.corners(t: Tag) -> Vec<kicad_plot.P> fails { Broken } {
+    let all: Vec<(kicad_plot.P, Option<f64>)> = []
+    for v in t.kids { if v.name == "vertex" { all.push((v.place()?, v.real("curve")?)) } }
+    let out: Vec<kicad_plot.P> = []
+    if all.len() < 3 { return out }
+    for i in 0..all.len() {
+        let a = all[i].0
+        out.push(a)
+        let curve = all[i].1 ?? continue
+        let b = all[(i + 1) % all.len()].0
+        let c = arc_middle(a, b, curve)?
+        let angle = radians(curve)
+        let end = std.f64.atan2((b.y - c.y).to_f64(), (b.x - c.x).to_f64())
+        let radius = apart(c, a)
+        if nearest(radius) == 0 { radius = 1.0 }
+        let step = angle / steps_around(nearest(radius), FINE, curve).to_f64()
+        let at = end + angle
+        while std.f64.abs(at - end) > std.f64.abs(step) {
+            out.push(pt(nearest(radius * std.f64.cos(at)) + c.x, nearest(radius * std.f64.sin(at)) + c.y))
+            at -= step
+        }
+    }
+    out
+}
+
+/// The name of a net or a pad with KiCad's overbars.
+fn net_text(s: str) -> str {
+    if !s.contains("!") && !s.contains("~") { return s.clone() }
+    let old = s.replace("!", "~")
+    if old == "~" { return old }
+    let out = std.bytes.Bytes.new()
+    let bar = false
+    let i: u64 = 0
+    while i < old.len() {
+        let c = old.byte(i)
+        let next = if i + 1 < old.len() { old.byte(i + 1) } else { 0u8 }
+        if c == '~' {
+            if next == '~' {
+                if i + 2 < old.len() && old.byte(i + 2) == '{' { out.push_str("~~{}"); i += 1; continue }
+                out.push_byte('~')
+                i += 2
+                continue
+            }
+            if next == '{' { return old }
+            out.push_str(if bar { "}" } else { "~{" })
+            bar = !bar
+            i += 1
+            continue
+        }
+        if (c == ' ' || c == '}' || c == ')') && bar { out.push_byte('}'); bar = false }
+        out.push_byte(c)
+        i += 1
+    }
+    if bar { out.push_byte('}') }
+    out.into_str_lossy()
+}
+
+/// A text with KiCad's variables for Eagle's, and its overbars.
+fn eagle_words(s: str) -> str {
+    let space: Option<u64> = .None
+    for i in 0..s.len() { if s.byte(i) == ' ' { space = .Some(i); break } }
+    if s.starts_with(">") && (space ?? (s.len() - 1)) == s.len() - 1 {
+        let known = match upper(s) {
+            ">NAME" | ">PART" => "REFERENCE", ">VALUE" => "VALUE", ">GATE" => "UNIT", ">MODULE" => "FOOTPRINT_NAME", ">SHEETNR" | ">SHEETNR_TOTAL" => "#", ">SHEETS" | ">SHEETS_TOTAL" => "##",
+            ">SHEET" | ">SHEET_TOTAL" => return "$${#}/$${##}", ">SHEET_HEADLINE" => "SHEETNAME", ">ASSEMBLY_VARIANT" => "ASSEMBLY_VARIANT", ">DRAWING_NAME" => "PROJECTNAME",
+            ">LAST_DATE_TIME" | ">PLOT_DATE_TIME" => "CURRENT_DATE", ">DATE" => "ISSUE_DATE", _ => "",
+        }
+        if known.is_empty() { known = s[1..if space.is_some() { s.len() - 1 } else { s.len() }].clone() }
+        return "$${$known}"
+    }
+    let out = std.bytes.Bytes.new()
+    let bar = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '\\' { if i < s.len() { out.push_byte(s.byte(i)) }; i += 1; continue }
+        if c == '~' && ((i < s.len() && s.byte(i) == '{') || s.len() == 1) { out.push_str("~~"); continue }
+        if c == '!' {
+            if bar { out.push_byte('~'); bar = false; continue }
+            if i < s.len() && !" )]}'\"".contains(s[i..i + 1]) { bar = true; out.push_byte('~') } else { out.push_byte('!') }
+            continue
+        }
+        if c == ',' && bar { out.push_byte('~'); bar = false }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+/// A description without its marks.
+fn description_text(s: str) -> str {
+    let t = unescaped(s).replace("\n", " ").replace("\r", "")
+    let linked = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '<' && i + 2 < t.len() && t.byte(i + 1) == 'a' && is_blank(t.byte(i + 2)) {
+            let end = i
+            while end < t.len() && t.byte(end) != '>' { end += 1 }
+            let tag = t[i..end].clone()
+            let at = tag.find("href=\"") catch { _ => 0u64 }
+            if end < t.len() && at > 0 && is_blank(tag.byte(at - 1)) {
+                let stop = at + 6
+                while stop < tag.len() && tag.byte(stop) != '"' { stop += 1 }
+                if stop < tag.len() { linked.push_str(tag[at + 6..stop]); linked.push_byte(' '); i = end + 1; continue }
+            }
+        }
+        linked.push_byte(t.byte(i))
+        i += 1
+    }
+    t = linked.into_str_lossy()
+    let pairs: [(str, str); 8] = [("<p>", "\n\n"), ("</p>", "\n\n"), ("<br>", "\n"), ("<ul>", "\n"), ("</ul>", "\n\n"), ("<li></li>", "\n"), ("<li>", "\n • "), ("\u{0}", "")]
+    for p in pairs { if t.contains(p.0) { t = t.replace(p.0, p.1) } }
+    let bare = std.bytes.Bytes.new()
+    i = 0
+    while i < t.len() {
+        if t.byte(i) == '<' {
+            let end = i
+            while end < t.len() && t.byte(end) != '>' { end += 1 }
+            if end < t.len() { i = end + 1; continue }
+        }
+        bare.push_byte(t.byte(i))
+        i += 1
+    }
+    t = bare.into_str_lossy()
+    // No blanks around a line's end, no more than one empty line together, none at the ends.
+    let lines: Vec<str> = []
+    let all = t.split("\n")
+    for k in 0..all.len() {
+        let l = all[k].clone()
+        let (from, to): (u64, u64) = (0, l.len())
+        if k > 0 { while from < to && l.byte(from) == ' ' { from += 1 } }
+        if k + 1 < all.len() { while to > from && l.byte(to - 1) == ' ' { to -= 1 } }
+        lines.push(l[from..to].clone())
+    }
+    let (first, last): (u64, u64) = (0, lines.len())
+    while first < last && lines[first].is_empty() { first += 1 }
+    while last > first && lines[last - 1].is_empty() { last -= 1 }
+    let out = ""
+    let gap = false
+    for k in first..last {
+        if lines[k].is_empty() { if gap { continue }; gap = true } else { gap = false }
+        if k > first { out.push("\n") }
+        out.push(lines[k])
+    }
+    out
+}
+
+/// Text with the marks for signs put in, for what was marked twice.
+fn unescaped(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            let end = i
+            while end < s.len() && end < i + 12 && s.byte(end) != ';' { end += 1 }
+            if end < s.len() && s.byte(end) == ';' {
+                let code = s[i + 1..end].clone()
+                let sign = match code { "quot" => "\"", "apos" => "'", "amp" => "&", "lt" => "<", "gt" => ">", _ => "" }
+                let n: u64 = if code.starts_with("#") { code_point(code[1..code.len()]) ?? 0 } else { 0 }
+                if !sign.is_empty() || n > 0 { if n > 0 { push_code(mut out, n) } else { out.push_str(sign) }; i = end + 1; continue }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// A name that can be a file's.
+fn file_name(s: str) -> str {
+    let out = s.clone()
+    for c in ["\\", "/", ":", "\"", "<", ">", "|", "*", "?"] { if out.contains(c) { out = out.replace(c, "_") } }
+    out
+}
+
+test "lengths, turns and texts of Eagle files" {
+    assert eagle_length("-0.5")? == -500000 && eagle_length("12")? == 12000000 && eagle_length("10mil")? == 254000 && eagle_length("0.123456789")? == 123456
+    let t = turn_of("SMR45.5")
+    assert t.mirror && t.spin && t.angle == 45.5
+    assert net_text("!RESET") == "~{RESET}" && net_text("A/!B! C") == "A/~{B} C" && net_text("GND") == "GND"
+    assert eagle_words(">NAME") == "$${REFERENCE}" && eagle_words(">Rev") == "$${Rev}" && eagle_words(">a b") == ">a b" && eagle_words("!A!B,") == "~A~B,"
+    assert description_text("<b>LED</b><p>\nSource: <a href=\"http://x/y\">z</a> </p>") == "LED\n\nSource: http://x/y z"
+    assert file_name("R/0402:A") == "R_0402_A"
+}
