@@ -443,10 +443,19 @@ fn Plotter.mark_dnp(mut p: Plotter, s: Placed) {
 /// A text of a symbol's drawing, with the symbol's fields in it.
 fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupported } {
     let text = eeschema.erc.unescape(raw)
-    if !text.contains("$${") { return p.world.work(text)? }
+    if !text.contains("$${") { return p.world.drawn(text)? }
+    if text.contains("\\$${") {
+        // KiCad puts the opened text in a copy of the part and fills in that again.
+        let .Some(k) = s.body else { return text }
+        let .Some(part) = p.bodies[k].part else { fail Unsupported { what: "variable in a symbol text" } }
+        let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
+        let now = part_words(part, open_names(with_folders(raw, said)?), 0)
+        if now.contains("$${") { fail Unsupported { what: "variable after a backslash in a symbol text" } }
+        return p.world.drawn(now)?
+    }
     if asks_model(text) {
         let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
-        return p.world.work(with_folders(raw, said)?)?
+        return p.world.drawn(with_folders(raw, said)?)?
     }
     p.check_text(text)?
     let facts = PageFacts {
@@ -468,7 +477,7 @@ fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupporte
         if said is .Some(v) { out.push(v) } else { out.push(expand("$${$name}", facts, 0)) }
         rest = rest[(end + 1)..rest.len()].clone()
     }
-    p.world.work("$out$rest")?
+    p.world.drawn("$out$rest")?
 }
 
 fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
@@ -506,7 +515,7 @@ fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
         for k in FIXED { for f in s.facts { if f.starts_with("!$k = ") { items.push(f.clone()) } } }
         for f in s.facts { if !FIXED.any({ k => f.starts_with("!$k = ") }) { items.push(f.clone()) } }
         let words = p.bodies[k].keywords.clone()
-        if words.contains("$${") || words.contains("@{") { fail Unsupported { what: "variable in symbol keywords" } }
+        if words.contains("\\$${") || words.contains("\\@{") { fail Unsupported { what: "variable in symbol keywords" } }
         if !words.is_empty() { items.push("!Keywords = ${eeschema.erc.unescape(words)}") }
         p.c.notes.menus.push(Menu { area, items })
     }
@@ -821,14 +830,39 @@ fn flag_outline(x: kicad_sexpr.Tree) -> (Vec<P>, i64) {
     (turned_way(pts, way, at), size)
 }
 
+/// The name under which the model is asked for the text of a flag.
+priv const FLAG_TEXT: str = "~text"
+
+/// Has the model fill in what it does not read itself: table cells and the texts of flags.
+fn ask_more(mut screens: Vec<eeschema.erc.Screen>, cells: Map<str, Vec<(str, str)>>) {
+    for k in 0..screens.len() {
+        if cells.lookup(screens[k].file.clone()) is .Some(list) {
+            for one in list { screens[k].texts.push(eeschema.erc.RawText { id: one.0.clone(), text: one.1.clone(), at: eeschema.erc.Point { x: 0, y: 0 }, boxed: true, no_sim: true }) }
+        }
+        for n in 0..screens[k].labels.len() {
+            let l = screens[k].labels[n].clone()
+            if l.kind != eeschema.erc.Kind.Directive || l.fields.is_empty() || !l.text.contains("$${") { continue }
+            screens[k].labels[n].fields.push(eeschema.erc.Field { name: FLAG_TEXT.clone(), text: l.text.clone(), shown: "", at: l.at, hidden: true })
+        }
+    }
+}
+
 fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let (look, bundle) = p.net(id, model)?
     let fx = effects_of(x, p.version, p.font)?
     // KiCad shows no text of a flag in its editor, and draws the one a file has.
     let raw = x.arg(0)
-    if raw.contains("$${") || raw.contains("@{") { fail Unsupported { what: "variable in a flag" } }
-    let shown = p.world.work(eeschema.erc.unescape(raw))?
+    let shown = eeschema.erc.unescape(raw)
+    if raw.contains("$${") {
+        p.check_text(raw)?
+        // The model shows a flag without fields by its text.
+        let s = p.texts.lookup("${p.sheet}|~f$id/$FLAG_TEXT")
+        if s.is_none() { if p.facts.lookup("${p.sheet}|$id") is .Some(i) { s = .Some(model.facts[i].shown.clone()) } }
+        let .Some(said) = s else { fail Unsupported { what: "variable in a flag" } }
+        shown = with_folders(raw, said)?
+    }
+    shown = p.world.drawn(shown)?
     let at = point(x, "at")
     let way = way_of(x.value("at", 2))
     let shape = x.value("shape", 0)
@@ -961,7 +995,7 @@ fn Plotter.field_text(p: Plotter, id: str, f: kicad_sexpr.Tree, model: eeschema.
     let found = p.texts.lookup("$key${f.arg(0)}")
     if found.is_none() { found = p.texts.lookup("${key}Netclass") }
     let .Some(s) = found else { fail Unsupported { what: "variable in a label field" } }
-    p.world.work(with_folders(raw, s)?)?
+    open_names(p.world.work(with_folders(raw, s)?)?)
 }
 
 fn zero_point() -> P { P { x: 0, y: 0 } }
@@ -1035,7 +1069,7 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let shown = eeschema.erc.unescape(raw)
     if raw.contains("$${") || raw.contains("@{") {
         let .Some(i) = p.facts.lookup("${p.sheet}|$id") else { fail Unsupported { what: "variable in a label" } }
-        shown = p.world.work(with_folders(raw, model.facts[i].shown)?)?
+        shown = p.world.measured(raw, with_folders(raw, model.facts[i].shown)?)?
     }
     let layer = if kind == "label" { p.t.label } else if kind == "pin" { p.t.sheet_label } else if kind == "global_label" { p.t.global } else { p.t.hier }
     let color = fx.color ?? (look.color ?? (if bundle { p.t.bus } else { layer }))
@@ -1071,6 +1105,7 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     // order comes from the size it had before.
     if kind == "global_label" { sized.lent = false }
     let area = p.label_box(fx, sized, kind, shape, at, way)
+    if l.text.contains("@{") { l.text = p.world.work(l.text)? }
     p.c.text(l, color, pen)
     if kind != "label" {
         let form = if kind != "pin" { shape.clone() } else if shape == "input" { "output" } else if shape == "output" { "input" } else { shape.clone() }
@@ -1257,11 +1292,11 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
     let raw = x.arg(0)
     p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
-    if !raw.contains("$${") { shown = p.world.work(shown)? }
+    if !raw.contains("$${") { shown = p.world.drawn(shown)? }
     if raw.contains("$${") {
         let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
         // A variable without a name is nothing.
-        shown = p.world.work(std.text.replace(p.root_named(raw, with_folders(raw, s)?), "$${}", ""))?
+        shown = p.world.drawn(std.text.replace(p.root_named(raw, with_folders(raw, s)?), "$${}", ""))?
         if shown.is_empty() { return }
     }
     let at = point(x, "at")
@@ -1297,7 +1332,7 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
 }
 
 /// SCH_TEXTBOX::Plot.
-fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool) fails { Unsupported } {
+fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool, words: Option<str> = .None) fails { Unsupported } {
     let f = box_figure(x, false)?
     if !edge && !back {
         p.c.pen.color = f.stroke.color ?? p.t.notes
@@ -1309,14 +1344,14 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
     let fx = effects_of(x, p.version, p.font)?
     p.c.pen.width = high(fx.pen(p.look.line), THIN)
     p.c.touch(p.c.pen.width)
-    let raw = x.arg(0)
+    let raw = words ?? x.arg(0)
     p.check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
-    if !raw.contains("$${") { shown = p.world.work(shown)? }
+    if !raw.contains("$${") { shown = p.world.drawn(shown)? }
     if raw.contains("$${") {
         let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
         // A variable without a name is nothing.
-        shown = p.world.work(std.text.replace(p.root_named(raw, with_folders(raw, s)?), "$${}", ""))?
+        shown = p.world.drawn(std.text.replace(p.root_named(raw, with_folders(raw, s)?), "$${}", ""))?
         if shown.is_empty() { return }
     }
     if shown.is_empty() { return }
@@ -1370,6 +1405,7 @@ fn Plotter.table(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupp
     let .Some(list) = x.find("cells") else { return }
     let .List(kids) = list else { return }
     let cells: Vec<TableCell> = []
+    let said = cell_texts(x)
     let angle: f64 = 0.0
     for c in kids {
         if c is .Atom(_) || c.head() != "table_cell" { continue }
@@ -1379,7 +1415,7 @@ fn Plotter.table(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupp
         let across = if c.find("span").is_some() { number(c.value("span", 0)).to_u64() } else { 1 }
         let down = if c.find("span").is_some() { number(c.value("span", 1)).to_u64() } else { 1 }
         cells.push(TableCell { at, across, down })
-        if across > 0 && down > 0 { p.text_box(c, back, false)? }
+        if across > 0 && down > 0 { p.text_box(c, back, false, .Some(said.words(cells.len() - 1)))? }
     }
     let wide = number(x.value("column_count", 0)).to_u64()
     if back || wide == 0 || cells.is_empty() { return }
@@ -2038,6 +2074,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     world.learn(pro, path)
     let tops: Set<str> = Set.new()
     tops.insert(screens[0].file.clone())
+    let cells: Map<str, Vec<(str, str)>> = Map.new()
     for t in settings.top_level_sheets { tops.insert(eeschema.erc.child_file(screens[0].file, t.filename)) }
     for k in 0..screens.len() {
         for c in screens[k].sheets {
@@ -2054,6 +2091,9 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         }
         if screens[k].version < 20211123 { text = with_ids(text, k) }
         if text != kept { made.insert(screens[k].file.clone(), text.clone()) }
+        if text.contains("(table_cell") && text.contains("$${") {
+            if (try kicad_sexpr.tree(text)).ok() is .Some(t) { cells.insert(screens[k].file.clone(), asked_cells(t)) }
+        }
         if has_old_models(text) { modelled.push((screens[k].file.clone(), text)) }
     }
     if !modelled.is_empty() {
@@ -2078,6 +2118,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     number_pages(mut screens)
     // A project can name its top sheet without an id.
     if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == NO_ID { settings.top_level_sheets[0].uuid = "" }
+    ask_more(mut screens, cells)
     let model = eeschema.erc.Model.build(move screens, settings, base_name(stem))
     plot_model(path, stem, pro, options, settings, drawing, made, world, model, Set.new(), mut font)?
 }

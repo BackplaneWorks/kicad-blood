@@ -1,0 +1,183 @@
+/// Variables that only table cells and library symbols know.
+namespace kicad_plot
+
+/// The texts of a table's cells, row by row.
+struct CellTexts { wide: u64, said: Vec<str> }
+
+fn cell_texts(x: kicad_sexpr.Tree) -> CellTexts {
+    let out = CellTexts { wide: std.f64.max(number(x.value("column_count", 0)), 0.0).to_u64(), said: [] }
+    let .Some(.List(kids)) = x.find("cells") else { return out }
+    for c in kids { if c is .List(_) && c.head() == "table_cell" { out.said.push(c.arg(0)) } }
+    out
+}
+
+priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// A, B, ... Z, AA, AB, ...
+fn column_name(at: u64) -> str {
+    let out = ""
+    let i = at.to_i64()
+    while i >= 0 {
+        let k = (i % 26).to_u64()
+        out = "${LETTERS[k..k + 1]}$out"
+        i = i / 26 - 1
+    }
+    out
+}
+
+// wxString::ToLong
+fn long_of(s: str) -> Option<i64> { (try std.num.parse_i64(if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() })).ok() }
+
+/// `B12` as a row and column, both from 0.
+fn cell_place(s: str) -> Option<(i64, i64)> {
+    let col: i64 = 0
+    let i: u64 = 0
+    while i < s.len() && i < 7 {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { c -= 32 }
+        if c < 'A' || c > 'Z' { break }
+        col = col * 26 + (c - 'A').to_i64() + 1
+        i += 1
+    }
+    if i == 0 { return .None }
+    let row = long_of(s[i..s.len()].clone())?
+    if row < 0 { return .None }
+    .Some((row, col - 1))
+}
+
+// SCH_TABLECELL::GetShownText, for what the sheet does not know.
+fn CellTexts.known(t: CellTexts, row: u64, col: u64, key: str, deep: u64) -> Option<str> {
+    if key == "ROW" { return .Some("$row") }
+    if key == "COL" { return .Some("$col") }
+    if key == "ADDR" { return .Some("${column_name(col)}$row") }
+    if !key.starts_with("CELL(") || !key.ends_with(")") { return .None }
+    let args = key[5..key.len() - 1].trim().clone()
+    let to: (i64, i64) = (-1, -1)
+    if args.starts_with("\"") && args.ends_with("\"") {
+        let name = if args.len() > 1 { args[1..args.len() - 1].clone() } else { "" }
+        let .Some(at) = cell_place(name) else { return .Some("<Unresolved: Invalid cell address: $name>") }
+        to = at
+    } else if args.contains(",") {
+        let cut = args.find(",") ?? 0
+        let r = long_of(args[0..cut].trim().clone())
+        let c = long_of(args[cut + 1..args.len()].trim().clone())
+        if r.is_none() || c.is_none() { return .Some("<Unresolved: Invalid cell coordinates: $args>") }
+        to = (r ?? 0, c ?? 0)
+    } else { return .Some("<Unresolved: Invalid CELL() syntax: $args>") }
+    let tall = (t.said.len() / t.wide).to_i64()
+    if to.0 < 0 || to.0 >= tall || to.1 < 0 || to.1 >= t.wide.to_i64() {
+        let name = if to.0 >= 0 && to.1 >= 0 { "${column_name(to.1.to_u64())}${to.0}" } else { args }
+        return .Some("<Unresolved: Cell $name not found>")
+    }
+    if deep >= 6 { return .Some("<Circular reference>") }
+    .Some(t.words(to.0.to_u64() * t.wide + to.1.to_u64(), deep + 1))
+}
+
+/// The text of a cell with what the table knows filled in. What only the sheet knows stays as it is.
+fn CellTexts.words(t: CellTexts, i: u64, deep: u64 = 0) -> str {
+    let raw = t.said[i].clone()
+    if t.wide == 0 || !raw.contains("$${") || !(raw.contains("ROW") || raw.contains("COL") || raw.contains("ADDR") || raw.contains("CELL(")) { return raw }
+    kicad_doc.text_vars.inside(raw, 0) { key, level => t.known(i / t.wide, i % t.wide, key, deep) }
+}
+
+/// Every cell text of a sheet that the sheet has to fill in further, with the id of its cell.
+fn asked_cells(sheet: kicad_sexpr.Tree) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .List(items) = sheet else { return out }
+    for x in items {
+        if x is .Atom(_) || x.head() != "table" { continue }
+        let t = cell_texts(x)
+        let .Some(.List(kids)) = x.find("cells") else { continue }
+        let i: u64 = 0
+        for c in kids {
+            if c is .Atom(_) || c.head() != "table_cell" { continue }
+            let words = t.words(i)
+            if words.contains("$${") { out.push((eeschema.erc.lower(c.value("uuid", 0)), words)) }
+            i += 1
+        }
+    }
+    out
+}
+
+// LIB_SYMBOL::ResolveTextVar
+fn part_word(t: kicad_sexpr.Tree, key: str, deep: u64) -> Option<str> {
+    let .List(items) = t else { return .None }
+    let low = eeschema.erc.lower(key)
+    let footprint = ""
+    for x in items {
+        if x is .Atom(_) || x.head() != "property" { continue }
+        let shift: u64 = if x.arg(0) == "private" { 1 } else { 0 }
+        let name = eeschema.erc.lower(x.arg(shift))
+        if name.starts_with("ki_") { continue }
+        if name == low { return .Some(part_words(t, x.arg(shift + 1), deep + 1)) }
+        if name == "footprint" { footprint = part_words(t, x.arg(shift + 1), deep + 1) }
+    }
+    if ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME"].any({ k => k == key }) { return .Some("") }
+    let id = t.arg(0)
+    let cut = (try id.find(":")).ok()
+    let name = if cut is .Some(c) { id[c + 1..id.len()].clone() } else { id.clone() }
+    let place = (try footprint.find(":")).ok()
+    match key {
+        "FOOTPRINT_LIBRARY" => .Some(if place is .Some(c) { footprint[0..c].clone() } else { footprint })
+        "FOOTPRINT_NAME" => .Some(if place is .Some(c) { footprint[c + 1..footprint.len()].clone() } else { "" })
+        "SYMBOL_LIBRARY" => .Some(if cut is .Some(c) { id[0..c].clone() } else { "" })
+        "SYMBOL_NAME" | "SYMBOL_ROOT" => .Some(name)
+        "SYMBOL_PARENT" => .Some("")
+        "SYMBOL_DESCRIPTION" => if part_word(t, "Description", deep) is .Some(d) { .Some(d) } else { .Some("") }
+        "SYMBOL_KEYWORDS" => .Some(part_words(t, keywords_of(t), deep + 1))
+        "SYMBOL_IS_POWER" => .Some(if t.find("power").is_some() { "Power Symbol" } else { "" })
+        "SYMBOL_IS_LOCAL_POWER" => .Some(if t.value("power", 0) == "local" { "Local Power Symbol" } else { "" })
+        "EXCLUDE_FROM_BOM" => .Some(if t.value("in_bom", 0) == "no" { "Excluded from BOM" } else { "" })
+        "EXCLUDE_FROM_BOARD" => .Some(if t.value("on_board", 0) == "no" { "Excluded from board" } else { "" })
+        "EXCLUDE_FROM_SIM" => .Some(if t.value("exclude_from_sim", 0) == "yes" { "Excluded from simulation" } else { "" })
+        "DNP" => .Some("")
+        _ => .None
+    }
+}
+
+fn part_words(t: kicad_sexpr.Tree, raw: str, deep: u64) -> str {
+    if deep > 6 || !(raw.contains("$${") || raw.contains("@{")) { return raw.clone() }
+    kicad_doc.text_vars.inside(raw, 0) { key, level => part_word(t, key, deep) }
+}
+
+fn keywords_of(t: kicad_sexpr.Tree) -> str {
+    let .List(items) = t else { return "" }
+    for x in items { if x is .List(_) && x.head() == "property" && x.arg(0) == "ki_keywords" { return x.arg(1) } }
+    ""
+}
+
+// FinalizeTextVarExpansion: a variable after a backslash is shown as it is written.
+fn open_names(s: str) -> str { if s.contains("\\$${") { std.text.replace(s, "\\$${", "$${") } else { s.clone() } }
+
+/// A text as it is drawn: the plotter works out an expression that was kept closed until then.
+fn World.drawn(w: World, s: str) -> str fails { Unsupported } {
+    let once = open_names(w.work(s)?)
+    if once.contains("@{") { w.work(once)? } else { once }
+}
+
+/// What a label says where it is measured: the model has opened what a backslash kept closed, and it is not worked out yet.
+fn World.measured(w: World, raw: str, s: str) -> str fails { Unsupported } { if raw.contains("\\@{") { s.clone() } else { w.work(s)? } }
+
+test "what a backslash kept closed is opened before it is drawn" {
+    let w = World {}
+    assert w.drawn("\\$${TITLE}")? == "$${TITLE}"
+    assert w.drawn("\\@{1+2} @{1+2}")? == "3 3"
+    assert w.drawn("a\\b")? == "a\\b"
+}
+
+test "columns have the names a cell is asked for by" {
+    for i in [0u64, 1, 25, 26, 27, 701, 702] {
+        assert (cell_place("${column_name(i)}7") ?? (0, 0)) == (7, i.to_i64())
+    }
+    assert column_name(26) == "AA"
+    assert cell_place("7").is_none()
+    assert cell_place("A").is_none()
+}
+
+test "cells know their place and each other" {
+    let t = CellTexts { wide: 2, said: ["$${ADDR}", "$${CELL(\"A0\")}/$${ROW}$${COL}", "$${CELL(0, 1)} $${TITLE}", "$${CELL(9, 9)}"] }
+    assert t.words(0) == "A0"
+    assert t.words(1) == "A0/01"
+    assert t.words(2) == "A0/01 $${TITLE}"
+    assert t.words(3) == "<Unresolved: Cell J9 not found>"
+}
