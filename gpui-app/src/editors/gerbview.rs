@@ -2425,7 +2425,7 @@ impl Render for GerbView {
                                     div()
                                         .flex_shrink()
                                         .min_h_0()
-                                        .max_h(px(260.))
+                                        .h(px(260.))
                                         .p_2()
                                         .bg(t.panel())
                                         .border_t_1()
@@ -2515,8 +2515,23 @@ impl Render for GerbView {
                                                 .overflow_y_scroll()
                                                 .flex()
                                                 .flex_wrap()
+                                                .content_start()
                                                 .gap_1()
                                                 .children(highlight_chips)
+                                                .when(
+                                                    !self.highlight_query.is_empty()
+                                                        && total_targets == 0,
+                                                    |d| {
+                                                        d.child(
+                                                            div()
+                                                                .w_full()
+                                                                .pt(px(2.))
+                                                                .text_size(px(10.))
+                                                                .text_color(t.faint())
+                                                                .child("No matches"),
+                                                        )
+                                                    },
+                                                )
                                                 .when(hidden_targets > 0, |d| {
                                                     d.child(
                                                         div()
