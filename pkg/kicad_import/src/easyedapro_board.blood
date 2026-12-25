@@ -1,0 +1,474 @@
+namespace kicad_import
+
+// What a board of EasyEDA's professional edition is made of. Its two file formats come together here.
+
+/// `adds` when a net that only an item names is a net of the board.
+struct Pro { board: Board, nets: Map<str, u64>, adds: bool, spacing: Spacing, least: i64 = 0, pours: Map<str, u64>, poured: Map<str, Vec<Poured>> }
+
+/// A piece of a zone's fill: an area with its holes, or lines.
+struct Poured { area: bool, ways: Vec<Way> }
+
+fn Pro.new(adds: bool) -> Pro {
+    let p = Pro { board: Board.new(), nets: Map.new(), adds, spacing: Spacing { rows: [] }, pours: Map.new(), poured: Map.new() }
+    p.board.thick = 1600000
+    p
+}
+
+fn Pro.add_net(mut p: Pro, name: str) -> u64 {
+    if name.is_empty() { return 0 }
+    if p.nets.lookup(name) is .Some(n) { return n }
+    let n = p.board.nets.len()
+    p.board.nets.push(name.clone())
+    p.nets.insert(name.clone(), n)
+    n
+}
+
+fn Pro.net(mut p: Pro, name: str) -> u64 { if p.adds { p.add_net(name) } else { p.nets.lookup(name) ?? 0 } }
+
+fn pro_layer(n: i64) -> i64 {
+    if n >= 15 && n <= 44 { return IN1_CU + 2 * (n - 15) }
+    match n {
+        1 => F_CU, 2 => B_CU, 3 => F_SILK, 4 => B_SILK, 5 => F_MASK, 6 => B_MASK, 7 => F_PASTE, 8 => B_PASTE, 9 | 48 | 49 => F_FAB, 10 => B_FAB, 11 | 12 => EDGE, 13 => DWGS, 14 => 23
+        53 => 45, 54 => 47, 55 => 49, 56 => 51, _ => USER_1,
+    }
+}
+
+fn on_back(layer: i64) -> bool { [B_CU, B_ADHES, B_PASTE, B_SILK, B_MASK, B_YARD, B_FAB].any({ k => k == layer }) }
+
+fn Pro.use_layer(mut p: Pro, n: i64, name: str) {
+    let k = pro_layer(n)
+    p.board.enabled.put(k)
+    if name.is_empty() { let _ = p.board.names.remove(k) } else if !name.contains("\"") { p.board.names.insert(k, name.clone()) }
+}
+
+/// What the layers come to. KiCad has boards with an even number of copper layers only; what it makes of others is its own.
+fn Pro.settle_layers(mut p: Pro) fails { Broken } {
+    let copper = p.board.enabled.both(ALL_COPPER)
+    p.board.copper = copper.count().to_i64()
+    if p.board.copper % 2 != 0 || !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
+}
+
+fn Pro.set_spacing(mut p: Pro, s: Spacing) {
+    if s.first(0) > 0.0 { p.least = pro_size(s.first(0)) }
+}
+
+/// How far zones stay away from other things.
+fn Pro.zone_room(p: Pro) -> i64 { let v = pro_size(p.spacing.first(7)); if v > 0 { v } else { p.least } }
+
+/// An arc of a track.
+fn Pro.bow(mut p: Pro, net: u64, layer: i64, a: kicad_plot.PF, b: kicad_plot.PF, angle: f64, width: f64) fails { Broken } {
+    if !ALL_COPPER.has(layer) { return }
+    if angle == 0.0 { fail broken("") }
+    let c = bow_center(a, b, angle)
+    let (from, to, center) = (pro_at(a.x, a.y), pro_at(b.x, b.y), pro_at(c.x, c.y))
+    let turn = turned(turned(bearing_of(minus(to, center))) - turned(bearing_of(minus(from, center))))
+    if angle > 0.0 { turn -= 360.0 }
+    p.board.tracks.push(Track { a: from, m: kicad_plot.spin_about(from, center, -turn / 2.0), b: to, center, round: true, width: pro_size(width), layer, net })
+}
+
+fn Pro.straight(mut p: Pro, net: u64, layer: i64, a: kicad_plot.PF, b: kicad_plot.PF, width: f64) {
+    // KiCad drops tracks that are on no copper.
+    if !ALL_COPPER.has(layer) { return }
+    let from = pro_at(a.x, a.y)
+    p.board.tracks.push(Track { a: from, m: from, b: pro_at(b.x, b.y), center: from, round: false, width: pro_size(width), layer, net })
+}
+
+fn Pro.via(mut p: Pro, net: u64, x: f64, y: f64, drill: f64, size: f64) {
+    p.board.vias.push(Via { at: pro_at(x, y), size: pro_size(size), drill: pro_size(drill), from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+}
+
+/// A filled area, which becomes a zone with the area as its fill.
+fn Pro.fill(mut p: Pro, net: u64, layer: i64, ways: [Way]) fails { Broken } {
+    let rings: Vec<Ring> = []
+    for w in ways { rings.push(w.closed(true)?) }
+    let area = kicad_plot.PolySet.new()
+    let all: Vec<kicad_plot.P> = []
+    for shape in nested(rings) {
+        let one: Vec<Vec<kicad_plot.P>> = []
+        for r in shape { let q = r.points(); for c in q { all.push(c) }; one.push(q) }
+        area.polys.push(one)
+    }
+    if all.is_empty() { fail broken("") }
+    let (low, high) = bounds(all)
+    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings: [ring_of([low, pt(high.x, low.y), high, pt(low.x, high.y)])], priority: 500, clear: p.zone_room(), filled: true, fills: [(layer, area.fractured())] })
+}
+
+fn Pro.pour(mut p: Pro, id: str, net: u64, layer: i64, order: i64, clear: i64, ways: [Way]) fails { Broken } {
+    let rings: Vec<Ring> = []
+    for w in ways { rings.push(w.closed()?) }
+    if rings.is_empty() || order > 500 { fail broken("") }
+    if !p.pours.contains(id) { p.pours.insert(id.clone(), p.board.zones.len()) }
+    p.board.zones.push(Zone { layers: layers_of([layer]), net, rings, priority: 500 - order, clear, bent: true })
+}
+
+fn Pro.tear(mut p: Pro, net: u64, layer: i64, w: Way) fails { Broken } {
+    let r = w.closed()?
+    let z = Zone { layers: layers_of([layer]), net, rings: [r.clone()], priority: 600, tear: true, at_pad: true, clear: 0, thin: 0, bent: true, filled: true }
+    z.fills.push((layer, area_of([r])))
+    p.board.zones.push(z)
+}
+
+/// An area some things are kept out of. `kinds`: 2 parts, 5 tracks, 6 copper, 7 everything but parts, 8 planes.
+fn kept_out(layer: i64, kinds: Set<i64>, move rings: Vec<Ring>) -> Zone {
+    let all = kinds.contains(7)
+    Zone { layers: layers_of([layer]), rings, clear: 0, bent: true, rule: true, no_parts: kinds.contains(2), no_pour: all || kinds.contains(6) || kinds.contains(8), no_pads: all, no_tracks: all || kinds.contains(5), no_vias: all }
+}
+
+fn Pro.region(mut p: Pro, layer: i64, kinds: Set<i64>, ways: [Way]) fails { Broken } {
+    for w in ways { p.board.zones.push(kept_out(layer, kinds, [w.closed()?])) }
+}
+
+/// The same in a part, where it is made of filled shapes.
+fn Foot.region(mut f: Foot, layer: i64, kinds: Set<i64>, ways: [Way]) fails { Broken } {
+    for w in ways {
+        let area = kicad_plot.PolySet.new()
+        for d in w.shapes(true)? {
+            if d.form == Form.Line || d.form == Form.Arc { fail broken("") }
+            area.append(d.area(5000))
+        }
+        let rings: Vec<Ring> = []
+        for one in area.simplified().polys { for path in one { rings.push(ring_of(path)) } }
+        if rings.is_empty() { fail broken("") }
+        f.zones.push(kept_out(layer, kinds, rings))
+    }
+}
+
+fn Foot.lines(mut f: Foot, layer: i64, width: f64, w: Way) fails { Broken } {
+    for d in w.shapes(false)? { let one = d.clone(); one.layer = layer; one.width = pro_size(width); f.drawn.push(one) }
+}
+
+/// Outlines as filled shapes, in a group when there are several.
+fn Foot.areas(mut f: Foot, layer: i64, shapes: [Vec<Ring>]) {
+    let from = f.drawn.len()
+    for rings in shapes { f.drawn.push(Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, pen: 1, rings: one_ring(rings) }) }
+    if shapes.len() > 1 { f.groups.push(Group { name: "", members: numbers(from, f.drawn.len()) }) }
+}
+
+/// A picture made of outlines, stretched into its place.
+struct Picture { layer: i64, x: f64, y: f64, wide: f64, high: f64, angle: f64, mirror: bool, ways: Vec<Way> }
+
+/// The corners in straight lines. One that a curve has twice stays twice.
+fn Ring.corners(r: Ring) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for n in r.nodes {
+        if !n.round || out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
+        if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e, r.error) }
+    }
+    out
+}
+
+/// `newer` files turn it over sideways on either side of the board.
+fn Foot.picture(mut f: Foot, q: Picture, newer: bool) fails { Broken } {
+    let raw: Vec<Vec<kicad_plot.P>> = []
+    let all: Vec<kicad_plot.P> = []
+    for w in q.ways { let one = w.closed()?.corners(); for c in one { all.push(c) }; raw.push(one) }
+    if all.is_empty() { if newer { return }; fail broken("") }
+    let (low, high) = bounds(all)
+    if low.x == high.x || low.y == high.y { if newer { return }; fail broken("") }
+    let (sx, sy) = (pro_size(q.wide).to_f64() / (high.x - low.x).to_f64(), pro_size(q.high).to_f64() / (high.y - low.y).to_f64())
+    let rings: Vec<Ring> = []
+    all = []
+    for one in raw {
+        let path: Vec<kicad_plot.P> = []
+        for c in one { path.push(pt((c.x.to_f64() * sx).to_i64(), (c.y.to_f64() * sy).to_i64())) }
+        for c in path { all.push(c) }
+        rings.push(ring_of(path))
+    }
+    let (corner, _) = bounds(all)
+    let at = pro_at(q.x, q.y)
+    let from = f.drawn.len()
+    f.areas(q.layer, nested(rings))
+    let back = on_back(q.layer)
+    for k in from..f.drawn.len() {
+        f.drawn[k].shift(minus(at, corner))
+        if q.angle != 0.0 { f.drawn[k].turn(at, q.angle) }
+        if back == q.mirror { continue }
+        for r in 0..f.drawn[k].rings.len() { for i in 0..f.drawn[k].rings[r].nodes.len() {
+            let c = f.drawn[k].rings[r].nodes[i].p
+            f.drawn[k].rings[r].nodes[i] = dot(if back && !newer { pt(c.x, 2 * at.y - c.y) } else { pt(2 * at.x - c.x, c.y) })
+        } }
+    }
+}
+
+/// `origin`: from 1 on, left, middle, right, and in each top, middle, bottom.
+struct Label { layer: i64, text: str, x: f64, y: f64, placed: bool = true, face: str, high: f64, pen: f64, origin: i64, angle: f64, knock: bool, mirror: bool = false, shown: bool = true }
+
+fn Words.align(mut w: Words, origin: i64) {
+    if origin < 1 || origin > 9 { return }
+    w.across = (origin - 1) / 3 - 1
+    w.down = (origin - 1) % 3 - 1
+}
+
+/// KiCad writes the name of its own font for a font without a name.
+fn Words.set_face(mut w: Words, face: str) { if face != "default" { w.face = if face.is_empty() { "KiCad Font" } else { face.clone() } } }
+
+fn free_text(l: Label) -> Words {
+    let w = plain_words(l.text, l.layer, pro_at(l.x, l.y), 0, pro_size(l.pen))
+    w.wide = held(pro_size(l.high * 0.6), 1000, 250000000)
+    w.high = held(pro_size(l.high * 0.7), 1000, 250000000)
+    w.knock = l.knock
+    w.set_face(l.face)
+    w.align(l.origin)
+    w.mirror = on_back(l.layer) != l.mirror
+    w.angle = turned(if w.mirror { -l.angle } else { l.angle })
+    w
+}
+
+/// Writes a part's designator the way its label says. It keeps the side it had when the part was turned over.
+fn Foot.designate(mut f: Foot, l: Label, newer: bool) {
+    let w = f.reference.clone()
+    w.set_face(l.face)
+    w.text = l.text.clone()
+    w.hidden = !l.shown
+    w.layer = l.layer
+    if l.placed { w.at = f.seen_from(pro_at(l.x, l.y)) }
+    w.angle = turned(if f.back { -l.angle } else { l.angle })
+    w.knock = l.knock
+    w.pen = pro_size(l.pen)
+    w.wide = held(pro_size(l.high * 0.55), 1000, 250000000)
+    w.high = held(pro_size(l.high * 0.6), 1000, 250000000)
+    w.align(l.origin)
+    w.free = newer
+    f.reference = w
+}
+
+/// `shape`: RECT, ELLIPSE, OVAL, POLY. `ratio` is that of its round corners.
+struct Spot { layer: i64, name: str, x: f64, y: f64, angle: f64, slot: bool = false, hole: kicad_plot.PF, hole_turn: f64 = 0.0, shape: str, wide: f64 = 0.0, high: f64 = 0.0, ratio: f64 = 0.0, parts: Vec<Drawn> = [], plated: bool = true }
+
+fn Spot.pad(s: Spot) -> Pad {
+    let at = pro_at(s.x, s.y)
+    let l = Land { layer: F_CU, look: Look.Circle, size: pt(pro_size(s.wide), pro_size(s.high)), offset: pt(0, 0), spoke: .Some(90.0) }
+    let p = Pad { name: s.name.clone(), net: 0, at, angle: turned(s.angle), mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: ALL_COPPER.either(layers_of([F_MASK, B_MASK])), mode: 0, lands: [] }
+    let bored = s.hole.x > 0.0 || s.hole.y > 0.0
+    if bored {
+        let deg = turned(s.hole_turn)
+        while deg > 90.0 { deg -= 180.0 }
+        p.drill = if std.f64.abs(deg) >= 45.0 { pt(pro_size(s.hole.y), pro_size(s.hole.x)) } else { pt(pro_size(s.hole.x), pro_size(s.hole.y)) }
+        p.slot = s.slot
+        p.mount = Mount.Plated
+    } else if s.layer == F_CU { p.layers = layers_of([F_CU, F_MASK, F_PASTE]) } else if s.layer == B_CU { p.layers = layers_of([B_CU, B_MASK, B_PASTE]) }
+    match s.shape {
+        "RECT" => { l.look = if s.ratio == 0.0 { Look.Box } else { Look.Soft }; l.ratio = s.ratio }
+        "OVAL" => { l.look = Look.Oval }
+        "POLY" | "POLYGON" => {
+            l.look = Look.Custom
+            l.size = pt(1, 1)
+            for d in s.parts { let one = d.clone(); one.layer = -1; one.width = 0; one.shift(pt(-at.x, -at.y)); l.parts.push(one) }
+        }
+        _ => {},
+    }
+    // A hole with no copper around it.
+    if bored && (l.size.x <= 0 || l.size.y <= 0) {
+        l.size = p.drill
+        l.look = if p.slot { Look.Oval } else { Look.Circle }
+        if !s.plated { p.mount = Mount.Bare; p.name = "" }
+    }
+    p.lands.push(l)
+    p
+}
+
+/// A pad of the board, which gets a part of its own.
+fn Pro.lone(mut p: Pro, id: str, net: u64, s: Spot) fails { Broken } {
+    let pad = s.pad()
+    pad.net = net
+    let f = blank_foot(easy_name("Pad_$id"), pad.at, F_FAB)
+    // KiCad looks for places for the texts of a part that stands at zero.
+    if f.at.x == 0 && f.at.y == 0 { fail broken("") }
+    f.angle = to_half(pad.angle)
+    pad.at = pt(0, 0)
+    pad.angle = f.angle
+    f.reference.angle = f.angle
+    f.value.angle = f.angle
+    f.pads.push(pad)
+    p.board.foots.push(f)
+}
+
+const PART_TEXT: i64 = 1000000
+
+fn part_foot(lib: str, name: str) -> Foot {
+    let f = blank_foot(name, pt(0, 0), F_FAB)
+    f.lib = lib.clone()
+    f.reference = plain_words("", F_SILK, pt(0, 0), PART_TEXT, 150000)
+    f.value = plain_words("", F_FAB, pt(0, 0), PART_TEXT, 150000)
+    for n in ["Datasheet", "Description"] { let w = plain_words("", F_FAB, pt(0, 0), PART_TEXT, 150000); w.hidden = true; f.more.push((n.clone(), w)) }
+    f
+}
+
+/// What every part gets that is not in its file, and its zero point at `zero`.
+fn Foot.complete(mut f: Foot, zero: kicad_plot.P) {
+    join_shapes(mut f.drawn, EDGE, 1500000)
+    if !f.drawn.any({ d => d.layer == F_YARD }) { f.add_yard() }
+    if !f.texts.any({ t => t.layer == F_FAB && t.text == "$${REFERENCE}" }) { f.texts.push(plain_words("$${REFERENCE}", F_FAB, pt(0, 0), 500000, 100000)) }
+    if zero.x == 0 && zero.y == 0 { return }
+    let by = pt(-zero.x, -zero.y)
+    f.reference.at = plus(f.reference.at, by)
+    f.value.at = plus(f.value.at, by)
+    for i in 0..f.more.len() { f.more[i].1.at = plus(f.more[i].1.at, by) }
+    for i in 0..f.drawn.len() { f.drawn[i].shift(by) }
+    for i in 0..f.texts.len() { f.texts[i].at = plus(f.texts[i].at, by) }
+    for i in 0..f.pads.len() { f.pads[i].at = plus(f.pads[i].at, by) }
+    for i in 0..f.zones.len() { f.zones[i].shift(by) }
+    for i in 0..f.shapes.len() { f.shapes[i].offset.x += in_mm(by.x.to_f64()); f.shapes[i].offset.y -= in_mm(by.y.to_f64()) }
+}
+
+fn Foot.field(mut f: Foot, name: str, text: str) {
+    let w = plain_words(text, CMTS, pt(0, 0), FIELD_SIZE, 0)
+    w.hidden = true
+    f.more.push((name.clone(), w))
+}
+
+fn Foot.has_field(f: Foot, name: str) -> bool { f.more.any({ m => m.0 == name }) }
+
+fn pro_mm(v: f64) -> f64 { in_mm(pro_size(v).to_f64()) }
+
+/// The part's 3D body, which the file only names. What a part has already stays.
+fn Foot.body(mut f: Foot, id: str, title: str, place: str) fails { Broken } {
+    if !id.is_empty() && !f.has_field("JLC_3DModel_Q") { f.field("JLC_3DModel_Q", id) }
+    let (offset, turn) = (P3 { x: 0.0, y: 0.0, z: 0.0 }, P3 { x: 0.0, y: 0.0, z: 0.0 })
+    if !place.is_empty() && !f.has_field("JLC_3D_Size") {
+        let v: Vec<f64> = []
+        for w in place.split(",") { v.push(easy_number(cut_end(w))?) }
+        if v.len() < 9 { fail broken("") }
+        if pro_mm(v[0]) > 0.0 && pro_mm(v[1]) > 0.0 { f.field("JLC_3D_Size", "${six_digits(pro_mm(v[0]))} ${six_digits(pro_mm(v[1]))}") }
+        turn = P3 { x: -v[4], y: -v[5], z: -v[3] }
+        offset = P3 { x: pro_mm(v[6]), y: pro_mm(v[7]), z: pro_mm(v[8]) }
+    }
+    if !title.is_empty() && f.shapes.is_empty() { f.shapes.push(Shape3 { file: "$${KIPRJMOD}/EASYEDA_MODELS/${file_escaped(title)}.step", offset, turn, opacity: 1.0, outside: true }) }
+}
+
+fn Words.over(mut w: Words, copper: i64) {
+    w.at.y = -w.at.y
+    w.angle = turned(180.0 - w.angle)
+    if sided(w.layer) { w.mirror = !w.mirror }
+    w.layer = other_side(w.layer, copper)
+}
+
+/// Turns a part over that is not turned yet.
+fn Foot.over(mut f: Foot, copper: i64) {
+    f.back = !f.back
+    f.reference.over(copper)
+    f.value.over(copper)
+    for i in 0..f.more.len() { f.more[i].1.over(copper) }
+    for i in 0..f.texts.len() { f.texts[i].over(copper) }
+    for i in 0..f.drawn.len() { let d = f.drawn[i].over(); d.layer = other_side(d.layer, copper); d.c = .None; f.drawn[i] = d }
+    for i in 0..f.pads.len() {
+        f.pads[i].at.y = -f.pads[i].at.y
+        f.pads[i].angle = turned(-f.pads[i].angle)
+        f.pads[i].layers = if f.pads[i].layers.both(ALL_COPPER).same(ALL_COPPER) { f.pads[i].layers } else { f.pads[i].layers.over_on(copper) }
+        for l in 0..f.pads[i].lands.len() { for k in 0..f.pads[i].lands[l].parts.len() { f.pads[i].lands[l].parts[k] = f.pads[i].lands[l].parts[k].over() } }
+    }
+    for i in 0..f.zones.len() {
+        f.zones[i].layers = f.zones[i].layers.over_on(copper)
+        for r in 0..f.zones[i].rings.len() { for k in 0..f.zones[i].rings[r].nodes.len() { let n = f.zones[i].rings[r].nodes[k]; f.zones[i].rings[r].nodes[k] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
+    }
+}
+
+/// Puts a part on the board. One that stood there before is moved.
+fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) fails { Broken } {
+    if f.angle != 0.0 || f.at.x != 0 || f.at.y != 0 { fail broken("") }
+    if layer == B_CU { f.over(copper) }
+    let by = to_half(angle)
+    f.angle = by
+    f.at = pro_at(x, y)
+    f.reference.angle = turned(f.reference.angle + by)
+    f.value.angle = turned(f.value.angle + by)
+    for i in 0..f.more.len() { f.more[i].1.angle = turned(f.more[i].1.angle + by) }
+    for i in 0..f.texts.len() { f.texts[i].angle = turned(f.texts[i].angle + by) }
+    // KiCad works out the places of pads on the board and back again.
+    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + by); f.pads[i].at = f.seen_from(f.outside(f.pads[i].at)) }
+}
+
+fn Foot.connect(mut f: Foot, pad: str, net: u64) { for i in 0..f.pads.len() { if f.pads[i].name == pad { f.pads[i].net = net } } }
+
+/// The corners of a list with everything ten times as large, as fills are kept in the file.
+fn Way.large(w: Way) -> Vec<kicad_plot.P> fails { Broken } {
+    let r = w.contour(false, 500)?
+    let out: Vec<kicad_plot.P> = []
+    for n in r.nodes {
+        if out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
+        if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e, r.error) }
+    }
+    for i in 0..out.len() { out[i] = pt(out[i].x * 10, out[i].y * 10) }
+    out
+}
+
+/// Gives the zones the fills the file has for them.
+fn Pro.fill_pours(mut p: Pro) fails { Broken } {
+    let rows: Vec<(str, u64)> = []
+    for id in p.pours.keys() { rows.push((id.clone(), p.pours.lookup(id) ?? 0)) }
+    for row in rows {
+        let .Some(pieces) = p.poured.lookup(row.0) else { continue }
+        let (all, spokes) = (kicad_plot.PolySet.new(), kicad_plot.PolySet.new())
+        for piece in pieces {
+            let one = kicad_plot.PolySet.new()
+            for i in 0..piece.ways.len() {
+                let path = piece.ways[i].large()?
+                if !piece.area { for k in 1..path.len() { spokes.oval(path[k - 1], path[k], 200000, 5000, 0) }; continue }
+                let r = ring_of(path)
+                r.close()
+                let s = kicad_plot.PolySet { polys: [[r.points()]] }.simplified()
+                if i == 0 { one.append(s) } else { one = one.with(kicad_plot.Joining.Subtract, s) }
+            }
+            all.append(one)
+        }
+        if all.polys.is_empty() { continue }
+        let full = all.simplified().grown(101600, kicad_plot.Corners.Round, 5000).with(kicad_plot.Joining.Union, spokes).fractured()
+        let layer = p.board.zones[row.1].layers.list()[0]
+        p.board.zones[row.1].filled = true
+        p.board.zones[row.1].fills = [(layer, full)]
+    }
+}
+
+/// Opens the fonts in the order the file names them, which is the order they are told of when they are missing.
+pub fn Board.meet_fonts(b: Board, mut pens: Pens) needs { std.sys.Fs } {
+    for w in b.words { if !w.face.is_empty() { let _ = pens.font.face_named(w.face, w.bold, w.italic, pens.places) } }
+    for f in b.foots { if !f.reference.face.is_empty() { let _ = pens.font.face_named(f.reference.face, f.reference.bold, f.reference.italic, pens.places) } }
+}
+
+/// The board with the things drawn on it.
+fn Pro.finish(mut p: Pro, all: Foot) -> Board fails { Broken } {
+    p.fill_pours()?
+    let b = p.board.clone()
+    b.drawn = all.drawn.clone()
+    b.words = all.texts.clone()
+    b.groups = all.groups.clone()
+    join_shapes(mut b.drawn, EDGE, 1500000)
+    b.dru = p.spacing.text()
+    b.name_layers()
+    b.settle_on_sheet()
+    b
+}
+
+/// The first letters of the file's name, for a library.
+fn pro_library(name: str) -> str {
+    let folders = name.split("/")
+    let leaf = folders[folders.len() - 1].clone()
+    if (try leaf.rfind(".")).ok() is .Some(at) { leaf = leaf[0..at].clone() }
+    for k in ["ProProject_", "ProDocument_"] { leaf = leaf.replace(k, "") }
+    let out = ""
+    let n: u64 = 0
+    for c in leaf.chars() { if n == 10 { break }; n += 1; out.push_char(c) }
+    for k in [":", "\t", "\\"] { out = out.replace(k, "_") }
+    "$out-easyedapro"
+}
+
+test "a part turned over and turned round keeps its things where they were for it" {
+    let f = part_foot("lib", "R1")
+    f.pads.push(Spot { layer: F_CU, name: "1", x: 100.0, y: 0.0, angle: 0.0, hole: real(0.0, 0.0), shape: "RECT", wide: 20.0, high: 10.0 }.pad())
+    f.complete(pt(0, 0))
+    assert f.drawn.len() == 1 && f.drawn[0].layer == F_YARD && f.texts.len() == 1
+    f.stand(B_CU, 1000.0, 1000.0, 90.0, 2)?
+    assert f.back && f.angle == 90.0 && f.pads[0].layers.has(B_PASTE) && f.pads[0].angle == 90.0 && f.texts[0].layer == B_FAB && f.texts[0].mirror
+    let again = (try f.stand(F_CU, 0.0, 0.0, 0.0, 2)).is_err()
+    assert again
+}
+
+test "a library is called by the first letters of its file" {
+    assert pro_library("a/b.c/ProProject_Long_board_name.epro") == "Long_board-easyedapro"
+    assert pro_library("x.epro2") == "x-easyedapro"
+}
+
+test "a hole without copper is as large as its drill" {
+    let p = Spot { layer: EDGE, name: "", x: 0.0, y: 0.0, angle: 0.0, slot: true, hole: real(40.0, 20.0), hole_turn: 90.0, shape: "ELLIPSE", plated: false }.pad()
+    assert p.mount == Mount.Bare && p.lands[0].look == Look.Oval && p.drill.x == 508000 && p.lands[0].size.y == 1016000
+}

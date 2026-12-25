@@ -1,0 +1,274 @@
+namespace kicad_import
+
+// The numbers and outlines of EasyEDA's professional edition.
+
+/// A list of numbers with words between them. `words` is empty where a number stands, and a tab for what is neither.
+struct Way { words: Vec<str>, values: Vec<f64> }
+
+/// The unit is a mil, y runs up, and KiCad keeps steps of 500 nm.
+fn pro_size(v: f64) -> i64 { nearest(v * 25400.0 / 500.0) * 500 }
+fn pro_at(x: f64, y: f64) -> kicad_plot.P { pt(pro_size(x), -pro_size(y)) }
+
+fn is_row(v: std.json.Value) -> bool { match v { .List { .. } => true, _ => false } }
+
+fn way_of(v: std.json.Value) -> Way fails { Broken } {
+    let out = Way { words: [], values: [] }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Number { .. } => { out.words.push(""); out.values.push(items[i].as_f64() ?? fail broken("")) }
+                    .Str { value } => { out.words.push(value.clone()); out.values.push(0.0) }
+                    _ => { out.words.push("\t"); out.values.push(0.0) }
+                }
+            }
+        }
+        .Null => {},
+        _ => fail broken(""),
+    }
+    out
+}
+
+/// A list of outlines, or with `alone` also one that is not in a list.
+fn ways_of(v: std.json.Value, alone: bool) -> Vec<Way> fails { Broken } {
+    let out: Vec<Way> = []
+    match v {
+        .List { items } => {
+            if alone && items.len() > 0 && !is_row(items[0]) { out.push(way_of(v)?); return out }
+            for i in 0..items.len() { if !is_row(items[i]) { fail broken("") }; out.push(way_of(items[i])?) }
+        }
+        .Null => {},
+        _ => fail broken(""),
+    }
+    out
+}
+
+fn Way.value(w: Way, i: u64) -> f64 fails { Broken } {
+    if i >= w.words.len() || !w.words[i].is_empty() { fail broken("") }
+    w.values[i]
+}
+
+/// Whether two more numbers follow, after a letter `L`.
+fn Way.more(w: Way, i: u64) -> bool { i + 2 < w.words.len() && w.words[i + 1].is_empty() }
+
+fn real(x: f64, y: f64) -> kicad_plot.PF { kicad_plot.PF { x, y } }
+
+/// The middle of an arc given by its ends and the angle it runs over.
+fn bow_center(a: kicad_plot.PF, b: kicad_plot.PF, angle: f64) -> kicad_plot.PF {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let half = std.f64.sqrt(dx * dx + dy * dy) / 2.0
+    let off = resized_real(real(-dy, dx), if angle == 0.0 { 0.0 } else { half / std.f64.tan(radians(angle / 2.0)) })
+    real(a.x + dx / 2.0 + off.x, a.y + dy / 2.0 + off.y)
+}
+
+/// Short lines for an arc whose circle is larger than KiCad's numbers reach, as the points after its start. None when it can be kept.
+fn chords_of(a: kicad_plot.PF, b: kicad_plot.PF, angle: f64) -> Vec<kicad_plot.PF> {
+    let limit = 2147483647.0
+    let unit = 25400.0
+    let c = bow_center(a, b, angle)
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let half = std.f64.sqrt(dx * dx + dy * dy) / 2.0
+    let far_off = if angle == 0.0 { 0.0 } else { half / std.f64.tan(radians(angle / 2.0)) }
+    let long = std.f64.sqrt(far_off * far_off + half * half)
+    if angle != 0.0 && std.f64.abs(c.x) * unit + long * unit <= limit && std.f64.abs(c.y) * unit + long * unit <= limit { return [] }
+    let radius = if angle == 0.0 { 0.0 } else { long }
+    let sweep = radians(angle)
+    let v = real(a.x - c.x, a.y - c.y)
+    let start = std.f64.atan2(v.y, v.x)
+    let fits = radius > 0.0
+    for k in [a.x, a.y, b.x, b.y] { if std.f64.abs(k) * unit > limit { fits = false } }
+    let turn = 6.28318530717958647693
+    for q in 0..4i64 {
+        if !fits { break }
+        let way = q.to_f64() * turn / 4.0
+        let reach = (if sweep > 0.0 { way - start } else { start - way }) % turn
+        if reach < 0.0 { reach += turn }
+        let (x, y) = (c.x + std.f64.cos(way) * radius, c.y + std.f64.sin(way) * radius)
+        if reach <= std.f64.abs(sweep) && std.num.max(std.f64.abs(x), std.f64.abs(y)) * unit > limit { fits = false }
+    }
+    let most = if fits { 2.0 * std.f64.acos(1.0 - (500.0 / unit) / radius) } else { 0.0 }
+    let count: i64 = if most > 0.0 { std.num.max(1, std.f64.ceil(std.f64.abs(sweep) / most).to_i64()) } else { 1 }
+    let out: Vec<kicad_plot.PF> = []
+    for k in 1..count {
+        let t = sweep * k.to_f64() / count.to_f64()
+        out.push(real(c.x + v.x * std.f64.cos(t) - v.y * std.f64.sin(t), c.y + v.x * std.f64.sin(t) + v.y * std.f64.cos(t)))
+    }
+    out.push(b)
+    out
+}
+
+/// The arc between two places as KiCad's outlines have it.
+fn bow_of(a: kicad_plot.P, b: kicad_plot.P, turn: f64) -> Node {
+    let (from, to, angle) = (a, b, turn)
+    if angle < 0.0 { from = b; to = a; angle = -angle }
+    if angle > 180.0 { let t = from; from = to; to = t; angle = 360.0 - angle }
+    let (dx, dy) = ((to.x - from.x).to_f64(), (to.y - from.y).to_f64())
+    let chord = std.f64.sqrt(dx * dx + dy * dy)
+    let ray = on_unit(angle / 2.0)
+    let c = real((from.x + to.x).to_f64() / 2.0, (from.y + to.y).to_f64() / 2.0)
+    if ray.y != 0.0 {
+        let off = kicad_plot.spin(resized_real(real(dx, dy), chord / 2.0 * ray.x / ray.y), -90.0)
+        let half = resized_real(real(dx, dy), chord / 2.0)
+        c = real(from.x.to_f64() + half.x + off.x, from.y.to_f64() + half.y + off.y)
+    }
+    Node { p: a, m: kicad_plot.spin_about(a, pt(c.x.to_i64(), c.y.to_i64()), -turn / 2.0), e: b, round: true }
+}
+
+/// The cosine and sine of an angle, exact where KiCad's are.
+fn on_unit(angle: f64) -> kicad_plot.PF { let r = kicad_plot.spin(real(1.0, 0.0), -angle); real(r.x, r.y) }
+
+/// The outline a list draws, still open. `tenth` where its angles are ten times too large.
+fn Way.contour(w: Way, tenth: bool = false, error: i64 = 5000) -> Ring fails { Broken } {
+    let ring = Ring { nodes: [], error: error.to_f64() }
+    let last = real(0.0, 0.0)
+    let i: u64 = 0
+    while i < w.words.len() {
+        match w.words[i].clone() {
+            "" => { last = real(w.value(i)?, w.value(i + 1)?); i += 1 }
+            "CIRCLE" => {
+                let s = kicad_plot.PolySet.new()
+                s.circle(pro_at(w.value(i + 1)?, w.value(i + 2)?), pro_size(w.value(i + 3)?), error, 0)
+                for path in s.polys { for p in path[0] { ring.point(p) } }
+                i += 3
+            }
+            "R" => {
+                let (at, size, angle) = (pro_at(w.value(i + 1)?, w.value(i + 2)?), pt(pro_size(w.value(i + 3)?), pro_size(w.value(i + 4)?)), w.value(i + 5)?)
+                i += 5
+                let round = 0.0
+                if i + 1 < w.words.len() { i += 1; round = w.value(i)? }
+                let v = kicad_plot.spin(real(size.x.to_f64() / 2.0, size.y.to_f64() / 2.0), angle)
+                let middle = pt((at.x.to_f64() + v.x).to_i64(), (at.y.to_f64() + v.y).to_i64())
+                let radius = std.num.min(pro_size(round).to_f64(), std.num.min(size_of(size.x), size_of(size.y)).to_f64() / 2.0).to_i64()
+                let s = kicad_plot.PolySet.new()
+                s.soft(middle, size, angle, radius, 0.0, [false, false, false, false], 0, error)
+                for path in s.polys { for p in path[0] { ring.point(p) } }
+            }
+            "ARC" | "CARC" => {
+                let (angle, end) = (w.value(i + 1)? / (if tenth { 10.0 } else { 1.0 }), real(w.value(i + 2)?, w.value(i + 3)?))
+                i += 3
+                let short = chords_of(last, end, angle)
+                if short.is_empty() { ring.arc(bow_of(pro_at(last.x, last.y), pro_at(end.x, end.y), -angle)) }
+                else { ring.point(pro_at(last.x, last.y)); for p in short { ring.point(pro_at(p.x, p.y)) } }
+                last = end
+            }
+            "C" => {
+                let to = real(w.value(i + 5)?, w.value(i + 6)?)
+                let first = true
+                for q in kicad_plot.curve_points(pro_at(last.x, last.y), pro_at(w.value(i + 1)?, w.value(i + 2)?), pro_at(w.value(i + 3)?, w.value(i + 4)?), pro_at(to.x, to.y), error) {
+                    let at = pt(nearest(q.x), nearest(q.y))
+                    if first { ring.point(at) } else { ring.nodes.push(dot(at)) }
+                    first = false
+                }
+                i += 6
+                last = to
+            }
+            "L" => {
+                ring.point(pro_at(last.x, last.y))
+                while w.more(i) {
+                    last = real(w.value(i + 1)?, w.value(i + 2)?)
+                    ring.point(pro_at(last.x, last.y))
+                    i += 2
+                }
+            }
+            _ => {},
+        }
+        i += 1
+    }
+    ring
+}
+
+fn Way.closed(w: Way, tenth: bool = false) -> Ring fails { Broken } { let r = w.contour(tenth)?; r.close(); r }
+
+fn arc_drawn(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, filled: bool) -> Drawn {
+    Drawn { layer: -1, form: Form.Arc, a, m: kicad_plot.spin_about(a, c, -sweep_of(a, b, c) / 2.0), b, c: .Some(c), pen: 1, filled }
+}
+
+/// The shapes a list draws one by one; `closed` ones are filled.
+fn Way.shapes(w: Way, closed: bool) -> Vec<Drawn> fails { Broken } {
+    let out: Vec<Drawn> = []
+    let last = real(0.0, 0.0)
+    let i: u64 = 0
+    while i < w.words.len() {
+        match w.words[i].clone() {
+            "" => { last = real(w.value(i)?, w.value(i + 1)?); i += 1 }
+            "CIRCLE" => {
+                let (x, y, r) = (w.value(i + 1)?, w.value(i + 2)?, w.value(i + 3)?)
+                out.push(Drawn { layer: -1, form: Form.Circle, a: pro_at(x, y), m: pro_at(x, y), b: pro_at(x + r, y), pen: 1, filled: closed })
+                i += 3
+            }
+            "R" => {
+                let (x, y, angle) = (w.value(i + 1)?, w.value(i + 2)?, w.value(i + 5)?)
+                let (to_x, to_y) = (x + w.value(i + 3)?, y - w.value(i + 4)?)
+                i += 5
+                let r = 0.0
+                if i + 1 < w.words.len() { i += 1; r = w.value(i)? }
+                let from = out.len()
+                if r == 0.0 { out.push(Drawn { layer: -1, form: Form.Box, a: pro_at(x, y), m: pro_at(x, y), b: pro_at(to_x, to_y), pen: 1, filled: closed }) }
+                else {
+                    for l in [(x + r, y, to_x - r, y), (to_x, y - r, to_x, to_y + r), (x + r, to_y, to_x - r, to_y), (x, y - r, x, to_y + r)] {
+                        let d = line(pro_at(l.0, l.1), pro_at(l.2, l.3), 0, -1)
+                        d.pen = 1
+                        out.push(d)
+                    }
+                    out.push(arc_drawn(pro_at(to_x - r, y), pro_at(to_x, y - r), pro_at(to_x - r, y - r), closed))
+                    out.push(arc_drawn(pro_at(to_x, to_y + r), pro_at(to_x - r, to_y), pro_at(to_x - r, to_y + r), closed))
+                    out.push(arc_drawn(pro_at(x + r, to_y), pro_at(x, to_y + r), pro_at(x + r, to_y + r), closed))
+                    out.push(arc_drawn(pro_at(x, y - r), pro_at(x + r, y), pro_at(x + r, y - r), closed))
+                }
+                if angle != 0.0 { for k in from..out.len() { out[k].turn(pro_at(x, y), angle) } }
+            }
+            "ARC" | "CARC" => {
+                let (angle, end) = (w.value(i + 1)?, real(w.value(i + 2)?, w.value(i + 3)?))
+                i += 3
+                let short = chords_of(last, end, angle)
+                for p in short { let d = line(pro_at(last.x, last.y), pro_at(p.x, p.y), 0, -1); d.pen = 1; out.push(d); last = p }
+                if short.is_empty() {
+                    let c = bow_center(last, end, angle)
+                    let (a, b) = (pro_at(last.x, last.y), pro_at(end.x, end.y))
+                    out.push(if angle < 0.0 { arc_drawn(a, b, pro_at(c.x, c.y), closed) } else { arc_drawn(b, a, pro_at(c.x, c.y), closed) })
+                }
+                last = end
+            }
+            "L" => {
+                let r = Ring { nodes: [], error: 5000.0 }
+                r.point(pro_at(last.x, last.y))
+                while w.more(i) {
+                    last = real(w.value(i + 1)?, w.value(i + 2)?)
+                    r.point(pro_at(last.x, last.y))
+                    i += 2
+                }
+                if closed { if r.nodes.len() > 2 { r.close(); out.push(filled_ring(-1, r)) } }
+                else { for k in 1..r.nodes.len() { let d = line(r.nodes[k - 1].p, r.nodes[k].p, 0, -1); d.pen = 1; out.push(d) } }
+            }
+            _ => {},
+        }
+        i += 1
+    }
+    out
+}
+
+fn way_text(s: str) -> Way fails { Broken } { way_of(std.json.Value.parse(s) catch { _ => fail broken("") })? }
+
+test "outlines and shapes of the professional edition" {
+    let w = way_text("[0,0,\"L\",100,0,100,100,\"ARC\",90,0,100,\"L\",0,0]")?
+    let r = w.closed()?
+    assert r.nodes.len() == 3 && r.nodes[2].round && r.nodes[2].p.y == -2540000 && r.nodes[2].e.x == 0
+    // The arc bulges upwards, away from the box.
+    let up = r.nodes[2].m.y < -2540000
+    let all = w.shapes(false)?
+    assert all.len() == 4 && all[2].form == Form.Arc && (all[2].m.y < -2540000) == up
+    let box = way_text("[\"R\",10,20,30,40,0,0]")?
+    let b = box.closed()?.points()
+    assert b.len() == 4 && box.shapes(true)?[0].b.y == 508000
+    assert way_text("[\"R\",0,0,100,100,0,10]")?.shapes(false)?.len() == 8
+    let bad = (try way_text("[\"CIRCLE\",0,0]")?.contour()).is_err()
+    assert bad
+}
+
+test "an arc without a bend and one too wide for KiCad become lines" {
+    let flat = chords_of(real(0.0, 0.0), real(1000.0, 0.0), 0.0)
+    assert flat.len() == 1 && flat[0].x == 1000.0
+    let wide = chords_of(real(0.0, 0.0), real(1000.0, 0.0), 0.1)
+    assert wide.len() > 1 && wide[wide.len() - 1].x == 1000.0
+    assert chords_of(real(0.0, 0.0), real(1000.0, 0.0), 90.0).is_empty()
+}
