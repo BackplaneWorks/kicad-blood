@@ -68,6 +68,7 @@ CASES = [
     ("value moved", "R1", shift([8, 3, 2, 2], 1000000, -500000)),
     ("reference hidden", "R1", seq(([7, 4], num(0)))),
     ("reference turned on fab", "R2", seq(([7] + LOOK + [4, 1], real(45.0)), ([7, 3, 3], num(37)))),
+    ("turned, its fields sent as they were", "C1", seq(([3, 1], real(90.0)))),
     ("pad teardrop and mask", "U1", seq((pad(b"4") + [14, 1], num(2)), (pad(b"4") + [6, 7, 3, 1, 1], num(50000)), (pad(b"4") + [6, 8, 3, 1, 1], num(50000)))),
     ("pad size and shape", "U1", seq((pad(b"5") + [6, 5, 3], point(2100000, 1900000)), (pad(b"5") + [6, 5, 2], num(2)))),
     ("pad roundrect", "U1", seq((pad(b"6") + [6, 5, 2], num(5)), (pad(b"6") + [6, 5, 4], real(0.3)))),
@@ -96,8 +97,8 @@ class Side:
         assert st == "AS_OK", (argv[0], st, why)
         self.doc = one(b, 1)
 
-    def ask(self, cmd, body):
-        st, why, _, b = self.c.send(C + cmd, body)
+    def ask(self, cmd, body, package=C):
+        st, why, _, b = self.c.send(package + cmd, body)
         assert st == "AS_OK", (cmd, st, why)
         return b
 

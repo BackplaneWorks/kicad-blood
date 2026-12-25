@@ -8,8 +8,9 @@ priv const PAD_WORDS: [str; 36] = ["at", "locked", "size", "rect_delta", "drill"
     "sim_electrical_type", "layers", "remove_unused_layers", "keep_end_layers", "zone_layer_connections", "roundrect_rratio", "chamfer_ratio", "chamfer",
     "net", "pinfunction", "pintype", "die_length", "die_delay", "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance",
     "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "options", "primitives", "teardrops", "tenting", "uuid"]
-priv const FOOTPRINT_WORDS: [str; 24] = ["locked", "placed", "layer", "uuid", "tstamp", "at", "transform", "descr", "tags", "property", "component_classes", "path", "sheetname", "sheetfile", "units",
-    "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance", "zone_connect", "attr", "stackup", "private_layers", "net_tie_pad_groups"]
+priv const FOOTPRINT_WORDS: [str; 26] = ["locked", "placed", "layer", "uuid", "tstamp", "at", "transform", "descr", "tags", "property", "component_classes", "path", "sheetname", "sheetfile", "units",
+    "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance", "zone_connect", "attr", "stackup", "private_layers", "net_tie_pad_groups",
+    "duplicate_pad_numbers_are_jumpers", "jumper_pad_groups"]
 
 priv fn place_in(order: [str], word: str) -> u64 {
     for i in 0..order.len() { if order[i] == word { return i } }
@@ -48,7 +49,7 @@ priv fn inside(s: Standing, p: Pos) -> Pos {
     let q = pcbnew.geom.rotate(pcbnew.geom.pt(p.x - s.x, p.y - s.y), -s.deg)
     Pos { x: q.x, y: q.y }
 }
-priv fn near(a: i64, b: i64) -> bool { a - b <= 1 && b - a <= 1 }
+priv fn near(a: i64, b: i64, by: i64 = 1) -> bool { a - b <= by && b - a <= by }
 
 // ---- what was sent against what is there ----
 
@@ -60,12 +61,12 @@ priv fn close_enough(wire: u64, a: u64, b: u64) -> bool {
         return std.f64.abs(d) < 0.000001 || (turns != 0.0 && std.f64.abs(d - turns) < 0.000001)
     }
     let (x, y) = (signed(a), signed(b))
-    // A place turns with its footprint and back, which rounds.
-    (x > 1000 || x < -1000) && x / 2 - y / 2 <= 1 && y / 2 - x / 2 <= 1 && near(x, y)
+    // A place turns with its footprint and back, which rounds each time; in the files of older releases twice as often.
+    (x > 1000 || x < -1000) && x / 2 - y / 2 <= 2 && y / 2 - x / 2 <= 2 && near(x, y, 3)
 }
 
 /// The path of the first field of `sent` that is neither in `now` nor as it was in `old`, or "". `known` takes the fields not to look at.
-priv fn not_stored(sent: [u8], now: [u8], old: [u8], known: [u64] = NO_FIELDS) -> str {
+priv fn not_stored(sent: [u8], now: [u8], old: [u8], known: [u64] = NO_FIELDS, in_pad: bool = false) -> str {
     let all = fields(sent) ?? []
     let counts: Map<u64, u64> = Map.new()
     for f in all {
@@ -84,8 +85,25 @@ priv fn not_stored(sent: [u8], now: [u8], old: [u8], known: [u64] = NO_FIELDS) -
         let y = if k < b.len() { old[b[k].from..b[k].to] } else { old[0..0] }
         if s == x || s == y { continue }
         if fields(s).is_none() { return "${f.num}" }
-        let deeper = not_stored(s, x, y)
+        // KiCad gives each part of a drawn pad a new id whenever it reads one.
+        let deeper = if in_pad && f.num == 5 { shapes_stored(s, x, y) } else { not_stored(s, x, y, NO_FIELDS, in_pad && f.num == 6) }
         if !deeper.is_empty() { return "${f.num}.$deeper" }
+    }
+    ""
+}
+
+/// `not_stored` of the copper of a pad on one layer.
+priv fn shapes_stored(sent: [u8], now: [u8], old: [u8]) -> str {
+    let plain = not_stored(sent, now, old, [7])
+    if !plain.is_empty() { return plain }
+    let (a, b, c) = (every(sent, 7), every(now, 7), every(old, 7))
+    if a.len() != b.len() && a.len() != c.len() { return "7" }
+    for k in 0..a.len() {
+        let s = sent[a[k].from..a[k].to]
+        let x = if k < b.len() { now[b[k].from..b[k].to] } else { now[0..0] }
+        let y = if k < c.len() { old[c[k].from..c[k].to] } else { old[0..0] }
+        let what = not_stored(s, x, y, [4, 6])
+        if !what.is_empty() { return "7.$what" }
     }
     ""
 }
@@ -218,12 +236,12 @@ priv fn new_side(sent: [u8], old: [u8], inner: [u64]) -> Option<[u8]> from sent 
 }
 
 /// The `(pad ...)` `t`, which a client read as `old`, as it was sent back.
-priv fn pad_updated(t: kicad_sexpr.Tree, sent: [u8], old: [u8], home: Standing) -> kicad_sexpr.Tree {
+priv fn pad_updated(t: kicad_sexpr.Tree, sent: [u8], old: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree {
     let items = t.items()
     if !text(sent, 3).is_empty() && text(sent, 3) != text(old, 3) && items.len() > 1 { items[1] = kicad_sexpr.quoted(text(sent, 3)) }
     if has(sent, 4) && text(part(sent, 4), 2) != text(part(old, 4), 2) {
         let net = text(part(sent, 4), 2)
-        put_word(mut items, PAD_WORDS, "net", if net.is_empty() { .None } else { .Some(kicad_sexpr.strings("net", [net])) })
+        put_word(mut items, PAD_WORDS, "net", if net.is_empty() { .None } else { .Some(net_tree(net, a, true) catch { _ => kicad_sexpr.strings("net", [net]) }) })
     }
     let (stack, before) = (part(sent, 6), part(old, 6))
     let spot = t.find("at") ?? kicad_sexpr.atoms("at", ["0", "0"])
@@ -337,11 +355,91 @@ priv fn part_named(num: u64) -> str {
         14 => "symbol_sheet_name", 15 => "symbol_sheet_filename", 16 => "symbol_footprint_filters", 18 => "embedded_files", 19 => "custom_properties", 20 => "variants", 21 => "symbol_units", _ => "field $num" }
 }
 
+/// Where a footprint is and on which side.
+priv fn stands(text: str) -> str {
+    let t = kicad_sexpr.tree(text) catch { _ => return "" }
+    let s = standing_of(t) catch { Unsupported { .. } => return "" }
+    "${s.x} ${s.y} ${s.deg} ${t.value("layer", 0)}"
+}
+
+/// Where a child stands among the words of a footprint.
+priv fn child_rank(word: str) -> u64 {
+    let n = FOOTPRINT_WORDS.len()
+    if is_drawing(word) || word == "fp_text" || word == "fp_text_box" || word == "table" || word == "dimension" { return n }
+    match word { "point" => n + 1, "pad" => n + 2, "zone" => n + 3, "group" => n + 4, "constraint" => n + 5, "variant" => n + 6, "embedded_fonts" => n + 7, "embedded_files" => n + 8, "model" => n + 9, "custom_property" => n + 10,
+        _ => place_in(FOOTPRINT_WORDS, word) }
+}
+
+/// The kind of message each child of a footprint is told in, or "".
+priv fn child_kind(x: kicad_sexpr.Tree) -> str {
+    let word = x.head()
+    if word == "pad" { return PAD_TYPE }
+    if word == "zone" { return ZONE_TYPE }
+    if is_drawing(word) { return BOARD_SHAPE_TYPE }
+    match word {
+        "point" => "kiapi.board.types.ReferencePoint", "table" => "kiapi.board.types.Table", "fp_text_box" => "kiapi.board.types.BoardTextBox", "dimension" => "kiapi.board.types.Dimension",
+        "model" => if x.value("type", 0) != "extruded" { "kiapi.board.types.Footprint3DModel" } else if (kicad_sexpr.fixed(x.value("overall_height", 0), 6) ?? 0) > 0 { "kiapi.board.types.Body3D" } else { "" }
+        _ => "",
+    }
+}
+
+/// The key of every child of the footprint `t` as in its message `all`, "" for what is no item. Those of a kind are told in the order of the file.
+priv fn child_keys(t: kicad_sexpr.Tree, home: Standing, all: [Keyed], a: Around) -> Vec<str> {
+    let by_kind: Map<str, Vec<str>> = Map.new()
+    for q in all {
+        let kind = q.key.split(" ")[0]
+        let list = by_kind.lookup(kind) ?? []
+        list.push(q.key.clone())
+        by_kind.insert(kind.clone(), list)
+    }
+    let texts: Vec<(u64, Lettering)> = []
+    let _ = field_rows(t, home, t.value("layer", 0) == "B.Cu", a, mut texts)
+    let used: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    let parts = t.parts()
+    for i in 0..parts.len() {
+        let kind = if parts[i].is("fp_text") { if texts.any({ q => q.0 == i }) { BOARD_TEXT_TYPE.clone() } else { "" } } else { child_kind(parts[i]) }
+        if kind.is_empty() { out.push(""); continue }
+        if kind == ZONE_TYPE {
+            // One without an outline is not told; one without an id is by its place among those.
+            let key = "$kind ${own_id(parts[i])}"
+            if parts[i].value("uuid", 0).is_empty() && parts[i].value("tstamp", 0).is_empty() {
+                let whole = area_of(parts[i].pretty(), a.numbered, a.version) catch { Unsupported { .. } => { out.push(""); continue } }
+                if bare_zone(whole) { out.push(""); continue }
+                let n = (used.lookup(kind) ?? 0) + 1
+                used.insert(kind.clone(), n)
+                key = "$kind number $n"
+            }
+            out.push(if all.any({ q => q.key == key }) { key } else { "" })
+            continue
+        }
+        let k = used.lookup(kind) ?? 0
+        used.insert(kind.clone(), k + 1)
+        let list = by_kind.lookup(kind) ?? []
+        out.push(if k < list.len() { list[k].clone() } else { "" })
+    }
+    out
+}
+
+/// The field of a message with the parent of an item, which is not a client's to set; for a field its number.
+priv fn parent_field(key: str) -> u64 {
+    match key.split(" ")[0] { "kiapi.board.types.Pad" => 13, "kiapi.board.types.Field" => 1, "kiapi.board.types.Body3D" => 2, "kiapi.board.types.Zone" => 14, _ => 6 }
+}
+
 /// The footprint `old` as the FootprintInstance `sent` has it, or what of it cannot be stored.
-priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Result<str, str> {
-    let .Some(placed) = fp_apply_proto(old, sent) else { return .Err("it cannot be read") }
+priv fn footprint_updated(old: str, message: [u8], parent: str, a: Around) -> Result<str, str> {
+    let .Some(placed) = fp_apply_proto(old, message) else { return .Err("it cannot be read") }
+    let free = in_library(old, a.version)
+    if free != old {
+        let .Some(moved) = fp_apply_proto(free, message) else { return .Err("it cannot be read") }
+        // One that stays where it is keeps its zones to the byte.
+        if stands(placed) != stands(old) { placed = as_in_file(moved, a.version) }
+    }
     let .Some(was) = fp_to_proto(old, parent, a) else { return .Ok(placed) }
     let before = was.view_of()
+    let there = by_key(keyed_items(before))
+    let known = ids_given(message, there, before)
+    let sent = known.view_of()
     let old_tree = kicad_sexpr.tree(old) catch { _ => return .Err("it cannot be read") }
     let tree = kicad_sexpr.tree(placed) catch { _ => return .Err("it cannot be read") }
     let old_home = standing_of(old_tree) catch { Unsupported { what } => return .Err(what) }
@@ -353,17 +451,16 @@ priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Resul
     // Fields by name, the four own ones and those of the definition.
     let looks: Map<str, Vec<u8>> = Map.new()
     for k in [(7u64, "Reference"), (8u64, "Value"), (9u64, "Datasheet"), (10u64, "Description")] { if has(sent, k.0) { looks.insert(k.1.clone(), part(sent, k.0).to_vec()) } }
-    let pads: Map<str, (u64, u64)> = Map.new()
-    let there = by_key(keyed_items(before))
     for q in keyed_items(sent) {
         let (key, at) = (q.key.clone(), (q.from, q.to))
         let any = sent[at.0..at.1]
-        if key.starts_with("$PAD_TYPE ") { pads.insert(text(part(part(any, 2), 1), 1).lower(), at) }
-        else if key.starts_with("kiapi.board.types.Field ") { looks.insert(text(part(any, 2), 2), part(any, 2).to_vec()) }
+        if key.starts_with("kiapi.board.types.Field ") { looks.insert(text(part(any, 2), 2), part(any, 2).to_vec()) }
     }
 
+    // What each child becomes: gone, or another; and what comes to them.
     let items = tree.items()
-    let touched: Set<u64> = Set.new()
+    let changed: Map<u64, Option<kicad_sexpr.Tree>> = Map.new()
+    let fresh: Vec<kicad_sexpr.Tree> = []
     for i in 0..items.len() {
         let x = items[i].clone()
         if x.is("property") {
@@ -371,58 +468,99 @@ priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Resul
             let .Some(said) = looks.lookup(name) else { continue }
             let .Some(k) = rows.find_index({ r => r.name == name }) else { continue }
             let first = if old_rows.find_index({ r => r.name == name }) is .Some(q) { old_rows[q].text.clone() } else { rows[k].text.clone() }
+            // A place that is sent is where the field goes, though the footprint has moved.
+            first.at = rows[k].text.at
             let l = restyled(said.view_of(), rows[k].text, first)
             if same_look(l, rows[k].text) { continue }
-            items[i] = dressed(x, l, rows[k].text, home, a)
-            let _ = touched.insert(i)
-        } else if x.is("pad") && !pads.is_empty() {
-            let id = own_id(x, own_id(tree))
-            let .Some(at) = pads.lookup(id) else { continue }
-            let .Some(from) = there.lookup("$PAD_TYPE $id") else { continue }
-            let (new_pad, old_pad) = (part(sent[at.0..at.1], 2), part(before[from.0..from.1], 2))
-            if new_pad == old_pad { continue }
-            let made = pad_updated(x, new_pad, old_pad, home)
-            if made.pretty() != x.pretty() {
-                items[i] = move made
-                let _ = touched.insert(i)
-            }
+            changed.insert(i, .Some(dressed(x, l, rows[k].text, home, a)))
         }
     }
-    let attributes = has(sent, 11) && !same_message(part(sent, 11), part(before, 11))
+    // As in KiCad a definition is the whole of it: what it does not have goes, what is new comes.
+    if has(sent, 6) {
+        let moved_too = if placed == old { before.to_vec() } else { let .Some(m) = fp_to_proto(placed, parent, a) else { return .Err("it cannot be read") }; m.view_of().to_vec() }
+        let after = moved_too.view_of()
+        let shifted = by_key(keyed_items(after))
+        let kept = child_keys(tree, home, keyed_items(after), a)
+        let lost = false
+        let wanted = by_key(keyed_items(sent))
+        for i in 0..items.len() {
+            if items[i].is("property") {
+                let name = items[i].arg(0)
+                if old_rows.any({ r => r.number == 0 && r.name == name }) && !wanted.contains("kiapi.board.types.Field $name") { changed.insert(i, .None) }
+                continue
+            }
+            let key = kept[i].clone()
+            if key.is_empty() { continue }
+            let .Some(at) = wanted.lookup(key) else { changed.insert(i, .None); lost = true; continue }
+            let new_one = part(sent[at.0..at.1], 2)
+            let .Some(from) = there.lookup(key) else { continue }
+            let old_one = part(before[from.0..from.1], 2)
+            if same_message(new_one, old_one) { continue }
+            if shifted.lookup(key) is .Some(q) { if same_message(new_one, part(after[q.0..q.1], 2)) { continue } }
+            if items[i].is("pad") {
+                let pad = pad_updated(items[i], new_one, old_one, home, a)
+                if pad.pretty() != items[i].pretty() { changed.insert(i, .Some(pad)) }
+            } else {
+                changed.insert(i, .Some(child_tree(key.split(" ")[0], new_one, home, a) catch { Unsupported { what } => return .Err("${key.replace("kiapi.board.types.", "")}: $what") }))
+            }
+        }
+        let names: Set<str> = Set.new()
+        for k in kept { if !k.is_empty() { let _ = names.insert(k.clone()) } }
+        for q in keyed_items(sent) {
+            if q.key.starts_with("kiapi.board.types.Field ") || names.contains(q.key) { continue }
+            let url = q.key.split(" ")[0]
+            fresh.push(child_tree(url, part(sent[q.from..q.to], 2), home, a) catch { Unsupported { what } => return .Err(if what.starts_with("a new ") { what } else { "a new ${url.replace("kiapi.board.types.", "")}: $what" }) })
+        }
+        // A group or a constraint names items that may be gone, and no message has them.
+        if lost { for i in 0..items.len() { if items[i].is("group") || items[i].is("constraint") { changed.insert(i, .None) } } }
+
+        let (d, was_said) = (part(sent, 6), part(before, 6))
+        let (lib, lib_was) = (part(d, 1), part(was_said, 1))
+        if has(d, 1) && !same_message(lib, lib_was) { changed.insert(1, .Some(kicad_sexpr.quoted(if text(lib, 1).is_empty() { text(lib, 2) } else { "${text(lib, 1)}:${text(lib, 2)}" }))) }
+        let had = definition_words(was_said)
+        let says = definition_words(d)
+        for k in 0..says.len() {
+            let same = match (says[k].1, had[k].1) { (.Some(p), .Some(q)) => p.pretty() == q.pretty(), (.None, .None) => true, _ => false }
+            if same { continue }
+            let at = items.find_index({ x => x.is(says[k].0) })
+            if at is .Some(i) { changed.insert(i, says[k].1.clone()) } else if says[k].1 is .Some(t) { fresh.push(t.clone()) }
+        }
+    }
+    if has(sent, 11) && !same_message(part(sent, 11), part(before, 11)) {
+        let attr = attr_of(part(sent, 11))
+        if items.find_index({ x => x.is("attr") }) is .Some(i) { changed.insert(i, attr) } else if attr is .Some(t) { fresh.push(t.clone()) }
+    }
+
     let out = placed.clone()
-    if !touched.is_empty() || attributes {
+    if !changed.is_empty() || !fresh.is_empty() {
         // Only what changed is written anew; everything else keeps its bytes.
         let nodes = kicad_sexpr.parse(placed) catch { _ => return .Err("it cannot be read") }
         let b = std.bytes.Bytes.with_capacity(placed.len() + 256)
-        let from: u64 = 0
+        let come: Vec<(u64, str)> = []
+        for t in fresh { come.push((child_rank(t.head()), "\n\t\t${t.pretty_at(2).trim()}")) }
+        come.sort_by { p, q => p.0.cmp(q.0) }
+        let next: u64 = 0
+        let from = nodes[0].start
         let j: u64 = 1
         let i: u64 = 0
-        let attr = attr_of(part(sent, 11))
-        let settled = !attributes
+        b.push_str(placed[0..from])
         while j < nodes[0].after {
             let word = if nodes[j].list { head(placed, nodes, j) } else { "" }
-            if !settled && (word == "attr" || !word.is_empty() && place_in(FOOTPRINT_WORDS, word) > place_in(FOOTPRINT_WORDS, "attr")) {
-                b.push_str(placed[from..nodes[j].start])
-                if attr is .Some(t) {
-                    b.push_str(t.pretty_at(2).trim())
-                    if word != "attr" { b.push_str("\n\t\t") }
+            if !word.is_empty() { while next < come.len() && come[next].0 < child_rank(word) { b.push_str(come[next].1); next += 1 } }
+            match changed.lookup(i) {
+                .None => b.push_str(placed[from..nodes[j].end])
+                .Some(.None) => {}
+                .Some(.Some(t)) => {
+                    b.push_str(placed[from..nodes[j].start])
+                    b.push_str(if t is .Atom(_) { t.raw() } else { t.pretty_at(2).trim() })
                 }
-                from = if word == "attr" { nodes[j].end } else { nodes[j].start }
-                settled = true
             }
-            if touched.contains(i) {
-                b.push_str(placed[from..nodes[j].start])
-                b.push_str(items[i].pretty_at(2).trim())
-                from = nodes[j].end
-            }
+            from = nodes[j].end
             i += 1
             j = nodes[j].after
         }
-        if !settled { if attr is .Some(t) {
-            b.push_str(placed[from..nodes[0].end - 1].trim_end())
-            b.push_str("\n\t\t${t.pretty_at(2).trim()}\n\t")
-            from = nodes[0].end - 1
-        } }
+        while next < come.len() { b.push_str(come[next].1); next += 1 }
+        if from == nodes[0].end - 1 && !come.is_empty() { b.push_str("\n\t") }
         b.push_str(placed[from..placed.len()])
         out = b.to_str() ?? ""
     }
@@ -431,6 +569,11 @@ priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Resul
     let now = made.view_of()
     let path = not_stored(sent, now, before, [1, 2, 3, 4, 5, 6, 17])
     if !path.is_empty() { return .Err("${part_named(std.num.parse_u64(path.split(".")[0]) ?? 0)} ($path)") }
+    if has(sent, 6) {
+        // The height KiCad takes, and does not save.
+        let what = not_stored(part(sent, 6), part(now, 6), part(before, 6), [2, 4, 11, 13])
+        if !what.is_empty() { return .Err("definition ($what)") }
+    }
     let kept = by_key(keyed_items(now))
     for q in keyed_items(sent) {
         let (key, at) = (q.key.clone(), (q.from, q.to))
@@ -440,8 +583,7 @@ priv fn footprint_updated(old: str, sent: [u8], parent: str, a: Around) -> Resul
         let o = there.lookup(key) ?? n
         let (x, y) = (part(now[n.0..n.1], 2), if there.contains(key) { part(before[o.0..o.1], 2) } else { now[0..0] })
         // The number of a field and the parent of an item are not a client's to set.
-        let hidden = if key.contains(".Field ") { [1u64] } else { [13u64] }
-        let what = not_stored(part(any, 2), x, y, hidden)
+        let what = not_stored(part(any, 2), x, y, [parent_field(key)], key.starts_with("$PAD_TYPE "))
         if !what.is_empty() { return .Err("${key.replace("kiapi.board.types.", "")}: field $what") }
     }
     .Ok(out.clone())
