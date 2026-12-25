@@ -1,97 +1,26 @@
 /// References to another part, `${R1:VALUE}`, say what the part is without a variant, and `${R1:VALUE:B}` what it is in B,
-/// whichever variant is drawn. The model knows one variant, so what the others say is put in the text before it is read.
+/// whichever variant is drawn. Whoever plots has to look up what the variants make of the parts.
 namespace kicad_plot
 
-/// The start of what `plot_schematic` fails with when it needs the files of a variant that is not drawn.
-pub const OTHER_VARIANT: str = "the files of variant "
+/// What `plot_schematic` fails with when a text asks for a variant and `SchematicOptions.answered` is not set.
+pub const OTHER_VARIANT: str = "what a part is in another variant"
 
-priv const NO_MORE: u64 = 0xffffffff
-
-struct AskedPart {
-    /// As it is in the file, `R1:VALUE:B`.
-    token: str
-    who: str
-    name: str
-    variant: str
-}
-
-// Every reference in the text of a file, but for those after a backslash or with a variable inside.
-fn references(text: str) -> Vec<AskedPart> {
-    let out: Vec<AskedPart> = []
-    let seen: Set<str> = Set.new()
-    let i: u64 = 0
+/// Whether a text of a file names a part and a variant, as `${R1:VALUE:B}` does.
+fn asks_variant(text: str) -> bool {
+    let i = std.text.find(text, "$${") catch { _ => return false }
     loop {
-        i = std.text.find_from(text, "$${", i) ?? NO_MORE
-        if i == NO_MORE { return out }
-        let from = i + 2
-        let e = from
-        while e < text.len() && !(text.byte(e) is '}' | '{' | '"' | '\n' | '\\') { e += 1 }
-        let closed = i > 0 && text.byte(i - 1) == '\\'
-        i = from
-        if closed || e >= text.len() || text.byte(e) != '}' { continue }
-        let token = text[from..e].clone()
-        let first = token.find(":") catch { _ => continue }
-        if token.starts_with("ERC_") || token.starts_with("DRC_") || !seen.insert(token.clone()) { continue }
-        let rest = token[first + 1..token.len()].clone()
-        let second = (try rest.find(":")).ok() ?? rest.len()
-        out.push(AskedPart {
-            who: token[0..first].clone(), name: rest[0..second].clone()
-            variant: if second < rest.len() { rest[second + 1..rest.len()].clone() } else { "" }, token
-        })
+        let e = i + 2
+        let colons: u64 = 0
+        while e < text.len() && !(text.byte(e) is '}' | '{' | '"' | '\n' | '\\') {
+            if text.byte(e) == ':' { colons += 1 }
+            e += 1
+        }
+        if colons > 1 && e < text.len() && text.byte(e) == '}' && !text[i + 2..e].starts_with("ERC_") { return true }
+        i = std.text.find_from(text, "$${", e) catch { _ => return false }
     }
 }
 
-/// What `${key}` shows, for each key that the drawn variant does not answer itself.
-fn other_answers(path: str, stem: str, options: SchematicOptions, settings: eeschema.erc.Settings, screens: Vec<eeschema.erc.Screen>) -> Map<str, str>
-    needs { std.sys.Fs } fails { Unsupported }
-{
-    let out: Map<str, str> = Map.new()
-    let sheets: Set<str> = Set.new()
-    for s in screens { for c in s.sheets { sheets.insert(eeschema.erc.lower(c.id)) } }
-    let wanted: Map<str, Vec<AskedPart>> = Map.new()
-    let order: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    for s in screens {
-        let text = options.texts.lookup(s.file) ?? ((try std.sys.Fs.read_text(s.file)).ok() ?? "")
-        for a in references(text) {
-            if a.variant == options.variant && a.token == "${a.who}:${a.name}" || !seen.insert(a.token.clone()) { continue }
-            let last = eeschema.erc.lower(a.who)
-            for k in 0..last.len() { if last.byte(last.len() - 1 - k) == '/' { last = last[last.len() - k..last.len()].clone(); break } }
-            if sheets.contains(last) { continue }
-            if a.variant == options.variant { continue }
-            if wanted.lookup(a.variant).is_none() { order.push(a.variant.clone()) }
-            let list = wanted.lookup(a.variant) ?? []
-            list.push(a.clone())
-            wanted.insert(a.variant.clone(), list)
-        }
-    }
-    for name in order {
-        let texts: Map<str, str> = Map.new()
-        if !name.is_empty() {
-            let .Some(t) = options.others.lookup(name) else { fail Unsupported { what: "$OTHER_VARIANT$name" } }
-            texts = t.clone()
-        }
-        let them = eeschema.erc.load_screens_with_settings(path, texts, settings) catch { _ => fail Unsupported { what: "schematic file" } }
-        let list = wanted.lookup(name) ?? []
-        for i in 0..list.len() {
-            them[0].texts.push(eeschema.erc.RawText {
-                id: "~v$i", text: "$${${list[i].who}:${list[i].name}}", at: eeschema.erc.Point { x: 0, y: 0 }, boxed: true, no_sim: true
-            })
-        }
-        number_pages(mut them)
-        let model = eeschema.erc.Model.build(move them, settings, base_name(stem))
-        for t in model.texts {
-            if !t.item.starts_with("~v") { continue }
-            let i = std.num.parse_u64(t.item[2..t.item.len()]) catch { _ => continue }
-            if i < list.len() { out.insert(list[i].token.clone(), t.shown.clone()) }
-        }
-    }
-    out
-}
-
-test "references are found with the variant they name" {
-    let all = references("(text \"$${X1:VALUE} $${X1:DNP:B} $${TITLE} \\\\$${X2:DNP} $${X1:VALUE}\")")
-    assert all.len() == 2
-    assert all[0].who == "X1" && all[0].name == "VALUE" && all[0].variant.is_empty()
-    assert all[1].name == "DNP" && all[1].variant == "B"
+test "a text that asks for a variant is found" {
+    assert asks_variant("(text \"$${X1:VALUE} $${X1:DNP:B}\")")
+    assert !asks_variant("(text \"$${X1:VALUE} a:b:c $${TITLE} $${X2:DNP\")")
 }

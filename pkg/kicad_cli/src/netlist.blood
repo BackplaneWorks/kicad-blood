@@ -99,12 +99,13 @@ pub fn today() -> str needs { std.sys.Clock } { timestamp()[0..10].clone() }
 
 /// A schematic with its project.
 /// `varied` says that the model differs from the files only by a variant.
-priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, pro: str, pro_path: str, name: str, excluded: Set<str>, varied: bool = false }
+/// `known` has all the settings the model was built with.
+priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, known: eeschema.erc.Settings, pro: str, pro_path: str, name: str, varied: bool = false, named: (str, str) }
 
 /// `variant` is the name and description of the variant that texts may name. `asked` has texts by sheet file, which the
-/// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `answers` what references to other parts show
-/// where the model would not know, and `defined` the variables of the command line.
-priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", answers: Map<str, str> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new()) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+/// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `varied` what variants make of parts
+/// that texts ask about, and `defined` the variables of the command line.
+priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", varied: Map<str, eeschema.erc.InVariant> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new(), nets: Option<Map<str, eeschema.erc.NetSaid>> = .None) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
     let pro_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
@@ -121,26 +122,34 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
     if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == "00000000-0000-0000-0000-000000000000" {
         settings.top_level_sheets[0].uuid = ""
     }
-    let excluded: Set<str> = Set.new()
-    for screen in screens { for sym in screen.symbols { if !sym.on_board { let _ = excluded.insert(sym.id.clone()) } } }
     for i in 0..screens.len() {
         for t in asked.lookup(screens[i].file) ?? [] {
             screens[i].texts.push(eeschema.erc.RawText { id: "$ASKED$t", text: if t.starts_with(PLAIN) { t[PLAIN.len()..t.len()].clone() } else { marked(t) }, at: eeschema.erc.Point { x: 0, y: 0 }, boxed: false })
         }
     }
+    settings.varied = varied.clone()
     let known = settings.clone()
-    known.answers = answers.clone()
     known.drawn = drawn.clone()
+    // The order of the symbols depends on what their fields say at first.
+    known.opening = true
+    known.in_variant = !texts.is_empty() && !variant.0.is_empty()
+    known.keep_nets = known.in_variant
+    known.nets = nets.clone()
     for d in defined { known.text_vars.insert(d.0.clone(), d.1.clone()) }
     if !day.is_empty() { known.text_vars.insert("CURRENT_DATE", day.clone()) }
     for v in ["VARIANT", "VARIANTNAME", "VARIANT_DESC"] { known.text_vars.insert(v.clone(), if v == "VARIANT_DESC" { variant.1.clone() } else { variant.0.clone() }) }
-    let model = eeschema.erc.Model.build(move screens, known, name)
-    // What is not on disk cannot be drawn, so then the first unit in the file answers.
-    if !model.asks_units.is_empty() && texts.is_empty() {
-        let order = (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, model.asks_units)).ok() ?? Map.new()
-        if !order.is_empty() { return load(path, texts, variant, asked, day, answers, defined, order)? }
+    let model = eeschema.erc.Model.build(move screens, known.clone(), name)
+    // What is not on disk cannot be drawn, so then the first unit in the file answers. KiCad turns to a variant only
+    // after it has read the design, so that alone settles the order.
+    let files = model.asks_units.clone()
+    if asked.is_empty() { for f in eeschema.erc.files_with_split_pins(model).items_view() { files.insert(f.clone()) } }
+    if !files.is_empty() && drawn.is_empty() && (texts.is_empty() || !variant.0.is_empty()) {
+        let how = kicad_plot.SchematicOptions { varied: varied.clone(), answered: true }
+        let order = if texts.is_empty() { (try kicad_plot.symbol_order_of(path, how, model, files)).ok() ?? Map.new() }
+            else { (try kicad_plot.symbol_order_of(path, how, load(path, Map.new(), ("", ""), Map.new(), day, varied, defined)?.model, files)).ok() ?? Map.new() }
+        if !order.is_empty() { return load(path, texts, variant, asked, day, varied, defined, order, nets)? }
     }
-    Loaded { model, settings, pro, pro_path, name, excluded, varied: !variant.0.is_empty() }
+    Loaded { model, settings, known, pro, pro_path, name, varied: !variant.0.is_empty(), named: variant.clone() }
 }
 
 /// A schematic without a variant, whose texts may still name one: `${R2:VALUE:B}`. The variants come from the saved files.
@@ -149,8 +158,8 @@ priv fn load_plain(path: str, texts: Map<str, str>, home: Option<eeschema.erc.Li
     let q = questions_of(l.model, texts)
     if !q.asked.any({ t => !variant_asked(t).is_empty() }) { return l }
     let all = variants_of(l.model, l.pro, path, home)
-    let answers = answers_for(path, mut all, l.model, q, ("", ""), false, today())? ?? Map.new()
-    if answers.is_empty() { l } else { load(path, texts, ("", ""), Map.new(), today(), answers)? }
+    let varied = answers_for(mut all, l.model, q, false)
+    if varied.is_empty() { l } else { load(path, texts, ("", ""), Map.new(), today(), varied)? }
 }
 
 /// A schematic's netlist for Allegro. `source` is the path it gives for the schematic.
@@ -182,15 +191,8 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
     let more = read_extras(model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
     more.gone = gone.clone()
     more.wired = wired.clone()
-    if sexpr { more.resolved = resolved_texts(model, more, path, texts)? }
-    // The root sheet goes by its name in the project file.
-    let root = l.name.clone()
-    let tops = l.settings.top_level_sheets.clone()
-    if tops.len() == 1 && (tops[0].filename.is_empty() || tops[0].filename == base_name(path)) {
-        root = if tops[0].name.is_empty() { "Root" } else { tops[0].name.clone() }
-    }
-    if bare_project(l.pro) { root = "Root" }
-    let d = export_doc(model, more, path, root, timestamp(), sexpr)
+    if sexpr { more.resolved = resolved_texts(model, more, path, texts, l)? }
+    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr)
     if sexpr { return doc_tree(d).pretty() }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -200,17 +202,17 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
 
 priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     if format == "kicadsexpr" || format == "kicadxml" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None)? }
-    if format == "pads" || format == "cadstar" { return legacy_text(l.model, l.excluded, timestamp(),format == "pads") }
+    if format == "pads" || format == "cadstar" { return legacy_text(l.model, timestamp(),format == "pads") }
     if format == "orcadpcb2" {
         let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
-        return orcad_text(l.model, more, l.excluded, timestamp())
+        return orcad_text(l.model, more, l.known.drawn, timestamp())
     }
     if format == "spice" {
-        let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
+        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options { known: .Some(l.known.clone()) })?
         return deck
     }
     if format == "spicemodel" {
-        let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
+        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options { known: .Some(l.known.clone()) })?
         return spicemodel_text(l.model, l.name, deck)
     }
     ""
@@ -229,15 +231,6 @@ pub fn netlist_reply_with_home(path: str, texts: Map<str, str>, home: eeschema.e
     let nets: u64 = 0
     for line in text.split("\n") { if line == "\t\t(comp" { parts += 1 } else if line == "\t\t(net" { nets += 1 } }
     "\"components\":$parts,\"nets\":$nets,\"netlist\":${std.json.encode(text)}"
-}
-
-/// A project file that says neither what it is nor which sheets it has. KiCad then
-/// makes up a root sheet with this name.
-fn bare_project(pro: str) -> bool {
-    try {
-        let root = std.json.Cursor.new(pro)
-        root.opt_field("meta")?.is_none() && root.opt_field("sheets")?.is_none()
-    } catch { _ => false }
 }
 
 priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model, Set.new(), false) }
@@ -443,7 +436,7 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
     }
     keys.sort_by { a, b => a.cmp(b) }
     let o = std.bytes.Bytes.with_capacity(deck.len() + 256)
-    o.push_str("*\n\n.subckt $proj_name\n")
+    o.push_str("*\n\n.subckt ${if model.root.projectless { "" } else { proj_name.clone() }}\n")
     let port_sub: Map<str, str> = Map.new()
     for k in keys {
         if ports.lookup(k) is .Some(p) {
@@ -513,20 +506,17 @@ priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>)
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
     let texts: Map<str, str> = Map.new()
     let named = ("", "")
-    let answers: Map<str, str> = Map.new()
+    let varied: Map<str, eeschema.erc.InVariant> = Map.new()
     if !variant.is_empty() {
         let plain = load(input, texts, named, Map.new(), today()) catch { _ => return 1 }
         let all = variants_of(plain.model, plain.pro, input, home)
         if all.about(variant) is .Some(about) {
-            let .Some(t) = varied_texts(mut all, plain.model, variant) else { return 254 }
-            texts = t
+            texts = varied_texts(mut all, plain.model, variant)
             named = (variant.clone(), about)
-            let q = questions_of(plain.model, Map.new())
-            let .Some(a) = answers_for(input, mut all, plain.model, q, named, true, today()) catch { _ => return 1 } else { return 254 }
-            answers = a
+            varied = answers_for(mut all, plain.model, questions_of(plain.model, Map.new()), true)
         }
     }
-    let l = { if named.0.is_empty() { load_plain(input, texts, home)? } else { load(input, texts, named, Map.new(), today(), answers)? } } catch { _ => return 1 }
+    let l = { if named.0.is_empty() { load_plain(input, texts, home)? } else { load(input, texts, named, Map.new(), today(), varied)? } } catch { _ => return 1 }
     let files = allegro_of(l, input, source, texts, home) catch { _ => return 1 }
     for w in files.warnings { said.push(w.clone()) }
     let folder = kicad_cli.paths.join(kicad_cli.paths.parent(output), "devices")

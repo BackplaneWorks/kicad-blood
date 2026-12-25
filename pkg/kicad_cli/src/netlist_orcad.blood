@@ -5,39 +5,67 @@ priv fn automatic(net: str) -> bool {
     net.starts_with("Net-(") || net.starts_with("unconnected-(")
 }
 
-priv fn orcad_text(model: eeschema.erc.Model, more: Extras, excluded: Set<str>, date: str) -> str {
-    let pins: Map<str,Vec<(str,str)>> = Map.new()
-    for row in pad_rows(model, more, net_rows(model)) {
-        for node in row.nodes {
-            if node.pin.is_empty() { continue }
-            let list = pins.remove(node.ref_des) ?? []
-            list.push((node.pin.clone(),row.name.clone()))
-            pins.insert(node.ref_des.clone(),move list)
+/// A pad with its net and the pin it stands for.
+priv struct PadNet { pad: str, net: str, pin: str }
+
+/// The pads of a part, by number. Of several with one number the first counts, but one on a net somebody named before
+/// one on a net without; two pins that share a pad on different nets both stay.
+priv fn part_pads(model: eeschema.erc.Model, more: Extras, names: Map<u64, str>, at: Map<str, Vec<u64>>, units: Vec<u64>) -> Vec<PadNet> {
+    let all: Vec<PadNet> = []
+    for i in units {
+        let y = model.symbols[i]
+        if y.off_board || y.power { continue }
+        for k in at.lookup("${y.sheet} ${y.id}") ?? [] {
+            let f = model.facts[k]
+            let .Some(p) = f.pin else { continue }
+            let net = if f.component == eeschema.erc.NONE { "" } else { names.lookup(f.component) ?? model.components[f.component].name.clone() }
+            for pad in pads_of(model, more, i, p.number) { all.push(PadNet { pad: pad.clone(), net: net.clone(), pin: p.number.clone() }) }
         }
     }
+    all.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a.pad), eeschema.erc.upper(b.pad)) }
+    let gone: Set<u64> = Set.new()
+    for i in 0..all.len() {
+        if gone.contains(i) || all[i].pad.is_empty() { continue }
+        let best = i
+        for j in i + 1..all.len() {
+            if gone.contains(j) || all[j].pad.is_empty() { continue }
+            if all[j].pad != all[i].pad { break }
+            if all[best].net != all[j].net && all[best].pin != all[j].pin { continue }
+            if automatic(all[best].net) && !automatic(all[j].net) { gone.insert(best); best = j } else { gone.insert(j) }
+        }
+    }
+    let out: Vec<PadNet> = []
+    for i in 0..all.len() { if !gone.contains(i) && !all[i].pad.is_empty() { out.push(all[i].clone()) } }
+    out
+}
+
+priv fn orcad_text(model: eeschema.erc.Model, more: Extras, drawn: Map<str, Vec<str>>, date: str) -> str {
+    let names: Map<u64, str> = Map.new()
+    for row in net_rows(model) { names.insert(row.component, row.name.clone()) }
+    let at: Map<str, Vec<u64>> = Map.new()
+    for i in 0..model.facts.len() {
+        let f = model.facts[i]
+        if f.kind == eeschema.erc.Kind.Pin { Map.push_entry(mut at, "${f.sheet} ${f.owner}", i) }
+    }
+    let family: Map<str, Vec<u64>> = Map.new()
+    for i in 0..model.symbols.len() { Map.push_entry(mut family, eeschema.erc.lower(model.symbols[i].reference), i) }
     let out = std.bytes.Bytes.new()
     out.push_str("( { EESchema Netlist Version 1.1 created  $date }\n")
     let seen: Set<str> = Set.new()
-    for sym in model.symbols {
+    for k in by_uuid(model) {
+        let sym = model.symbols[k]
         let reference = sym.reference
-        if sym.power || reference.starts_with("#") || reference.is_empty() || excluded.contains(sym.id) { continue }
-        if !seen.insert(reference.clone()) { continue }
+        if sym.power || reference.starts_with("#") || reference.is_empty() || sym.off_board { continue }
+        if !seen.insert(reference.clone()) && sym.units.len() > 1 { continue }
         let prefix = sheet_tstamps(model.sheets[sym.sheet].uuid_path)
         let fp = shown_field(sym, "Footprint").replace(" ","_")
         if fp.is_empty() { fp = "$$noname" }
         let value = shown_field(sym, "Value").replace(" ","_")
         out.push_str(" ( $prefix${sym.id} $fp  $reference $value\n")
-        let list = pins.remove(reference) ?? []
-        list.sort_by { a,b => eeschema.erc.natural_cmp(a.0,b.0) }
-        let i: u64 = 0
-        while i < list.len() {
-            let number = list[i].0
-            let net = list[i].1.clone()
-            i += 1
-            while i < list.len() && list[i].0 == number {
-                if automatic(net) && !automatic(list[i].1) { net = list[i].1.clone() }
-                i += 1
-            }
+        let units: Vec<u64> = if sym.units.len() > 1 { eeschema.erc.as_drawn(model, drawn, family.lookup(eeschema.erc.lower(reference)) ?? []) } else { [k] }
+        for p in part_pads(model, more, names, at, units) {
+            let number = p.pad
+            let net = p.net
             out.push_str("  ( ")
             let width: u64 = 0
             for _ in number.chars() { width += 1 }

@@ -302,6 +302,8 @@ priv fn add_sheets(
     id: str, parent: u64, page: str, ref_suffix: str, ancestors: Vec<u64>, mut out: Vec<Sheet>, mut names: Vec<str>,
 ) {
     let me = out.len()
+    let file = screen
+    let screen = by_file.lookup(use_key(screens[file].file, uuid_path)) ?? file
     out.push(Sheet {
         uuid_path: uuid_path.clone(), human_path: human.clone(), screen, parent, id: id.clone(),
         depth: ancestors.len() + 1, page: page.clone(), ref_suffix: ref_suffix.clone(),
@@ -310,7 +312,7 @@ priv fn add_sheets(
     })
     names.push(name.clone())
     let line = ancestors.clone()
-    line.push(screen)
+    line.push(file)
     let order: Vec<u64> = []
     for i in 0..screens[screen].sheets.len() { order.push(i) }
     order.sort_by { a, b =>
@@ -428,7 +430,7 @@ struct Draft {
 }
 
 /// Symbol data that depends on the sheet instance.
-struct Placed { reference: str, with_unit: str, unit: u64, found: bool }
+struct Placed { reference: str, with_unit: str, unit: u64, found: bool, stored: str = "" }
 
 priv fn below_root(path: str) -> str {
     let k = std.text.find_from(path, "/", 1) catch { _ => return "" }
@@ -447,6 +449,7 @@ fn World.placed(w: World, y: RawSymbol, part: Option<view LibPart>, sheet: u64, 
         if short.starts_with(root) { short = short[root.len()..short.len()].clone() }
         if old.lookup("$short/${y.id}") is .Some(k) {
             out.reference = w.screens[0].old_symbols[k].reference.clone()
+            out.stored = out.reference.clone()
             out.unit = w.screens[0].old_symbols[k].unit
             out.found = true
         }
@@ -582,7 +585,12 @@ fn World.symbol_drafts(
     w: World, y: RawSymbol, n: u64, part: LibPart, who: Placed, sheet: u64, mut out: Vec<Draft>,
 ) {
     let scope = w.symbol_scope(y, n, who, sheet)
-    let value = escape_net(w.shown(field_text(y.fields, "Value"), scope))
+    let fitted = y.on_board
+    if w.settings.nets_before {
+        scope.without_variant(y)
+        if y.before is .Some(own) { fitted = !own[2] && !y.by_area[2] }
+    }
+    let value = escape_net(w.shown(field_text(scope.fields, "Value"), scope))
     let pairs = pair_pins(y, part)
     let groups: Map<str, str> = Map.new()
     let numbers: Map<str, Set<str>> = Map.new()
@@ -624,7 +632,7 @@ fn World.symbol_drafts(
             let key = if part.jumpers { p.number.clone() } else { "${p.number}\n${at.x} ${at.y}" }
             group = groups.lookup(key) ?? group
         }
-        let on_board = y.on_board && w.sheets[sheet].on_board
+        let on_board = fitted && w.sheets[sheet].on_board
         let drive = gp || lp || (on_board && !who.reference.starts_with("#"))
         let name = ""
         let nc_name = ""
@@ -1415,7 +1423,7 @@ fn World.shown_fields(w: World, fields: Vec<Field>, scope: Scope) -> Vec<Field> 
             continue
         }
         // Escapes go before the variables, so a net name filled in keeps its own.
-        out[i].shown = w.shown(unescape(out[i].text), scope)
+        out[i].shown = if out[i].own is .Some(t) && scope.opening { w.shown(unescape(t), scope) } else if out[i].own.is_some() { w.shown_raw(out[i].text, scope) } else { w.shown(unescape(out[i].text), scope) }
     }
     out
 }
@@ -1452,11 +1460,16 @@ fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>
             in_bom: y.in_bom && sh_flags.in_bom,
             on_board: y.on_board && sh_flags.on_board,
             dnp: y.dnp || sh_flags.dnp,
+            off_board: !y.on_board,
             own: [y.own[0] || sh_flags.dnp, y.own[1] || !sh_flags.in_bom, y.own[2] || !sh_flags.on_board, y.own[3] || sh_flags.no_sim],
             by_area: y.by_area,
+            stored: if who.stored.is_empty() { field_text(y.fields, "Reference") } else { who.stored.clone() },
         }
-        for f in info.fields { if f.name == "Footprint" { info.footprint = f.shown.clone() } }
-        if (w.settings.opening || !m.asks_units.is_empty()) && y.fields.any({ f => f.text.contains("$${") || f.text.contains("@{") }) {
+        for f in info.fields {
+            if f.name == "Footprint" { info.footprint = f.shown.clone() }
+            if f.name == "Value" && f.own.is_some() { info.value_given = .Some(w.gone_over(f.text, scope)) }
+        }
+        if (w.settings.opening || !m.asks_units.is_empty()) && y.fields.any({ f => f.own.is_some() || f.text.contains("$${") || f.text.contains("@{") }) {
             for f in w.shown_fields(y.fields, w.opening_scope(y, n, sheet)) { info.opening.push(f.shown.clone()) }
         }
         if part is .Some(p) {
@@ -1511,7 +1524,12 @@ fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>
         let scope = sheet_scope(children.lookup("${w.sheets[sheet].uuid_path}/${c.id}") ?? sheet)
         let fields = w.shown_fields(c.fields, scope)
         w.add_field_checks(scope, mut m, sheet, c.id, c.at, fields)
-        m.sheet_symbols.push(SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name).trim().clone(), ref_suffix: c.ref_suffix.clone(), fields })
+        let info = SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name).trim().clone(), ref_suffix: c.ref_suffix.clone(), fields }
+        if w.settings.opening {
+            scope.opening = true
+            for f in w.shown_fields(c.fields, scope) { info.opening.push(f.shown.clone()) }
+        }
+        m.sheet_symbols.push(move info)
     }
     for t in s.texts {
         m.sheet_texts.push(SheetText {
@@ -1534,7 +1552,7 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
 /// The same with one who can be asked what texts of its symbols say.
 pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project: str) -> (Model, Asker) {
     let by_file: Map<str, u64> = Map.new()
-    for i in 0..screens.len() { by_file.insert(screens[i].file.clone(), i) }
+    for i in 0..screens.len() { by_file.insert(if screens[i].use.is_empty() { screens[i].file.clone() } else { use_key(screens[i].file, screens[i].use) }, i) }
     // Keep the sheet symbol's instance even when its file could not be loaded.
     // Append placeholders so that all loaded screen indices remain stable.
     let missing: Vec<str> = []
@@ -1562,7 +1580,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
             let pg = ""
             for p in screens[sc].old_pages { if p.0 == "/" { pg = p.1.clone() } }
             let label = if tls.name.is_empty() { "" } else { tls.name.trim().clone() }
-            let human = if label.is_empty() { "/" } else { "/${escape_net(label)}/" }
+            let human = "/${escape_net(label)}/"
             let sid = if tls.uuid.is_empty() { screens[sc].id.clone() } else { tls.uuid.clone() }
             add_sheets(screens, by_file, sc, "/$sid", human, label, sid, NONE, pg, "", [], mut sheets, mut names)
         }
@@ -1626,6 +1644,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     let m = Model.new()
     if w.settings.drawn.is_empty() { m.asks_units = w.unit_questions() }
     m.sheets = w.sheets.clone()
+    m.root = w.screens[0].root.clone()
     for i in 0..w.sheets.len() {
         let from = m.facts.len()
         let jumps: Vec<Vec<str>> = []
@@ -1642,7 +1661,46 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     if !w.screens[0].net_chains.is_empty() { m.net_chains = w.find_chains(m, w.screens[0].net_chains) }
     m.asked_classes = w.asked_classes(m)
     w.name_nets(m)
+    if w.settings.keep_nets { m.nets = w.nets.clone() }
     w.finish_labels(mut m, children)
     for i in 0..w.sheets.len() { w.add_details(mut m, i, children, old) }
     (m, Asker { world: w })
+}
+
+/// Symbols sheet by sheet, and on each as `drawn` lists them for its file, or as the file has them.
+pub fn as_drawn(m: Model, drawn: Map<str, Vec<str>>, symbols: Vec<u64>) -> Vec<u64> {
+    let keyed: Vec<(u64, u64, u64)> = []
+    for i in symbols {
+        let y = m.symbols[i]
+        let place = NONE
+        if drawn.get_view(m.sheets[y.sheet].file) is .Some(ids) { for k in 0..ids.len() { if ids[k] == lower(y.id) { place = k } } }
+        keyed.push((y.sheet, place, i))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    let out: Vec<u64> = []
+    for k in keyed { out.push(k.2) }
+    out
+}
+
+/// The files of parts whose units have a pin number in common that is on different nets: which of the pins counts goes
+/// by the order they are drawn in.
+pub fn files_with_split_pins(m: Model) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let several: Set<str> = Set.new()
+    for y in m.symbols { if y.units.len() > 1 { several.insert("${y.sheet} ${y.id}") } }
+    let net_of: Map<str, u64> = Map.new()
+    let at: Map<str, Set<str>> = Map.new()
+    let split: Set<str> = Set.new()
+    for f in m.facts {
+        let .Some(p) = f.pin else { continue }
+        if f.kind != .Pin || !several.contains("${f.sheet} ${f.owner}") { continue }
+        let part = lower(f.reference)
+        let files = at.lookup(part) ?? Set.new()
+        files.insert(m.sheets[f.sheet].file.clone())
+        at.insert(part.clone(), files)
+        let key = "$part ${p.number}"
+        if net_of.lookup(key) is .Some(had) { if had != f.component { split.insert(part) } } else { net_of.insert(key, f.component) }
+    }
+    for part in split.items_view() { for file in (at.lookup(part) ?? Set.new()).items_view() { out.insert(file.clone()) } }
+    out
 }
