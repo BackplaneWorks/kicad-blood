@@ -94,7 +94,7 @@ dispatcher always snapshots its handle. Neither writes files. Omit `save`.
 - `validate` on an assembly requires positive `min_clearance_mm` for box
   clearance. Exact solid contact requires the standalone IPC server.
 - `import` takes `expected_diff_json` and `action_ids` for schematic ECO.
-  Pushes to a PCB use IPC ApplyMultiBoardEco.
+  Use IPC ApplyMultiBoardEco to change an open PCB directly.
 
 Success returns `{base_seq,answer}` (stateless sequence 0). The answer has
 `source`, JSON strings `erc_json`, `import_diff_json`, `push_diff_json`,
@@ -105,7 +105,14 @@ preview. See `pcbnew.mb.Answer` for record fields.
 For a schematic ECO, call `multiboard.validate` and decode `answer.import_diff_json` and
 `answer.push_diff_json` separately. Each string encodes an object with `schema`, `action_count`
 and `actions`. Pass the original import string as `expected_diff_json` to `multiboard.import`.
-Neither the reply nor `answer` contains a `boards` array. The FFI has no `multiboard.push` operation.
+
+For a read-only PCB preview, both dispatchers accept `multiboard.push` with the original
+`push_diff_json` string as `expected_diff_json`, selected `action_ids` and the same path
+and source as validation. Success returns `{base_seq,answer:{source,boards:[{path,original,text}]}}`.
+Only this operation returns **`answer.boards`**. Each affected PCB appears once with its
+original and proposed UTF-8 text. Check for `{error}` first. Reject unsaved child edits
+and compare all originals before replacing files. The caller owns publication and rollback.
+Committing the returned schematic source alone does not change child PCBs or undo their edits.
 
 To apply a preview, start a fresh transaction on the same handle and call
 `kb_doc_engine_dispatch` with `multiboard.commit` and

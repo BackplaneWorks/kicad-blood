@@ -724,6 +724,12 @@ priv fn push_file(mut s: Schematic, k: u64, a: Action, pcb: str) -> Option<str> 
     if text.is_empty() { return .Some("Could not read PCB file: $pcb") }
     let next = with_pad_net(text, ref, number, a.new, pcb) catch { Bad { why } => return .Some(why) }
     std.sys.Fs.write_atomic(pcb, std.bytes.of_str(next)) catch { _ => return .Some("Failed writing updated PCB file: $pcb") }
+    pushed_net(mut s, k, a, ref, number)
+    s.modules[k].source_hash = source_hash(pcb, sch)
+    .None
+}
+
+priv fn pushed_net(mut s: Schematic, k: u64, a: Action, ref: str, number: str) {
     if s.modules[k].entry(ref) is .Some(e) {
         if s.modules[k].entries[e].pin(number) is .Some(p) {
             s.modules[k].entries[e].pins[p].net = a.new.clone()
@@ -731,8 +737,46 @@ priv fn push_file(mut s: Schematic, k: u64, a: Action, pcb: str) -> Option<str> 
         }
     }
     rename_ends(mut s, a.module, ref, number, a.new)
-    s.modules[k].source_hash = source_hash(pcb, sch)
-    .None
+}
+
+@derive(std.Json)
+pub struct BoardPreview { pub path: str, pub original: str, pub text: str }
+
+@derive(std.Json)
+pub struct PushPreview { pub source: str, pub boards: Vec<BoardPreview> }
+
+/// Compute the selected changes without writing any child file. The caller
+/// must compare every original before publishing any of the replacements.
+pub fn preview_push(q: Request) -> PushPreview needs { std.sys.Fs } fails { Bad } {
+    if !q.path.ends_with(".kicad_mbsch") { fail Bad { why: "ECO requires a multi-board schematic" } }
+    let s = if q.source.is_empty() { load_schematic(q.path)? } else { read_schematic(q.source)? }
+    s.base = std.path.parent_in(std.path.host_flavor(), q.path) ?? ""
+    verify_schematic(s)?
+    let actions = selected(s, true, q.expected_diff_json, q.action_ids)?
+    let boards: Vec<BoardPreview> = []
+    for k in 0..s.modules.len() {
+        let id = s.modules[k].id.clone()
+        if !actions.any({ a => a.module == id }) { continue }
+        let path = std.path.normalize_in(std.path.host_flavor(), resolved(s.base, s.modules[k].pcb))
+        if boards.any({ b => b.path == path }) { fail Bad { why: "Several modules target the same board: $path" } }
+        let original = contents(path)
+        if original.is_empty() { fail Bad { why: "Could not read PCB file: $path" } }
+        let sch = contents(resolved(s.base, s.modules[k].schematic))
+        let was = s.modules[k].source_hash.clone()
+        if !was.is_empty() && hash_of([original.clone(), sch.clone()]) != was {
+            fail Bad { why: "Stale child board '$id': file changed on disk since ECO preview" }
+        }
+        let next = original.clone()
+        for a in actions {
+            if a.module != id { continue }
+            let .Some((ref, number)) = pin_target(a.target) else { fail Bad { why: "Invalid ECO target: ${a.target}" } }
+            next = with_pad_net(next, ref, number, a.new, path)?
+            pushed_net(mut s, k, a, ref, number)
+        }
+        s.modules[k].source_hash = hash_of([next.clone(), sch.clone()])
+        boards.push(BoardPreview { path: move path, original: move original, text: move next })
+    }
+    PushPreview { source: s.text(), boards: move boards }
 }
 
 /// The place of the `)` that ends the list at `from`.
