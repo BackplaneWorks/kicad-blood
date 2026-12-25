@@ -198,18 +198,25 @@ fn edges_box(b:kicad_cli.model.BoardModel,e:kicad_cli.ipc2581.Edges) -> kicad_cl
     if bb.valid { bb } else { kicad_cli.model.edge_bbox(b,true) }
 }
 
-fn caption(t:DrillTool,n:u64,slots:u64) -> str {
+fn caption(t:DrillTool) -> str {
+    let n = t.count
+    let slots = t.slots
     let mm = kicad_plot.fixed_text(t.diam_nm.to_f64()/1000000.0,3)
     let inch = kicad_plot.fixed_text(t.diam_nm.to_f64()/25400000.0,4)
     let holes = n-slots
     let counts = if n == 1 && slots == 1 { "1 slot" } else if n == 1 { "1 hole" }
         else if slots == 0 { "$n holes" } else if slots == 1 { "$holes holes + 1 slot" }
         else { "$holes holes + $slots slots" }
-    let plating = if t.kind == 2 { " (not plated)" } else { "" }
-    "${mm}mm / $inch\" ($counts)$plating"
+    let more = match t.use { .Castellated => ", castellated", .PressFit => ", press-fit", _ => "" }
+    if t.use == .ViaBackdrill {
+        more = if t.least == t.most { ", backdrill stub ${three_places(t.least)}mm" } else { ", backdrill stub ${three_places(t.least)}-${three_places(t.most)}mm" }
+    }
+    if t.machined { more.push(", post-machined") }
+    let plating = if t.bare && t.use != .ViaBackdrill { " (not plated)" } else { "" }
+    "${mm}mm / $inch\" ($counts$more)$plating"
 }
 
-fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes {
+fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes {
     let pdf = ext == "pdf"
     let actual = ext == "dxf" || ext == "gbr"
     let edges = kicad_cli.ipc2581.edges_only(b)
@@ -228,7 +235,6 @@ fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,ext:str,date:s
     }
     let c = kicad_plot.Canvas.new(1000000.0/scale)
     outline(mut c,edges,(b.footprints.len()+1)*1099511627776,x,y,ext,actual)
-    let tools = tool_list(hits)
     let factor = std.f64.min(1.0,1.0/scale)
     let size = kicad_plot.near(2000000.0*factor)
     let thick = kicad_plot.near(200000.0*factor)
@@ -237,20 +243,17 @@ fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,ext:str,date:s
     let ty = bb.max_y+step-y
     let black = kicad_plot.rgb(0,0,0)
     c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx,ty),w:size,h:size,hjust:-1 },black,thick)
-    for i in 0..tools.len() {
-        let tool = tools[i]
-        let n:u64 = 0
-        let slots:u64 = 0
-        for a in hits {
-            if a.kind != tool.kind || a.diam_nm != tool.diam_nm { continue }
-            marker(mut c,(a.x1_nm+a.x2_nm)/2-x,(a.y1_nm+a.y2_nm)/2-y,a.diam_nm,i)
-            n += 1
-            if a.is_slot { slots += 1; slot_outline(mut c,a,x,y) }
+    for i in 0..holes.tools.len() {
+        let tool = holes.tools[i]
+        for a in holes.hits {
+            if a.tool != i { continue }
+            marker(mut c,a.x-x,a.y-y,a.diam_nm,i)
+            if a.is_slot { slot_outline(mut c,a,x,y) }
         }
         ty += step
         let d = kicad_plot.low(size,tool.diam_nm)
         marker(mut c,tx-size-d/2,ty+size,d,i)
-        c.text(kicad_plot.Label { text:caption(tool,n,slots), at:mp(tx,ty+size),w:size,h:size,hjust:-1 },black,thick)
+        c.text(kicad_plot.Label { text:caption(tool), at:mp(tx,ty+size),w:size,h:size,hjust:-1 },black,thick)
         step = kicad_plot.high(kicad_plot.near((2000000.0*factor+thick.to_f64())*1.2),
             d+thick+(1000000.0/scale).to_i64())
     }
@@ -273,21 +276,9 @@ pub fn maps(b:kicad_cli.model.BoardModel,split:bool,format:str,options:DrillOpti
     let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
     let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns+offset*1000000000 })[0..19].clone()
     let files:Vec<(str,std.bytes.Bytes)> = []
-    let hits = ordered_hits(b,DrillOptions {})
-    for npth in [false,true] {
-        if npth && !split { continue }
-        let subset:Vec<DrillHit> = []
-        for h in hits { if !split || (h.kind == 2) == npth { subset.push(h) } }
-        let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
-        let name = "${b.name}$suffix-drl_map.$ext"
-        let data = map_page(b,subset,name,ext,date,options)
-        if data.is_empty() { return [] }
-        files.push((name,data))
-    }
-    for pair in drill_spans(b) {
-        let opts = DrillOptions { first:pair.0,last:pair.1 }
-        let name = "${b.name}-${layer_name(pair.0,b.copper_layers)}-${layer_name(pair.1,b.copper_layers)}-drl_map.$ext"
-        let data = map_page(b,ordered_hits(b,opts),name,ext,date,options)
+    for (s, plating) in file_sets(b,split) {
+        let name = "${file_stem(b,s,plating)}-drl_map.$ext"
+        let data = map_page(b,holes_of(b,s,plating),name,ext,date,options)
         if data.is_empty() { return [] }
         files.push((name,data))
     }
