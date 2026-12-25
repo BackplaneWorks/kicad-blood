@@ -1,0 +1,133 @@
+/// Unit tests for `backplane/sch_workflow.proto` IPC handlers (`sch_workflow.blood`).
+namespace kicad_ipc
+
+priv fn sw_test_call(kind: str) -> Call {
+    Call { kind: kind.clone(), client: "test", actor: "test", arrived: 0, now: 0 }
+}
+
+priv fn sw_test_doc_spec(path: str) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    put_uint(mut d, 1, DOC_SCH)
+    put_text(mut d, 4, path)
+    d
+}
+
+test "sch_workflow AnnotateSchematic, SyncSheetPins, ErcRules, UpdateSymbolsFromLibrary" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        let root_id = "11111111-1111-4111-8111-111111111111"
+        let sub_id = "22222222-2222-4222-8222-222222222222"
+        let sheet_sym_id = "33333333-3333-4333-8333-333333333333"
+        let sym_id = "44444444-4444-4444-8444-444444444444"
+        let root_sch = "(kicad_sch (version 20250114) (generator \"eeschema\") (generator_version \"9.0\") (uuid \"$root_id\") (paper \"A4\")
+  (lib_symbols
+    (symbol \"L:R\" (in_bom yes) (on_board yes)
+      (property \"Reference\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property \"Value\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property \"Footprint\" \"\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property \"Datasheet\" \"\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"~\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27))))))
+    )
+  )
+  (symbol (lib_id \"L:R\") (at 50 50 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"$sym_id\")
+    (property \"Reference\" \"R?\" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property \"Value\" \"10k\" (at 50 52 0) (effects (font (size 1.27 1.27))))
+    (property \"Footprint\" \"\" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property \"Datasheet\" \"\" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (instances (project \"p\" (path \"/$root_id\" (reference \"R?\") (unit 1))))
+  )
+  (sheet (at 30 40) (size 20 15) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid \"$sheet_sym_id\")
+    (property \"Sheetname\" \"Sub\" (at 30 39 0) (effects (font (size 1.27 1.27))))
+    (property \"Sheetfile\" \"sub.kicad_sch\" (at 30 56 0) (effects (font (size 1.27 1.27))))
+    (instances (project \"p\" (path \"/$root_id\" (page \"2\"))))
+  )
+  (sheet_instances (path \"/\" (page \"1\")))
+)
+"
+        let sub_sch = "(kicad_sch (version 20250114) (generator \"eeschema\") (generator_version \"9.0\") (uuid \"$sub_id\") (paper \"A4\")
+  (lib_symbols)
+  (hierarchical_label \"CLK\" (shape input) (at 30 30 0) (effects (font (size 1.27 1.27))) (uuid \"55555555-5555-4555-8555-555555555555\"))
+)
+"
+        let lib_sym = "(kicad_symbol_lib (version 20251024) (generator \"test\")
+  (symbol \"R\" (in_bom yes) (on_board yes)
+    (property \"Reference\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property \"Value\" \"R_NEW\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property \"Footprint\" \"\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property \"Datasheet\" \"\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"A\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27))))))
+  )
+)
+"
+        let sym_tbl = r#"(sym_lib_table (version 7) (lib (name "L") (type "KiCad") (uri "${KIPRJMOD}/L.kicad_sym") (options "") (descr "")))"#
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/p.kicad_sch", std.bytes.of_str(root_sch))?
+        std.sys.Fs.write("/p/sub.kicad_sch", std.bytes.of_str(sub_sch))?
+        std.sys.Fs.write("/p/p.kicad_pro", std.bytes.of_str("{}\n"))?
+        std.sys.Fs.write("/p/L.kicad_sym", std.bytes.of_str(lib_sym))?
+        std.sys.Fs.write("/p/sym-lib-table", std.bytes.of_str(sym_tbl))?
+
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_SCH)
+        put_text(mut open_req, 2, "/p/p.kicad_sch")
+        let open_rep = open_document(mut s, open_req.view_of())
+        assert open_rep.code == OK
+
+        // 1. AnnotateSchematic
+        let areq = std.bytes.Bytes.new()
+        put_message(mut areq, 1, sw_test_doc_spec("p.kicad_sch"))
+        let .Some(arep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.AnnotateSchematic"), areq.view_of()) else { assert false; return }
+        assert arep.code == OK
+        assert uint(arep.body.view_of(), 3) == 1
+        let chs = every(arep.body.view_of(), 1)
+        assert chs.len() == 1
+        let ch0 = arep.body.view_of()[chs[0].from..chs[0].to]
+        assert text(ch0, 5) == "R?"
+        assert text(ch0, 6) == "R2"
+
+        // 2. SyncSheetPins
+        let sreq = std.bytes.Bytes.new()
+        put_message(mut sreq, 1, sw_test_doc_spec("p.kicad_sch"))
+        let .Some(srep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.SyncSheetPins"), sreq.view_of()) else { assert false; return }
+        assert srep.code == OK
+        assert uint(srep.body.view_of(), 2) == 1
+        let shs = every(srep.body.view_of(), 1)
+        assert shs.len() == 1
+
+        // 3. GetSchematicErcRules & SetSchematicErcRules (with exclusion round-trip)
+        let greq = std.bytes.Bytes.new()
+        put_message(mut greq, 1, sw_test_doc_spec("p.kicad_sch"))
+        let .Some(grep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.GetSchematicErcRules"), greq.view_of()) else { assert false; return }
+        assert grep.code == OK
+        assert !every(grep.body.view_of(), 1).is_empty()
+
+        let wreq = std.bytes.Bytes.new()
+        put_message(mut wreq, 1, sw_test_doc_spec("p.kicad_sch"))
+        let sv = std.bytes.Bytes.new()
+        put_int(mut sv, 1, 3) // ERCET_PIN_NOT_CONNECTED
+        put_int(mut sv, 2, 1) // RS_WARNING
+        put_message(mut wreq, 2, sv)
+        let ex = std.bytes.Bytes.new()
+        let mk = std.bytes.Bytes.new()
+        put_uint(mut mk, 1, 3) // ERCET_PIN_NOT_CONNECTED
+        let pos = std.bytes.Bytes.new()
+        put_int(mut pos, 1, 1000)
+        put_int(mut pos, 2, 2000)
+        put_message(mut mk, 2, pos)
+        put_id(mut mk, 3, sym_id)
+        put_message(mut ex, 1, mk)
+        put_text(mut ex, 2, "expected open")
+        put_message(mut wreq, 5, ex)
+        let .Some(wrep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.SetSchematicErcRules"), wreq.view_of()) else { assert false; return }
+        assert wrep.code == OK
+        assert every(wrep.body.view_of(), 3).len() == 1
+
+        // 4. UpdateSymbolsFromLibrary
+        let ureq = std.bytes.Bytes.new()
+        put_message(mut ureq, 1, sw_test_doc_spec("p.kicad_sch"))
+        put_bool(mut ureq, 10, true)
+        let .Some(urep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.UpdateSymbolsFromLibrary"), ureq.view_of()) else { assert false; return }
+        assert urep.code == OK
+        assert uint(urep.body.view_of(), 3) == 1
+    }
+}
