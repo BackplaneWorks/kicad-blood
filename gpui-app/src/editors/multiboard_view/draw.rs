@@ -3,6 +3,8 @@ use super::{layout::{ROW, TITLE, ends, height, port, route, row}, *};
 use crate::ui::icons::{Icon, icon, icon_button};
 use gpui::{AnyElement, Div, FontWeight, PathBuilder, Render, Rgba, Stateful, canvas, div, fill, point, rgb, size, uniform_list};
 
+/// Below this width the side panel would leave the sheet too little.
+const NARROW: f32 = 600.;
 const GREEN: u32 = 0x10b981;
 
 /// The colour, width and inner line of a kind of connection: colour, width, dashes.
@@ -387,16 +389,14 @@ impl MultiBoardView {
         let head = |text: String| div().flex_none().text_size(px(13.)).font_weight(FontWeight::BOLD).child(text);
         let side = div()
             .id("mb-side")
-            .w(gpui::relative(0.3)).min_w(px(230.)).max_w(px(330.))
+            .map(|d| if self.narrow { d.w_full().h(gpui::relative(0.35)).border_t_1() } else { d.w(gpui::relative(0.3)).min_w(px(230.)).max_w(px(330.)).h_full().border_l_1() })
             .flex_none()
-            .h_full()
             .p_3()
             .gap_2()
             .flex()
             .flex_col()
             .overflow_y_scroll()
             .bg(t.panel())
-            .border_l_1()
             .border_color(t.line());
         match &self.picked {
             Picked::Module(id) => {
@@ -574,7 +574,20 @@ impl Render for MultiBoardView {
         let results = self.results.then(|| {
             div().h(px(150.)).flex_none().flex().flex_col().bg(t.panel()).border_t_1().border_color(t.line()).child(self.render_findings("mb-findings", cx))
         });
-        let middle = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_sheet(cx)).children(results);
+        let middle = div().flex_1().min_w_0().min_h_0().flex().flex_col().child(self.render_sheet(cx)).children(results);
+        let (narrow, view) = (self.narrow, cx.entity());
+        let measure = canvas(
+            move |b, _, cx| {
+                let now = f32::from(b.size.width) < NARROW;
+                if now != narrow {
+                    cx.defer(move |cx| view.update(cx, |v, cx| {
+                        v.narrow = now;
+                        cx.notify();
+                    }));
+                }
+            },
+            |_, _, _, _| {},
+        );
         let panel = self.panels.last().map(|p| self.render_panel(p, cx));
         let menu = self.menu.as_ref().map(|m| self.render_menu(m, cx));
         div()
@@ -587,8 +600,9 @@ impl Render for MultiBoardView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .child(measure.absolute().size_full())
             .child(self.render_bar(cx))
-            .child(div().flex().flex_1().min_h_0().child(middle).child(self.render_side(cx)))
+            .child(div().flex().map(|d| if narrow { d.flex_col() } else { d }).flex_1().min_h_0().child(middle).child(self.render_side(cx)))
             .child(div().h(px(24.)).flex_none().px_2().flex().items_center().bg(t.panel()).border_t_1().border_color(t.line()).text_color(t.dim()).child(self.status()))
             .children(panel)
             .children(menu)

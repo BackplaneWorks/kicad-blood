@@ -58,6 +58,10 @@ fn fitting_and_zooming_keep_what_is_looked_at() {
     near.zoom_at([300., 200.], 1.7);
     let (was, is) = (eye.from([300., 200.]), near.from([300., 200.]));
     assert!((was[0] - is[0]).abs() < 1e-9 && (was[1] - is[1]).abs() < 1e-9);
+    // A small window shows all of it as well.
+    let (small, all) = (Eye::fit(&s, [190., 200.]), layout::bounds(&s).unwrap());
+    let (a, b) = (small.to([all[0], all[1]]), small.to([all[2], all[3]]));
+    assert!(a[0] >= 0. && a[1] >= 0. && b[0] <= 190. && b[1] <= 200., "{a:?} {b:?}");
     assert_eq!(Eye::fit(&MbSchematic::default(), [10., 10.]), Eye::default());
 }
 
@@ -289,4 +293,20 @@ fn choices_go_between_the_system_and_its_boards() {
     s.modules[1].schematic = s.modules[0].schematic.clone();
     let events = lit::of_choice(&s, &lit::Aim::Link("L1".into()), []);
     assert_eq!(events.iter().map(said).collect::<Vec<_>>(), [("/sys/a/a.kicad_pro".into(), j1(), vec![])]);
+
+    // Also when the two places name it by different paths, for whole connectors and for pins.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("child/sub")).unwrap();
+    s.base = dir.path().to_path_buf();
+    for (m, folder, entry) in [(0, "child", "J2"), (1, "child/sub/..", "J3")] {
+        s.modules[m].pcb = format!("{folder}/main.kicad_pcb");
+        s.modules[m].schematic = format!("{folder}/main.kicad_sch");
+        s.modules[m].entries[0].reference = entry.into();
+    }
+    s.connections[0].from_entry = "J2".into();
+    s.connections[0].to_entry = "J3".into();
+    let events = lit::of_choice(&s, &lit::Aim::Link("L1".into()), []);
+    assert_eq!(events.iter().map(|e| e.references.clone()).collect::<Vec<_>>(), [["J2", "J3"]]);
+    let events = lit::of_choice(&s, &lit::Aim::None, [(0, 0)]);
+    assert_eq!(events.iter().map(|e| e.pins.clone()).collect::<Vec<_>>(), [[("J2".to_owned(), "1".to_owned()), ("J3".into(), "1".into())]]);
 }

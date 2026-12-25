@@ -229,6 +229,8 @@ pub struct MultiBoardView {
     eye: Eye,
     /// The whole system is kept in view until the person looks elsewhere.
     fitted: bool,
+    /// Too narrow for the panel beside the sheet, so it goes below.
+    narrow: bool,
     area: Rc<Cell<Bounds<Pixels>>>,
     picked: Picked,
     drag: Option<Drag>,
@@ -377,6 +379,7 @@ impl MultiBoardView {
             focus: cx.focus_handle(),
             eye: Eye::default(),
             fitted: true,
+            narrow: false,
             area: Rc::default(),
             picked: Picked::None,
             drag: None,

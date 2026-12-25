@@ -71,7 +71,7 @@ impl Eye {
     pub fn fit(s: &MbSchematic, [w, h]: XY) -> Self {
         let Some([x, y, r, b]) = bounds(s) else { return Self::default() };
         let (wide, high) = ((r - x).max(40.), (b - y).max(40.));
-        let zoom = ((w - 110.).max(200.) / wide).min((h - 120.).max(200.) / high).clamp(0.1, 5.5);
+        let zoom = ((w - 110.).max(60.) / wide).min((h - 120.).max(60.) / high).clamp(0.1, 5.5);
         Self { zoom, pan: [(w - wide * zoom) / 2. - x * zoom, (h - high * zoom) / 2. - y * zoom] }
     }
 }

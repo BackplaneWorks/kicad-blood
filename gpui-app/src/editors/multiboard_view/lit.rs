@@ -19,10 +19,10 @@ pub fn about(event: &ProbeEvent, base: &Path, files: &[&str]) -> bool {
 }
 
 /// Adds these parts and pins of a child board to `events`, of which each project has one: a board can be there
-/// more than once.
+/// more than once, also by another path to the same file.
 pub fn add(events: &mut Vec<ProbeEvent>, base: &Path, files: &[&str], references: &[&str], pins: &[(&str, &str)]) {
     for project in projects(base, files) {
-        let at = events.iter().position(|e| e.project.as_ref() == Some(&project)).unwrap_or_else(|| {
+        let at = events.iter().position(|e| e.project.as_ref().is_some_and(|p| same_place(p, &project))).unwrap_or_else(|| {
             events.push(ProbeEvent { document: project.with_extension("kicad_pcb"), project: Some(project), ..ProbeEvent::default() });
             events.len() - 1
         });
