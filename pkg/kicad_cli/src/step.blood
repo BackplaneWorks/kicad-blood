@@ -463,6 +463,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
             if pad.drill_y_nm <= 0 { return [] }
+            if !inside(ordered[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
             ordered.push(slot(pad,std.num.max(arc_steps,8)))
         }
     }
@@ -498,6 +499,7 @@ pub fn inferred_profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> V
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
             if pad.drill_y_nm <= 0 { continue }
+            if !inside(ordered[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
             ordered.push(slot(pad, std.num.max(arc_steps, 8)))
         }
     }
@@ -528,10 +530,20 @@ priv fn slot(p: kicad_cli.model.Pad, steps: u64) -> Vec<Pt2> {
 }
 
 priv fn add_loop(mut segs: Vec<Seg2>, pts: [Pt2]) {
-    for j in 0..pts.len() {
-        let a = pts[j]
-        let b = pts[(j+1)%pts.len()]
-        if !pts_near(a.x,a.y,b.x,b.y) { segs.push(Seg2 { x1:a.x,y1:a.y,x2:b.x,y2:b.y }) }
+    if pts.len() < 3 { return }
+    let start = pts[0]
+    let prev = start
+    let emitted: u64 = 0
+    for j in 1..pts.len() {
+        let cur = pts[j]
+        if !pts_near(prev.x, prev.y, cur.x, cur.y) {
+            segs.push(Seg2 { x1: prev.x, y1: prev.y, x2: cur.x, y2: cur.y })
+            prev = cur
+            emitted += 1
+        }
+    }
+    if emitted > 0 && !pts_near(prev.x, prev.y, start.x, start.y) {
+        segs.push(Seg2 { x1: prev.x, y1: prev.y, x2: start.x, y2: start.y })
     }
 }
 
@@ -654,6 +666,7 @@ priv fn emit_prism_solid(mut w: StepWriter, board: kicad_cli.model.BoardModel, l
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.drill_nm > 0 && pad.drill_nm == pad.drill_y_nm {
+                if !loops.is_empty() && !inside(loops[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
                 faces.push(bore(mut w,mut bottom,mut top,pad,z0_nm,z1_nm,up,east))
             }
         }
@@ -978,4 +991,23 @@ test "inner contour first, rounded outer contour, round and slotted drills" {
     assert polygon_signed_area2(rings[2]) < 0.0
     let step = export_step_default(board)
     assert step.contains("CYLINDRICAL_SURFACE") && step.contains("FACE_BOUND(")
+}
+
+test "STEP keeps small-radius rounded slot cutout and skips off-board drills" {
+    let src = r#"(kicad_pcb
+        (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+        (gr_rect (start 5 5) (end 24 6) (radius 0.5) (layer "Edge.Cuts"))
+        (footprint "offboard" (layer "F.Cu") (at 80 0)
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1.2) (layers "*.Cu"))
+            (pad "2" np_thru_hole oval (at 5 0) (size 2 3) (drill oval 1 2) (layers "*.Cu"))))"#
+    let board = kicad_cli.model.checked_board(src, "slot_offboard")?
+    let rings = profiles(board, 32)
+    // Outer board + inner rounded slot; off-board oval slot must be skipped
+    assert rings.len() == 2
+    assert polygon_signed_area2(rings[0]) > 0.0
+    assert polygon_signed_area2(rings[1]) < 0.0
+    let step = export_step_default(board)
+    // Off-board round drill must not emit a floating cylindrical bore
+    assert !step.contains("CYLINDRICAL_SURFACE")
+    assert step.contains("FACE_BOUND(")
 }
