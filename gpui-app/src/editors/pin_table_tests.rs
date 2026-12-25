@@ -112,7 +112,8 @@ fn a_table_reads_back_to_the_same_symbol() {
     let pins: Vec<u64> = SymbolKind.rows(cell(&d)).into_iter().map(|r| r.0).collect();
     let csv = to_csv(cell(&d), &pins, 2, 1);
     assert_eq!(csv.lines().nth(2).unwrap(), r#""10","IN","Input","Line","Right","1.27 mm","1.27 mm","2.54 mm","-7.62 mm","-2.54 mm","True","Unit A","ALL""#);
-    let (made, _) = change(&mut d, |c| from_csv(c, &csv, true)).unwrap();
+    let (made, _) = change(&mut d, |c| from_csv(c, &csv, true, 1.)).unwrap();
+    assert!(!needs_unit(&csv));
     assert_eq!((d.text() == before, made.len()), (true, 5));
 }
 
@@ -120,7 +121,8 @@ fn a_table_reads_back_to_the_same_symbol() {
 fn tables_from_elsewhere() {
     let read = |csv: &str, replace| {
         let mut d = doc();
-        let out = change(&mut d, |c| from_csv(c, csv, replace));
+        let bare = if needs_unit(csv) { 0.0254 } else { 1. };
+        let out = change(&mut d, |c| from_csv(c, csv, replace, bare));
         (d, out)
     };
     // Mils without saying so, a tab between, KiCad's names in any case, a column it does not have.
@@ -130,7 +132,7 @@ fn tables_from_elsewhere() {
     assert_eq!(n.arg(0), "tri_state");
     assert_eq!((n.xy("at").unwrap(), n.get("length").unwrap().num(0), n.flag("hide")), ([-7.62, -2.54], Some(2.54), true));
     let note = note.unwrap();
-    assert!(note.contains("Note") && note.contains("mils"), "{note}");
+    assert!(note.contains("Note"), "{note}");
     assert_eq!(shown(cell(&d), Look::default()).len(), 6);
     // Only names: the pins that are there keep the rest.
     let (d, out) = read("Number;Name\n1;V+\n77;\"a;b\"\n", true);
@@ -138,10 +140,22 @@ fn tables_from_elsewhere() {
     assert_eq!(shown(cell(&d), Look::default()), ["1", "77"]);
     let c = d.text();
     assert!(c.contains("(at -7.62 -2.54 0)") && c.contains("V+") && c.contains("a;b"), "{c}");
-    for (csv, why) in [("", "no table"), ("Name\nA\n", "Number"), ("Number\n", "no pins"), ("Number,Length\n1,2 miles\n", "2 miles"), ("Number,Type\n1,maybe\n", "maybe"), ("Number,Unit\n1,Unit 7x\n", "Unit 7x")] {
+    for (csv, why) in [("", "no table"), ("Name\nA\n", "Number"), ("Number\n", "no pins"), ("Number,Length\n1,2 miles\n", "2 miles"), ("Number,Type\n1,maybe\n", "maybe"), ("Number,Unit\n1,Unit 7x\n", "Unit 7x"), ("Number,Name,Notes\n1,A,\"unfinished\n2,B,ok", "line 2")] {
         let (d, out) = read(csv, true);
         assert!(out.unwrap_err().contains(why), "{csv}");
         assert!(!d.dirty());
+    }
+}
+
+#[test]
+fn quotes_keep_what_is_in_them() {
+    let read = |t: &str| cells(t).unwrap();
+    assert_eq!(read("Number,\"a\tb\"\n1,\" A \"\n 2 , B \n"), [["Number", "a\tb"], ["1", " A "], ["2", "B"]]);
+    assert_eq!(read("a;\"b,c\"\n1;\"x\"\"y\nz\"  \n"), [["a", "b,c"], ["1", "x\"y\nz"]]);
+    // Only the first cell makes a remark.
+    assert_eq!(read("Number,Name\n# comment,\"foo\"\n\"#1\",bar\n"), [["Number", "Name"], ["#1", "bar"]]);
+    for (csv, asks) in [("Number,Length\n1,2.54\n", true), ("Number,Length,X\n1,2.54 mm,0\n", false), ("Number,Name\n1,5\n", false)] {
+        assert_eq!(needs_unit(csv), asks, "{csv}");
     }
 }
 
@@ -165,7 +179,7 @@ fn real_libraries_read_back_the_same() {
                     if all.is_empty() { continue; }
                     let csv = to_csv(c, &all, symbol_editor::unit_count(c), symbol_editor::style_count(c));
                     let mut again = c.clone();
-                    match from_csv(&mut again, &csv, true) {
+                    match from_csv(&mut again, &csv, true, 1.) {
                         Ok(_) if again == *c => {}
                         Ok(_) => bad.push(format!("{name}: other pins")),
                         Err(e) => bad.push(format!("{name}: {e}")),

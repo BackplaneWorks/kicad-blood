@@ -1705,8 +1705,10 @@ impl KicadBloodPane {
                         // What could not be cut stays selected too.
                         sheet.tools.selection.extend(made.iter().copied());
                     }
-                    if mode == EditorMode::Schematic && super::tools::repeated(edit).is_some() {
-                        self.last_made = Some(edit.clone());
+                    if mode == EditorMode::Schematic {
+                        if let Some(last) = Self::to_repeat(sheet, edit, &made) {
+                            self.last_made = Some(last);
+                        }
                     }
                     Self::drew(sheet, edit, &made, &mut self.hierarchy.new_files);
                     let taken = sheet.shared.person_edited(&ids, area);

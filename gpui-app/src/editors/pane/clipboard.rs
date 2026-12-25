@@ -115,7 +115,7 @@ impl KicadBloodPane {
         let text = crate::engine::picture_clip(&bytes, layers.as_ref().map(|l| (l, sheet.tools.layer.as_str())))?;
         self.hold_clip(text)
     }
-    fn hold_clip(&mut self, text: String) -> Result<(), String> {
+    pub(super) fn hold_clip(&mut self, text: String) -> Result<(), String> {
         let board = self.mode() == EditorMode::Pcb;
         let sheet = self.sheet()?;
         let clip = crate::engine::glimpse(&text, board)?;

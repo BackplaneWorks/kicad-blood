@@ -14,6 +14,8 @@ pub(super) struct Table {
     look: Look,
     /// The row a shift-click counts from.
     from: Option<u64>,
+    /// Where the menu that reads pins was opened, for the question that may follow.
+    asked: Point<Pixels>,
     /// What `rows` was made of.
     of: Option<State>,
     rows: Rc<Vec<Vec<u64>>>,
@@ -192,7 +194,16 @@ impl LibraryEditor {
     }
 
     fn read_table(&mut self, text: &str, replace: bool, cx: &mut Context<Self>) {
-        if let Some((made, note)) = self.edit(cx, |cell| pin_table::from_csv(cell, text, replace)) {
+        if pin_table::needs_unit(text) {
+            let text = text.to_owned();
+            let options = ["The table's numbers are in mm", "The table's numbers are in mils", "The table's numbers are in inches"];
+            return self.choose(self.table.asked, options.map(String::from).to_vec(), None, move |this, i, cx| this.put_table(&text, replace, [1., 0.0254, 25.4][i], cx), cx);
+        }
+        self.put_table(text, replace, 1., cx);
+    }
+
+    fn put_table(&mut self, text: &str, replace: bool, bare: f64, cx: &mut Context<Self>) {
+        if let Some((made, note)) = self.edit(cx, |cell| pin_table::from_csv(cell, text, replace, bare)) {
             self.table.look.grouped = false;
             self.pick(made, cx);
             self.message = note;
@@ -242,6 +253,7 @@ impl LibraryEditor {
                     this.add_pin(cx);
                 })));
                 bar = bar.child(button("read-pins", Icon::Import, "Import".into(), "Read pins from a table", false, true).on_click(cx.listener(|this, e: &gpui::ClickEvent, _, cx| {
+                    this.table.asked = e.position();
                     let options = ["Add pins from the clipboard", "Add pins from a CSV file", "Replace all pins from the clipboard", "Replace all pins from a CSV file"];
                     this.choose(e.position(), options.map(String::from).to_vec(), None, |this, i, cx| this.import_table(i > 1, if i % 2 == 0 { Way::Clipboard } else { Way::File }, cx), cx);
                 })));

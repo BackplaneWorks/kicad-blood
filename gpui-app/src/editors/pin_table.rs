@@ -314,39 +314,66 @@ pub fn to_csv(cell: &Sexpr, pins: &[u64], units: u32, styles: u32) -> String {
     out
 }
 
-/// The cells of a table with commas, semicolons or tabs between them.
-fn cells(text: &str) -> Vec<Vec<String>> {
+/// The cells of a table with commas, semicolons or tabs between them. What is in quotes stays as
+/// it is, spaces and all.
+fn cells(text: &str) -> Result<Vec<Vec<String>>, String> {
     let text = text.trim_start_matches('\u{feff}');
-    let head = text.lines().next().unwrap_or("");
-    let between = if text.contains('\t') { '\t' } else if head.contains(',') || !head.contains(';') { ',' } else { ';' };
-    let (mut out, mut row, mut cell, mut quoted) = (vec![], vec![], String::new(), false);
-    let mut chars = text.chars().peekable();
-    let mut was_quoted = false;
+    let mut inside = false;
+    let head: Vec<char> = text.chars().take_while(|c| { inside ^= *c == '"'; inside || *c != '\n' }).filter(|c| "\t,;\"".contains(*c)).collect();
+    // Of the first line only what is not in quotes counts.
+    let bare: Vec<char> = head.split(|c| *c == '"').step_by(2).flatten().copied().collect();
+    let between = ['\t', ',', ';'].into_iter().find(|c| bare.contains(c)).unwrap_or(',');
+
+    let (mut out, mut row, mut cell) = (vec![], Vec::<(String, bool)>::new(), String::new());
+    // In quotes now; this cell had some.
+    let (mut quoted, mut had) = (false, false);
+    let mut chars = text.chars().chain(['\n']).peekable();
+    let (mut line, mut opened) = (1, 0);
     while let Some(c) = chars.next() {
+        let last = chars.peek().is_none();
+        if quoted && last {
+            return Err(format!("A quotation mark opened in line {opened} is never closed. Nothing was read"));
+        }
+        line += usize::from(c == '\n');
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => { chars.next(); cell.push('"'); }
             '"' if quoted => quoted = false,
-            '"' if cell.trim().is_empty() => { cell.clear(); (quoted, was_quoted) = (true, true); }
             _ if quoted => cell.push(c),
+            '"' if !had && cell.trim().is_empty() => { cell.clear(); (quoted, had, opened) = (true, true, line); }
             '\r' => {}
             c if c == between || c == '\n' => {
-                row.push(cell.trim().to_owned());
-                cell.clear();
+                let text = std::mem::take(&mut cell);
+                row.push((if had { text } else { text.trim().to_owned() }, had));
+                had = false;
                 if c == '\n' {
                     let row = std::mem::take(&mut row);
-                    // A line that starts with # is a remark, unless its cell is quoted.
-                    if row.iter().any(|c| !c.is_empty()) && (was_quoted || !row[0].starts_with('#')) { out.push(row); }
-                    was_quoted = false;
+                    // A line that starts with # is a remark, unless its first cell is in quotes.
+                    let remark = row[0].0.starts_with('#') && !row[0].1;
+                    if !remark && row.iter().any(|c| !c.0.is_empty()) {
+                        out.push(row.into_iter().map(|c| c.0).collect());
+                    }
                 }
             }
+            // Behind a closing quote only spaces are left out.
+            c if had && c.is_whitespace() => {}
             _ => cell.push(c),
         }
     }
-    row.push(cell.trim().to_owned());
-    if row.iter().any(|c| !c.is_empty()) && (was_quoted || !row[0].starts_with('#')) {
-        out.push(row);
-    }
-    out
+    Ok(out)
+}
+
+/// Which column of ours each column of the table is.
+fn known(head: &[String]) -> Vec<Option<usize>> {
+    let same = |h: &str, l: &str| h.trim().eq_ignore_ascii_case(l);
+    head.iter().map(|h| (0..HEAD.len()).find(|&i| same(h, HEAD[i]) || same(h, LABELS[i]))).collect()
+}
+/// Whether the table has lengths that do not say their unit, as those KiCad writes do not.
+pub fn needs_unit(text: &str) -> bool {
+    let Ok(rows) = cells(text) else { return false };
+    let Some((head, rows)) = rows.split_first() else { return false };
+    let long = |i: usize| matches!(LABELS[i], "X" | "Y" | "Length" | "Number size" | "Name size");
+    let columns: Vec<usize> = known(head).into_iter().enumerate().filter(|(_, k)| k.is_some_and(long)).map(|(c, _)| c).collect();
+    rows.iter().any(|r| columns.iter().filter_map(|c| r.get(*c)?.trim().parse::<f64>().ok()).any(|v| v != 0.))
 }
 
 /// A length in mm. `bare` is what a number without a unit counts.
@@ -367,15 +394,14 @@ fn length(text: &str, bare: f64) -> Option<f64> {
 }
 
 /// Pins of a table for a symbol: added to its own, or in place of them. An old pin with the same
-/// number in the same place keeps what the table has no column for. Gives the new pins and what
-/// is worth saying about the table.
-pub fn from_csv(cell: &mut Sexpr, text: &str, replace: bool) -> Result<(BTreeSet<u64>, Option<String>), String> {
+/// number in the same place keeps what the table has no column for. `bare` is what a length that does
+/// not say its unit counts in mm. Gives the new pins and what is worth saying about the table.
+pub fn from_csv(cell: &mut Sexpr, text: &str, replace: bool, bare: f64) -> Result<(BTreeSet<u64>, Option<String>), String> {
     without_drawing(cell)?;
-    let mut rows = cells(text).into_iter();
+    let mut rows = cells(text)?.into_iter();
     let head = rows.next().ok_or("There is no table of pins to read")?;
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-    let column = |h: &String| (0..HEAD.len()).find(|&i| same(h, HEAD[i]) || same(h, LABELS[i]));
-    let known: Vec<Option<usize>> = head.iter().map(column).collect();
+    let known = known(&head);
     if !known.contains(&Some(0)) {
         return Err("The table's first line has no Number column".into());
     }
@@ -385,12 +411,7 @@ pub fn from_csv(cell: &mut Sexpr, text: &str, replace: bool) -> Result<(BTreeSet
     if rows.is_empty() {
         return Err("The table has no pins".into());
     }
-    // KiCad exports bare numbers in the unit of its window. No pin is 15 mm long, nor its text as high.
     let at = |label: &str| known.iter().position(|k| *k == LABELS.iter().position(|l| *l == label));
-    let sizes = ["Length", "Number size", "Name size"].map(at);
-    let bare = rows.iter().flat_map(|r| sizes.iter().filter_map(|c| r.get((*c)?)?.parse::<f64>().ok()));
-    let mils = bare.fold(0f64, |a, v| a.max(v.abs())) > 15.;
-    let one = if mils { 0.0254 } else { 1. };
     let (placed, styles) = (at("X").is_some() || at("Y").is_some(), symbol_editor::style_count(cell));
     let units = symbol_editor::unit_count(cell);
 
@@ -452,13 +473,13 @@ pub fn from_csv(cell: &mut Sexpr, text: &str, replace: bool) -> Result<(BTreeSet
                     let yes = ["1", "true", "yes"].iter().any(|t| same(t, v));
                     if !yes && !["0", "false", "no"].iter().any(|t| same(t, v)) { return wrong("yes or no", v); }
                     // KiCad's column is Visible, this table's is Hidden.
-                    let hidden = same(&head[at("Hidden").unwrap()], "Hidden") == yes;
+                    let hidden = same(head[at("Hidden").unwrap()].trim(), "Hidden") == yes;
                     if hidden { "yes" } else { "no" }.into()
                 }
                 "X" | "Y" | "Length" | "Number size" | "Name size" => {
-                    let Some(mm) = length(v, one) else { return wrong("length", v) };
+                    let Some(mm) = length(v, bare) else { return wrong("length", v) };
                     // Y counts downwards in KiCad's table and upwards in the file.
-                    let mm = if f.label == "Y" && same(&head[at("Y").unwrap()], "Y Position") { -mm } else { mm };
+                    let mm = if f.label == "Y" && same(head[at("Y").unwrap()].trim(), "Y Position") { -mm } else { mm };
                     if f.value.parse::<f64>().is_ok_and(|was| (was - mm).abs() < 1e-6) { continue; }
                     num(mm).text()
                 }
@@ -482,9 +503,6 @@ pub fn from_csv(cell: &mut Sexpr, text: &str, replace: bool) -> Result<(BTreeSet
     let mut notes = vec![format!("{} pins read", out.len())];
     if !strange.is_empty() {
         notes.push(format!("columns left out: {}", strange.join(", ")));
-    }
-    if mils {
-        notes.push("numbers without a unit were taken as mils".into());
     }
     if !placed {
         notes.push("the table has no positions, so new pins are in a column".into());

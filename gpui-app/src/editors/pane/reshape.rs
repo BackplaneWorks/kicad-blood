@@ -239,12 +239,29 @@ impl KicadBloodPane {
         self.message = Some(if slice { "Click where the loose end is to go. Esc leaves the wire whole" } else { "Click for each corner. A double click ends it, Esc keeps the corners made so far" }.into());
         Ok(())
     }
+    /// What Repeat Last Item is to do again after this edit. A single item that was pasted, copied
+    /// or drawn is kept as it is, so that it can go down again though it was changed or deleted since.
+    pub(super) fn to_repeat(sheet: &mut Sheet, edit: &Edit, made: &[u64]) -> Option<Edit> {
+        match edit {
+            Edit::Paste { .. } | Edit::Duplicate { .. } | Edit::Graphic { .. } => {
+                let [id] = made[..] else { return None };
+                let text = sheet.doc.copy_out(&[id], [0.; 2]).ok()?;
+                Some(Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None })
+            }
+            _ => crate::editors::tools::repeated(edit).is_some().then(|| edit.clone()),
+        }
+    }
     /// What was last drawn on a sheet again, 100 mil further down. A symbol follows the cursor.
     pub(super) fn repeat_last(&mut self) -> Result<(), String> {
         if self.mode() != EditorMode::Schematic {
             return Err("This repeats what was drawn on a schematic".into());
         }
         let last = self.last_made.clone().ok_or("Nothing has been drawn yet")?;
+        if let Edit::Paste { text, .. } = &last {
+            if crate::engine::is_symbol_clip(text) {
+                return self.hold_clip(text.clone());
+            }
+        }
         let edit = crate::editors::tools::repeated(&last).ok_or("This cannot be repeated")?;
         let sheet = self.sheet()?;
         if let Edit::PlaceSymbol { lib_id, angle, part, .. } = edit {

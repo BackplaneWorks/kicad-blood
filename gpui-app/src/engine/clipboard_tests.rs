@@ -604,3 +604,38 @@ fn plates_flip_alone() {
     std::fs::write(format!("{out}-b.kicad_pcb"), doc.text().unwrap()).unwrap();
     println!("result: {}", keep.len());
 }
+
+const LABELS: &str = r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "90000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols)
+  (label "D07" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "90000000-0000-4000-8000-000000000002"))
+  (text "note 5" (exclude_from_sim no) (at 76.2 50.8 0) (effects (font (size 1.27 1.27))) (uuid "90000000-0000-4000-8000-000000000003"))
+  (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#;
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_pasted_item_goes_down_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.kicad_sch");
+    std::fs::write(&path, LABELS).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    for (key, uuid, names) in [("label", 2, ["D07", "D08", "D09"]), ("text", 3, ["note 5"; 3])] {
+        let before = doc.text().unwrap();
+        let id = doc.find(&format!("90000000-0000-4000-8000-{uuid:012}")).unwrap();
+        let mut last = Edit::Paste { text: doc.copy_out(&[id], [0.; 2]).unwrap(), from: [0.; 2], to: [0.; 2], numbers: None };
+        // As the pane does: what came out is what goes down next.
+        for _ in 0..2 {
+            let made = doc.apply(&crate::editors::tools::repeated(&last).unwrap()).unwrap();
+            assert_eq!(made.len(), 1);
+            last = Edit::Paste { text: doc.copy_out(&made, [0.; 2]).unwrap(), from: [0.; 2], to: [0.; 2], numbers: None };
+        }
+        let sheet = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let mut all: Vec<_> = sheet.all(key).map(|n| (n.xy("at").unwrap()[1], n.arg(0))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(all.iter().map(|a| (a.0 * 100.).round() as i64).collect::<Vec<_>>(), [5080, 5334, 5588]);
+        assert_eq!(all.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), names);
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert_eq!(doc.text().unwrap(), before);
+    }
+    let label = doc.find("90000000-0000-4000-8000-000000000002").unwrap();
+    assert!(!is_symbol_clip(&doc.copy_out(&[label], [0.; 2]).unwrap()));
+}

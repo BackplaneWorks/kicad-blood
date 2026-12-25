@@ -617,7 +617,11 @@ impl Doc {
             }
             items.push(n);
         }
-        let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+        let used: HashSet<String> = items.iter().filter_map(name_of).collect();
+        // Without symbols there is nothing on the sheet to look up.
+        let whole = if self.kind != KB_DOC_BOARD && used.is_empty() { list("kicad_sch", []) } else {
+            sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?
+        };
         if self.kind == KB_DOC_BOARD {
             include_groups(&whole, &mut items)?;
             // Older Blood scenes omit non-drawing group owners. Index only
@@ -638,7 +642,6 @@ impl Doc {
             n.extend(items);
             return Ok(list("kicad_pcb", n).to_file());
         }
-        let used: HashSet<String> = items.iter().filter_map(name_of).collect();
         let own = whole.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter(|d| used.contains(&d.arg(0)));
         let mut out = list("lib_symbols", own.cloned()).to_file();
         items.iter().for_each(|n| out.push_str(&n.to_file()));
@@ -845,6 +848,29 @@ fn wrong_kind(board: bool) -> String {
 }
 
 /// Read the text on a clipboard and draw it, for a `board` or a sheet.
+/// Items copied from a sheet as Repeat Last Item puts them down again: with the next number in a label.
+pub fn counted_clip(text: &str) -> R<String> {
+    let mut clip = Clip::parse(text)?;
+    let labels = clip.items.iter_mut().filter(|n| matches!(n.key(), "label" | "global_label" | "hierarchical_label"));
+    let mut out = String::new();
+    let mut any = false;
+    for n in labels {
+        let next = crate::editors::tools::counted_on(&n.arg(0));
+        n.items_mut()[1] = quote(&next);
+        any = true;
+    }
+    if !any {
+        return Ok(text.into());
+    }
+    out += &list("lib_symbols", clip.definitions).to_file();
+    clip.items.iter().for_each(|n| out.push_str(&n.to_file()));
+    Ok(out)
+}
+/// Whether this is one symbol, which follows the cursor when it is repeated.
+pub fn is_symbol_clip(text: &str) -> bool {
+    Clip::parse(text).is_ok_and(|c| matches!(&c.items[..], [n] if n.key() == "symbol"))
+}
+
 pub fn glimpse(text: &str, board: bool) -> R<Glimpse> {
     let clip = Clip::parse(text)?;
     if clip.board != board {

@@ -875,6 +875,7 @@ pub fn repeated(edit: &Edit) -> Option<Edit> {
             Edit::Unfold { at: down(at), size: *size, net: counted_on(net), label: down(label), turn: *turn, points: vec![] }
         }
         Edit::Text { layer, at, text, height, pen } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height, pen: *pen },
+        Edit::Paste { text, from, to, .. } => Edit::Paste { text: crate::engine::counted_clip(text).ok()?, from: *from, to: down(to), numbers: None },
         // This one follows the cursor.
         Edit::PlaceSymbol { .. } => edit.clone(),
         _ => return None,
