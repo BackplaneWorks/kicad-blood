@@ -110,3 +110,35 @@ fn pins_and_labels_swap_on_a_sheet() {
     assert!(!doc.text().unwrap().contains("lib_name"));
     assert!(doc.apply(&Edit::SwapPins { id: pins[0].symbol, pins: ["1".into(), "3".into()] }).unwrap_err().contains("no such two pins"));
 }
+
+/// Swapped and turned in the hand, it is drawn as it will lie.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder"]
+fn a_swap_in_the_hand_is_drawn_as_it_will_lie() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("held.kicad_sch");
+    fs::write(&path, sheet(&four())).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    let pins = doc.swappable().unwrap();
+    let own = |p: &Swappable| p.label.clone().unwrap().0;
+    let turn = |ids: &[u64]| [Edit::SwapPlaces { ids: ids.to_vec() }, Edit::SwapPlaces { ids: ids.to_vec() }, Edit::Rotate { ids: ids.to_vec(), center: [100., 65.], degrees: 90. }];
+    // Three, not in the order of the sheet, so that the order counts.
+    let labels = [own(&pins[3]), own(&pins[0]), own(&pins[2])];
+    for ids in [&labels[..], &[pins[2].symbol, pins[0].symbol]] {
+        let look = |items: &[crate::canvas::Item]| {
+            let mut all: Vec<String> = items.iter().map(|i| format!("{} {:?}", i.layer, i.shape)).collect();
+            all.sort();
+            all
+        };
+        let held = crate::engine::glimpse_after(&doc.copy_out(ids, [0.; 2]).unwrap(), false, &turn(&[])).unwrap();
+        let start = look(&crate::engine::glimpse_after(&doc.copy_out(ids, [0.; 2]).unwrap(), false, &[]).unwrap().shapes);
+        for e in turn(ids) {
+            doc.apply(&e).unwrap();
+        }
+        let lies: Vec<_> = doc.scene().unwrap().items().iter().filter(|i| ids.contains(&i.id)).cloned().collect();
+        assert_eq!(look(&held.shapes), look(&lies));
+        assert_ne!(look(&held.shapes), start);
+        (0..3).for_each(|_| drop(doc.undo().unwrap()));
+        assert!(doc.text().unwrap() == was);
+    }
+}

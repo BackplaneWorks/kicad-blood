@@ -22,13 +22,14 @@ impl Sheet {
             self.laid = laid;
         }
     }
-    fn lay(&mut self) -> Result<Vec<crate::canvas::Item>, String> {
+    pub(super) fn lay(&mut self) -> Result<Vec<crate::canvas::Item>, String> {
         let mut then = self.tools.turns_in_hand();
         if self.tools.holding() {
             then.insert(0, self.pasting.clone().ok_or("Nothing is pasted")?);
             return self.doc.ghost(&then);
         }
-        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+        // They change places in the order in which they were chosen.
+        let ids = self.tools.in_order();
         Ok(crate::engine::glimpse_after(&self.doc.copy_out(&ids, [0.; 2])?, false, &then)?.shapes)
     }
 }

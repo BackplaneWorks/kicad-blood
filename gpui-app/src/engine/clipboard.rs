@@ -583,11 +583,18 @@ impl Doc {
             let edit = match edit.clone() {
                 Edit::Flip { center, mirror, .. } => Edit::Flip { ids: all, center, mirror },
                 Edit::Rotate { center, degrees, .. } => Edit::Rotate { ids: all, center, degrees },
-                _ => return Err("Only a flip or a turn can follow".into()),
+                Edit::SwapPlaces { .. } => Edit::SwapPlaces { ids: self.as_written()? },
+                _ => return Err("Only a flip, a turn or a swap can follow".into()),
             };
             Session::apply(&mut self, "", &edit)?;
         }
         Ok(self.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
+    }
+    /// The items in the order of the text.
+    fn as_written(&mut self) -> R<Vec<u64>> {
+        let whole = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+        let keys = whole.items().iter().filter_map(|n| uuid_words(&n.get("uuid")?.arg(0)));
+        Ok(keys.filter_map(|k| self.stable.get(&k).copied()).collect())
     }
     /// What an edit would add, in a document of its own.
     fn apart(&mut self, edit: &Edit) -> R<Doc> {

@@ -22,10 +22,10 @@ impl KicadBloodPane {
         let tree = self.hierarchy.tree.as_ref()?;
         Some(tree.nodes.iter().map(|n| (tree.kicad_instance_path(n), n.file.clone())).collect())
     }
-    /// The person's edits. What was turned or flipped in the hand is put down so in one step.
+    /// The person's edits. What was turned, flipped or swapped in the hand is put down so in one step.
     pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         let [first, then @ ..] = edits else { return Ok(vec![]) };
-        if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. })) {
+        if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. } | Edit::SwapPlaces { .. })) {
             return self.apply_counted(edits);
         }
         let new = matches!(first, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. } | Edit::PlaceFootprint { .. });
@@ -36,7 +36,7 @@ impl KicadBloodPane {
             let made = self.apply_counted(std::slice::from_ref(first))?;
             for edit in then {
                 let mut edit = edit.clone();
-                if let (true, Edit::Rotate { ids, .. } | Edit::Flip { ids, .. }) = (new, &mut edit) {
+                if let (true, Edit::Rotate { ids, .. } | Edit::Flip { ids, .. } | Edit::SwapPlaces { ids }) = (new, &mut edit) {
                     ids.clone_from(&made);
                 }
                 if let Err(e) = self.apply_counted(&[edit]) {

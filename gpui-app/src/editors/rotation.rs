@@ -198,10 +198,12 @@ pub struct Twist {
     pub about: XY,
     pub over: bool,
     pub turn: f64,
+    /// How often its items went to each other's places first, in the order in which they were chosen.
+    pub swaps: usize,
 }
 impl Twist {
     pub fn new(about: XY) -> Self {
-        Self { about, over: false, turn: 0. }
+        Self { about, over: false, turn: 0., swaps: 0 }
     }
     pub fn turn(&mut self, by: f64) {
         self.turn = half(self.turn + by);
