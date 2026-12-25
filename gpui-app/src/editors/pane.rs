@@ -908,6 +908,8 @@ pub struct KicadBloodPane {
     corners: reshape::Last,
     /// What the outset form was last given, by the names of its rows.
     outset_kept: Vec<(String, String)>,
+    /// The same for Create from Selection.
+    convert_kept: Vec<(String, String)>,
     editing: super::editing::Editing,
     /// The preset of the last microvia stack.
     stack_kept: String,
@@ -1175,6 +1177,7 @@ impl KicadBloodPane {
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
             outset_kept: vec![],
+            convert_kept: vec![],
             editing: super::editing::Editing::kept(),
             stack_kept: String::new(),
             last_made: None,
@@ -4258,6 +4261,7 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
         "shape.simplify" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Simplify { tolerance: 0.1 }))),
         "shape.heal" => return Some(Reshape(reshape::Act::Mend(crate::editors::tools::Mend::Heal { tolerance: 0.5 }))),
+        "shape.create" => return Some(Bulk(bulk::Kind::Convert)),
         "shape.outset" => return Some(Bulk(bulk::Kind::Outset)),
         "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),

@@ -158,6 +158,9 @@ pub enum Form {
     Polygon {
         #[serde(default)]
         line: bool,
+        /// Drawn this wide instead, in mm.
+        #[serde(default)]
+        width: Option<f64>,
     },
     Zone {
         #[serde(default)]
@@ -365,6 +368,9 @@ pub enum Edit {
         layer: String,
         #[serde(default)]
         keep: bool,
+        /// Polygons and zones only: around all of it and its line widths, with this gap in mm.
+        #[serde(default)]
+        around: Option<f64>,
     },
     /// Outlines with fewer corners, lines whose ends meet, or outlines around. Boards only.
     Mend { ids: Vec<u64>, how: Mend },

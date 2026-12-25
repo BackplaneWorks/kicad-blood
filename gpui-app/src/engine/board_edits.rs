@@ -854,7 +854,7 @@ impl Doc {
             Edit::BreakWires { ids, at, to, more, slice } if !board => batch = self.break_wires(ids, *at, &[&[*to], &more[..]].concat(), *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
-            Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
+            Edit::Convert { ids, to, layer, keep, around } if board => batch = self.convert(ids, to, layer, *keep, *around)?,
             Edit::Mend { ids, how } if board => batch = self.mend(ids, *how)?.0,
             Edit::Outset { made, gone, .. } if board => batch = self.draw_outset(made, gone)?,
             Edit::Stack { stack, net, was, .. } if board => batch = self.put_stack(stack, net, was.as_deref())?,

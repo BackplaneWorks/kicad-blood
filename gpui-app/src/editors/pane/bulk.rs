@@ -26,6 +26,8 @@ mod options;
 mod renew;
 #[path = "renew_parts.rs"]
 mod renew_parts;
+#[path = "convert.rs"]
+mod convert;
 #[path = "outset.rs"]
 mod outset;
 #[path = "via_stacks.rs"]
@@ -50,6 +52,8 @@ pub(super) enum Kind {
     Neaten,
     /// Outset Items.
     Outset,
+    /// Create from Selection.
+    Convert,
     /// Microvia stack properties.
     Stack,
     /// Editing Options, which change no document.
@@ -83,6 +87,7 @@ impl Kind {
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
+            Self::Convert => ("Create from Selection", Icon::Polygon, "Create"),
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
             Self::Options => ("Editing Options", Icon::Settings, "Set"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
@@ -181,6 +186,7 @@ pub(super) struct Form {
     neat: cleanup_drawings::Neat,
     brought: import_drawing::Brought,
     outset: outset::Outsets,
+    convert: convert::Converts,
     stacks: via_stacks::Stacks,
     symbols: renew::Symbols,
     parts: renew_parts::Parts,
@@ -229,6 +235,7 @@ impl Form {
             neat: Default::default(),
             brought: Default::default(),
             outset: Default::default(),
+            convert: Default::default(),
             stacks: Default::default(),
             symbols: Default::default(),
             parts: Default::default(),
@@ -330,7 +337,7 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
-            Kind::Outset | Kind::Stack | Kind::Options => {}
+            Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -475,6 +482,7 @@ impl Form {
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
             Kind::Outset => self.outset_edit(),
+            Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
             Kind::Options | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
@@ -617,6 +625,7 @@ impl KicadBloodPane {
             Kind::Own if self.mode() == EditorMode::Pcb && !self.sheet()?.tools.busy() && self.open_stack_at()? => return Ok(()),
             Kind::Own => return self.open_own(),
             Kind::Outset => return self.open_outset(),
+            Kind::Convert => return self.open_convert(),
             Kind::Stack => return self.open_stack(None, vec![]),
             Kind::Options => return self.open_options(),
             _ => {}
@@ -783,6 +792,7 @@ impl KicadBloodPane {
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Outset => self.outset_done(&what),
+            Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
             Kind::Drops | Kind::Options => what,
             // With nothing else to change, nothing did.

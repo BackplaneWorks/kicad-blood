@@ -460,4 +460,13 @@ fn a_micro_via_keeps_off_a_drilled_hole() {
         let traces = [0, 1].map(|i| vec![was[i], to[i]]);
         assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{} then {} at {d}", first.drill, then.drill);
     }
+    // A blind via that shares no layer with the micro via may be as near; one that ends on its layer may not.
+    for (end, good) in [("In2.Cu", true), ("In1.Cu", false)] {
+        let blind = Span { ends: [end.into(), "B.Cu".into()], micro: false, size: 0.5, drill: 0.3, stack: None };
+        let before = Before { traces: vec![], vias: vec![(was, micro.clone())] };
+        let ask = Ask { nets: &nets, layer: "B.Cu", sizes: PairSizes { width: 0.2, gap: 0.1, via: 0.5, drill: 0.3 }, span: Some(&blind), before: &before, holes: [0., 0.3] };
+        let to = was.map(|p| [p[0] + 0.45, p[1]]);
+        let traces = [0, 1].map(|i| vec![was[i], to[i]]);
+        assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{end}");
+    }
 }

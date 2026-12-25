@@ -197,7 +197,7 @@ impl Doc {
             return Ok(letters(lines, false));
         }
         // The plate runs along the text, with KiCad's margin around it.
-        let margin = if outlined { 0. } else { pen * 0.5 } + pen.max(mm(p.y1) / 9.);
+        let margin = if outlined { 0. } else { pen * 0.5 } + (pen * 0.5).max(mm(p.y1) / 9.);
         let (s, c) = angle.to_radians().sin_cos();
         let mut area = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for &[x, y] in lines.iter().flatten() {
