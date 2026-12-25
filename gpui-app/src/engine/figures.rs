@@ -267,7 +267,7 @@ mod tests {
         )
         .unwrap();
         let tf = figure(&tbl).unwrap();
-        let resized = tf.moved(Grip::Side(0, 0), [7., 2.5]).moved(Grip::Side(1, 0), [6.5, 4.]);
+        let resized = tf.moved(Grip::Point(0), [7., 0.]).moved(Grip::Point(2), [0., 4.]);
         put(&mut tbl, &resized).unwrap();
         assert_eq!(tbl.get("column_widths").and_then(|w| w.num(0)), Some(7.));
         assert_eq!(tbl.get("row_heights").and_then(|h| h.num(0)), Some(4.));

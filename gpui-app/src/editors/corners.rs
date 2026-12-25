@@ -52,33 +52,29 @@ impl TableBox {
         [c * dx - s * dy, s * dx + c * dy]
     }
     fn grips(&self) -> Vec<(Grip, XY)> {
-        let total_w: f64 = self.widths.iter().sum();
-        let total_h: f64 = self.heights.iter().sum();
         let mut out = Vec::with_capacity(self.widths.len() + self.heights.len());
         let mut x = 0.;
         for (c, &w) in self.widths.iter().enumerate() {
             x += w;
-            out.push((Grip::Side(0, c), self.to_world([x, total_h / 2.])));
+            out.push((Grip::Point(c), self.to_world([x, 0.])));
         }
+        let cols = self.widths.len();
         let mut y = 0.;
         for (r, &h) in self.heights.iter().enumerate() {
             y += h;
-            out.push((Grip::Side(1, r), self.to_world([total_w / 2., y])));
+            out.push((Grip::Point(cols + r), self.to_world([0., y])));
         }
         out
     }
     fn moved(&mut self, grip: Grip, to: XY) {
+        let Grip::Point(i) = grip else { return };
         let [lx, ly] = self.to_local(to);
-        match grip {
-            Grip::Side(0, c) if c < self.widths.len() => {
-                let before: f64 = self.widths[..c].iter().sum();
-                self.widths[c] = ((lx - before).max(0.5) * 1e6).round() / 1e6;
-            }
-            Grip::Side(1, r) if r < self.heights.len() => {
-                let before: f64 = self.heights[..r].iter().sum();
-                self.heights[r] = ((ly - before).max(0.5) * 1e6).round() / 1e6;
-            }
-            _ => {}
+        if i < self.widths.len() {
+            let before: f64 = self.widths[..i].iter().sum();
+            self.widths[i] = ((lx - before).max(0.5) * 1e6).round() / 1e6;
+        } else if let Some(r) = i.checked_sub(self.widths.len()).filter(|&r| r < self.heights.len()) {
+            let before: f64 = self.heights[..r].iter().sum();
+            self.heights[r] = ((ly - before).max(0.5) * 1e6).round() / 1e6;
         }
     }
     fn lines(&self) -> Vec<Vec<XY>> {
@@ -379,11 +375,16 @@ impl Figure {
     }
     /// The grip nearest to `at` within `reach`. A corner comes before the side beside it.
     pub fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
-        let near = |side: bool| {
-            let all = self.grips().into_iter().filter(|g| matches!(g.0, Grip::Side(..)) == side).map(|g| (dist(g.1, at), g.0));
-            all.filter(|g| g.0 <= reach).min_by(|a, b| a.0.total_cmp(&b.0)).map(|g| g.1)
+        let nearest = |want_corner: bool| {
+            self.grips()
+                .into_iter()
+                .filter(|g| matches!(g.0, Grip::Corner(..)) == want_corner)
+                .map(|g| (dist(g.1, at), g.0))
+                .filter(|g| g.0 <= reach)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|g| g.1)
         };
-        near(false).or_else(|| near(true))
+        nearest(true).or_else(|| nearest(false))
     }
 
     /// What it becomes with that grip at `to`.
@@ -727,8 +728,8 @@ mod tests {
         for sq in [Figure::RoundedRect([0., 0.], [10., 10.], 0.), Figure::RoundedRect([0., 0.], [10., 10.], 5.)] {
             let rad_pos = sq.grips()[9].1;
             assert_eq!(sq.grip_at(rad_pos, 0.25), Some(Grip::Point(1)));
-            assert_eq!(sq.grip_at([10., 0.], 0.25), Some(Grip::Corner(0, 1)));
-            assert_eq!(sq.grip_at([5., 0.], 0.25), Some(Grip::Side(0, 0)));
+            assert_eq!(sq.grip_at([10., 0.], 0.5), Some(Grip::Corner(0, 1)));
+            assert_eq!(sq.grip_at([5., 0.], 0.5), Some(Grip::Side(0, 0)));
             assert_eq!(sq.moved(Grip::Point(1), rad_pos), sq);
         }
         // Dragging centre moves the whole rectangle and keeps corner radius.
@@ -750,19 +751,21 @@ mod tests {
         let t = Figure::Table(Box::new(TableBox {
             origin: [10., 20.],
             angle: 0.,
-            widths: vec![5., 8.],
-            heights: vec![3., 4.],
+            widths: vec![5., 5.],
+            heights: vec![5., 5.],
         }));
         let grips = t.grips();
         assert_eq!(grips.len(), 4);
-        assert_eq!(grips[0], (Grip::Side(0, 0), [15., 23.5]));
-        assert_eq!(grips[1], (Grip::Side(0, 1), [23., 23.5]));
-        assert_eq!(grips[2], (Grip::Side(1, 0), [16.5, 23.]));
-        assert_eq!(grips[3], (Grip::Side(1, 1), [16.5, 27.]));
-        let Figure::Table(widen) = t.moved(Grip::Side(0, 0), [17., 23.5]) else { panic!() };
-        assert_eq!(widen.widths, vec![7., 8.]);
-        let Figure::Table(taller) = t.moved(Grip::Side(1, 1), [16.5, 29.]) else { panic!() };
-        assert_eq!(taller.heights, vec![3., 6.]);
+        assert_eq!(grips[0], (Grip::Point(0), [15., 20.]));
+        assert_eq!(grips[1], (Grip::Point(1), [20., 20.]));
+        assert_eq!(grips[2], (Grip::Point(2), [10., 25.]));
+        assert_eq!(grips[3], (Grip::Point(3), [10., 30.]));
+        assert_eq!(t.grip_at([15., 20.], 0.5), Some(Grip::Point(0)));
+        assert_eq!(t.grip_at([10., 25.], 0.5), Some(Grip::Point(2)));
+        let Figure::Table(widen) = t.moved(Grip::Point(0), [17., 20.]) else { panic!() };
+        assert_eq!(widen.widths, vec![7., 5.]);
+        let Figure::Table(taller) = t.moved(Grip::Point(3), [10., 32.]) else { panic!() };
+        assert_eq!(taller.heights, vec![5., 7.]);
         assert_eq!(t.lines().len(), 6);
     }
     #[test]

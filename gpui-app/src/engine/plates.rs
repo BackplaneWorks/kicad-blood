@@ -805,7 +805,7 @@ mod table_box_tests {
         .unwrap();
         let b0 = table_box(&rot).unwrap();
         assert!((b0.origin[0] - 10.).abs() < 1e-6 && (b0.origin[1] - 20.).abs() < 1e-6);
-        let Figure::Table(b1) = Figure::Table(Box::new(b0.clone())).moved(Grip::Side(0, 0), [11., 14.]) else { panic!() };
+        let Figure::Table(b1) = Figure::Table(Box::new(b0.clone())).moved(Grip::Point(0), [10., 14.]) else { panic!() };
         assert!((b1.widths[0] - 6.).abs() < 1e-6);
         write_table_box(&mut rot, &b1).unwrap();
         let after = table_box(&rot).unwrap();
@@ -828,7 +828,7 @@ mod table_box_tests {
         .unwrap();
         let sb0 = table_box(&spanned).unwrap();
         assert!((sb0.origin[0]).abs() < 1e-6 && (sb0.origin[1]).abs() < 1e-6);
-        let Figure::Table(sb1) = Figure::Table(Box::new(sb0)).moved(Grip::Side(0, 0), [6., 2.5]) else { panic!() };
+        let Figure::Table(sb1) = Figure::Table(Box::new(sb0)).moved(Grip::Point(0), [6., 0.]) else { panic!() };
         write_table_box(&mut spanned, &sb1).unwrap();
         let sb_after = table_box(&spanned).unwrap();
         assert!((sb_after.origin[0]).abs() < 1e-5 && (sb_after.origin[1]).abs() < 1e-5);
