@@ -104,6 +104,7 @@ pub enum Command {
     UpdatePcb,
     UpdateSchematic,
     Palette,
+    Print,
     Export,
     SelectGroup,
     SelectConnection,
@@ -256,6 +257,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, true, "5") => Page(EditorMode::Footprint),
         (false, false, false, "f8") => UpdatePcb,
         (true, false, false, "k") | (true, true, false, "p") => Palette,
+        (true, false, false, "p") if matches!(kind, Pcb | Schematic) => Print,
         (true, false, false, "e") => Export,
         _ => return None,
     })

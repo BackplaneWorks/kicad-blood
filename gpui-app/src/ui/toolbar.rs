@@ -526,6 +526,9 @@ pub(crate) fn top_bar(
                     false,
                     true,
                 ))
+                .when(matches!(state.mode, EditorMode::Pcb | EditorMode::Schematic), |el| {
+                    el.child(action_btn("tb-print", Icon::Print, None, "Print", Some("Ctrl+P"), UiAction::ExecuteCommand("file.print".into()), false, true))
+                })
                 .when(!tight, |row| row.child(sep(theme)))
                 .child(action_btn(
                     "tb-undo",

@@ -50,6 +50,8 @@ pub use routing::Sort as ViaSort;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/print.rs"]
+mod print;
 #[path = "pane/statistics.rs"]
 mod statistics;
 #[path = "pane/sync_pins.rs"]
@@ -914,6 +916,10 @@ pub struct KicadBloodPane {
     assign: Option<symbol_fields::assign::Assign>,
     variables: Option<text_variables::Variables>,
     sync_pins: Option<sync_pins::Sync>,
+    printing: Option<print::Printing>,
+    print_choice: print::Choice,
+    /// The pages of the last preview, which its viewer may still read.
+    print_preview: Option<tempfile::TempDir>,
     statistics: Option<statistics::Counted>,
     count_options: crate::engine::statistics::Options,
     /// The open schematic file and its sheets when the tree was last compared with them.
@@ -1155,6 +1161,9 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             assign: None,
+            printing: None,
+            print_choice: Default::default(),
+            print_preview: None,
             statistics: None,
             count_options: Default::default(),
             variables: None,
@@ -2606,6 +2615,9 @@ impl KicadBloodPane {
         if self.assign.is_some() {
             return self.assign_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.printing.is_some() {
+            return self.print_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
         if self.statistics.is_some() {
             return self.statistics_key(&k.key, cmd, cx);
         }
@@ -2798,6 +2810,7 @@ impl KicadBloodPane {
                 self.focus.focus(window);
                 self.ui.command_palette.open();
             }
+            Print => self.open_print(cx)?,
             Export => {
                 self.ui.apply_local(&UiAction::OpenExportDialog);
             }
@@ -4020,6 +4033,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.text_variables" => return Some(Variables),
         "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
         "edit.sheet_page" => return Some(SheetPage),
+        "file.print" => Command::Print,
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -4251,6 +4265,7 @@ impl Render for KicadBloodPane {
             || self.annotate_dialog.is_open
             || self.fields.is_some()
             || self.assign.is_some()
+            || self.printing.is_some()
             || self.statistics.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
@@ -4567,6 +4582,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
+            .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {

@@ -85,6 +85,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "File",
             "Ctrl+E",
         ),
+        CommandEntry::new("file.print", "Print Board or Schematic", "File", "Ctrl+P"),
         CommandEntry::new("file.import_graphics", "Import Graphics — DXF or SVG", "File", "Ctrl+Shift+F"),
         CommandEntry::new("file.export_gerbers", "Export Gerbers (RS-274X)", "Export", ""),
         CommandEntry::new("file.export_drill", "Export Excellon Drill", "Export", ""),
@@ -342,6 +343,7 @@ fn command_icon(id: &str) -> Icon {
     match id {
         "file.save" => Icon::Save,
         "file.save_as" => Icon::SaveAs,
+        "file.print" => Icon::Print,
         "file.export" => Icon::Export,
         "file.import_graphics" => Icon::Import,
         "file.export_gerbers" => Icon::Plot,
