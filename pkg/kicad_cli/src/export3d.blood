@@ -413,10 +413,18 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
             fail code(WRONG)
         } })
     }
+    let rigid: Option<[f64; 3]> = .None
+    if w.ask.mask && flex.is_some() { rigid = .Some((kicad_cli.solids.body_look(src, w.input, w.ask) catch { kicad_plot.Unsupported { what } => fail beyond(what) }).rgb) }
+    flex = painted(move flex, rigid)
     w.ask.no_body = w.no_body
     if w.drill { w.ask.ox = board.aux_x; w.ask.oy = board.aux_y }
     let solid: Option<Vec<kicad_cli.solids.Product>> = .None
-    if flex.is_some() { if w.ask.is_rich() && fmt != "glb" { fail beyond("copper on a board that bends") } } else {
+    if flex.is_some() {
+        // KiCad leaves copper, silkscreen and solder mask where they are on the flat board, and bends the body alone.
+        if w.ask.is_rich() && fmt != "glb" {
+            solid = .Some(kicad_cli.solids.made(board, src, w.input, kicad_cli.solids.Ask { no_body: true, ..w.ask.clone() }) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
+        }
+    } else {
         if !w.no_body { warn_of_outline(board) }
         if !w.no_body || w.ask.is_rich() {
             solid = .Some(kicad_cli.solids.made(board, src, w.input, w.ask) catch { kicad_plot.Unsupported { what } => fail beyond(what) })
@@ -428,6 +436,14 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
         else if fmt == "glb" { glb(board, nodes, flex, selection, mut a)? }
         else { triangles(fmt, mut board, flex, selection, mut a)? }
     looked_over(board, a, rc)
+}
+
+/// A board that bends with its rigid parts in another colour.
+priv fn painted(move flex: Option<kicad_cli.step.FlexBoard>, rigid: Option<[f64; 3]>) -> Option<kicad_cli.step.FlexBoard> {
+    let .Some(f) = flex else { return .None }
+    let out = f
+    out.rigid = rigid
+    .Some(out)
 }
 
 priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Stdio } {
@@ -448,19 +464,17 @@ priv fn written(path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.s
 priv fn step(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Stopped } {
     let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(a.dest), dest: a.dest.clone(), timestamp: kicad_cli.plot.timestamp() }
     let nothing = a.w.bare && a.w.no_body
-    if a.solid is .Some(all) { nothing = a.w.bare && all.is_empty() }
+    if a.solid is .Some(all) { nothing = a.w.bare && all.is_empty() && (flex.is_none() || a.w.no_body) }
     let (text, rc) = if nothing {
         std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, "STEP"))
         fail code(WRONG)
-    } else if a.w.bare && a.solid is .Some(all) {
+    } else if a.w.bare && flex.is_none() && a.solid is .Some(all) {
         (kicad_cli.step.products_step(board.name, all, file), 0u8)
-    } else if a.w.bare && flex is .Some(made) {
-        (kicad_cli.step.export_solids(board.name, made.solids, file), 0u8)
-    } else if a.w.bare {
+    } else if a.w.bare && flex.is_none() {
         warn_of_outline(board)
         (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: a.w.drill, infer_outline: true }, file), 0u8)
     } else {
-        kicad_cli.step.assembly_told(board, a.src, a.dir, a.w.no_dnp, a.w.other_files, a.w.drill, a.w.no_body, selection, file, false, flex, mut a.told, a.solid)
+        kicad_cli.step.assembly_told(board, if a.w.bare { "" } else { a.src.clone() }, a.dir, a.w.no_dnp, a.w.other_files, a.w.drill, a.w.no_body, selection, file, false, flex, mut a.told, a.solid)
     }
     if text.is_empty() {
         if rc == WRONG { fail code(WRONG) }
@@ -475,10 +489,10 @@ priv fn step(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli
 }
 
 priv fn shape(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
-    if !a.w.bare {
+    if !a.w.bare || (flex.is_some() && a.solid.is_some()) {
         // The same as in STEP, told in the other language.
         let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(a.dest), dest: a.dest.clone(), format: fmt.upper() }
-        let (step, rc) = kicad_cli.step.assembly_told(board, a.src, a.dir, a.w.no_dnp, a.w.other_files, a.w.drill, a.w.no_body, selection, file, false, flex, mut a.told, a.solid)
+        let (step, rc) = kicad_cli.step.assembly_told(board, if a.w.bare { "" } else { a.src.clone() }, a.dir, a.w.no_dnp, a.w.other_files, a.w.drill, a.w.no_body, selection, file, false, flex, mut a.told, a.solid)
         if step.is_empty() { fail code(if rc == 0 { WRONG } else { rc }) }
         let text = kicad_cli.step.step_brep(step) catch { kicad_cli.step.NotDrawn { why } => fail beyond("$why in ${fmt.upper()}") }
         let groups: Vec<(str, Vec<u64>)> = []
@@ -486,17 +500,21 @@ priv fn shape(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cl
         write_shape(fmt, move text, groups, a.dest)?
         return rc
     }
-    if a.w.no_body && a.solid.is_none() {
+    let empty = a.w.no_body && a.solid.is_none()
+    if a.solid is .Some(all) { empty = all.is_empty() }
+    if empty {
+        if fmt == "xao" {
+            // KiCad writes this one with nothing in it.
+            let none = kicad_cli.step.products_step(board.name, [], kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(a.dest), dest: a.dest.clone() })
+            write_shape(fmt, kicad_cli.step.step_brep(none) catch { kicad_cli.step.NotDrawn { why } => fail beyond(why) }, [], a.dest)?
+            return 0
+        }
         std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, fmt.upper()))
         fail code(WRONG)
     }
     if flex.is_none() && a.solid.is_none() { warn_of_outline(board) }
     let groups: Vec<(str, Vec<u64>)> = []
     let text = if a.solid is .Some(all) {
-        if all.is_empty() {
-            std.sys.Stdio.eprintln(kicad_cli.step.nothing_made(a.dest, fmt.upper()))
-            fail code(WRONG)
-        }
         if fmt == "xao" { groups = kicad_cli.brep.pad_faces(all) }
         kicad_cli.brep.products_brep(all)
     } else if flex is .Some(f) { kicad_cli.brep.solids_brep(f.solids) } else {

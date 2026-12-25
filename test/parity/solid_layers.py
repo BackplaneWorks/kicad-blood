@@ -67,8 +67,8 @@ def paired(a, b):
 
 
 def case(o, reader, work, board, name):
-    flags = WISHES[name].split()
-    tail = f"{board.stem}.{name}.{o.format}"
+    flags = WISHES[name].split() + ([f"--fold-percent={o.fold}", *(["--no-board-body"] if "--no-board-body" not in WISHES[name] else [])] if o.fold else [])
+    tail = f"{board.stem}.{name}{'.' + o.fold if o.fold else ''}.{o.format}"
     ours, theirs = work / "ours" / tail, work / "kicad" / tail
     base = ["pcb", "export", o.format, "--board-only", "--force", *flags]
     stale = theirs.with_suffix(".failed")
@@ -109,6 +109,7 @@ def main():
     p.add_argument("--format", default="step"); p.add_argument("--only", default="")
     p.add_argument("--jobs", type=int, default=2); p.add_argument("--keep")
     p.add_argument("--near", type=float, default=0.001); p.add_argument("--part", type=float, default=0.002)
+    p.add_argument("--fold", default="", help="bend the board by this many percent, without its body, which flex_formats.py compares")
     p.add_argument("--limit", type=float, default=500)
     o = p.parse_args()
     o.ours = str(Path(o.ours).resolve())

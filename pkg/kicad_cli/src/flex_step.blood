@@ -3,7 +3,8 @@ namespace kicad_cli.step
 // Flex and rigid-flex boards in STEP: each solid of `pcbnew.fold_body` with flat faces and shared edges.
 
 /// A flex or rigid-flex board for an export with its parts.
-pub struct FlexBoard { name: str, layout: pcbnew.structure.Structure, input: pcbnew.fold_body.Input, solids: Vec<pcbnew.fold_body.Solid> }
+/// `rigid` is the colour of its rigid parts where solder mask is exported and they show their own.
+pub struct FlexBoard { name: str, layout: pcbnew.structure.Structure, input: pcbnew.fold_body.Input, solids: Vec<pcbnew.fold_body.Solid>, rigid: Option<[f64; 3]> = .None }
 
 /// The board from its text and its construction, as KiCad exports it. `fold` is the share of each bend's angle,
 /// or nothing for the flat board. The origin is the drill origin when that is asked for.
@@ -35,12 +36,6 @@ pub fn fold_asked(args: [str], i: u64) -> Option<(f64, u64)> {
         used = 2
     }
     if share >= 0.0 && share <= 100.0 { Option.Some((share / 100.0, used)) } else { .None }
-}
-
-/// Only the solids, for an export without parts.
-pub fn flex_solids(board: kicad_cli.model.BoardModel, src: str, s: pcbnew.structure.Structure, fold: Option<f64>, drill_origin: bool) -> Vec<pcbnew.fold_body.Solid> fails { pcbnew.structure.Bad } {
-    let made = flex_board(board, src, s, fold, drill_origin)?
-    made.solids.clone()
 }
 
 /// Where a part ends up on the board, as a 4x4 row-major matrix. It stands on the stack of the region under it rather
@@ -90,13 +85,15 @@ priv fn turned(v: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     [[u[0][0], u[1][0], u[2][0]], [u[0][1], u[1][1], u[2][1]], [u[0][2], u[1][2], u[2][2]]]
 }
 
-/// One product with all solids.
-pub fn export_solids(name: str, solids: [pcbnew.fold_body.Solid], file: StepFile = StepFile {}) -> str {
-    if solids.is_empty() { return "" }
-    let w = writer_new()
-    let h = step_header(mut w, name, file)
-    let _ = solids_rep(mut w, solids, h, h.shape)
-    finish_step(mut w)
+/// A painted product for every solid, where it lies.
+priv fn emit_flex(mut w: StepWriter, h: StepHeader, f: FlexBoard, mut instances: Vec<(StepPart, u64, str)>) {
+    for (name, l, x) in flex_named(f) {
+        let items: Vec<u64> = [flat_solid(mut w, x)]
+        let look = kicad_cli.solids.Look { rgb: [l.r.to_f64(), l.g.to_f64(), l.b.to_f64()], rough: l.rough.to_f64() }
+        let part = emit_painted(mut w, h, name, look, Emitted { items, flat: false, faces: [] })
+        let axis = emit_axis2(mut w, emit_pt(mut w, 0, 0, 0), emit_dir(mut w, 0.0, 0.0, 1.0), emit_dir(mut w, 1.0, 0.0, 0.0))
+        instances.push((part, axis, name.clone()))
+    }
 }
 
 /// Six decimals are too coarse for a slanted face of some length.
@@ -127,14 +124,6 @@ priv fn refs(ids: [u64]) -> str {
         out.push_u64(ids[i])
     }
     out.to_str() ?? ""
-}
-
-priv fn solids_rep(mut w: StepWriter, solids: [pcbnew.fold_body.Solid], h: StepHeader, shape: u64) -> u64 {
-    let ids: Vec<u64> = [h.axis]
-    for x in solids { ids.push(flat_solid(mut w, x)) }
-    let rep = emit_raw(mut w, "ADVANCED_BREP_SHAPE_REPRESENTATION('',(${refs(ids)}),#${h.ctx})")
-    let _link = emit_raw(mut w, "SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
-    rep
 }
 
 priv struct Corner { point: u64, vertex: u64 }
@@ -222,9 +211,13 @@ test "faces of a solid share their edges, each used once each way" {
     let (a, b, c, d) = (at(0.0, 0.0, 0.0), at(3.0, 0.0, 0.0), at(0.0, 4.0, 0.0), at(0.0, 0.0, 2.5))
     let faces: Vec<pcbnew.fold_body.Face> = []
     for r in [[a, c, b], [a, b, d], [b, c, d], [c, a, d]] { faces.push(pcbnew.fold_body.Face { rings: [r.to_vec()] }) }
-    let out = export_solids("it's", [pcbnew.fold_body.Solid { role: .Flex, owner: "o'x", piece: 0, faces }])
+    let w = writer_new()
+    let h = step_header(mut w, "it's", StepFile {})
+    let instances: Vec<(StepPart, u64, str)> = []
+    let solid = pcbnew.fold_body.Solid { role: .Flex, owner: "o'x", piece: 0, faces }
+    emit_flex(mut w, h, FlexBoard { name: "it's", layout: pcbnew.structure.Structure {}, input: pcbnew.fold_body.Input {}, solids: [solid] }, mut instances)
+    let out = finish_occurrences(mut w, h, instances)
     assert times_in(out, "=EDGE_CURVE(") == 6 && times_in(out, "=VERTEX_POINT(") == 4 && times_in(out, "=ADVANCED_FACE(") == 4
     assert times_in(out, "=ORIENTED_EDGE(") == 12 && times_in(out, ",.F.);") == 6
-    assert out.contains("MANIFOLD_SOLID_BREP('o''x flex'") && out.contains("PRODUCT('it''s'")
-    assert export_solids("none", []).is_empty()
+    assert out.contains("MANIFOLD_SOLID_BREP('o''x flex'") && out.contains("PRODUCT('it''s_Flex'") && times_in(out, "=COLOUR_RGB(") == 1
 }
