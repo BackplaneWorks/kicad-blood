@@ -1877,12 +1877,23 @@ pub fn apply_tuner_and_probes(
     let mut control_depth = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
     let mut inserted_print = false;
+    let mut skip_print_cont = false;
 
     for (line_idx, raw_line) in deck.lines().enumerate() {
         let trimmed = raw_line.trim();
         if line_idx == 0 && !trimmed.starts_with('*') && !trimmed.starts_with('.') {
             out_lines.push(raw_line.to_string());
             continue;
+        }
+        if skip_print_cont {
+            if trimmed.starts_with('+') {
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('*') || trimmed.starts_with(';') {
+                out_lines.push(raw_line.to_string());
+                continue;
+            }
+            skip_print_cont = false;
         }
         if trimmed.starts_with('.') {
             if let Some(tok) = first_spice_token(trimmed) {
@@ -1892,13 +1903,22 @@ pub fn apply_tuner_and_probes(
                     ".control" => control_depth += 1,
                     ".endc" => control_depth = control_depth.saturating_sub(1),
                     ".print" if subckt_depth == 0 && control_depth == 0 && custom_print_line.is_some() => {
-                        if !inserted_print {
-                            if let Some(ref pl) = custom_print_line {
-                                out_lines.push(pl.clone());
+                        let card_kind = trimmed.split_whitespace().nth(1);
+                        let matches_active = match (print_kind, card_kind) {
+                            (Some(want), Some(got)) => got.eq_ignore_ascii_case(want),
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        };
+                        if matches_active {
+                            if !inserted_print {
+                                if let Some(ref pl) = custom_print_line {
+                                    out_lines.push(pl.clone());
+                                }
+                                inserted_print = true;
                             }
-                            inserted_print = true;
+                            skip_print_cont = true;
+                            continue;
                         }
-                        continue;
                     }
                     ".end" if subckt_depth == 0 && control_depth == 0 => {
                         if !inserted_print {
@@ -2908,6 +2928,9 @@ pub fn render_spice_sim_dialog(
     // Live Component Value Tuner panel
     let tuner_panel = if show_tuner && !tunables.is_empty() {
         let mut box_el = div()
+            .id("spice-tuner-list")
+            .max_h(px(120.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(3.0))
@@ -2916,7 +2939,7 @@ pub fn render_spice_sim_dialog(
             .bg(theme.bg())
             .border_1()
             .border_color(theme.line());
-        for comp in tunables.iter().take(6) {
+        for comp in &tunables {
             let cur = tuner_overrides
                 .iter()
                 .find(|(r, _)| r.eq_ignore_ascii_case(&comp.refdes))
@@ -3024,6 +3047,9 @@ pub fn render_spice_sim_dialog(
                 .collect()
         };
         let mut strip = div()
+            .id("spice-probes-list")
+            .max_h(px(76.0))
+            .overflow_y_scroll()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -3040,7 +3066,7 @@ pub fn render_spice_sim_dialog(
                     .text_color(theme.faint())
                     .child("NODES:"),
             );
-        for node in all_nodes.iter().take(16) {
+        for node in &all_nodes {
             let is_probed = active_set.iter().any(|n| n.eq_ignore_ascii_case(node));
             let ui_p = state.ui.clone();
             let cb_p = on_action.clone();
@@ -3972,6 +3998,36 @@ R1 a b 50
                 "expected -3.01 dB at 500 Hz after doubling R1, got {}",
                 out_sig.y2
             );
+        }
+
+        // Regression: replaced `.print ac` drops its `+` continuations while keeping `.print tran` intact.
+        let cont_deck = "\
+Multi-Print Continuation Test
+V1 in 0 DC 0 AC 1
+R1 in out 1k
+C1 out 0 159.15494n
+.ac dec 5 100 10k
+.print ac v(out)
++ v(in)
+.print tran v(in) v(out)
+.end
+";
+        let pruned = apply_tuner_and_probes(
+            cont_deck,
+            SpiceAnalysis::AcSweep,
+            &[],
+            &["out".into()],
+        );
+        assert!(pruned.contains(".print ac v(out)\n"));
+        assert!(!pruned.contains("+ v(in)"), "stale continuation must be dropped: {pruned}");
+        assert!(
+            pruned.contains(".print tran v(in) v(out)"),
+            "other analysis .print card must stay intact: {pruned}"
+        );
+        if find_ngspice().is_ok() {
+            let only_out = run_ngspice(&pruned).expect("ngspice with single pruned probe");
+            assert_eq!(only_out.waveforms.len(), 1, "expected only v(out) table");
+            assert_eq!(only_out.waveforms[0].name, "v(out)");
         }
     }
 }
