@@ -1000,6 +1000,8 @@ pub struct KicadBloodPane {
     parked_schematics: HashMap<PathBuf, Sheet>,
     /// The symbol and footprint editors, which bring their own chrome and keys.
     libraries: HashMap<EditorMode, Entity<LibraryEditor>>,
+    /// The other libraries and footprints that are open, each with a tab.
+    parked_libraries: Vec<Entity<LibraryEditor>>,
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
@@ -1038,6 +1040,8 @@ pub struct KicadBloodPane {
     studio_generation: u64,
     message: Option<String>,
     loading: Option<PathBuf>,
+    /// Counts what was asked to be read: one file can be asked for twice.
+    load_seq: u64,
     panning: Option<Point<Pixels>>,
     painted: bool,
     /// When the document now on its way to the screen was asked for, and its read time in ms.
@@ -1305,6 +1309,7 @@ impl KicadBloodPane {
             sheets: HashMap::new(),
             parked_schematics: HashMap::new(),
             libraries: HashMap::new(),
+            parked_libraries: vec![],
             project,
             refocus: false,
             watching_plan: false,
@@ -1330,6 +1335,7 @@ impl KicadBloodPane {
             studio_generation: 0,
             message,
             loading: None,
+            load_seq: 0,
             panning: None,
             painted: false,
             opening: None,
@@ -1405,8 +1411,8 @@ impl KicadBloodPane {
         }
         self.group.guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
     }
-    fn unsaved_here(&mut self, cx: &App) -> Vec<PathBuf> {
-        let sheets = self
+    fn unsaved_sheets(&mut self) -> Vec<PathBuf> {
+        self
             .sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
@@ -1414,9 +1420,12 @@ impl KicadBloodPane {
                 // It may have been saved in another pane.
                 let _ = s.doc.turn();
                 s.doc.dirty().then(|| s.doc.path().to_owned())
-            });
-        let libraries = self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone());
-        sheets.chain(libraries).collect()
+            })
+            .collect()
+    }
+    fn unsaved_here(&mut self, cx: &App) -> Vec<PathBuf> {
+        let libraries: Vec<_> = self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()).collect();
+        self.unsaved_sheets().into_iter().chain(libraries).collect()
     }
     fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.make_sheets()?;
@@ -1427,12 +1436,7 @@ impl KicadBloodPane {
                 let _ = s.doc.turn();
                 if s.doc.dirty() { s.doc.save() } else { Ok(()) }
             })?;
-        for library in self.libraries.values() {
-            library.update(cx, |l, cx| {
-                if !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) }
-            })?;
-        }
-        Ok(())
+        self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
     fn open_schematics(&mut self) -> impl Iterator<Item = &mut Sheet> {
@@ -1464,9 +1468,8 @@ impl KicadBloodPane {
             .collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
-    fn unsaved_in(&mut self, mode: EditorMode, cx: &App) -> bool {
+    fn unsaved_in(&mut self, mode: EditorMode) -> bool {
         self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty())
-            || self.libraries.get(&mode).is_some_and(|l| l.read(cx).dirty())
     }
 
     fn elapsed(&self) -> f64 {
@@ -1583,6 +1586,16 @@ impl KicadBloodPane {
             self.asked = Some((self.id(), shown, true, None));
             return cx.notify();
         }
+        if self.show_library(&path, cx) {
+            self.message = None;
+            if let Ok(mode) = editor_for(&path) {
+                self.enter(mode, cx);
+            }
+            if let Some(reply) = reply {
+                reply.reply_ok(json!({ "path": path }));
+            }
+            return cx.notify();
+        }
         // The board that is open here already is only read again when someone else wrote it.
         let same = |s: &mut Sheet| is_file(s.doc.path(), &path) && (s.doc.dirty() || !s.doc.written_elsewhere());
         if editor_for(&path) == Ok(EditorMode::Pcb) && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(same) {
@@ -1597,10 +1610,10 @@ impl KicadBloodPane {
     fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         let Preload { path, paths, asked, thread } = early;
         let modes: Vec<_> = paths.iter().filter_map(|p| editor_for(p).ok()).collect();
-        // Multi-sheet schematic editing: never refuse opening another `.kicad_sch` while one is dirty.
+        // Sheets and libraries stay open beside each other, so only a board has to make room.
         let unsaved = modes
             .into_iter()
-            .find(|&m| m != EditorMode::Schematic && self.unsaved_in(m, cx));
+            .find(|&m| m != EditorMode::Schematic && self.unsaved_in(m));
         if let Some(mode) = unsaved {
             let e = format!("Save the open {} first", mode.label());
             self.message = Some(e.clone());
@@ -1611,6 +1624,8 @@ impl KicadBloodPane {
         }
         self.message = None;
         self.loading = Some(path.clone());
+        self.load_seq += 1;
+        let seq = self.load_seq;
         let project = path.with_extension("kicad_pro");
         if project.is_file() && self.project.read(cx).project().is_none_or(|p| p.file != project) {
             self.project.update(cx, |p, cx| p.load(project, cx));
@@ -1621,7 +1636,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let (loaded, read_ms) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.loading.as_ref() != Some(&path) {
+                if this.loading.as_ref() != Some(&path) || this.load_seq != seq {
                     // A later open took over.
                     if let Some(reply) = reply {
                         reply.reply_err("Another file was opened meanwhile");
@@ -1634,15 +1649,22 @@ impl KicadBloodPane {
                 for one in loaded {
                     match one {
                         Ok((mode, Loaded::Library(doc))) => {
+                            if this.open_libraries().map(|l| l.read(cx)).any(|l| l.dirty() && is_file(&l.doc.path, &doc.path)) {
+                                errors.push(format!("{} was changed here meanwhile, so it was not read again", doc.path.display()));
+                                continue;
+                            }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
                             let theme = this.theme;
                             editor.update(cx, |l, cx| l.set_theme(theme, cx));
-                            cx.subscribe(&editor, |this, _, _: &LibraryEvent, cx| {
+                            cx.subscribe(&editor, |this, _, event: &LibraryEvent, cx| {
+                                if let LibraryEvent::Created(path) = event {
+                                    this.open(path.clone(), None, cx);
+                                }
                                 this.title(cx);
                                 cx.notify();
                             })
                             .detach();
-                            this.libraries.insert(mode, editor);
+                            this.add_library(mode, editor, cx);
                             last = Some(mode);
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
@@ -5734,7 +5756,7 @@ impl KicadBloodPane {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.project.update(cx, |p, cx| p.set_theme(theme, cx));
-        for library in self.libraries.values() {
+        for library in self.open_libraries() {
             library.update(cx, |l, cx| l.set_theme(theme, cx));
         }
         if let Some(older) = &self.older {

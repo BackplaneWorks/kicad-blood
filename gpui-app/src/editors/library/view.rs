@@ -52,6 +52,7 @@ enum Target {
     Search,
 }
 
+#[derive(Clone)]
 struct Editing {
     target: Target,
     field: Field,
@@ -59,6 +60,14 @@ struct Editing {
     caret: usize,
     /// All of it is selected, so typing replaces it.
     all: bool,
+}
+
+impl Editing {
+    /// The value of an item that is not the one it has. Searches and forms change nothing yet.
+    fn changes_part(&self) -> bool {
+        let same = self.text.iter().copied().eq(self.field.value.chars());
+        matches!(self.target, Target::Items(_) | Target::Row(_)) && !same && !(self.field.value == MIXED && self.text.is_empty())
+    }
 }
 
 struct Menu {
@@ -77,6 +86,8 @@ enum Panel {
 pub enum LibraryEvent {
     /// The dirty flag, title or open file may have changed.
     Changed,
+    /// A new footprint, to be opened beside this one.
+    Created(std::path::PathBuf),
 }
 
 /// The symbol or footprint editor. Mount it as a view; it handles its own keys while focused.
@@ -180,8 +191,9 @@ impl LibraryEditor {
         cx.notify();
     }
 
+    /// With what is being typed, which saving enters.
     pub fn dirty(&self) -> bool {
-        self.doc.dirty()
+        self.doc.dirty() || self.editing.as_ref().is_some_and(Editing::changes_part)
     }
 
     pub fn title(&self) -> String {
@@ -562,36 +574,59 @@ impl LibraryEditor {
     }
 
     fn new_footprint(&mut self, cx: &mut Context<Self>) {
-        if self.dirty() {
-            self.message = Some("Save the current footprint before creating another".into());
-            return cx.notify();
-        }
         let prompt = Self::choose_footprint(self.doc.path.parent().unwrap_or(Path::new(".")), cx);
         cx.spawn(async move |this, cx| {
             let choice = prompt.await;
             let _ = this.update(cx, |this, cx| {
-                if this.dirty() || this.editing.is_some() {
-                    this.message = Some("Finish saving the current footprint first".into());
-                } else {
-                    match choice.and_then(|path| path.map(LibDoc::create_footprint).transpose()) {
-                        Ok(Some(doc)) => {
-                            let mut editor = Self::new(doc, cx);
-                            editor.focus = this.focus.clone();
-                            editor.theme = this.theme;
-                            *this = editor;
-                            cx.emit(LibraryEvent::Changed);
-                        }
-                        Ok(None) => return,
-                        Err(e) => this.message = Some(e),
-                    }
+                match choice.and_then(|path| path.map(LibDoc::create_footprint).transpose()) {
+                    Ok(Some(doc)) => cx.emit(LibraryEvent::Created(doc.path)),
+                    Ok(None) => return,
+                    Err(e) => this.message = Some(e),
                 }
                 cx.notify();
             });
         }).detach();
     }
 
-    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Saves without anyone looking, as when all is saved or a tab is closed. A file that somebody else
+    /// changed is left alone, however often this is asked.
+    pub fn save_unasked(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let named = |e: String, path: &std::path::Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if e.contains(&*name) { e } else { format!("{name} was not saved: {e}") }
+        };
+        self.enter_typed(cx).map_err(|e| named(e, &self.doc.path))?;
+        if self.pad.is_some() {
+            self.finish_pad(cx);
+        }
+        let done = self.doc.save(false).map_err(|e| named(e, &self.doc.path));
+        self.attempt(cx, done.clone());
+        done
+    }
+
+    /// Enters what is being typed. A value that is refused stays as it was typed.
+    fn enter_typed(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let typed = self.editing.clone().filter(Editing::changes_part);
+        if typed.is_none() {
+            self.commit_field(cx);
+            return Ok(());
+        }
+        self.message = None;
         self.commit_field(cx);
+        match self.message.clone() {
+            Some(why) => {
+                self.editing = typed;
+                cx.notify();
+                Err(why)
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.enter_typed(cx).is_err() {
+            return false;
+        }
         // As in KiCad, what is saved is the finished pad.
         if self.pad.is_some() {
             self.finish_pad(cx);
@@ -1208,6 +1243,10 @@ impl LibraryEditor {
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() {
+            // Tabs and panes change also while something is typed. It is still there afterwards.
+            if e.keystroke.modifiers.secondary() && matches!(e.keystroke.key.as_str(), "w" | "tab") {
+                return;
+            }
             self.typed(e, cx);
             return cx.stop_propagation();
         }

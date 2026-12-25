@@ -38,6 +38,23 @@ pub(super) struct Tabs {
     /// The use of each sheet that its view position belongs to.
     shown: HashMap<PathBuf, Option<String>>,
 }
+impl Tabs {
+    /// `open` are all libraries that are open.
+    fn show_library(&mut self, mode: EditorMode, path: &Path, open: &[PathBuf]) {
+        if self.all.get(self.at).is_some_and(|t| t.is(mode, path, None)) {
+            return;
+        }
+        if let Some(at) = self.all.iter().position(|t| t.is(mode, path, None)) {
+            self.at = at;
+        } else if let Some(t) = self.all.get_mut(self.at).filter(|t| t.mode == mode && !open.contains(&t.path)) {
+            // Saved under another name.
+            t.path = path.to_owned();
+        } else {
+            self.at = if self.all.is_empty() { 0 } else { self.at.saturating_add(1).min(self.all.len()) };
+            self.all.insert(self.at, Tab { mode, path: path.to_owned(), instance: None, left: None });
+        }
+    }
+}
 /// How a pane is to show what it was made for, once that is open.
 #[derive(Clone)]
 pub(super) struct Wanted {
@@ -90,6 +107,67 @@ impl KicadBloodPane {
             }
         }
     }
+    /// Every library and footprint that is open here, shown or not.
+    pub(super) fn open_libraries(&self) -> impl Iterator<Item = &Entity<LibraryEditor>> {
+        self.libraries.values().chain(&self.parked_libraries)
+    }
+    /// Shows a library that is open here. False when it is not, and when somebody else wrote its file and
+    /// nothing is lost by reading it again.
+    pub(super) fn show_library(&mut self, path: &Path, cx: &App) -> bool {
+        let Ok(mode @ (EditorMode::Symbol | EditorMode::Footprint)) = editor_for(path) else { return false };
+        let Some(found) = self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, path)).cloned() else { return false };
+        let l = found.read(cx);
+        if !l.dirty() && l.doc.written_elsewhere() {
+            return false;
+        }
+        self.put_library(mode, found);
+        // Whoever goes elsewhere while an open library is read again is not taken back to it. It is read when
+        // it is shown the next time.
+        if self.loading.as_ref().is_some_and(|p| !is_file(p, path) && self.open_libraries().any(|l| is_file(&l.read(cx).doc.path, p))) {
+            self.loading = None;
+        }
+        true
+    }
+    /// The one that was shown stays open, with its changes and all that can be undone.
+    fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
+        self.parked_libraries.retain(|l| *l != library);
+        if let Some(old) = self.libraries.insert(mode, library.clone())
+            && old != library
+        {
+            self.parked_libraries.push(old);
+        }
+    }
+    /// A library that has just been read. It takes the place of an older reading of the same file.
+    pub(super) fn add_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>, cx: &App) {
+        let path = library.read(cx).doc.path.clone();
+        self.forget_library(&path, cx);
+        self.put_library(mode, library);
+    }
+    /// The page of its kind goes on with the one that was opened last of the others.
+    fn forget_library(&mut self, path: &Path, cx: &App) {
+        let is = |l: &Entity<LibraryEditor>| is_file(&l.read(cx).doc.path, path);
+        self.parked_libraries.retain(|l| !is(l));
+        for mode in [EditorMode::Symbol, EditorMode::Footprint] {
+            if !self.libraries.get(&mode).is_some_and(is) {
+                continue;
+            }
+            self.libraries.remove(&mode);
+            if let Some(i) = self.parked_libraries.iter().rposition(|l| editor_for(&l.read(cx).doc.path) == Ok(mode)) {
+                let next = self.parked_libraries.remove(i);
+                self.libraries.insert(mode, next);
+            }
+        }
+    }
+    fn library_here(&self, cx: &App) -> Option<(EditorMode, PathBuf)> {
+        let mode = self.mode();
+        matches!(mode, EditorMode::Symbol | EditorMode::Footprint).then(|| Some((mode, self.libraries.get(&mode)?.read(cx).doc.path.clone())))?
+    }
+    /// The same as `follow_tab` for libraries and footprints.
+    fn follow_library_tab(&mut self, cx: &App) {
+        let Some((mode, path)) = self.library_here(cx) else { return };
+        let open: Vec<PathBuf> = self.open_libraries().map(|l| l.read(cx).doc.path.clone()).collect();
+        self.tabs.show_library(mode, &path, &open);
+    }
     /// Keeps the tabs in step with what is shown, however it came to be shown.
     pub(super) fn follow_tab(&mut self) {
         let Some((mode, path, instance)) = self.now() else { return };
@@ -140,7 +218,13 @@ impl KicadBloodPane {
             }
             self.say(gone);
         }
+        if matches!(tab.mode, EditorMode::Symbol | EditorMode::Footprint) && !self.show_library(&tab.path, cx) {
+            // Written by someone else: it is read again.
+            self.tabs.at = at;
+            return self.open(tab.path, None, cx);
+        }
         self.enter(tab.mode, cx);
+        self.follow_library_tab(cx);
         cx.notify();
     }
     pub(super) fn tab_at(&self) -> usize {
@@ -166,7 +250,8 @@ impl KicadBloodPane {
             return self.drop_tab(at, window, cx);
         };
         let lost = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.dirty());
+            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.dirty())
+            || self.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
         let id = self.tabs.all[at].clone();
         self.before_closing(if lost { vec![path] } else { vec![] }, window, cx, move |this, window, cx| {
             if let Some(at) = this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref())) {
@@ -182,6 +267,7 @@ impl KicadBloodPane {
         self.tabs.all.remove(at);
         if let Some(path) = gone {
             self.tabs.shown.remove(&path);
+            self.forget_library(&path, cx);
             self.parked_schematics.retain(|p, s| {
                 let stays = *p != path;
                 if !stays {
@@ -247,16 +333,24 @@ impl KicadBloodPane {
                 sheet.doc.save()?;
             }
         }
-        for library in self.libraries.values() {
-            library.update(cx, |l, cx| if !files.contains(&l.doc.path) || !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) })?;
-        }
-        Ok(())
+        self.save_libraries(Some(files), cx)
+    }
+    /// Those among these files, or all. A file that somebody else changed is never written over: only its own
+    /// Save asks for that.
+    pub(super) fn save_libraries(&mut self, files: Option<&[PathBuf]>, cx: &mut Context<Self>) -> Result<(), String> {
+        let asked: Vec<_> = self.open_libraries().filter(|l| {
+            let l = l.read(cx);
+            l.dirty() && files.is_none_or(|f| f.contains(&l.doc.path))
+        }).cloned().collect();
+        // One that cannot be written does not keep the others from it.
+        let failed: Vec<String> = asked.iter().filter_map(|l| l.update(cx, |l, cx| l.save_unasked(cx)).err()).collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
     /// What only this pane has open, with changes.
     fn only_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
             .filter_map(|s| (s.doc.alone() && s.doc.dirty()).then(|| s.doc.path().to_owned())).collect();
-        all.extend(self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()));
+        all.extend(self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()));
         all
     }
 
@@ -593,6 +687,7 @@ impl KicadBloodPane {
     /// What is shown changed since the last picture, or was left for the others to know.
     pub(super) fn keep_up(&mut self, cx: &mut Context<Self>) {
         self.follow_tab();
+        self.follow_library_tab(cx);
         self.tell_others(cx);
         self.show_probe(cx);
     }
@@ -602,6 +697,7 @@ impl KicadBloodPane {
         let width = self.pane_width.get();
         let split = self.group.is_split();
         let ready = self.now().is_some();
+        let shown = ready || self.library_here(cx).is_some();
         let tree = self.hierarchy.tree.as_ref();
         let tabs: Vec<_> = self.tabs.all.iter().enumerate().map(|(i, tab)| {
             let node = tab.instance.as_ref().and_then(|p| tree?.find_by_path(p));
@@ -615,10 +711,11 @@ impl KicadBloodPane {
                 _ if tab.mode == EditorMode::Viewer3D => format!("{file} 3D"),
                 _ => file,
             };
-            (i, name, tab.icon(), tab.path.clone(), i == self.tabs.at && ready)
+            (i, name, tab.icon(), tab.path.clone(), i == self.tabs.at && shown)
         }).collect();
         let unsaved: Vec<bool> = tabs.iter().map(|t| {
             self.sheets.values_mut().chain(self.parked_schematics.values_mut()).find(|s| s.doc.path() == t.3).is_some_and(|s| s.doc.dirty())
+                || self.libraries.values().chain(&self.parked_libraries).map(|l| l.read(cx)).any(|l| l.doc.path == t.3 && l.dirty())
         }).collect();
         let id = self.id();
         let button = |name: &'static str, image, label: &'static str, key: &'static str| {
@@ -698,5 +795,35 @@ impl Sheet {
         self.view.set_camera(center, scale);
         self.tools.selection = chosen;
         self.stale = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn each_library_has_a_tab_of_its_own() {
+        let [a, b, c, f] = ["a.kicad_sym", "b.kicad_sym", "c.kicad_sym", "f.kicad_mod"].map(PathBuf::from);
+        let mut tabs = Tabs::default();
+        let names = |t: &Tabs| (t.all.iter().map(|t| t.path.to_string_lossy()[..1].to_owned()).collect::<String>(), t.at);
+        tabs.show_library(EditorMode::Symbol, &a, &[a.clone()]);
+        tabs.show_library(EditorMode::Footprint, &f, &[a.clone(), f.clone()]);
+        assert_eq!(names(&tabs), ("af".into(), 1));
+        // Back to the first, and a new one goes beside it.
+        let open = [a.clone(), b.clone(), f.clone()];
+        tabs.show_library(EditorMode::Symbol, &a, &open);
+        tabs.show_library(EditorMode::Symbol, &b, &open);
+        assert_eq!(names(&tabs), ("abf".into(), 1));
+        // Saved under another name it keeps its tab.
+        tabs.show_library(EditorMode::Symbol, &c, &[a.clone(), c.clone(), f.clone()]);
+        assert_eq!(names(&tabs), ("acf".into(), 1));
+        tabs.show_library(EditorMode::Footprint, &f, &open);
+        assert_eq!(names(&tabs), ("acf".into(), 2));
+        // Nothing is chosen while a tab closes.
+        tabs.at = usize::MAX;
+        tabs.show_library(EditorMode::Symbol, &b, &open);
+        assert_eq!(names(&tabs), ("acfb".into(), 3));
     }
 }

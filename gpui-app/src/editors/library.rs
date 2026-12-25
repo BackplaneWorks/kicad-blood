@@ -621,6 +621,11 @@ impl LibDoc {
         if self.wrapped { Sexpr::List(self.cells.clone()).to_file() } else { self.cells[0].to_file() }
     }
 
+    /// Whether the file no longer holds what was read or saved here.
+    pub fn written_elsewhere(&self) -> bool {
+        std::fs::read(&self.path).is_ok_and(|now| digest(&now) != self.on_disk)
+    }
+
     /// Refuses when someone else changed the file since it was opened, unless `overwrite`.
     /// With nothing changed the file is left as it is, so its layout is not rewritten for no reason.
     pub fn save(&mut self, overwrite: bool) -> Result<(), String> {
