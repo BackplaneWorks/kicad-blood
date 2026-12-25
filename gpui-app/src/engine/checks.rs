@@ -247,6 +247,7 @@ pub struct Report {
     exclusions: ProjectExclusions,
     pub revision: u64,
     within: Option<(String, String)>,
+    project_dir: Option<PathBuf>,
 }
 
 /// The project of a copy, by its name and the UUID of its root.
@@ -729,6 +730,7 @@ fn run(check: Check) -> Result<Report, String> {
             exclusions,
             revision,
             within,
+            project_dir,
         });
     }
     let root_text = if root == live {
@@ -828,12 +830,34 @@ fn run(check: Check) -> Result<Report, String> {
         exclusions,
         revision,
         within,
+        project_dir,
     })
+}
+
+// Copies of a project can have identical names and root UUIDs. If both
+// locations are known, distinguish them while allowing aliases of one folder.
+fn different_project_dirs(before: Option<&Path>, now: Option<&Path>) -> bool {
+    let (Some(a), Some(b)) = (before, now) else { return false };
+    a != b && !matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+#[test]
+fn copied_project_directories_distinguish_in_flight_reports() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("main");
+    let b = a.join("main");
+    fs::create_dir_all(&b).unwrap();
+    assert!(different_project_dirs(Some(&a), Some(&b)));
+    assert!(!different_project_dirs(Some(&a), Some(&b.join(".."))));
+    assert!(!different_project_dirs(None, Some(&b)));
+    assert!(!different_project_dirs(Some(&a), None));
 }
 
 fn markers_filtered(doc: &mut Document, report: &Report, want_excluded: bool) -> Result<Vec<Marker>, String> {
     // A sheet has no copy until its hierarchy is read, which may be after the check began.
-    if report.within.as_ref().zip(project_of(doc.shown_copy())).is_some_and(|(then, now)| *then != now) {
+    if report.within.as_ref().zip(project_of(doc.shown_copy())).is_some_and(|(then, now)| *then != now)
+        || different_project_dirs(report.project_dir.as_deref(), doc.engine.shown_project_dir())
+    {
         return Err("The sheet was opened in another project during the check; run it again".into());
     }
     let data = &report.data;
