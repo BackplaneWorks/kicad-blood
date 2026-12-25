@@ -81,6 +81,7 @@ fn LtPage.layout(mut p: LtPage, rows: [LtRow]) -> str fails { Broken } {
     let last = pt(0,0)
     for r in rows {
         match r.get(0) {
+            "BUSTAP" => { p.take(r.pos(1)?); p.take(r.pos(3)?) },
             "WIRE" => {
                 let a = r.pos(1)?; let b = r.pos(3)?
                 p.take(a); p.take(b); p.wires.push((a,b))
@@ -89,7 +90,7 @@ fn LtPage.layout(mut p: LtPage, rows: [LtRow]) -> str fails { Broken } {
             "IOPIN" => { let a = r.pos(1)?; p.take(a); p.ports.insert(mm2(a),r.get(3)) },
             "SYMBOL" => { last = r.pos(2)?; p.take(last) },
             "WINDOW" => p.take(lt_add(last,r.pos(2)?)),
-            "LINE" | "RECTANGLE" | "CIRCLE" => { p.take(r.pos(2)?); p.take(r.pos(4)?) },
+            "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => { p.take(r.pos(2)?); p.take(r.pos(4)?) },
             "Version" | "SHEET" | "SYMATTR" => {},
             _ => fail broken(""),
         }
@@ -126,10 +127,23 @@ fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool) -> str fails { Broken }
     let b = lt_add(origin,r.pos(4)?)
     if lib { a.y = -a.y; b.y = -b.y }
     let width = if r.get(1) == "Wide" { "0.3048" } else { "0.1524" }
-    let kind = match r.get(6) { "1" => "dash", "2" => "dot", "3" => "dash_dot", "4" => "dash_dot_dot", _ => "solid" }
+    let kind = match r.get(if r.get(0)=="ARC" { 10 } else { 6 }) { "1" => "dash", "2" => "dot", "3" => "dash_dot", "4" => "dash_dot_dot", _ => "solid" }
     let pen = "(stroke (width $width) (type $kind))"
     if lib || r.get(0) != "LINE" { pen.push(" (fill (type none))") }
     match r.get(0) {
+        "ARC" => {
+            let center = lt_add(origin,pt(lt_scale((r.num(2)?+r.num(4)?)/2),lt_scale((r.num(3)?+r.num(5)?)/2)))
+            let start = lt_add(origin,r.pos(8)?)
+            let end = lt_add(origin,r.pos(6)?)
+            let u = minus(start,center)
+            let v = minus(end,center)
+            let sweep = std.f64.atan2(v.y.to_f64(),v.x.to_f64()) - std.f64.atan2(u.y.to_f64(),u.x.to_f64())
+            if sweep <= 0.0 { sweep += 6.283185307179586 }
+            let mid = kicad_plot.spin_about(pt(u.x/100,u.y/100),pt(0,0),-sweep*90.0/3.141592653589793)
+            mid = lt_add(center,pt(mid.x*100,mid.y*100))
+            if lib { start.y = -start.y; mid.y = -mid.y; end.y = -end.y }
+            "(arc (start ${mm2(start)}) (mid ${mm2(mid)}) (end ${mm2(end)}) $pen)"
+        },
         "RECTANGLE" => "(rectangle (start ${mm2(b)}) (end ${mm2(a)}) $pen)",
         "CIRCLE" => {
             let center = pt((a.x+b.x)/2,(a.y+b.y)/2)
@@ -266,7 +280,7 @@ fn lt_pin(rows: [LtRow], i: u64, number: u64, passive: bool) -> (str,str) fails 
     (pin,n)
 }
 
-fn lt_symbol(rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
     if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail broken("") }
@@ -276,6 +290,11 @@ fn lt_symbol(rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str
     if !(std.sys.Fs.exists(file) ?? false) { file = "$folder/lib/sym/$name.asy" }
     let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
     let sym = lt_read(bytes)?
+    for r in sym {
+        if called(r.get(0),"symboltype") && called(r.get(1),"block") {
+            return lt_block(sym,rows,index,name,folder,stem,mut page,mut sh,mut ctx,mut d)?
+        }
+    }
     let leaf = name.split("/")
     let key = leaf[leaf.len()-1]
     let id = "$stem-import-syms:$key"
@@ -288,7 +307,7 @@ fn lt_symbol(rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str
             "WINDOW" => { windows.insert(r.get(1),r.clone()) },
             "SYMATTR" => { attrs.insert(pcad_small(r.get(1)),r.tail(2)) },
             "PIN" => { pins += 1 },
-            "Version" | "PINATTR" | "LINE" | "CIRCLE" | "RECTANGLE" => {},
+            "Version" | "PINATTR" | "LINE" | "CIRCLE" | "RECTANGLE" | "ARC" => {},
             _ => fail broken(""),
         }
     }
@@ -316,7 +335,7 @@ fn lt_symbol(rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str
                 let (pin,num) = lt_pin(sym,j,n,passive)?
                 body.push(pin); placed.push("(pin ${quoted(num)})")
             },
-            "LINE" | "RECTANGLE" | "CIRCLE" => body.push(lt_graphic(r,pt(0,0),true)?),
+            "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => body.push(lt_graphic(r,pt(0,0),true)?),
             _ => {},
         }
     }
@@ -358,31 +377,62 @@ fn lt_preamble() -> str {
     "(text ${quoted(deck)} (at 0 0 0) ${lt_effects("1.27","left bottom")})"
 }
 
-pub fn read_ltspice(data: [u8], folder: str, stem: str) -> SchDesign needs { std.sys.Fs } fails { Broken } {
-    let rows = lt_read(data)?
-    let p = LtPage { min: pt(100000000000,100000000000), max: pt(-100000000000,-100000000000), origin: pt(0,0), ports: Map.new() }
-    let paper = p.layout(rows)?
+pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let d = SchDesign.new()
+    d.shared = true
+    let ctx = LtContext { active:Set.new(), seen:Set.new() }
+    ctx.active.insert(pcad_small(stem))
+    if !output.is_empty() { ctx.active.insert(pcad_small(output)) }
     if !(std.sys.Fs.exists("$folder/lib") ?? false) {
         d.warnings.push("Unable to find LTspice symbols.\nInstall LTspice or put its library files into $folder/lib/")
     }
-    let sh = SchSheet { file: "", page: "1", items: [lt_tree("(paper ${quoted(paper)})")?,lt_tree(lt_preamble())?] }
+    lt_load(data,folder,stem,"",mut ctx,mut d)?
+    if d.sheets.len()>1 { lt_paths(mut d,if output.is_empty() { stem } else { output })? }
+    move d
+}
+
+struct LtContext { active: Set<str>, seen: Set<str> }
+
+fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
+    let slot = d.sheets.len()
+    d.sheets.push(SchSheet { file:file.clone(), items:[] })
+    let rows = lt_read(data)?
+    let p = LtPage { min: pt(100000000000,100000000000), max: pt(-100000000000,-100000000000), origin: pt(0,0), ports: Map.new() }
+    let paper = p.layout(rows)?
+    let sh = SchSheet { file:file.clone(), items:[lt_tree("(paper ${quoted(paper)})")?] }
+    if slot==0 { sh.page="1"; sh.items.push(lt_tree(lt_preamble())?) }
+    for tap in rows {
+        if tap.get(0)!="BUSTAP" { continue }
+        let at = tap.pos(1)?
+        let keep: Vec<(kicad_plot.P,kicad_plot.P)> = []
+        // AddAscBusEntry erases a matching wire before advancing the index.
+        let skip = false
+        for (a,b) in p.wires {
+            if !skip && (mm2(a)==mm2(at) || mm2(b)==mm2(at)) {
+                sh.items.push(lt_tree("(bus (pts (xy ${mm2(plus(a,p.origin))}) (xy ${mm2(plus(b,p.origin))})) (stroke (width 0.1524) (type solid)))")?)
+                skip = true
+            } else { keep.push((a,b)); skip = false }
+        }
+        p.wires = move keep
+        // Unlike the bus itself the entry has no page offset in 17.4.
+        let entry = pt(at.x,lt_scale(tap.num(2)?-16))
+        sh.items.push(lt_tree("(bus_entry (at ${mm2(entry)}) (size 1.27 1.27))")?)
+    }
     let ruler = SchMeasure.new()
     for i in 0..rows.len() {
         let r = rows[i]
         let item = match r.get(0) {
             "WIRE" => continue,
-            "LINE" | "CIRCLE" | "RECTANGLE" => lt_tree(lt_graphic(r,p.origin,false)?)?,
+            "LINE" | "CIRCLE" | "RECTANGLE" | "ARC" => lt_tree(lt_graphic(r,p.origin,false)?)?,
             "TEXT" => lt_tree(lt_text(r,p.origin)?)?,
             "FLAG" => p.flag(r,stem,mut d,mut ruler)?,
-            "SYMBOL" => lt_tree(lt_symbol(rows,i,mut p,stem,folder,mut d)?)?,
+            "SYMBOL" => lt_tree(lt_symbol(mut sh,mut ctx,rows,i,mut p,stem,folder,mut d)?)?,
             _ => continue,
         }
         sh.items.push(move item)
     }
     p.connect(mut sh)?
-    d.sheets.push(move sh)
-    move d
+    d.sheets[slot] = move sh
 }
 
 // Preserve a T connection at a pin or wire endpoint in the middle of
@@ -415,4 +465,160 @@ fn LtPage.connect(p: LtPage, mut sh: SchSheet) fails { Broken } {
             sh.items.push(lt_tree("(junction (at ${mm2(lt_add(a,p.origin))}))")?)
         }
     }
+}
+
+// A BLOCK is both a drawing on the parent and an instance of a child ASC.
+// Load a reused file once but number each placement independently.
+fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, stem: str,
+            mut page: LtPage, mut sh: SchSheet, mut ctx: LtContext, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+    let key = pcad_small(name)
+    if name.contains("/") || ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
+    let file = "$name.kicad_sch"
+    let inst = "_"
+    for i in index+1..rows.len() {
+        let r = rows[i]
+        if r.get(0)=="WINDOW" { continue }
+        if r.get(0)!="SYMATTR" { break }
+        if called(r.get(1),"instname") { inst = r.tail(2) }
+    }
+    let rot = rows[index].get(4)
+    let offset = rows[index].pos(2)?
+    let origin = plus(page.origin,offset)
+    let bounds = SchBox {}
+    let pins: Vec<(kicad_plot.P,str,str)> = []
+    for i in 0..sym.len() {
+        let r = sym[i]
+        match r.get(0) {
+            "RECTANGLE" | "LINE" | "CIRCLE" | "ARC" => {
+                let drawn = r.clone()
+                let end: u64 = if r.get(0)=="ARC" { 10 } else { 6 }
+                let j: u64 = 2
+                while j<end {
+                    let q = lt_turn(pt(r.num(j)?,r.num(j+1)?),rot)
+                    drawn.w[j] = "${q.x}"
+                    drawn.w[j+1] = "${q.y}"
+                    if j<6 { bounds.add(lt_scale(q.x),lt_scale(q.y)) }
+                    j+=2
+                }
+                if r.get(0)=="RECTANGLE" || r.get(0)=="LINE" || (r.get(0)=="ARC" && rot.starts_with("M")) {
+                    let k:u64 = if r.get(0)=="ARC" { 6 } else { 2 }
+                    for n in k..k+2 {
+                        let old = drawn.w[n].clone()
+                        drawn.w[n] = drawn.w[n+2].clone()
+                        drawn.w[n+2] = old
+                    }
+                }
+                sh.items.push(lt_tree(lt_graphic(drawn,origin,false)?)?)
+            },
+            "PIN" => {
+                let q = lt_turn(r.pos(1)?,rot)
+                bounds.add(q.x,q.y)
+                let label = ""
+                for j in i+1..sym.len() {
+                    if sym[j].get(0)!="PINATTR" { break }
+                    if called(sym[j].get(1),"pinname") { label=sym[j].tail(2) }
+                }
+                pins.push((q,label,if r.get(3)=="NONE" { "0.254" } else { "1.016" }))
+            },
+            "Version" | "SymbolType" | "SYMBOLTYPE" | "SYMATTR" | "WINDOW" | "PINATTR" => {},
+            _ => fail broken(""),
+        }
+    }
+    if !bounds.set { fail broken("") }
+    if bounds.wide()==0 { bounds.x0-=1270000; bounds.x1+=1270000 }
+    if bounds.tall()==0 { bounds.y0-=1270000; bounds.y1+=1270000 }
+    let at = plus(origin,pt(bounds.x0,bounds.y0))
+    let size = pt(bounds.wide(),bounds.tall())
+    let text = "(sheet (at ${mm2(at)}) (size ${mm2(size)}) (fields_autoplaced yes) (stroke (width 0.0254) (type solid)) (fill (color 0 0 0 0))"
+    // The fields were placed on KiCad's default sheet before resizing.
+    text.push(lt_field("Sheetname","$name:$inst",plus(at,pt(0,-711600)),"1.27","left bottom",true,0))
+    text.push(lt_field("Sheetfile",file,plus(at,pt(0,4394600)),"1.27","left top",true,0))
+    text.push(lt_field("LT_InstName",inst,at,"1.27","",true,0))
+    for (q,label,font) in pins {
+        let angle:i64 = if q.x==bounds.x0 { 180 } else if q.x==bounds.x1 { 0 } else if q.y==bounds.y0 { 90 } else if q.y==bounds.y1 { 270 } else { fail broken("") }
+        let align = if angle==180 || angle==270 { "left" } else { "right" }
+        page.pins.push(plus(offset,q))
+        text.push("(pin ${quoted(label)} input (at ${mm2(plus(origin,q))} $angle) ${lt_effects(font,align)})")
+    }
+    text.push(")")
+    if ctx.seen.insert(key.clone()) {
+        ctx.active.insert(key.clone())
+        let data = std.sys.Fs.read("$folder/$name.asc") catch { _ => fail broken("") }
+        lt_load(data,folder,stem,file,mut ctx,mut d)?
+        ctx.active.remove(key)
+    }
+    text
+}
+
+struct LtUse { path: str, suffix: str, number: u64 }
+
+fn lt_prop(t: kicad_sexpr.Tree, name: str) -> str {
+    for x in t.parts() { if x.is("property") && x.arg(0)==name { return x.arg(1) } }
+    ""
+}
+
+// Traverse by instance names (X2 before X10), not by file order.
+fn lt_visit(d: SchDesign, slot: u64, here: LtUse, mut uses: Vec<Vec<LtUse>>, mut number: u64) fails { Broken } {
+    if number>10000 { fail broken("") }
+    uses[slot].push(here.clone())
+    let kids: Vec<(str,u64)> = []
+    for i in 0..d.sheets[slot].items.len() {
+        let t=d.sheets[slot].items[i]
+        if t.is("sheet") { kids.push((lt_prop(t,"LT_InstName"),i)) }
+    }
+    kids.sort_by({ a,b => eeschema.erc.natural_cmp(a.0,b.0) })
+    for (name,i) in kids {
+        let file=lt_prop(d.sheets[slot].items[i],"Sheetfile")
+        for child in 1..d.sheets.len() {
+            if d.sheets[child].file!=file { continue }
+            number+=1
+            let next=LtUse { path:"${here.path}/lt-${slot}-$i", suffix:"${here.suffix}_$name", number }
+            lt_visit(d,child,next,mut uses,mut number)?
+            break
+        }
+    }
+}
+
+fn lt_paths(mut d: SchDesign, project: str) fails { Broken } {
+    let uses: Vec<Vec<LtUse>> = []
+    for s in d.sheets { uses.push([]) }
+    let number:u64=1
+    lt_visit(d,0,LtUse { path:"/lt-root",suffix:"",number },mut uses,mut number)?
+    for slot in 0..d.sheets.len() {
+        for i in 0..d.sheets[slot].items.len() {
+            let t=d.sheets[slot].items[i]
+            if !t.is("sheet") && !(slot!=0 && t.is("symbol")) { continue }
+            let parts=t.items()
+            let paths="(instances (project ${quoted(project)}"
+            if t.is("sheet") {
+                let key="lt-${slot}-$i"
+                parts.push(kicad_sexpr.strings("uuid",[key.clone()]))
+                let file=lt_prop(t,"Sheetfile")
+                for child in 1..d.sheets.len() {
+                    if d.sheets[child].file!=file { continue }
+                    for u in uses[child] {
+                        if !u.path.ends_with("/$key") { continue }
+                        let parent=u.path[0..u.path.len()-key.len()-1]
+                        paths.push("(path ${quoted(parent)} (page \"${u.number}\"))")
+                    }
+                }
+            } else {
+                let base=lt_prop(t,"Reference")
+                for u in uses[slot] {
+                    let reference="$base${u.suffix}"
+                    paths.push("(path ${quoted(u.path)} (reference ${quoted(reference)}) (unit 1))")
+                }
+                for j in 0..parts.len() {
+                    if !parts[j].is("property") || parts[j].arg(0)!="Reference" { continue }
+                    let prop=parts[j].items()
+                    prop[2]=kicad_sexpr.quoted("$base${uses[slot][0].suffix}")
+                    parts[j]=.List(move prop)
+                }
+            }
+            paths.push("))")
+            parts.push(lt_tree(paths)?)
+            d.sheets[slot].items[i]=.List(move parts)
+        }
+    }
+    d.sheets[0].items.push(kicad_sexpr.strings("uuid",["lt-root"]))
 }
