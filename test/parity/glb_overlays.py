@@ -40,48 +40,54 @@ def read(path):
     return doc, array
 
 
+PRODUCTS = tuple("_" + s for s in ("PCB", "copper", "pad", "via", "silkscreen", "soldermask"))
+
+
+def board_nodes(doc, own):
+    """The products of the board itself, or everything else that has a mesh."""
+    return [n for n in doc["nodes"] if "mesh" in n and n.get("name", "").endswith(PRODUCTS) == own]
+
+
 def layers(path, native, surfaces=None):
     doc, array = read(path)
     if native:
-        meshes = [doc["meshes"][n["mesh"]] for n in doc["nodes"] if n.get("name") == "PCB"]
+        meshes = [dict(doc["meshes"][n["mesh"]], name=n["name"]) for n in board_nodes(doc, True)]
     else:
         meshes = doc["meshes"]  # reference is board-only
     area = defaultdict(float)
     pads = defaultdict(list)
     for mesh in meshes:
         name = mesh.get("name", "")
-        if not native and name.endswith("_PCB"):
+        if name.endswith("_PCB"):
             continue
-        for j, p in enumerate(mesh["primitives"]):
-            if native and j == 0:
-                continue
+        for p in mesh["primitives"]:
             if p.get("mode", 4) != 4:
                 continue
             v = array(p["attributes"]["POSITION"]).astype(float)*1000
             assert np.isfinite(v).all()
-            # Identify the outer face of each layer by its actual elevation.
-            if v[:, 1].min() < -0.0001 and v[:, 1].max() > 0.0001:
+            # Identify the outer face of each layer by its actual elevation. Ours has a product in one piece, KiCad's in faces.
+            low, high = v[:, 1].min(), v[:, 1].max()
+            if not native and low < -0.0001 and high > 0.0001:
                 continue  # plated barrels
-            top = v[:, 1].max() > 0.0001
-            h = v[:, 1].max() if top else v[:, 1].min()
-            a, b, c = v[array(p["indices"]).reshape(-1, 3)].transpose(1, 0, 2)
-            keep = np.maximum.reduce([abs(w[:, 1]-h) for w in (a,b,c)]) < 0.00001
-            if not keep.any():
-                continue
-            # OCCT also includes inner caps and reversed faces on plated pads.
-            signed = np.cross(b-a, c-a)[:, 1]
-            keep &= signed > 0 if top else signed < 0
-            if not keep.any():
-                continue
-            value = abs(signed[keep]).sum()/2
-            if surfaces is not None:
-                surfaces[round(h, 5)].append(np.stack((a[keep], b[keep], c[keep]), axis=1)[:, :, [0, 2]])
-            color = doc["materials"][p["material"]]["pbrMetallicRoughness"]["baseColorFactor"]
-            if name.endswith("_pad") or native and color[:3] == [0.5]*3:
-                # Some exposed pad faces overlap other pads or their plating.
-                pads[round(h, 5)].extend(np.stack((a,b,c), axis=1)[keep][:,:,[0,2]])
-                continue
-            if value > 0:
+            corners = v[array(p["indices"]).reshape(-1, 3)].transpose(1, 0, 2)
+            for top in (True, False):
+                h = high if top else low
+                if not (h > 0.0001 if top else h < -0.0001) or not native and top != (high > 0.0001):
+                    continue
+                a, b, c = corners
+                keep = np.maximum.reduce([abs(w[:, 1]-h) for w in (a,b,c)]) < 0.00001
+                # OCCT also includes inner caps and reversed faces on plated pads.
+                signed = np.cross(b-a, c-a)[:, 1]
+                keep &= signed > 0 if top else signed < 0
+                if not keep.any():
+                    continue
+                value = abs(signed[keep]).sum()/2
+                if surfaces is not None:
+                    surfaces[round(h, 5)].append(np.stack((a[keep], b[keep], c[keep]), axis=1)[:, :, [0, 2]])
+                if name.endswith("_pad"):
+                    # Some exposed pad faces overlap other pads or their plating.
+                    pads[round(h, 5)].extend(np.stack((a,b,c), axis=1)[keep][:,:,[0,2]])
+                    continue
                 area[round(h, 5)] += value
     for h, triangles in pads.items():
         area[h] += shapely.union_all(shapely.polygons(np.array(triangles))).area
@@ -130,23 +136,27 @@ def run(cli, board, coverage=False):
         assert full.read_bytes() != parts.read_bytes()
         plain, pos = read(parts)
         scene, get = read(full)
-        assert plain["nodes"] == scene["nodes"], "component placement changed"
+        def placed(doc):
+            return [(n["name"], n.get("matrix"), len(doc["meshes"][n["mesh"]]["primitives"])) for n in board_nodes(doc, False)]
+        assert placed(plain) and placed(plain) == placed(scene), "component placement changed"
         assert len(scene["meshes"]) > 1, "fixture must contain resolved parts"
         assert not layers(parts, True)
         # The substrate itself must change when the vias are cut.
         def body(doc, accessor):
-            return accessor(doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"])
+            node = next(n for n in board_nodes(doc, True) if n["name"].endswith("_PCB"))
+            return accessor(doc["meshes"][node["mesh"]]["primitives"][0]["attributes"]["POSITION"])
         assert not np.array_equal(body(plain, pos), body(scene, get)), "no via cuts"
         for flag in FLAGS:
             single = export(cli, "only" + flag, [flag])
             doc, data = read(single)
-            assert doc["nodes"] == plain["nodes"], flag
+            assert placed(doc) == placed(plain), flag
             cut = flag == "--cut-vias-in-body"
             assert np.array_equal(body(plain, pos), body(doc, data)) != cut, flag
             areas = layers(single, True)
             assert bool(areas) != cut, flag
-            if flag == "--include-soldermask":
-                mask = areas
+        # The openings of pads are only cut where pads are asked for, in KiCad as well.
+        mask = layers(export(cli, "coating", ["--include-soldermask", "--include-pads"]), True)
+        mask = {y: v for y, v in mask.items() if y in (max(mask), min(mask))}
         ref = export(oracle, "reference", ["--board-only", *FLAGS])
         expected, actual = (defaultdict(list), defaultdict(list)) if coverage else (None, None)
         full_area = layers(full, True, actual)

@@ -1,0 +1,137 @@
+namespace kicad_import
+
+// Where the layers of a PADS file go, and what the board is made of.
+
+/// What a layer is on the board: the side with its job.
+@derive(Copy, Eq)
+enum Place { Unknown, Top, Bottom, Inner, SilkTop, SilkBottom, MaskTop, MaskBottom, PasteTop, PasteBottom, PartsTop, PartsBottom, Notes, Drill }
+
+struct PadsRowed { number: i64, name: str, place: Place, needed: bool }
+
+/// A PADS file on its way to KiCad's board. `pins` are the nets by part and pin, `to` the layers by name.
+struct PadsBoard { p: Pads, b: Board, rows: Vec<PadsRowed>, to: Map<str, i64>, nets: Map<str, u64>, pins: Map<str, str>, tested: u64 = 1 }
+
+fn place_of(n: i64, copper: i64) -> Place {
+    if n == -2 || n == 1 { return Place.Top }
+    if n == -1 || (n == copper && copper > 1) { return Place.Bottom }
+    if n == 0 || (n > 1 && n < copper) { return Place.Inner }
+    match n {
+        18 => Place.Drill, 19 | 20 => Place.Notes, 21 => Place.PartsTop, 22 => Place.PartsBottom, 25 => Place.MaskTop, 26 => Place.SilkTop, 27 => Place.SilkBottom, 28 => Place.MaskBottom
+        29 => Place.PasteTop, 30 => Place.PasteBottom, _ => Place.Unknown,
+    }
+}
+
+fn usual_place(n: i64, at: Place) -> i64 {
+    match at {
+        .Top => F_CU, .Bottom => B_CU, .Inner => IN1_CU + 2 * held(0, n - 2, 29), .SilkTop => F_SILK, .SilkBottom => B_SILK, .MaskTop => F_MASK, .MaskBottom => B_MASK
+        .PasteTop => F_PASTE, .PasteBottom => B_PASTE, .PartsTop => F_FAB, .PartsBottom => B_FAB, .Notes => CMTS, .Drill => DWGS, .Unknown => LOST,
+    }
+}
+
+/// Whether a layer may be sent there.
+fn Place.fits(at: Place, k: i64) -> bool {
+    match at {
+        .Top | .Bottom | .Inner => is_copper(k), .SilkTop | .SilkBottom => k == F_SILK || k == B_SILK, .MaskTop | .MaskBottom => k == F_MASK || k == B_MASK
+        .PasteTop | .PasteBottom => k == F_PASTE || k == B_PASTE, .PartsTop | .PartsBottom => k == F_FAB || k == B_FAB || k == F_YARD || k == B_YARD
+        .Notes => !is_copper(k), .Drill => k == DWGS || k == F_FAB || k == B_FAB || k == CMTS, .Unknown => true,
+    }
+}
+
+const USUAL_LAYERS: [(i64, str); 8] = [
+    (21, "Assembly Top"), (22, "Assembly Bottom"), (25, "Solder Mask Top"), (26, "Silkscreen Top"), (27, "Silkscreen Bottom"), (28, "Solder Mask Bottom"), (29, "Paste Top"), (30, "Paste Bottom"),
+]
+
+/// The layers of the file, or the usual ones.
+fn Pads.all_tiers(p: Pads) -> Vec<PadsLayer> {
+    let out: Vec<PadsLayer> = []
+    let n = if p.layers < 1 { 2 } else { p.layers }
+    for i in 1..n + 1 {
+        out.push(p.tiers.lookup(i) ?? PadsLayer { number: i, name: if i == 1 { "Top" } else if i == n { "Bottom" } else { "Inner ${i - 1}" }, job: Job.Copper, copper: true })
+    }
+    let rest: Vec<i64> = []
+    for k in p.tiers.keys() { if k < 1 || k > n { rest.push(k) } }
+    rest.sort()
+    for k in rest { if p.tiers.lookup(k) is .Some(t) { out.push(t) } }
+    if p.tiers.len() == 0 {
+        for u in USUAL_LAYERS { out.push(PadsLayer { number: u.0, name: u.1.clone(), job: match u.0 { 21 | 22 => Job.Assembly, 25 | 28 => Job.Mask, 26 | 27 => Job.Silk, _ => Job.Paste }, copper: false }) }
+    }
+    out
+}
+
+fn PadsLayer.place(t: PadsLayer, copper: i64) -> Place {
+    let low = lower(t.name)
+    let back = low.contains("bot")
+    match t.job {
+        .Copper => if t.number == 1 { Place.Top } else if t.number == copper { Place.Bottom } else { Place.Inner },
+        .Mask => if back { Place.MaskBottom } else { Place.MaskTop }, .Paste => if back { Place.PasteBottom } else { Place.PasteTop }
+        .Silk => if back { Place.SilkBottom } else { Place.SilkTop }, .Assembly => if back { Place.PartsBottom } else { Place.PartsTop }
+        .Notes => Place.Notes, .Drill => Place.Drill, .Unknown | .Unassigned => place_of(t.number, std.num.max(copper, 1)),
+    }
+}
+
+/// Finds the layers. KiCad takes the first of those called the same when it was asked about them, and the last otherwise.
+fn PadsBoard.set_layers(mut o: PadsBoard, tiers: [PadsLayer], asked: bool) {
+    let met: Set<str> = Set.new()
+    for t in tiers {
+        let at = t.place(o.p.layers)
+        o.rows.push(PadsRowed { number: t.number, name: t.name.clone(), place: at, needed: t.copper })
+        let k = usual_place(t.number, at)
+        o.b.chosen.remove(t.name)
+        if o.b.given.lookup(t.name) is .Some(wish) {
+            let to = layer_called(wish)
+            if to < 0 { o.b.late.push("Layer map entry '${t.name}' -> '$wish' names an unknown KiCad layer; using automatic mapping instead") }
+            else if !at.fits(to) { o.b.late.push("Layer map entry '${t.name}' -> '$wish' is not a permitted target for this layer; using automatic mapping instead") }
+            else { k = to; o.b.chosen.insert(t.name.clone()) }
+        }
+        if t.copper && k == LOST && asked { o.b.late.push("No KiCad layer mapping for required source layer '${t.name}'; its items will not be imported") }
+        o.b.layer_names.push((t.name.clone(), k))
+        if !asked || !met.contains(t.name) { o.to.insert(t.name.clone(), k) }
+        met.insert(t.name.clone())
+    }
+    let n = std.num.max(o.p.layers, 2)
+    o.b.copper = std.num.min(n + n % 2, 32)
+    if o.p.layers > 32 { o.b.tell(1, "The PADS file declares ${o.p.layers} copper layers; KiCad supports 32, so the layers past that share the last inner layer.") }
+    o.b.enabled = o.b.enabled.either(layers_of(copper_of(o.b.copper)))
+}
+
+/// KiCad's layer for one of the file's, -1 for none.
+fn PadsBoard.layer(o: PadsBoard, n: i64) -> i64 {
+    for r in o.rows {
+        if r.number != n { continue }
+        if o.to.lookup(r.name) is .Some(k) { if k >= 0 { return k } }
+        return usual_place(n, if r.place == Place.Unknown { place_of(n, std.num.max(o.p.layers, 1)) } else { r.place })
+    }
+    usual_place(n, place_of(n, std.num.max(o.p.layers, 1)))
+}
+
+/// The board's build, when the file tells of it.
+fn PadsBoard.set_stack(mut o: PadsBoard, tiers: [PadsLayer]) {
+    if !tiers.any({ t => t.copper && (t.thick > 0.0 || t.constant > 0.0) }) { return }
+    let at: Map<i64, u64> = Map.new()
+    for i in 0..tiers.len() { if tiers[i].copper { let k = o.layer(tiers[i].number); if k >= 0 { at.insert(k, i) } } }
+    let n = o.b.copper
+    let usual = (1600000 - 35000 * n - 20000) / (n - 1)
+    let above: Option<u64> = .None
+    o.b.thick = 20000
+    for k in copper_of(n) {
+        let t = Tier { id: 0, name: "", next: 0, prev: 0, copper: 35000, constant: 4.5, thick: usual, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+        if at.lookup(k) is .Some(i) { above = .Some(i); if tiers[i].foil > 0.0 { t.copper = o.size(tiers[i].foil) } }
+        if above is .Some(i) { if tiers[i].thick > 0.0 { t.thick = o.size(tiers[i].thick) }; if tiers[i].constant > 0.0 { t.constant = tiers[i].constant } }
+        o.b.thick += t.copper + (if k == B_CU { 0 } else { t.thick })
+        o.b.tiers.push(t)
+        o.b.stack.push(o.b.tiers.len())
+    }
+    o.b.tinted = true
+}
+
+test "layers by number, by name and by wish" {
+    let o = PadsBoard { p: Pads.new([]), b: Board.new(), rows: [], to: Map.new(), nets: Map.new(), pins: Map.new() }
+    o.p.layers = 3
+    o.b.given.insert("Top", "In5.Cu")
+    o.b.given.insert("Paste Top", "F.Cu")
+    let all = o.p.all_tiers()
+    assert all.len() == 11 && all[1].name == "Inner 1"
+    o.set_layers(all, true)
+    assert o.b.copper == 4 && o.layer(1) == 12 && o.layer(2) == IN1_CU && o.layer(3) == B_CU && o.layer(28) == B_MASK && o.layer(29) == F_PASTE && o.layer(18) == DWGS && o.layer(77) == LOST
+    assert o.b.late.len() == 1 && o.b.chosen.len() == 1
+}

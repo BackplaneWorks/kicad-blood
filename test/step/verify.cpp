@@ -90,6 +90,19 @@ int main(int argc, char **argv) try {
             std::cout << '\n';
             if (!BRepCheck_Analyzer(it.Current()).IsValid()) std::cerr << "invalid solid\n";
         }
+        // Areas without a height, as silkscreen and solder mask are.
+        for (TopExp_Explorer it(shape, TopAbs_FACE, TopAbs_SOLID); it.More(); it.Next()) {
+            Bnd_Box box;
+            BRepBndLib::AddOptimal(it.Current(), box, false, false);
+            GProp_GProps props;
+            BRepGProp::SurfaceProperties(it.Current(), props, 1.e-8);
+            std::array<double, 6> v;
+            box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
+            std::cout << "SHEET " << props.Mass();
+            for (auto x : v) std::cout << ' ' << x;
+            std::cout << '\n';
+            if (!BRepCheck_Analyzer(it.Current()).IsValid()) std::cerr << "invalid sheet\n";
+        }
         return 0;
     }
     auto actual = measure(argv[1]);

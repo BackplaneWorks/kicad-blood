@@ -1,0 +1,218 @@
+/// Solids of a board in a STEP file: one product each for copper, pads, vias, silkscreen, solder mask and body, coloured.
+namespace kicad_cli.step
+
+/// A number with as many digits as OpenCASCADE keeps apart, and always a point.
+priv fn push_real(mut out: std.bytes.Bytes, v: f64) {
+    let n = std.f64.round(v * 1000000000000.0).to_i64()
+    if n < 0 { out.push_byte(45); n = -n }
+    out.push_u64((n / 1000000000000).to_u64())
+    out.push_byte(46)
+    let rest = n % 1000000000000
+    let unit = 100000000000i64
+    while rest > 0 {
+        out.push_byte(48 + (rest / unit).to_u8())
+        rest = rest % unit
+        unit = unit / 10
+    }
+}
+
+priv fn emit_three(mut w: StepWriter, kind: str, x: f64, y: f64, z: f64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_byte(61)
+    w.out.push_str(kind)
+    w.out.push_str("('',(")
+    push_real(mut w.out, x)
+    w.out.push_byte(44)
+    push_real(mut w.out, y)
+    w.out.push_byte(44)
+    push_real(mut w.out, z)
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn emit_hoop(mut w: StepWriter, kind: str, axis: u64, r: f64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_byte(61)
+    w.out.push_str(kind)
+    w.out.push_str("('',#")
+    w.out.push_u64(axis)
+    w.out.push_byte(44)
+    push_real(mut w.out, r)
+    w.out.push_str(");\n")
+    id
+}
+
+/// A cone as wide as `r` where `axis` is, that gets wider along it by `grow` a millimetre.
+priv fn emit_cone(mut w: StepWriter, axis: u64, r: f64, grow: f64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=CONICAL_SURFACE('',#")
+    w.out.push_u64(axis)
+    w.out.push_byte(44)
+    push_real(mut w.out, r)
+    w.out.push_byte(44)
+    push_real(mut w.out, std.f64.atan2(grow, 1.0))
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn listed(ids: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..ids.len() {
+        out.push_str(if k == 0 { "#" } else { ",#" })
+        out.push_u64(ids[k])
+    }
+    out.to_str() ?? ""
+}
+
+/// The solids and faces of a shape, and what of them stands alone.
+priv struct Emitted { items: Vec<u64>, flat: bool, faces: Vec<u64> }
+
+priv fn emit_shape(mut w: StepWriter, s: kicad_geom.stack.Shape) -> Emitted {
+    let up = emit_dir(mut w, 0.0, 0.0, 1.0)
+    let down = emit_dir(mut w, 0.0, 0.0, -1.0)
+    let east = emit_dir(mut w, 1.0, 0.0, 0.0)
+    let points: Vec<u64> = []
+    let corners: Vec<u64> = []
+    for q in s.spots {
+        points.push(emit_three(mut w, "CARTESIAN_POINT", q.x, q.y, q.z))
+        corners.push(emit_vertex(mut w, points[points.len() - 1]))
+    }
+    let edges: Vec<u64> = []
+    for e in s.edges {
+        let (a, b) = (s.spots[e.a], s.spots[e.b])
+        if e.side.turn != 0 {
+            // Circles run against the clock, an arc the other way is taken from its end.
+            let axis = emit_axis2(mut w, emit_three(mut w, "CARTESIAN_POINT", e.side.cx, e.side.cy, a.z), up, east)
+            let (from, to) = if e.side.turn > 0 { (e.a, e.b) } else { (e.b, e.a) }
+            edges.push(emit_edge_curve(mut w, corners[from], corners[to], emit_hoop(mut w, "CIRCLE", axis, e.side.r)))
+            continue
+        }
+        let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
+        let long = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        let way = if dx == 0.0 && dy == 0.0 { up } else { emit_three(mut w, "DIRECTION", dx / long, dy / long, dz / long) }
+        edges.push(emit_edge_curve(mut w, corners[e.a], corners[e.b], emit_line(mut w, points[e.a], emit_vec(mut w, way, 1.0))))
+    }
+    let faces: Vec<u64> = []
+    for f in s.faces {
+        let bounds: Vec<u64> = []
+        for ring in f.loops {
+            let path: Vec<u64> = []
+            for (e, ahead) in ring { path.push(emit_oriented_edge(mut w, edges[e], ahead == (s.edges[e].side.turn >= 0))) }
+            let all = emit_edge_loop(mut w, path)
+            bounds.push(if bounds.is_empty() { emit_face_outer_bound(mut w, all) } else { emit_raw(mut w, "FACE_BOUND('',#$all,.T.)") })
+        }
+        let first = s.edges[f.loops[0][0].0]
+        let surface = 0u64
+        let along = ".T."
+        if f.flat { surface = emit_plane(mut w, emit_axis2(mut w, points[first.a], if f.up { up } else { down }, east)) } else if f.side.turn == 0 {
+            let long = std.f64.hypot(f.side.bx - f.side.ax, f.side.by - f.side.ay)
+            let (dx, dy) = ((f.side.bx - f.side.ax) / long, (f.side.by - f.side.ay) / long)
+            let out = emit_three(mut w, "DIRECTION", dy, -dx, 0.0)
+            surface = emit_plane(mut w, emit_axis2(mut w, points[first.a], out, emit_three(mut w, "DIRECTION", dx, dy, 0.0)))
+        } else if f.grow != 0.0 {
+            let axis = emit_axis2(mut w, emit_three(mut w, "CARTESIAN_POINT", f.side.cx, f.side.cy, f.z), if f.grow > 0.0 { up } else { down }, east)
+            surface = emit_cone(mut w, axis, f.side.r, std.f64.abs(f.grow))
+            if f.side.turn < 0 { along = ".F." }
+        } else {
+            let axis = emit_axis2(mut w, emit_three(mut w, "CARTESIAN_POINT", f.side.cx, f.side.cy, s.spots[first.a].z), up, east)
+            surface = emit_hoop(mut w, "CYLINDRICAL_SURFACE", axis, f.side.r)
+            if f.side.turn < 0 { along = ".F." }
+        }
+        faces.push(emit_raw(mut w, "ADVANCED_FACE('',(${listed(bounds)}),#$surface,$along)"))
+    }
+    let items: Vec<u64> = []
+    for q in s.solids {
+        let shells: Vec<u64> = []
+        for k in 0..=q.voids.len() {
+            let own: Vec<u64> = []
+            for f in (if k == 0 { q.faces.clone() } else { q.voids[k - 1].clone() }) { own.push(faces[f]) }
+            let shell = emit_raw(mut w, "CLOSED_SHELL('',(${listed(own)}))")
+            shells.push(if k == 0 { shell } else { emit_raw(mut w, "ORIENTED_CLOSED_SHELL('',*,#$shell,.T.)") })
+        }
+        if shells.len() == 1 { items.push(emit_raw(mut w, "MANIFOLD_SOLID_BREP('',#${shells[0]})")) } else {
+            let inner = listed(shells[1..shells.len()])
+            items.push(emit_raw(mut w, "BREP_WITH_VOIDS('',#${shells[0]},($inner))"))
+        }
+    }
+    for f in s.sheets {
+        let shell = emit_raw(mut w, "OPEN_SHELL('',(#${faces[f]}))")
+        items.push(emit_raw(mut w, "SHELL_BASED_SURFACE_MODEL('',(#$shell))"))
+    }
+    let sheets: Vec<u64> = []
+    for f in s.sheets { sheets.push(faces[f]) }
+    Emitted { items, flat: s.solids.is_empty(), faces: sheets }
+}
+
+/// A linear part of a colour as files have it.
+pub fn coded(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
+priv fn emit_color(mut w: StepWriter, look: kicad_cli.solids.Look) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=COLOUR_RGB('',")
+    for k in 0..3 {
+        if k > 0 { w.out.push_byte(44) }
+        push_real(mut w.out, coded(look.rgb[k]))
+    }
+    w.out.push_str(");\n")
+    let style = emit_raw(mut w, "FILL_AREA_STYLE_COLOUR('',#$id)")
+    let area = emit_raw(mut w, "SURFACE_STYLE_FILL_AREA(#${emit_raw(mut w, "FILL_AREA_STYLE('',(#$style))")})")
+    let looks = "#$area"
+    if look.alpha < 1.0 {
+        let through = std.bytes.Bytes.new()
+        push_real(mut through, 1.0 - look.alpha)
+        let clear = emit_raw(mut w, "SURFACE_STYLE_TRANSPARENT(${through.to_str() ?? "0."})")
+        looks = "$looks,#${emit_raw(mut w, "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,#$id,(#$clear))")}"
+    }
+    let side = emit_raw(mut w, "SURFACE_SIDE_STYLE('',($looks))")
+    let use_id = emit_raw(mut w, "SURFACE_STYLE_USAGE(.BOTH.,#$side)")
+    emit_raw(mut w, "PRESENTATION_STYLE_ASSIGNMENT((#$use_id))")
+}
+
+/// Puts a product into the file and paints it. Gives the place it can be put at.
+priv fn emit_product(mut w: StepWriter, h: StepHeader, name: str, p: kicad_cli.solids.Product) -> StepPart {
+    let title = name.replace("'", "''")
+    let prod = emit_raw(mut w, "PRODUCT('$title','$title','',(#${h.product_ctx}))")
+    let form = emit_raw(mut w, "PRODUCT_DEFINITION_FORMATION('','',#$prod)")
+    let pd = emit_raw(mut w, "PRODUCT_DEFINITION('design','',#$form,#${h.definition_ctx})")
+    let shape = emit_raw(mut w, "PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+    let all = emit_shape(mut w, p.shape)
+    let kind = if all.flat { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" } else { "ADVANCED_BREP_SHAPE_REPRESENTATION" }
+    let rep = emit_raw(mut w, "$kind('',(#${h.axis},${listed(all.items)}),#${h.ctx})")
+    let _link = emit_raw(mut w, "SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
+    let paint = emit_color(mut w, p.look)
+    let styled: Vec<u64> = []
+    for k in (if all.flat { all.faces.clone() } else { all.items.clone() }) { styled.push(emit_raw(mut w, "STYLED_ITEM('color',(#$paint),#$k)")) }
+    let _shown = emit_raw(mut w, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${listed(styled)}),#${h.ctx})")
+    StepPart { pd, rep, axis: h.axis }
+}
+
+/// The products of a board where they lie, ready for the parts.
+priv fn emit_products(mut w: StepWriter, h: StepHeader, stem: str, all: [kicad_cli.solids.Product], mut instances: Vec<(StepPart, u64, str)>) {
+    for p in all {
+        let name = "${stem}_${p.tail}"
+        let part = emit_product(mut w, h, name, p)
+        let axis = emit_axis2(mut w, emit_pt(mut w, 0, 0, 0), emit_dir(mut w, 0.0, 0.0, 1.0), emit_dir(mut w, 1.0, 0.0, 0.0))
+        instances.push((part, axis, name))
+    }
+}
+
+/// A STEP file of a board alone.
+pub fn products_step(name: str, all: [kicad_cli.solids.Product], file: StepFile) -> str {
+    let w = writer_new()
+    let h = step_header(mut w, name, file)
+    let instances: Vec<(StepPart, u64, str)> = []
+    emit_products(mut w, h, name, all, mut instances)
+    finish_occurrences(mut w, h, instances)
+}

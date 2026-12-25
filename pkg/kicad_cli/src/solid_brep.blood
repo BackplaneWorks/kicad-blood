@@ -1,0 +1,375 @@
+/// Solids of a board as OpenCASCADE's own text, and the lists of an XAO file about it.
+namespace kicad_cli.brep
+
+priv const WHOLE_TURN: f64 = 6.283185307179586
+
+/// How an arc runs on its circle, from the start of the edge on, against the clock.
+priv fn turn_of(s: kicad_geom.arcs.Side) -> (f64, f64) {
+    let (x, y) = if s.turn > 0 { (s.ax, s.ay) } else { (s.bx, s.by) }
+    let from = std.f64.atan2(y - s.cy, x - s.cx)
+    (from, from + std.f64.abs(kicad_geom.stack.sweep(s)))
+}
+
+/// `angle` as a whole number of turns away that lies between two others.
+priv fn within(angle: f64, from: f64, to: f64) -> f64 {
+    let a = angle
+    while a < from - 0.0000001 { a += WHOLE_TURN }
+    while a > to + 0.0000001 { a -= WHOLE_TURN }
+    a
+}
+
+priv fn drawn_shape(mut w: BrepWriter, s: kicad_geom.stack.Shape) -> Vec<str> {
+    // How far corners are off the arcs through them.
+    let loose: Vec<f64> = Vec.filled(s.spots.len(), 0.0000001f64)
+    for e in s.edges {
+        if e.side.turn == 0 { continue }
+        for k in [e.a, e.b] {
+            let off = std.f64.abs(std.f64.hypot(s.spots[k].x - e.side.cx, s.spots[k].y - e.side.cy) - e.side.r) * 1.01
+            if off > loose[k] { loose[k] = off }
+        }
+    }
+    // Round walls need the picture of every edge around them, so the edges come after a first look at the faces.
+    let pictures: Vec<str> = Vec.filled(s.edges.len(), "")
+    let surfaces: Vec<u64> = []
+    for f in s.faces {
+        let first = s.edges[f.loops[0][0].0]
+        let at = s.spots[first.a]
+        if f.flat {
+            surfaces.push(w.add_surf("1 ${fmt_f(at.x)} ${fmt_f(at.y)} ${fmt_f(at.z)} ${if f.up { "0 0 1 1 0 0 0 1 0" } else { "0 0 -1 1 0 0 0 -1 0" }} "))
+            continue
+        }
+        if f.side.turn == 0 {
+            let long = std.f64.hypot(f.side.bx - f.side.ax, f.side.by - f.side.ay)
+            let (dx, dy) = ((f.side.bx - f.side.ax) / long, (f.side.by - f.side.ay) / long)
+            surfaces.push(w.add_surf("1 ${fmt_f(at.x)} ${fmt_f(at.y)} ${fmt_f(at.z)} ${fmt_f(dy)} ${fmt_f(-dx)} 0 ${fmt_f(dx)} ${fmt_f(dy)} 0 0 0 1 "))
+            continue
+        }
+        // On a cone the second way runs along its wall, from the low end on.
+        let slant = std.f64.sqrt(1.0 + f.grow * f.grow)
+        let round = if f.grow == 0.0 { w.add_surf("2 ${fmt_f(f.side.cx)} ${fmt_f(f.side.cy)} 0 0 0 1 1 0 0 0 1 0 ${fmt_f(f.side.r)} ") } else {
+            w.add_surf("3 ${fmt_f(f.side.cx)} ${fmt_f(f.side.cy)} ${fmt_f(f.z)} 0 0 1 1 0 0 0 1 0 ${fmt_f(f.side.r)} ${fmt_f(std.f64.atan2(f.grow, 1.0))} ")
+        }
+        surfaces.push(round)
+        let (from, to) = turn_of(f.side)
+        let seen: Map<u64, bool> = Map.new()
+        for ring in f.loops { for (k, _ahead) in ring {
+            if seen.contains(k) { continue }
+            seen.insert(k, true)
+            let e = s.edges[k]
+            let (a, b) = (s.spots[e.a], s.spots[e.b])
+            let v = if f.grow == 0.0 { a.z } else { (a.z - f.z) * slant }
+            if e.upright {
+                let long = (b.z - a.z) * slant
+                let times = ring.filter({ q => q.0 == k }).len()
+                if times > 1 {
+                    let left = w.add_c2d("1 ${fmt_f(from)} ${fmt_f(v)} 0 1 ")
+                    let right = w.add_c2d("1 ${fmt_f(to)} ${fmt_f(v)} 0 1 ")
+                    // The picture of the edge as it runs comes first: up where the wall looks out, at its end.
+                    pictures[k] = "${pictures[k]}3  $right ${left}CN $round 0 0 ${fmt_f(long)}\n"
+                    continue
+                }
+                let u = within(std.f64.atan2(a.y - f.side.cy, a.x - f.side.cx), from, to)
+                pictures[k] = "${pictures[k]}2  ${w.add_c2d("1 ${fmt_f(u)} ${fmt_f(v)} 0 1 ")} $round 0 0 ${fmt_f(long)}\n"
+                continue
+            }
+            let (p, q) = turn_of(e.side)
+            let shift = within((p + q) / 2.0, from, to) - (p + q) / 2.0
+            pictures[k] = "${pictures[k]}2  ${w.add_c2d("1 ${fmt_f(shift)} ${fmt_f(v)} 1 0 ")} $round 0 ${fmt_f(p)} ${fmt_f(q)}\n"
+        } }
+    }
+    let corners: Vec<u64> = []
+    for k in 0..s.spots.len() { corners.push(w.add_ts("Ve\n${loose[k]}\n${fmt_f(s.spots[k].x)} ${fmt_f(s.spots[k].y)} ${fmt_f(s.spots[k].z)}\n0 0\n\n0101101\n*\n")) }
+    let edges: Vec<u64> = []
+    for k in 0..s.edges.len() {
+        let e = s.edges[k]
+        let (a, b) = (s.spots[e.a], s.spots[e.b])
+        let (from, to, p, q) = (e.a, e.b, 0.0f64, 0.0f64)
+        let line = ""
+        if e.side.turn != 0 {
+            if e.side.turn < 0 { from = e.b; to = e.a }
+            let (x, y) = turn_of(e.side)
+            p = x
+            q = y
+            line = "2 ${fmt_f(e.side.cx)} ${fmt_f(e.side.cy)} ${fmt_f(a.z)} 0 0 1 1 0 0 0 1 0 ${fmt_f(e.side.r)} "
+        } else {
+            let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
+            q = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            line = "1 ${fmt_f(a.x)} ${fmt_f(a.y)} ${fmt_f(a.z)} ${fmt_f(dx / q)} ${fmt_f(dy / q)} ${fmt_f(dz / q)} "
+        }
+        let curve = w.add_c3d(line)
+        let off = std.f64.max(loose[from], loose[to])
+        let ring = if from == to { "0101100" } else { "0101000" }
+        edges.push(w.add_ts("Ed\n $off 1 1 0\n1  $curve 0 ${fmt_f(p)} ${fmt_f(q)}\n${pictures[k]}0\n\n$ring\n${tref("+", corners[from])} 0 ${tref("-", corners[to])} 0 *\n"))
+    }
+    let faces: Vec<str> = []
+    for k in 0..s.faces.len() {
+        let f = s.faces[k]
+        // A wall that looks to the middle of its arc is the back of a cylinder.
+        let sign = if !f.flat && f.side.turn < 0 { "-" } else { "+" }
+        let wires: Vec<str> = []
+        for ring in f.loops {
+            let way: Vec<str> = []
+            for i in 0..ring.len() {
+                let (e, ahead) = ring[i]
+                way.push(tref(if ahead == (s.edges[e].side.turn >= 0) { "+" } else { "-" }, edges[e]))
+                // The tip of a cone is an edge without a length, where its wall goes down and up again.
+                let next = ring[(i + 1) % ring.len()]
+                if f.grow == 0.0 || !s.edges[e].upright || next.0 != e || next.1 == ahead { continue }
+                let tip = if ahead { s.edges[e].b } else { s.edges[e].a }
+                let (from, to) = turn_of(f.side)
+                let line = w.add_c2d("1 0 ${fmt_f((s.spots[tip].z - f.z) * std.f64.sqrt(1.0 + f.grow * f.grow))} 1 0 ")
+                let point = w.add_ts("Ed\n 1e-07 1 1 1\n2  $line ${surfaces[k]} 0 ${fmt_f(from)} ${fmt_f(to)}\n0\n\n0101000\n${tref("+", corners[tip])} 0 ${tref("-", corners[tip])} 0 *\n")
+                // Walls of cones look to the middle: at the low end it runs with the clock of the face, turned round.
+                way.push(tref(if ahead { "+" } else { "-" }, point))
+            }
+            wires.push(tref(sign, w.wire(way)))
+        }
+        faces.push(tref(sign, w.face(surfaces[k], wires)))
+    }
+    let out: Vec<str> = []
+    for q in s.solids {
+        let whole = "So\n\n0100000\n"
+        for k in 0..=q.voids.len() {
+            let shell = "Sh\n\n0101100\n"
+            for f in (if k == 0 { q.faces.clone() } else { q.voids[k - 1].clone() }) { shell.push("${faces[f]} 0 ") }
+            shell.push("*\n")
+            whole.push("${tref("+", w.add_ts(shell))} 0 ")
+        }
+        whole.push("*\n")
+        out.push(tref("+", w.add_ts(whole)))
+    }
+    for f in s.sheets { out.push(tref("+", w.add_ts("Sh\n\n0101000\n${faces[f]} 0 *\n"))) }
+    out
+}
+
+/// Every product a compound in one of all.
+pub fn products_brep(all: [kicad_cli.solids.Product]) -> str {
+    let w = BrepWriter {}
+    let whole = "Co\n\n1100000\n"
+    for p in all {
+        let one = "Co\n\n1100000\n"
+        for s in drawn_shape(mut w, p.shape) { one.push("$s 0 ") }
+        one.push("*\n")
+        whole.push("${tref("+", w.add_ts(one))} 0 ")
+    }
+    whole.push("*\n")
+    let _ = w.add_ts(whole)
+    w.finish()
+}
+
+@derive(Copy)
+priv struct Seen { l: f64, d: f64, r: f64, u: f64, low: f64, high: f64 }
+
+priv fn seen(s: kicad_geom.stack.Shape, f: kicad_geom.stack.Face) -> Seen {
+    let b = Seen { l: 1e300, d: 1e300, r: -1e300, u: -1e300, low: 1e300, high: -1e300 }
+    for ring in f.loops { for (k, _ahead) in ring {
+        let e = s.edges[k]
+        for i in [e.a, e.b] {
+            let p = s.spots[i]
+            b.l = std.f64.min(b.l, p.x); b.r = std.f64.max(b.r, p.x)
+            b.d = std.f64.min(b.d, p.y); b.u = std.f64.max(b.u, p.y)
+            b.low = std.f64.min(b.low, p.z); b.high = std.f64.max(b.high, p.z)
+        }
+        if e.side.turn == 0 { continue }
+        for t in [0.125f64, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875] {
+            let (x, y) = kicad_geom.stack.along(e.side, t)
+            b.l = std.f64.min(b.l, x); b.r = std.f64.max(b.r, x)
+            b.d = std.f64.min(b.d, y); b.u = std.f64.max(b.u, y)
+        }
+    } }
+    b
+}
+
+priv const NEAR: f64 = 0.0000001
+
+priv fn chords(ring: [kicad_geom.arcs.Side]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for s in ring {
+        let n: u64 = if s.turn == 0 { 1 } else { 16 }
+        for k in 0..n { out.push(kicad_geom.stack.along(s, k.to_f64() / n.to_f64())) }
+    }
+    out
+}
+
+/// Whether a spot is in a ring or on it.
+priv fn holds(ring: [(f64, f64)], x: f64, y: f64) -> bool {
+    let inside = false
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+        if seg_dist2(x, y, p.0, p.1, q.0, q.1) <= 0.00000000000001 { return true }
+        if (p.1 > y) != (q.1 > y) && x < p.0 + (q.0 - p.0) * (y - p.1) / (q.1 - p.1) { inside = !inside }
+    }
+    inside
+}
+
+priv fn cross_over(a: [(f64, f64)], b: [(f64, f64)]) -> bool {
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[(i + 1) % a.len()])
+        for j in 0..b.len() {
+            let (r, s) = (b[j], b[(j + 1) % b.len()])
+            let one = (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+            let two = (q.0 - p.0) * (s.1 - p.1) - (q.1 - p.1) * (s.0 - p.0)
+            let three = (s.0 - r.0) * (p.1 - r.1) - (s.1 - r.1) * (p.0 - r.0)
+            let four = (s.0 - r.0) * (q.1 - r.1) - (s.1 - r.1) * (q.0 - r.0)
+            if (one > 0.0) != (two > 0.0) && (three > 0.0) != (four > 0.0) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a face touches the copper of a pad at its surface.
+priv fn meets(s: kicad_geom.stack.Shape, f: kicad_geom.stack.Face, pad: [(f64, f64)]) -> bool {
+    if !f.flat {
+        for p in chords([f.side]) { if holds(pad, p.0, p.1) { return true } }
+        if holds(pad, f.side.bx, f.side.by) { return true }
+        return cross_over([(f.side.ax, f.side.ay), (f.side.bx, f.side.by)], pad)
+    }
+    let rings: Vec<Vec<(f64, f64)>> = []
+    for ring in f.loops {
+        let sides: Vec<kicad_geom.arcs.Side> = []
+        for (k, ahead) in ring { sides.push(if ahead { s.edges[k].side } else { kicad_geom.stack.back(s.edges[k].side) }) }
+        rings.push(chords(sides))
+    }
+    for ring in rings {
+        for p in ring { if holds(pad, p.0, p.1) { return true } }
+        if cross_over(ring, pad) { return true }
+    }
+    if !holds(rings[0], pad[0].0, pad[0].1) { return false }
+    for k in 1..rings.len() { if holds(rings[k], pad[0].0, pad[0].1) { return false } }
+    true
+}
+
+/// The faces of every pad by name, counted through the file as OpenCASCADE goes through it.
+pub fn pad_faces(all: [kicad_cli.solids.Product]) -> Vec<(str, Vec<u64>)> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    // Pads by millimetre of the board. Most faces are small.
+    let grid: Map<(i64, i64), Vec<(u64, u64)>> = Map.new()
+    let rings: Map<(u64, u64), Vec<(f64, f64)>> = Map.new()
+    for i in 0..all.len() { for k in 0..all[i].probes.len() {
+        let p = all[i].probes[k]
+        grid.push_entry((std.f64.floor(p.x).to_i64(), std.f64.floor(p.y).to_i64()), (i, k))
+        rings.insert((i, k), chords(p.ring))
+    } }
+    if grid.is_empty() { return [] }
+    let number: u64 = 0
+    for i in 0..all.len() {
+        let s = all[i].shape
+        let order: Vec<u64> = []
+        for q in s.solids {
+            for f in q.faces { order.push(f) }
+            for v in q.voids { for f in v { order.push(f) } }
+        }
+        for f in s.sheets { order.push(f) }
+        for k in order {
+            let f = s.faces[k]
+            let at = number
+            number += 1
+            if !f.flat && f.side.turn != 0 { continue }
+            let b = seen(s, f)
+            for x in std.f64.floor(b.l - NEAR).to_i64()..std.f64.floor(b.r + NEAR).to_i64() + 1 {
+                for y in std.f64.floor(b.d - NEAR).to_i64()..std.f64.floor(b.u + NEAR).to_i64() + 1 {
+                    for (pi, pk) in grid.lookup((x, y)) ?? [] {
+                        let p = all[pi].probes[pk]
+                        if p.z < b.low - NEAR || p.z > b.high + NEAR || p.x < b.l - NEAR || p.x > b.r + NEAR || p.y < b.d - NEAR || p.y > b.u + NEAR { continue }
+                        if meets(s, f, rings.lookup((pi, pk)) ?? []) { out.push_entry(p.name.clone(), at) }
+                    }
+                }
+            }
+        }
+    }
+    let names = out.keys()
+    names.sort()
+    let list: Vec<(str, Vec<u64>)> = []
+    for name in names { list.push((name.clone(), out.lookup(name) ?? [])) }
+    list
+}
+
+/// Corners, edges, faces and solids of a shape in the order OpenCASCADE numbers what it finds.
+fn topology(brep: str) -> [Vec<u64>; 4] {
+    let found: [Vec<u64>; 4] = [[], [], [], []]
+    let start = (brep.find("\nTShapes ") ?? return found) + 9
+    let line = start
+    while line < brep.len() && brep.byte(line) != 10 { line += 1 }
+    // What every shape is and what is under it. They are written from the last number down.
+    let kinds: Vec<u8> = []
+    let from: Vec<u64> = []
+    let under: Vec<u64> = []
+    let i = line + 1
+    let begin = i
+    let kind: u8 = 0
+    while i < brep.len() {
+        let end = i
+        while end < brep.len() && brep.byte(end) != 10 { end += 1 }
+        let one = brep[i..end]
+        if kinds.is_empty() || kind == 0 {
+            let next: u8 = if one == "Ve" { 1 } else if one == "Ed" { 2 } else if one == "Fa" { 3 } else if one == "So" { 4 } else if one == "Wi" || one == "Sh" || one == "Co" || one == "CS" { 5 } else { 0 }
+            if next == 0 { if i > begin && !one.is_empty() { break } } else {
+                kind = next
+                kinds.push(kind)
+                from.push(under.len())
+            }
+        } else if !one.is_empty() && (one.byte(0) == '+' || one.byte(0) == '-' || one.byte(0) == '*') {
+            let k = i
+            while k < end {
+                if brep.byte(k) == '+' || brep.byte(k) == '-' {
+                    let n: u64 = 0
+                    k += 1
+                    while k < end && brep.byte(k) >= '0' && brep.byte(k) <= '9' { n = n * 10 + (brep.byte(k) - '0').to_u64(); k += 1 }
+                    under.push(n)
+                }
+                if k < end && brep.byte(k) == '*' { kind = 0 }
+                k += 1
+            }
+        }
+        i = end + 1
+    }
+    from.push(under.len())
+    let total = kinds.len()
+    if total == 0 { return found }
+    let named: Vec<bool> = Vec.filled(total + 1, false)
+    let stack: Vec<u64> = [1]
+    let count: u64 = 0
+    while (try stack.pop()).ok() is .Some(id) {
+        if id == 0 || id > total || named[id] { continue }
+        named[id] = true
+        count += 1
+        let k = total - id
+        if kinds[k] < 5 { found[kinds[k].to_u64() - 1].push(count) }
+        let n = from[k + 1]
+        while n > from[k] { n -= 1; stack.push(under[n]) }
+    }
+    found
+}
+
+fn xao_text(brep: str, name: str, groups: [(str, Vec<u64>)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(brep.len() + 4096)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XAO version=\"1.0\" author=\"KiCad\">\n  <geometry name=\"${xml_escape(if name.is_empty() { "board" } else { name })}\">\n    <shape format=\"BREP\"><![CDATA[")
+    out.push_str(brep)
+    out.push_str("]]></shape>\n    <topology>\n")
+    let found = topology(brep)
+    for (k, all, one) in [(0u64, "vertices", "vertex"), (1, "edges", "edge"), (2, "faces", "face"), (3, "solids", "solid")] {
+        out.push_str("      <$all count=\"${found[k].len()}\">\n")
+        for i in 0..found[k].len() { out.push_str("        <$one index=\"$i\" name=\"\" reference=\"${found[k][i]}\"/>\n") }
+        out.push_str("      </$all>\n")
+    }
+    out.push_str("    </topology>\n  </geometry>\n  <groups count=\"${groups.len()}\">\n")
+    for g in groups {
+        out.push_str("    <group name=\"${xml_escape(g.0)}\" dimension=\"face\" count=\"${g.1.len()}\">\n")
+        for f in g.1 { out.push_str("      <element index=\"$f\"/>\n") }
+        out.push_str("    </group>\n")
+    }
+    out.push_str("  </groups>\n  <fields count=\"0\"/>\n</XAO>\n")
+    out.to_str() ?? ""
+}
+
+priv fn straight(ax: f64, ay: f64, bx: f64, by: f64) -> kicad_geom.arcs.Side { kicad_geom.arcs.Side { ax, ay, bx, by } }
+
+test "an XAO file counts corners, edges, faces and solids" {
+    let shape = kicad_geom.stack.Shape {}
+    let square: Vec<kicad_geom.arcs.Side> = [straight(0.0, 0.0, 2.0, 0.0), straight(2.0, 0.0, 2.0, 2.0), straight(2.0, 2.0, 0.0, 2.0), straight(0.0, 2.0, 0.0, 0.0)]
+    kicad_geom.stack.raised([kicad_geom.stack.Block { rings: [square.clone()], low: 0.0, high: 1.0 }, kicad_geom.stack.Block { rings: [[kicad_geom.arcs.hoop(1.0, 1.0, 0.5)]], low: -1.0, high: 2.0, cut: true }], mut shape)?
+    let probe = kicad_cli.solids.Probe { name: "Pad_F_R1_1_A", x: 1.0, y: 1.0, z: 1.0, ring: square.clone() }
+    let all = [kicad_cli.solids.Product { tail: "pad", look: kicad_cli.solids.Look { rgb: [0.5, 0.5, 0.5] }, shape, probes: [probe] }]
+    let text = xao_text(products_brep(all), "a", pad_faces(all))
+    for line in ["<vertices count=\"10\">", "<edges count=\"15\">", "<faces count=\"7\">", "<solids count=\"1\">", "<solid index=\"0\" name=\"\" reference=\"3\"/>", "<group name=\"Pad_F_R1_1_A\" dimension=\"face\" count=\"1\">"] { assert text.contains(line) }
+}
