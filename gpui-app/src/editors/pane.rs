@@ -186,6 +186,11 @@ fn nearest_target(aim: &RouteAim, head: XY) -> Option<crate::engine::RouteTarget
 /// Which revision and which copy of a sheet, and its free ends.
 type FreeEnds = Option<((u64, Option<(String, String)>), Vec<crate::engine::LooseEnd>)>;
 
+fn nearest_first(ends: &mut [crate::engine::LooseEnd], raw: XY, at: XY) {
+    let far = |p: XY, q: XY| (p[0] - q[0]).hypot(p[1] - q[1]);
+    ends.sort_by(|a, b| (far(a.at, at) >= 1e-4).cmp(&(far(b.at, at) >= 1e-4)).then(far(a.at, raw).total_cmp(&far(b.at, raw))));
+}
+
 struct Pick<'a> {
     free_ends: &'a mut FreeEnds,
     aim: Option<&'a RouteAim>,
@@ -210,7 +215,8 @@ impl Pick<'_> {
     }
 }
 impl Pick<'_> {
-    /// The free ends at `at`, or as close to `raw` as the pointer reaches.
+    /// The free ends at `at`, or as close to `raw` as the pointer reaches: the one on the grid point first,
+    /// then the nearest.
     fn ends_at(&mut self, raw: XY, at: XY) -> Vec<crate::engine::LooseEnd> {
         let now = (self.doc.revision(), self.doc.shown_copy());
         if self.free_ends.as_ref().is_none_or(|f| f.0 != now) {
@@ -219,7 +225,9 @@ impl Pick<'_> {
         }
         let far = |p: XY, q: XY| (p[0] - q[0]).hypot(p[1] - q[1]);
         let near = |e: &&crate::engine::LooseEnd| far(e.at, at) < 1e-4 || far(e.at, raw) <= self.tolerance;
-        self.free_ends.iter().flat_map(|f| &f.1).filter(near).cloned().collect()
+        let mut found: Vec<_> = self.free_ends.iter().flat_map(|f| &f.1).filter(near).cloned().collect();
+        nearest_first(&mut found, raw, at);
+        found
     }
     /// The free end a click here would start from.
     fn start_at(&mut self, raw: XY, at: XY) -> Option<(XY, Starts)> {
@@ -423,6 +431,8 @@ impl Sheet {
         self.show_origins();
         self.show_unrouted(Default::default());
         self.stale = true;
+        // A variable of the project can have changed what a label is called.
+        self.free_ends = None;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
         let doc = &mut self.doc;
@@ -5318,6 +5328,20 @@ mod tests {
         assert!(!sheet_document_matches(&tree, child, "unrelated.kicad_sch"));
     }
 
+    #[test]
+    fn the_free_end_on_the_grid_point_comes_first() {
+        let end = |x: f64| crate::engine::LooseEnd { owner: 1, at: [x, 10.], starts: Starts::Wire };
+        // Zoomed out both ends of a short wire are within reach.
+        for mut ends in [[end(10.), end(11.)], [end(11.), end(10.)]] {
+            nearest_first(&mut ends, [11., 10.], [11., 10.]);
+            assert_eq!(ends[0], end(11.));
+            // Neither is on the grid: the nearer one.
+            nearest_first(&mut ends, [10.4, 10.], [10.5, 10.]);
+            assert_eq!(ends[0], end(10.));
+            nearest_first(&mut ends, [10.4, 10.], [11., 10.]);
+            assert_eq!(ends[0], end(11.));
+        }
+    }
     #[test]
     fn routing_guide_and_toggle_follow_the_same_nearest_endpoint() {
         use crate::engine::RouteTarget;
