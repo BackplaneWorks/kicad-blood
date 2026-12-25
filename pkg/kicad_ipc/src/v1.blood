@@ -260,8 +260,6 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let at = if spec.len() == 0 && c.kind.ends_with("Commit") {
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
-    } else if uint(spec, 1) == DOC_SCH {
-        match find_doc_spec(s, spec) { .Some(idx) => Option.Some(idx), .None => schematic_root_index(mut s, text(spec, 4)) }
     } else { find_doc_spec(s, spec) }
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
@@ -366,8 +364,8 @@ priv fn dir_matches(doc_dir: str, want_dir: str) -> bool {
     trim_trailing_slash(doc_dir) == trim_trailing_slash(want_dir)
 }
 
-/// Resolves a DocumentSpecifier across multiple open boards and schematics using
-/// filename/path and optional project specifier before falling back to `find_doc`.
+/// A supplied project is part of the document identity. After close, a stale
+/// request must never fall through to a different project's board or sheet.
 priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
     let kind = uint(spec, 1)
     let file = text(spec, 4)
@@ -382,6 +380,7 @@ priv fn find_doc_spec(s: Server, spec: [u8]) -> Option<u64> {
             if !dir_matches(s.docs[i].dir, proj_dir) { continue }
             return .Some(i)
         }
+        return .None
     }
     find_doc(s, kind, file)
 }
@@ -1746,7 +1745,12 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         put_text(mut spec_root, 4, "root.kicad_sch")
         put_message(mut close_root, 1, spec_root)
         let close_call = Call { kind: "kiapi.common.commands.CloseDocument", client: "c", actor: "a", arrived: 0, now: 2 }
+        let stale_root = std.bytes.Bytes.new()
+        put_message(mut stale_root, 1, specifier(s.docs[2], 2))
+        let stale_board = std.bytes.Bytes.new()
+        put_message(mut stale_board, 1, specifier(s.docs[0], 2))
         assert run_v1(mut s, close_call, close_root.view_of()).code == OK
+        assert run_v1(mut s, close_call, stale_root.view_of()).code == unhandled(close_call.kind).code
         let schs_after = open_documents(s, call, DOC_SCH)
         assert schs_after.code == OK && every(schs_after.body.view_of(), 1).len() == 1
         assert open_documents(s, call, DOC_PCB).code == OK
@@ -1758,5 +1762,11 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         assert every(open_documents(s, call, DOC_PCB).body.view_of(), 1).len() == 1
         assert find_doc_spec(s, spec_b.view_of()).is_some()
         assert find_doc_spec(s, spec_a.view_of()).is_none()
+        std.sys.Fs.make_dir_all("/second")?
+        std.sys.write_text("/second/board_a.kicad_pcb", pcb_b)?
+        assert preload(mut s, "/second/board_a.kicad_pcb").is_none()
+        assert run_v1(mut s, close_call, stale_board.view_of()).code == unhandled(close_call.kind).code
+        assert find_doc(s, DOC_PCB, "/second/board_a.kicad_pcb").is_some()
+        assert s.docs.len() == 3
     }
 }
