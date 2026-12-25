@@ -18,6 +18,8 @@ use std::{
 pub enum FileKind {
     Schematic,
     Board,
+    MultiBoardSchematic,
+    MultiBoardAssembly,
     SymbolLibrary,
     Footprint,
     /// A folder of footprints or of unpacked symbols; it opens in the tree, not in an editor.
@@ -32,6 +34,8 @@ impl FileKind {
         match self {
             Self::Schematic => Some(Icon::Schematic),
             Self::Board => Some(Icon::Pcb),
+            Self::MultiBoardSchematic => Some(Icon::Hierarchy),
+            Self::MultiBoardAssembly => Some(Icon::View3d),
             Self::SymbolLibrary => Some(Icon::SymbolEditor),
             Self::Footprint => Some(Icon::FootprintEditor),
             Self::Library => Some(Icon::Folder),
@@ -90,8 +94,11 @@ pub fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
 }
 
 impl Project {
-    /// Reads a project from its `.kicad_pro`, or from any design file or folder holding exactly one.
+    /// Reads a project from its `.kicad_pro`, or from any design file (including `.kicad_mbsch`/`.kicad_mbasm`) or folder holding one.
     pub fn load(path: &Path) -> Result<Self, String> {
+        let is_mb = path
+            .extension()
+            .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
         let file = if path.extension().is_some_and(|e| e == "kicad_pro") {
             path.to_path_buf()
         } else {
@@ -100,7 +107,26 @@ impl Project {
             let mut found = if twin.is_file() { vec![twin] } else { sorted(dir, "kicad_pro") };
             match found.len() {
                 1 => found.remove(0),
-                0 => return Err(format!("{} holds no KiCad project", dir.display())),
+                0 => {
+                    if is_mb && path.is_file() {
+                        path.to_path_buf()
+                    } else {
+                        let mb: Vec<_> = sorted(dir, "kicad_mbsch")
+                            .into_iter()
+                            .chain(sorted(dir, "kicad_mbasm"))
+                            .collect();
+                        if mb.len() == 1 {
+                            mb[0].clone()
+                        } else if mb.len() > 1 {
+                            mb.iter()
+                                .find(|p| p.extension().is_some_and(|e| e == "kicad_mbsch"))
+                                .cloned()
+                                .unwrap_or_else(|| mb[0].clone())
+                        } else {
+                            return Err(format!("{} holds no KiCad project", dir.display()));
+                        }
+                    }
+                }
                 n => return Err(format!("{} holds {n} projects, open one of them", dir.display())),
             }
         };
@@ -108,6 +134,9 @@ impl Project {
             return Err(format!("{} does not exist", file.display()));
         }
         let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let standalone_mb = file
+            .extension()
+            .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
         let mut entries = Vec::new();
         let section = |entries: &mut Vec<Entry>, label: &str| {
             entries.push(Entry {
@@ -128,20 +157,68 @@ impl Project {
             depth,
         };
 
-        section(&mut entries, "Schematic");
-        let root = file.with_extension("kicad_sch");
-        entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
-        let mut seen = BTreeSet::from([root.clone()]);
-        sheets(&root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
-
-        section(&mut entries, "Boards");
-        let main = file.with_extension("kicad_pcb");
-        entries.push(entry(FileKind::Board, stem(&main), file_name(&main), main.clone(), 1));
-        for p in sorted(&dir, "kicad_pcb").into_iter().filter(|p| *p != main) {
-            entries.push(entry(FileKind::Board, stem(&p), file_name(&p), p, 1));
+        let mbsch_files = sorted(&dir, "kicad_mbsch");
+        let mbasm_files = sorted(&dir, "kicad_mbasm");
+        if !mbsch_files.is_empty() || !mbasm_files.is_empty() {
+            section(&mut entries, "Multi-Board");
+            for p in &mbsch_files {
+                entries.push(entry(FileKind::MultiBoardSchematic, stem(p), file_name(p), p.clone(), 1));
+                if let Ok(mb) = super::multiboard::load_schematic(p) {
+                    for m in &mb.modules {
+                        let title = if m.title.is_empty() { m.id.as_str() } else { m.title.as_str() };
+                        if !m.schematic.is_empty() {
+                            let child = super::multiboard::resolve_rel(&mb.base, &m.schematic);
+                            entries.push(entry(
+                                FileKind::Schematic,
+                                format!("{title} (Schematic)"),
+                                file_name(&child),
+                                child,
+                                2,
+                            ));
+                        }
+                        if !m.pcb.is_empty() {
+                            let child = super::multiboard::resolve_rel(&mb.base, &m.pcb);
+                            entries.push(entry(
+                                FileKind::Board,
+                                format!("{title} (PCB)"),
+                                file_name(&child),
+                                child,
+                                2,
+                            ));
+                        }
+                    }
+                }
+            }
+            for p in &mbasm_files {
+                entries.push(entry(FileKind::MultiBoardAssembly, stem(p), file_name(p), p.clone(), 1));
+            }
         }
-        for p in sorted(&dir, "kicad_dru") {
-            entries.push(entry(FileKind::Rules, "Design rules".into(), file_name(&p), p, 1));
+
+        let mut seen = BTreeSet::new();
+        if !standalone_mb {
+            section(&mut entries, "Schematic");
+            let root = file.with_extension("kicad_sch");
+            entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
+            seen.insert(root.clone());
+            sheets(&root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
+
+            section(&mut entries, "Boards");
+            let main = file.with_extension("kicad_pcb");
+            entries.push(entry(FileKind::Board, stem(&main), file_name(&main), main.clone(), 1));
+            for p in sorted(&dir, "kicad_pcb").into_iter().filter(|p| *p != main) {
+                entries.push(entry(FileKind::Board, stem(&p), file_name(&p), p, 1));
+            }
+            for p in sorted(&dir, "kicad_dru") {
+                entries.push(entry(FileKind::Rules, "Design rules".into(), file_name(&p), p, 1));
+            }
+        } else {
+            let local_pcbs = sorted(&dir, "kicad_pcb");
+            if !local_pcbs.is_empty() {
+                section(&mut entries, "Boards");
+                for p in local_pcbs {
+                    entries.push(entry(FileKind::Board, stem(&p), file_name(&p), p, 1));
+                }
+            }
         }
 
         // Schematics nothing refers to are easy to edit by mistake, so they are named as such.
@@ -830,6 +907,40 @@ mod tests {
             got,
             [("a", 1, false), ("Left", 2, false), ("Again", 3, false), ("Right", 2, false), ("Again", 3, false), ("Gone", 2, true), ("old", 1, false)]
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn multiboard_project_lists_mbsch_mbasm_and_child_boards() {
+        let d = dir("multiboard");
+        std::fs::create_dir_all(d.join("child")).unwrap();
+        std::fs::write(d.join("child/main.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::write(d.join("child/main.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(
+            d.join("sys.kicad_mbsch"),
+            r#"(kicad_mbsch
+  (version 20261208)
+  (title "Sys")
+  (module "m1"
+    (title "Main")
+    (schematic "child/main.kicad_sch")
+    (pcb "child/main.kicad_pcb")
+  )
+)"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("sys.kicad_mbasm"),
+            r#"(kicad_mbasm (version 20261208) (name "Asm"))"#,
+        )
+        .unwrap();
+
+        let p = Project::load(&d.join("sys.kicad_mbsch")).unwrap();
+        assert_eq!(p.name(), "sys");
+        assert!(p.entries.iter().any(|e| e.kind == FileKind::MultiBoardSchematic && e.label == "sys"));
+        assert!(p.entries.iter().any(|e| e.kind == FileKind::MultiBoardAssembly && e.label == "sys"));
+        assert!(p.entries.iter().any(|e| e.kind == FileKind::Schematic && e.depth == 2 && !e.missing));
+        assert!(p.entries.iter().any(|e| e.kind == FileKind::Board && e.depth == 2 && !e.missing));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
