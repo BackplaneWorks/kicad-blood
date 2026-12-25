@@ -447,3 +447,35 @@ fn a_part_with_dimensions_on_a_real_board() {
     }
     doc.save().unwrap();
 }
+
+/// Everything on a board is turned about the points and by the angles of KICAD_TEST_TURNS, `x,y,degrees;...`, and
+/// saved. With KICAD_TEST_EXACTLY that goes through Move exactly.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_TURNS and the real Blood library"]
+fn all_items_of_a_real_board_turn() {
+    let mut doc = Document::open(&std::path::PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    for turn in std::env::var("KICAD_TEST_TURNS").unwrap().split(';') {
+        let [x, y, degrees] = turn.split(',').map(|v| v.parse().unwrap()).collect::<Vec<f64>>()[..] else { panic!() };
+        let mut ids: Vec<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| doc.uuid(id).is_ok());
+        let before = doc.text().unwrap();
+        let edit = if std::env::var_os("KICAD_TEST_EXACTLY").is_some() {
+            let place = crate::editors::tools::Place { about: Some([x, y]), degrees, ..Default::default() };
+            let copies = ids.iter().map(|&id| (id, place)).collect();
+            assert_eq!(doc.apply(&Edit::Arrange { moves: vec![], copies, renumber: false }).unwrap().len(), 2 * ids.len());
+            doc.undo().unwrap();
+            Edit::Arrange { moves: ids.iter().map(|&id| (id, place)).collect(), copies: vec![], renumber: false }
+        } else {
+            Edit::Rotate { ids, center: [x, y], degrees }
+        };
+        doc.apply(&edit).unwrap();
+        let after = doc.text().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        doc.redo().unwrap();
+        assert!(doc.text().unwrap() == after);
+    }
+    doc.save().unwrap();
+}
