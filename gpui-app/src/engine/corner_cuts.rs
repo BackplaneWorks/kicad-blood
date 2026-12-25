@@ -311,7 +311,7 @@ impl Doc {
             if !a.contains(&c) || !b.contains(&c) || lines[i].track != lines[j].track {
                 continue;
             }
-            let layer = |k: usize| lines[k].node.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+            let layer = |k: usize| super::exposed::copper(&lines[k].node).unwrap_or_default();
             if lines[i].track && layer(i) != layer(j) {
                 continue;
             }

@@ -595,7 +595,7 @@ impl BoardSetup {
     fn stack_value(&self, row: usize, key: &str, value: String) -> Result<String, String> {
         let of = |r: usize, k: &str| self.entries(Table::Stack).get(r).and_then(|e| e[k].as_str()).unwrap_or_default().to_owned();
         match key {
-            "name" if (0..self.rows(Table::Stack)).any(|r| r != row && of(r, "name").eq_ignore_ascii_case(&value)) => Err(format!("There already is a stack \"{value}\"")),
+            "name" if (0..self.rows(Table::Stack)).any(|r| r != row && of(r, "name").to_lowercase() == value.to_lowercase()) => Err(format!("There already is a stack \"{value}\"")),
             "start_layer" | "end_layer" => {
                 let layer = self.copper_names().into_iter().find(|l| l.eq_ignore_ascii_case(&value)).ok_or_else(|| format!("{value} is not a copper layer of this board"))?;
                 let other = of(row, if key == "start_layer" { "end_layer" } else { "start_layer" });
@@ -1139,6 +1139,14 @@ impl BoardSetup {
                         let whose = if table == Table::Class { format!("{}: the", self.class_name(row)) } else { "A".into() };
                         return Some((tab, format!("{whose} via hole of {hole} mm does not fit in a {size} mm via"), 0));
                     }
+                }
+            }
+            // One without a size of its own takes the next via's when it is placed, and is looked at then.
+            for stack in self.entries(Table::Stack).iter().filter(|s| s["use_netclass"] != true) {
+                let of = |k: &str| stack[k].as_f64().filter(|v| *v > 0.);
+                if let (Some(size), Some(hole)) = (of("via_size"), of("via_drill")) && hole >= size {
+                    let name = stack["name"].as_str().unwrap_or_default();
+                    return Some((Tab::Stacks, format!("{name}: the via hole of {hole} mm does not fit in a {size} mm via"), 0));
                 }
             }
             if self.entries(Table::Pattern).iter().any(|p| p["pattern"] == "") {

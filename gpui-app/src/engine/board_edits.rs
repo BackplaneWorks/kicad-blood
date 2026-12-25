@@ -1155,11 +1155,25 @@ impl Doc {
                 if matches!(kind.as_str(), "segment" | "arc" | "zone") && !value.ends_with(".Cu") && n.get("keepout").is_none() {
                     return Err(format!("{value} is not copper"));
                 }
+                if exposed::is_open(n) && value.ends_with(".Cu") {
+                    let margin = exposed::margin(n);
+                    exposed::lay(n, value, true, margin);
+                    return Ok(());
+                }
                 n.items_mut().retain(|c| c.key() != "layers");
                 n.set(list("layer", [quote(value)]));
                 if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
                     t.set(list("layer", [quote(value)]));
                 }
+            }
+            "Soldermask opening" | "Soldermask margin" if matches!(kind.as_str(), "segment" | "arc") => {
+                let copper = exposed::copper(n).filter(|l| exposed::mask_over(l).is_some()).ok_or("There is no solder mask over an inner layer")?;
+                let (open, margin) = match key {
+                    "Soldermask opening" => (yes(value)?, exposed::margin(n)),
+                    _ if value.trim().is_empty() => (exposed::is_open(n), None),
+                    _ => (true, Some(length(value)?)),
+                };
+                exposed::lay(n, &copper, open, margin);
             }
             "Net" => {
                 if kind != "zone" {
@@ -1300,8 +1314,15 @@ impl Doc {
             add("Angle", num(a.unwrap_or(0.)).text());
         }
         if kind != "footprint" && kind != "via" {
-            if let Some(l) = of(n, "layer") {
-                add("Layer", l);
+            let track = matches!(kind, "segment" | "arc");
+            if let Some(l) = if track { exposed::copper(n) } else { of(n, "layer") } {
+                add("Layer", l.clone());
+                if track && exposed::mask_over(&l).is_some() {
+                    add("Soldermask opening", if exposed::is_open(n) { "yes" } else { "no" }.into());
+                    if exposed::is_open(n) {
+                        add("Soldermask margin", exposed::margin(n).map_or(String::new(), |m| num(m).text()));
+                    }
+                }
             }
         }
         if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && n.get("keepout").is_none() {

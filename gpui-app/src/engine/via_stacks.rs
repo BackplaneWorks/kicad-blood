@@ -280,7 +280,7 @@ impl Doc {
         };
         let step = |n: &Sexpr| match n.key() {
             "via" => n.get("layers").map(|l| (true, [l.arg(0), l.arg(1)])),
-            _ => n.get("layer").map(|l| (false, [l.arg(0), String::new()])),
+            _ => exposed::copper(n).map(|l| (false, [l, String::new()])),
         };
         let reused = |new: &(bool, [String; 2])| old.iter().find(|(_, n)| step(n).as_ref() == Some(new)).and_then(|(_, n)| identity(n)).map(|u| u.arg(0));
         let id = |new: Option<String>| sexpr::list("uuid", [quote(&new.unwrap_or_else(|| uuid().text()))]);
@@ -382,7 +382,7 @@ impl Doc {
         };
         let joins = |t: &&Sexpr| {
             let (Some(a), Some(b)) = (t.xy("start"), t.xy("end")) else { return false };
-            a != b && at.contains(&a) && at.contains(&b) && order[first + 1..=last].contains(&of(t, "layer")) && of(t, "net") == of(top, "net")
+            a != b && at.contains(&a) && at.contains(&b) && order[first + 1..=last].contains(&exposed::copper(t).unwrap_or_default()) && of(t, "net") == of(top, "net")
         };
         let names: Vec<String> = hops.values().chain(tracks.iter().filter(joins)).filter_map(identity).map(|u| u.arg(0)).collect();
         // Its items stay as they are, in hand.
