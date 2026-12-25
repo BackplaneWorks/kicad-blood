@@ -1,0 +1,216 @@
+namespace kicad_import
+
+// Copper of a component that touches one of its pads becomes part of that pad's net and number.
+
+/// How closely two shapes are looked at to tell whether they touch.
+const CLOSE: i64 = 500
+
+struct Cover { area: kicad_plot.PolySet, low: kicad_plot.P, high: kicad_plot.P }
+
+fn cover(move area: kicad_plot.PolySet) -> Cover {
+    let all: Vec<kicad_plot.P> = []
+    for p in area.polys { if !p.is_empty() { let (a, c) = bounds(p[0]); all.push(a); all.push(c) } }
+    let (low, high) = bounds(all)
+    Cover { area, low, high }
+}
+
+fn meets(a: Cover, b: Cover) -> bool {
+    if a.area.polys.is_empty() || b.area.polys.is_empty() { return false }
+    if a.high.x < b.low.x || b.high.x < a.low.x || a.high.y < b.low.y || b.high.y < a.low.y { return false }
+    !a.area.with(kicad_plot.Joining.Intersect, b.area).polys.is_empty()
+}
+
+/// Which of a pad's lands a copper layer has.
+fn Pad.land_on(p: Pad, layer: i64) -> u64 {
+    if p.mode == 0 || layer == F_CU { return 0 }
+    if p.mode == 1 { return if layer == B_CU { 2 } else { 1 } }
+    for i in 0..p.lands.len() { if p.lands[i].layer == layer { return i } }
+    0
+}
+
+/// Where a pad's shape stands: its place and its offset.
+fn Pad.spot(p: Pad, which: u64) -> kicad_plot.P {
+    let o = p.lands[which].offset
+    if o.x == 0 && o.y == 0 { return p.at }
+    plus(p.at, kicad_plot.spin_about(o, pt(0, 0), p.angle))
+}
+
+/// The area of a pad's copper on a layer, kept inside the real one.
+fn Pad.area(p: Pad, layer: i64, error: i64) -> kicad_plot.PolySet {
+    let out = kicad_plot.PolySet.new()
+    let n = p.land_on(layer)
+    let l = p.lands[n].clone()
+    let at = p.spot(n)
+    let none: [bool; 4] = [false, false, false, false]
+    let short = std.num.min(l.size.x, l.size.y)
+    match l.look {
+        .Circle => out.circle(at, l.size.x / 2, error, 0),
+        .Box => out.slab(at, l.size, p.angle, 0, 0, 0, error),
+        .Oval => {
+            let off = if l.size.x > l.size.y { pt((l.size.x - l.size.y) / 2, 0) } else { pt(0, (l.size.y - l.size.x) / 2) }
+            off = kicad_plot.spin_about(off, pt(0, 0), p.angle)
+            out.oval(minus(at, off), plus(at, off), short, error, 0)
+        }
+        .Soft => out.soft(at, l.size, p.angle, nearest(l.ratio * short.to_f64()), 0.0, none, 0, error),
+        .Cut => { let all: [bool; 4] = [true, true, true, true]; out.soft(at, l.size, p.angle, 0, l.chamfer, all, 0, error) }
+        .Custom => {
+            if l.anchor_box { out.slab(at, l.size, p.angle, 0, 0, 0, error) } else { out.circle(at, l.size.x / 2, error, 0) }
+            for d in l.parts {
+                let one = d.area(error)
+                one.place(p.angle, at)
+                out = out.with(kicad_plot.Joining.Union, one)
+            }
+        }
+    }
+    out
+}
+
+struct Reach { known: Map<u64, Cover> }
+
+fn reach_key(foot: u64, pad: u64, layer: i64) -> u64 { (foot * 0x1000000 + pad) * 256 + layer.to_u64() }
+
+/// The pad of a net that a shape touches on a layer.
+fn Board.touched(b: Board, mut r: Reach, foot: u64, layer: i64, net: u64, shape: Cover, except: u64) -> Option<u64> {
+    for i in 0..b.foots[foot].pads.len() {
+        if i == except { continue }
+        if b.foots[foot].pads[i].name.is_empty() || b.foots[foot].pads[i].net != net || !b.foots[foot].pads[i].layers.has(layer) { continue }
+        let key = reach_key(foot, i, layer)
+        if !r.known.contains(key) { r.known.insert(key, cover(b.foots[foot].pads[i].area(layer, CLOSE))) }
+        if r.known.get_view(key) is .Some(c) { if meets(shape, c) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Gives every copper layer of a pad a land of its own.
+fn Pad.split(mut p: Pad, copper: [i64]) {
+    if p.mode == 2 { return }
+    let all: Vec<Land> = []
+    for k in copper {
+        if !p.layers.has(k) { continue }
+        let l = p.lands[p.land_on(k)].clone()
+        l.layer = k
+        all.push(l)
+    }
+    p.lands = move all
+    p.mode = 2
+}
+
+/// Turns the pad's shape on a layer into one that others can be added to.
+fn Pad.open_up(mut p: Pad, layer: i64) {
+    let n = p.land_on(layer)
+    let look = p.lands[n].look
+    if look == Look.Custom { return }
+    if look == Look.Circle || look == Look.Box { p.lands[n].anchor_box = look == Look.Box; p.lands[n].look = Look.Custom; return }
+    let body = p.area(layer, FINE_ERROR)
+    let short = std.num.min(p.lands[n].size.x, p.lands[n].size.y)
+    if !body.polys.is_empty() {
+        let d = poly_of([ring_of(body.polys[0][0])], -1)
+        d.pen = 0
+        d.to_pad(p, n)
+        p.lands[n].parts.push(d)
+    }
+    p.lands[n].anchor_box = false
+    p.lands[n].size = pt(short, short)
+    p.lands[n].look = Look.Custom
+}
+
+/// Moves a shape from the board's coordinates to a pad's.
+fn Drawn.to_pad(mut d: Drawn, p: Pad, which: u64) {
+    let at = p.spot(which)
+    d.shift(pt(-at.x, -at.y))
+    d.turn(pt(0, 0), -p.angle)
+    d.layer = -1
+    d.net = 0
+}
+
+fn Board.fold(mut b: Board, mut r: Reach, which: u64, pad: u64, copper: [i64]) {
+    let l = b.loose[which].layer
+    let foot = b.loose[which].foot
+    let shape = b.loose[which].shape.clone()
+    b.loose[which].done = true
+    let over = shape.area(FINE_ERROR, true).with(kicad_plot.Joining.Subtract, b.foots[foot].pads[pad].area(l, FINE_ERROR))
+    if over.polys.is_empty() { return }
+    if is_inner(l) {
+        let p = b.foots[foot].pads[pad].clone()
+        let count: u64 = 0
+        for k in copper { if p.layers.has(k) { count += 1 } }
+        if count >= 2 { p.split(copper) }
+        p.open_up(l)
+        let n = p.land_on(l)
+        shape.to_pad(p, n)
+        p.lands[n].parts.push(shape)
+        b.foots[foot].pads[pad] = move p
+        for k in copper { let _ = r.known.remove(reach_key(foot, pad, k)) }
+        return
+    }
+    if b.foots[foot].pads[pad].more {
+        shape.to_pad(b.foots[foot].pads[pad], 0)
+        b.foots[foot].pads[pad].lands[0].parts.push(shape)
+        let _ = r.known.remove(reach_key(foot, pad, l))
+        return
+    }
+    let body = shape.area(FINE_ERROR)
+    if body.polys.is_empty() { return }
+    let p = shaped_pad(body.polys[0][0][0], b.foots[foot].pads[pad].net, layers_of([l]), 1)
+    p.name = b.foots[foot].pads[pad].name.clone()
+    p.more = true
+    p.lands[0].full = true
+    shape.to_pad(p, 0)
+    p.lands[0].parts.push(shape)
+    b.foots[foot].pads.push(p)
+}
+
+/// Takes components' copper into their pads, over and over until nothing more touches.
+fn Board.fold_copper(mut b: Board) fails { Broken } {
+    let copper = copper_of(b.copper)
+    let r = Reach { known: Map.new() }
+    let shapes: Vec<Cover> = []
+    for l in b.loose { shapes.push(cover(l.shape.area(CLOSE))) }
+    let taken: Vec<bool> = Vec.filled(b.loose_vias.len(), false)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..b.loose.len() {
+            if b.loose[i].done || !b.enabled.has(b.loose[i].layer) { continue }
+            if b.touched(mut r, b.loose[i].foot, b.loose[i].layer, b.loose[i].net, shapes[i], NO_ENTRY) is .Some(pad) { b.fold(mut r, i, pad, copper); changed = true }
+        }
+        for i in 0..taken.len() {
+            if taken[i] { continue }
+            let (foot, v) = b.loose_vias[i].clone()
+            let net = b.net(v.net)?
+            for k in b.enabled.both(ALL_COPPER).list() {
+                let land = kicad_plot.PolySet.new()
+                land.circle(v.at, v.on(b.spot(k), k) / 2, CLOSE, 0)
+                let .Some(pad) = b.touched(mut r, foot, k, net, cover(land), NO_ENTRY) else { continue }
+                let made = b.via_pad(foot, v, b.foots[foot].pads[pad].name)?
+                b.foots[foot].pads.push(made)
+                taken[i] = true
+                changed = true
+                break
+            }
+        }
+        for foot in 0..b.parts {
+            for i in 0..b.foots[foot].pads.len() {
+                if !b.foots[foot].pads[i].name.is_empty() || b.foots[foot].pads[i].net == 0 { continue }
+                for k in b.foots[foot].pads[i].layers.both(ALL_COPPER).list() {
+                    let mine = cover(b.foots[foot].pads[i].area(k, CLOSE))
+                    let .Some(pad) = b.touched(mut r, foot, k, b.foots[foot].pads[i].net, mine, i) else { continue }
+                    b.foots[foot].pads[i].name = b.foots[foot].pads[pad].name.clone()
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    for l in std.mem.take(mut b.loose) {
+        if l.done { continue }
+        match l.from {
+            .Track(t) => b.track_on_board(t, l.layer)?,
+            .Arc(a) => b.arc_on_board(a, l.layer)?,
+            .Fill(f) => b.block_on_board(f, l.layer)?,
+            .Region(a, index) => b.region_in_foot_on(l.foot, a, l.layer, index)?,
+        }
+    }
+    let vias = std.mem.take(mut b.loose_vias)
+    for i in 0..vias.len() { if !taken[i] { let (_, v) = vias[i].clone(); b.add_via(v)? } }
+}

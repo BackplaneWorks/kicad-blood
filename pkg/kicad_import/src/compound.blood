@@ -1,0 +1,169 @@
+namespace kicad_import
+
+// Microsoft's compound file, a small file system in one file, which Altium keeps its boards in.
+
+/// A file that cannot be read, in KiCad's words.
+pub struct Broken { pub what: str }
+
+/// A compound file: every stream by its path, with `\` between the names.
+pub struct Compound {
+    data: Vec<u8>
+    fat: Vec<u64>
+    small_fat: Vec<u64>
+    small: Vec<u8>
+    sector: u64
+    small_sector: u64
+    limit: u64
+    places: Map<str, (u64, u64)>
+}
+
+const LAST: u64 = 0xFFFFFFFA
+const NO_ENTRY: u64 = 0xFFFFFFFF
+
+fn little(d: [u8], at: u64, n: u64) -> u64 {
+    if at + n > d.len() { return 0 }
+    let v: u64 = 0
+    for k in 0..n { v |= d[at + k].to_u64() << (8 * k) }
+    v
+}
+
+pub fn is_compound(d: [u8]) -> bool {
+    d.len() >= 512 && little(d, 0, 8) == 0xE11AB1A1E011CFD0
+}
+
+/// Opens the file held in `data`.
+pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {
+    if !is_compound(data) { fail Broken { what: "Invalid file format" } }
+    let shift = little(data, 30, 2)
+    let small_shift = little(data, 32, 2)
+    if shift < 7 || shift > 16 || small_shift > shift { fail Broken { what: "File corrupted" } }
+    let sector = 1u64 << shift
+    let per = sector / 4
+    // Where the table of sectors is itself.
+    let tables: Vec<u64> = []
+    for k in 0..109u64 { let s = little(data, 76 + 4 * k, 4); if s < LAST { tables.push(s) } }
+    let next = little(data, 68, 4)
+    let guard = data.len() / sector + 2
+    while next < LAST && guard > 0 {
+        let at = (next + 1) * sector
+        for k in 0..per - 1 { let s = little(data, at + 4 * k, 4); if s < LAST { tables.push(s) } }
+        next = little(data, at + 4 * (per - 1), 4)
+        guard -= 1
+    }
+    let fat: Vec<u64> = Vec.with_capacity(tables.len() * per)
+    for t in tables { for k in 0..per { fat.push(little(data, (t + 1) * sector + 4 * k, 4)) } }
+    let c = Compound { data, fat, small_fat: [], small: [], sector, small_sector: 1u64 << small_shift, limit: little(data, 56, 4), places: Map.new() }
+    let names = c.big(little(c.data, 48, 4), 0xFFFFFFFFFFFF)
+    if names.len() < 128 { fail Broken { what: "File corrupted" } }
+    let links = c.big(little(c.data, 60, 4), 0xFFFFFFFFFFFF)
+    for k in 0..links.len() / 4 { c.small_fat.push(little(links, 4 * k, 4)) }
+    c.small = c.big(little(names, 116, 4), little(names, 120, 8))
+    let count = names.len() / 128
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let todo: Vec<(u64, str)> = [(little(names, 76, 4), "")]
+    while true {
+        let (id, folder) = todo.pop() catch { _ => break }
+        if id >= count || seen[id] { continue }
+        seen[id] = true
+        let at = 128 * id
+        let units: Vec<u8> = []
+        let long = std.num.min(little(names, at + 64, 2), 64)
+        for k in 0..long { units.push(names[at + k]) }
+        let name = wide_text(units, 0, long)
+        let path = if folder.is_empty() { name.clone() } else { "$folder\\$name" }
+        todo.push((little(names, at + 72, 4), folder.clone()))
+        todo.push((little(names, at + 68, 4), folder.clone()))
+        let kind = little(names, at + 66, 1)
+        if kind == 1 { todo.push((little(names, at + 76, 4), move path)) }
+        else if kind == 2 { c.places.insert(move path, (little(names, at + 116, 4), little(names, at + 120, 8))) }
+    }
+    c
+}
+
+fn Compound.big(c: Compound, first: u64, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let s = first
+    let guard = c.fat.len() + 1
+    while s < LAST && guard > 0 && out.len() < size {
+        let at = (s + 1) * c.sector
+        if at >= c.data.len() { break }
+        let n = std.num.min(std.num.min(c.sector, c.data.len() - at), size - out.len())
+        out.push_bytes(c.data[at..at + n])
+        s = if s < c.fat.len() { c.fat[s] } else { NO_ENTRY }
+        guard -= 1
+    }
+    out.into_vec()
+}
+
+pub fn Compound.has(c: Compound, path: str) -> bool { c.places.contains(path) }
+
+/// The bytes of a stream, or nothing when there is none by that name.
+pub fn Compound.stream(c: Compound, path: str) -> Option<Vec<u8>> {
+    let .Some(place) = c.places.lookup(path) else { return .None }
+    let (first, size) = place
+    if size >= c.limit { return .Some(c.big(first, size)) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let s = first
+    let guard = c.small_fat.len() + 1
+    while s < LAST && guard > 0 && out.len() < size {
+        let at = s * c.small_sector
+        if at >= c.small.len() { break }
+        let n = std.num.min(std.num.min(c.small_sector, c.small.len() - at), size - out.len())
+        out.push_bytes(c.small[at..at + n])
+        s = if s < c.small_fat.len() { c.small_fat[s] } else { NO_ENTRY }
+        guard -= 1
+    }
+    .Some(out.into_vec())
+}
+
+/// Text in two bytes a letter, up to the first zero.
+pub fn wide_text(d: [u8], at: u64, bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = at
+    let end = std.num.min(at + bytes, d.len())
+    while k + 1 < end {
+        let u = little(d, k, 2)
+        k += 2
+        if u == 0 { break }
+        if u >= 0xD800 && u < 0xDC00 && k + 1 < end {
+            let v = little(d, k, 2)
+            if v >= 0xDC00 && v < 0xE000 { k += 2; u = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00) }
+        }
+        put_letter(mut out, u)
+    }
+    out.into_str_lossy()
+}
+
+fn put_letter(mut out: std.bytes.Bytes, u: u64) {
+    if u < 0x80 { out.push_byte(u.to_u8()) }
+    else if u < 0x800 { out.push_byte((0xC0 | (u >> 6)).to_u8()); out.push_byte((0x80 | (u & 63)).to_u8()) }
+    else if u < 0x10000 {
+        out.push_byte((0xE0 | (u >> 12)).to_u8())
+        out.push_byte((0x80 | ((u >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (u & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (u >> 18)).to_u8())
+        out.push_byte((0x80 | ((u >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((u >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (u & 63)).to_u8())
+    }
+}
+
+/// Text in one byte a letter (ISO 8859-1), up to the first zero.
+pub fn narrow(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for b in d { if b == 0 { break }; put_letter(mut out, b.to_u64()) }
+    out.into_str_lossy()
+}
+
+fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.into_str_lossy()
+}

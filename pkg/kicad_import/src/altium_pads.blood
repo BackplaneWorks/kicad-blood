@@ -1,0 +1,303 @@
+namespace kicad_import
+
+// Pads, vias and texts of an Altium board.
+
+fn tented(flag: bool, manual: bool, from_hole: bool, hole: i64, more: i64, size: i64) -> bool { flag || (manual && from_hole && hole + 2 * more <= size) }
+
+/// The holes that are not round, turned as KiCad can: `(size, whether it could)`.
+fn slot_size(hole: i64, long: i64, turn: f64) -> (kicad_plot.P, bool) {
+    let a = turned(turn)
+    if std.f64.abs(a) < 1e-9 || std.f64.abs(a - 180.0) < 1e-9 { return (pt(long, hole), true) }
+    if std.f64.abs(a - 90.0) < 1e-9 || std.f64.abs(a - 270.0) < 1e-9 { return (pt(hole, long), true) }
+    (pt(long, hole), false)
+}
+
+/// One layer of a pad's stack. `spot` is its number among Altium's copper layers, -1 for none.
+fn PadRecord.land(p: PadRecord, layer: i64, spot: i64, shape: u64, size: kicad_plot.P, first: Option<Land>) -> Land {
+    let out = Land { layer, look: Look.Circle, size: pt(std.num.max(size.x, 0), std.num.max(size.y, 0)), offset: pt(0, 0), spoke: .Some(90.0) }
+    if first is .Some(f) { out.look = f.look; out.offset = f.offset; out.ratio = f.ratio; out.chamfer = f.chamfer; out.cut = f.cut }
+    let known = p.lands.is_some() && spot >= 0 && spot < 32
+    let alt: u64 = 0
+    let round: u64 = 0
+    if known {
+        if p.lands is .Some(l) {
+            let i = spot.to_u64()
+            if p.hole != 0 { out.offset = l.offset[i] }
+            alt = l.alt[i]
+            round = l.round[i]
+        }
+    }
+    if shape == 2 { out.look = Look.Box }
+    if shape == 1 {
+        if alt == 9 { out.look = Look.Soft; out.ratio = round.to_f64() / 200.0 }
+        else if size.x == size.y { out.look = Look.Circle } else { out.look = Look.Oval }
+    }
+    if shape == 3 { out.look = Look.Cut; out.cut = true; out.chamfer = 0.25 }
+    out
+}
+
+fn Board.add_pad(mut b: Board, p: PadRecord) fails { Broken } {
+    let bare = !is_signal(p.layer) && !is_plane(p.layer)
+    if bare {
+        let k = b.layer(p.layer)
+        if k < 0 {
+            let who = if p.component == NO_COMPONENT { "Non-copper pad ${p.name}" } else { "Footprint ${b.foots[b.foot(p.component)?].reference.text} non-copper pad ${p.name}" }
+            b.tell(0, "$who found on an Altium layer (${p.layer}) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.")
+            k = ECO1
+        }
+        let .Some(d) = p.drawn(k) else { return }
+        if p.component == NO_COMPONENT { b.drawn.push(d) } else { b.foots[b.foot(p.component)?].drawn.push(d) }
+        return
+    }
+    let foot = b.foots.len()
+    if p.component == NO_COMPONENT {
+        let empty = plain_words("", F_SILK, p.at, 1270000, 0)
+        let value = plain_words("", F_FAB, p.at, 1270000, 0)
+        b.foots.push(Foot { lib: "", name: "", back: false, at: p.at, angle: 0.0, reference: empty, value, board_only: true })
+    } else { foot = b.foot(p.component)? }
+    let pad = Pad { name: p.name.clone(), net: b.net(p.net)?, at: p.at, angle: p.angle, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: NO_LAYERS, mode: p.mode, lands: [] }
+    let name = b.foots[foot].reference.text.clone()
+    if p.hole != 0 {
+        if p.layer != A_MULTI { b.tell(2, "Footprint $name pad ${p.name} is not marked as multilayer, but is a TH pad.") }
+        pad.mount = if p.plated { Mount.Plated } else { Mount.Bare }
+        if !p.plated { pad.name = ""; pad.net = 0 }
+        pad.drill = pt(p.hole, p.hole)
+        if p.lands is .Some(l) { if l.hole == 2 { let (size, _) = slot_size(p.hole, l.slot, l.slot_turn); pad.drill = size; pad.slot = true } }
+    }
+    let first = p.land(F_CU, 0, p.top_shape, p.top, .None)
+    if p.mode == 0 { pad.lands.push(first) }
+    else if p.mode == 1 {
+        pad.lands.push(first.clone())
+        pad.lands.push(p.land(IN1_CU, 1, p.mid_shape, p.mid, .Some(first.clone())))
+        pad.lands.push(p.land(B_CU, 31, p.bottom_shape, p.bottom, .Some(first)))
+    } else if p.mode == 2 {
+        first = p.land(F_CU, b.spot(F_CU), p.top_shape, p.top, .None)
+        pad.lands.push(first.clone())
+        for k in copper_of(b.copper) {
+            if !is_inner(k) { continue }
+            let i = b.spot(k)
+            let shape = p.mid_shape
+            let size = p.mid
+            if p.lands is .Some(l) { if i >= 2 && i < 31 { shape = l.shape[(i - 2).to_u64()]; size = l.size[(i - 2).to_u64()] } }
+            pad.lands.push(p.land(k, i, shape, size, .Some(first.clone())))
+        }
+        pad.lands.push(p.land(B_CU, b.spot(B_CU), p.bottom_shape, p.bottom, .Some(first)))
+    } else {
+        // A stack KiCad does not know keeps the size of a new pad.
+        pad.mode = 0
+        pad.lands.push(Land { layer: F_CU, look: Look.Circle, size: pt(1524000, 1524000), offset: pt(0, 0), spoke: .Some(90.0) })
+    }
+    pad.layers = if p.layer == A_TOP { layers_of([F_CU, F_PASTE, F_MASK]) } else if p.layer == A_BOTTOM { layers_of([B_CU, B_PASTE, B_MASK]) }
+        else if p.layer == A_MULTI { if p.plated { ALL_COPPER.either(layers_of([F_MASK, B_MASK])) } else { layers_of([F_CU, B_CU, F_MASK, B_MASK]) } }
+        else { layers_of([b.layer(p.layer)]) }
+    if p.paste_mode == 2 { pad.paste = .Some(p.paste) }
+    if p.solder_mode == 2 { pad.mask = .Some(p.solder) }
+    if p.tent_top { pad.layers.cut(F_MASK) }
+    if p.tent_bottom { pad.layers.cut(B_MASK) }
+    pad.die = p.die
+    pad.die_delay = p.die_delay
+    b.foots[foot].pads.push(pad)
+}
+
+fn Board.spot(b: Board, layer: i64) -> i64 { if b.spots.lookup(layer) is .Some(v) { v.to_i64() } else { -1 } }
+
+/// A pad on a layer without copper, as a drawing. KiCad 17.4 loses the ones that are polygons and not turned
+/// (SetPolyPoints leaves its library copy empty), so solder paste goes missing under parts; these are kept here.
+fn PadRecord.drawn(p: PadRecord, layer: i64) -> Option<Drawn> {
+    let (at, w, h) = (p.at, p.top.x, p.top.y)
+    let corners: [kicad_plot.P; 4] = [plus(at, pt(w / 2, h / 2)), plus(at, pt(w / 2, -h / 2)), plus(at, pt(-w / 2, -h / 2)), plus(at, pt(-w / 2, h / 2))]
+    let out = poly_of([ring_of(corners)], layer)
+    if p.top_shape == 1 {
+        let soft: Option<i64> = if p.lands is .Some(l) { if l.alt[0] == 9 { .Some(l.round[0].to_i64()) } else { .None } } else { .None }
+        let whole = true
+        if soft is .Some(round) {
+            whole = round >= 100
+            if !whole {
+                let off = std.num.min(w, h) * round / 200
+                let (x, y) = (w / 2 - off, h / 2 - off)
+                out = poly_of([ring_of([plus(at, pt(x, y)), plus(at, pt(x, -y)), plus(at, pt(-x, -y)), plus(at, pt(-x, y))])], layer)
+                out.pen = 0
+                out.width = off * 2
+            }
+        }
+        if whole && w == h {
+            let c = Drawn { layer, form: Form.Circle, a: at, m: at, b: pt(at.x, at.y - w / 4), width: w / 2, filled: true }
+            return .Some(c)
+        }
+        if whole {
+            let off = if w < h { pt(0, h / 2 - w / 2) } else { pt(w / 2 - h / 2, 0) }
+            out = line(plus(at, off), minus(at, off), std.num.min(w, h), layer)
+        }
+    } else if p.top_shape == 3 {
+        let c = std.num.min(w, h) / 4
+        let (x, y) = (pt(c, 0), pt(0, c))
+        let q = corners
+        out = poly_of([ring_of([minus(q[0], x), minus(q[0], y), plus(q[1], y), minus(q[1], x), plus(q[2], x), plus(q[2], y), minus(q[3], y), plus(q[3], x)])], layer)
+    } else if p.top_shape != 2 { return .None }
+    if p.angle != 0.0 { out.turn(at, p.angle) }
+    .Some(out)
+}
+
+/// How wide a via is on a layer.
+fn ViaRecord.on(v: ViaRecord, spot: i64, layer: i64) -> i64 {
+    if v.mode == 1 { return v.sizes[if layer == F_CU { 0u64 } else if layer == B_CU { 31u64 } else { 1u64 }] }
+    if v.mode == 2 && spot >= 0 { return v.sizes[spot.to_u64()] }
+    v.size
+}
+
+fn is_outer(altium: u64) -> bool { altium == A_TOP || altium == A_BOTTOM }
+
+fn Board.take_via(mut b: Board, v: ViaRecord) fails { Broken } {
+    if is_outer(v.first) && is_outer(v.last) && v.net != NO_NET && v.component < b.parts { b.loose_vias.push((v.component, v.clone())); return }
+    b.add_via(v)?
+}
+
+fn place_in(list: [i64], k: i64) -> u64 {
+    for i in 0..list.len() { if list[i] == k { return i } }
+    0
+}
+
+fn round_land(k: i64, size: i64) -> Land { Land { layer: k, look: Look.Circle, size: pt(size, size), offset: pt(0, 0), full: true } }
+
+fn Board.add_via(mut b: Board, v: ViaRecord) fails { Broken } {
+    let (from, to) = (b.layer(v.first), b.layer(v.last))
+    let net = b.net(v.net)?
+    if !is_copper(from) || !is_copper(to) { return }
+    // KiCad lists the upper layer first.
+    let order = copper_of(b.copper)
+    if place_in(order, from) > place_in(order, to) { let t = from; from = to; to = t }
+    let sizes: Vec<(i64, i64)> = []
+    if v.mode == 1 { sizes = [(F_CU, v.sizes[0]), (IN1_CU, v.sizes[1]), (B_CU, v.sizes[31])] }
+    if v.mode == 2 { for k in copper_of(b.copper) { sizes.push((k, v.on(b.spot(k), k))) } }
+    let front = v.on(b.spot(F_CU), F_CU)
+    let back = v.on(b.spot(B_CU), B_CU)
+    b.vias.push(Via {
+        at: v.at, size: front, drill: v.hole, from, to, kind: if is_outer(v.first) && is_outer(v.last) { 0 } else if !is_outer(v.first) && !is_outer(v.last) { 2 } else { 1 },
+        net, locked: v.locked, mode: if v.mode > 2 { 0 } else { v.mode }, sizes,
+        tent_front: tented(v.tent_top, v.solder_manual, v.from_hole, v.hole, v.solder_front, front),
+        tent_back: tented(v.tent_bottom, v.solder_manual, v.from_hole, v.hole, v.solder_back, back),
+    })
+}
+
+/// A via of a component that touches one of its pads, as a pad.
+fn Board.via_pad(b: Board, foot: u64, v: ViaRecord, name: str) -> Pad fails { Broken } {
+    let lands: Vec<Land> = [round_land(F_CU, v.on(b.spot(F_CU), F_CU))]
+    if v.mode == 1 { lands.push(round_land(IN1_CU, v.sizes[1])); lands.push(round_land(B_CU, v.sizes[31])) }
+    if v.mode == 2 { for k in copper_of(b.copper) { if k != F_CU { lands.push(round_land(k, v.on(b.spot(k), k))) } } }
+    let front = tented(v.tent_top, v.solder_manual, v.from_hole, v.hole, v.solder_front, lands[0].size.x)
+    let back = tented(v.tent_bottom, v.solder_manual, v.from_hole, v.hole, v.solder_back, lands[lands.len() - 1].size.x)
+    let layers = ALL_COPPER
+    if !front { layers.put(F_MASK) }
+    if !back { layers.put(B_MASK) }
+    Pad {
+        name: name.clone(), net: b.net(v.net)?, at: v.at, angle: b.foots[foot].angle, mount: Mount.Plated, drill: pt(v.hole, v.hole), slot: false, layers,
+        mode: if v.mode > 2 { 0 } else { v.mode }, lands, tent_front: .Some(front), tent_back: .Some(back), locked: v.locked,
+        mask: if v.solder_manual { .Some(v.solder_front) } else { .None },
+    }
+}
+
+const BOARD_WORDS: [(str, str); 4] = [("LAYER_NAME", "LAYER"), ("PRINT_DATE", "CURRENT_DATE"), ("PRINT_TIME", "CURRENT_TIME_LOCALE"), ("PCB_FILE_NAME_NO_PATH", "FILENAME")]
+const FOOT_WORDS: [(str, str); 7] = [
+    ("DESIGNATOR", "REFERENCE"), ("COMMENT", "VALUE"), ("VALUE", "ALTIUM_VALUE"), ("LAYER_NAME", "LAYER"), ("PRINT_DATE", "CURRENT_DATE"),
+    ("PRINT_TIME", "CURRENT_TIME_LOCALE"), ("PCB_FILE_NAME_NO_PATH", "FILENAME"),
+]
+
+fn variable(name: str, words: [(str, str)]) -> str {
+    let up = upper(name)
+    for w in words { if w.0 == up { return "$${${w.1}}" } }
+    "$${$up}"
+}
+
+/// A text with Altium's special strings as KiCad's variables.
+fn special(text: str, words: [(str, str)]) -> str {
+    if text.starts_with(".") {
+        let rest = text[1..text.len()].clone()
+        if rest.contains("=") { return text.clone() }
+        return variable(rest, words)
+    }
+    if !text.contains("'.") { return text.clone() }
+    let out = text.clone()
+    let i = out.len()
+    while i > 1 {
+        i -= 1
+        if i >= out.len() || out.byte(i) != '.' || out.byte(i - 1) != '\'' { continue }
+        let end = i + 1
+        while end < out.len() && out.byte(end) != '\'' { end += 1 }
+        if end >= out.len() { continue }
+        out = "${out[0..i - 1]}${variable(out[i + 1..end], words)}${out[end + 1..out.len()]}"
+    }
+    out
+}
+
+/// What is needed to know the size of a text.
+pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces }
+
+fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], boxed: bool) -> Words needs { std.sys.Fs } fails { Broken } {
+    let w = plain_words(special(t.text, names), layer, t.at, t.height, t.pen)
+    let face: u64 = 0
+    let outline = t.font == 1 && !t.face.is_empty() && t.face != "KiCad Font"
+    if outline {
+        face = f.font.letter_face(t.face, t.bold, t.italic, f.places)
+        if face == 0 { fail broken("") }
+        let share = if t.face.contains("Arial") { 0.63 } else { 0.5 }
+        w.wide = (t.height.to_f64() * share).to_i64()
+        w.high = w.wide
+        w.face = t.face.clone()
+    }
+    w.bold = t.bold
+    if t.bold && !outline && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
+    w.italic = t.italic
+    w.mirror = t.mirrored
+    w.knock = t.inverted
+    w.angle = t.angle
+    let place = if t.placed { t.place } else { 3 }
+    if place < 1 || place > 9 { place = 3 }
+    w.across = ((place - 1) / 3).to_i64() - 1
+    let margin = if t.offset_border { t.offset } else { t.margin }
+    if boxed {
+        w.boxed = true
+        w.margin = margin
+        w.down = -1
+        w.room = pt(t.wide, t.high)
+        w.at = kicad_plot.spin_about(pt(if t.mirrored { t.at.x - t.wide } else { t.at.x }, t.at.y - t.high), t.at, t.angle)
+        return w
+    }
+    w.down = ((place - 1) % 3).to_i64() - 1
+    let high = t.height
+    let wide = t.wide - margin * 2
+    let at = t.at
+    if t.frame {
+        at = pt(if t.mirrored { at.x - margin } else { at.x + margin }, at.y - margin)
+        high = t.high - margin * 2
+    } else if w.across >= 0 {
+        if w.text.contains("$${") { fail broken("") }
+        let pen = if outline { kicad_plot.text_pen(w.pen, w.wide, w.high, false, 0) } else { pen_of(w) }
+        let label = kicad_plot.Label { text: w.text.clone(), at: pt(0, 0), w: w.wide, h: w.high, italic: w.italic, bold: w.bold, mirror: w.mirror, face }
+        wide = f.font.text_box(label, pen, true).w
+        if !outline { wide -= 3 * pen }
+    }
+    if t.mirrored { wide = -wide }
+    if w.down < 0 { at.y -= high } else if w.down == 0 { at.y -= high / 2 }
+    if w.across == 0 { at.x += wide / 2 } else if w.across > 0 { at.x += wide }
+    let shift = if outline { w.wide.to_f64() * (if w.down < 0 { -0.016 } else if w.down == 0 { 0.085 } else { 0.17 }) }
+        else { w.high.to_f64() * (if w.down < 0 { -0.0407 } else if w.down == 0 { 0.0355 } else { 0.1225 }) }
+    at.y = (at.y.to_f64() + shift).to_i64()
+    w.at = kicad_plot.spin_about(at, t.at, t.angle)
+    w
+}
+
+fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs } fails { Broken } {
+    let foot: Option<u64> = if t.component == NO_COMPONENT { .None } else { .Some(b.foot(t.component)?) }
+    let layers = b.each_layer(t.layer)
+    // Barcodes stay with KiCad.
+    if t.font == 2 && !layers.is_empty() { fail broken("") }
+    for k in layers {
+        let .Some(i) = foot else { b.words.push(f.words(t, k, BOARD_WORDS, t.frame && !t.inverted)?); continue }
+        let field = t.designator || t.comment
+        let w = f.words(t, k, FOOT_WORDS, t.frame && !t.inverted && !field)?
+        w.free = true
+        if t.designator { w.hidden = b.foots[i].reference.hidden; b.foots[i].reference = w }
+        else if t.comment { w.hidden = b.foots[i].value.hidden; b.foots[i].value = w }
+        else { b.foots[i].texts.push(w) }
+    }
+}

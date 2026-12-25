@@ -1,0 +1,291 @@
+namespace kicad_import
+
+// What KiCad puts right once every record of an Altium board has been read.
+
+@derive(Copy)
+struct Edge { round: bool, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P }
+
+fn Edge.long(e: Edge) -> i64 { length(minus(e.b, e.a)).to_i64() }
+
+fn edges_of(r: Ring) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let n = r.nodes.len()
+    for i in 0..n {
+        let k = r.nodes[i]
+        if k.round { out.push(Edge { round: true, a: k.p, m: k.m, b: k.e }) }
+        let e = Edge { round: false, a: k.e, m: k.e, b: r.nodes[(i + 1) % n].p }
+        if e.long() > 1000 { out.push(e) }
+    }
+    out
+}
+
+/// The way an edge runs at its start or its end.
+fn Edge.way(e: Edge, at_end: bool) -> kicad_plot.P {
+    if !e.round { return minus(e.b, e.a) }
+    let c = kicad_plot.arc_center(kicad_plot.PF { x: e.a.x.to_f64(), y: e.a.y.to_f64() }, kicad_plot.PF { x: e.m.x.to_f64(), y: e.m.y.to_f64() }, kicad_plot.PF { x: e.b.x.to_f64(), y: e.b.y.to_f64() })
+    let at = pt(nearest(c.x), nearest(c.y))
+    let v = minus(if at_end { e.b } else { e.a }, at)
+    let (p, q) = (minus(e.a, at), minus(e.m, at))
+    if p.x.to_f64() * q.y.to_f64() - p.y.to_f64() * q.x.to_f64() < 0.0 { pt(v.y, -v.x) } else { pt(-v.y, v.x) }
+}
+
+fn dotted(a: kicad_plot.P, b: kicad_plot.P) -> f64 { a.x.to_f64() * b.x.to_f64() + a.y.to_f64() * b.y.to_f64() }
+
+fn Edge.nearer(e: Edge, p: kicad_plot.P) -> kicad_plot.P { if apart(e.a, p) < apart(e.b, p) { e.a } else { e.b } }
+
+/// Takes out short edges that double back on their neighbours, which the file's rounding makes.
+fn Board.without_jogs(mut b: Board, mut edges: Vec<Edge>) {
+    let most: i64 = 50000
+    let changed = true
+    while changed && edges.len() > 3 {
+        changed = false
+        let n = edges.len()
+        for i in 0..n {
+            let jog = edges[i]
+            let p = (i + n - 1) % n
+            let q = (i + 1) % n
+            let (prev, next) = (edges[p], edges[q])
+            if jog.round || jog.long() > most || (prev.round && next.round) { continue }
+            if (!prev.round && prev.long() <= most) || (!next.round && next.long() <= most) { continue }
+            let way = minus(jog.b, jog.a)
+            if dotted(way, prev.way(true)) >= 0.0 && dotted(way, next.way(false)) >= 0.0 { continue }
+            let moved = 0.0
+            if prev.round {
+                let to = prev.nearer(jog.a)
+                moved = apart(to, next.a)
+                edges[q].a = to
+            } else if next.round {
+                let to = next.nearer(jog.b)
+                moved = apart(to, prev.b)
+                edges[p].b = to
+            } else {
+                moved = apart(prev.b, next.a)
+                edges[q].a = prev.b
+            }
+            b.jog_most = std.f64.max(b.jog_most, moved.to_i64().to_f64())
+            b.jogs += 1
+            let _ = (try edges.remove(i)).ok()
+            changed = true
+            break
+        }
+    }
+}
+
+fn Board.add_outline(mut b: Board, r: Ring) {
+    let edges = edges_of(r)
+    b.without_jogs(mut edges)
+    for e in edges {
+        if e.round { b.drawn.push(Drawn { layer: EDGE, form: Form.Arc, a: e.a, m: e.m, b: e.b, width: 50000 }) } else { b.drawn.push(line(e.a, e.b, 50000, EDGE)) }
+    }
+}
+
+fn side_of(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> i64 {
+    let v = (b.x - a.x).to_f64() * (p.y - a.y).to_f64() - (b.y - a.y).to_f64() * (p.x - a.x).to_f64()
+    if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 }
+}
+
+fn cross_or_touch(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> bool {
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) { return false }
+    if std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return false }
+    side_of(a, b, c) * side_of(a, b, d) <= 0 && side_of(c, d, a) * side_of(c, d, b) <= 0
+}
+
+fn rings_cross(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
+    for i in 0..a.len() { for j in 0..b.len() { if cross_or_touch(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true } } }
+    false
+}
+
+fn Board.finish_outline(mut b: Board) fails { Broken } {
+    let whole = b.outline.points()
+    for c in b.cutouts {
+        let ring = c.points()
+        // A cutout over the edge of the board reshapes the outline, which stays with KiCad.
+        if whole.len() >= 3 && ring.len() >= 3 && rings_cross(whole, ring) { fail broken("") }
+    }
+    b.add_outline(b.outline.clone())
+    for c in b.cutouts.clone() { b.add_outline(c) }
+    if b.jogs > 0 {
+        let far = kicad_sexpr.unfixed(std.f64.round(b.jog_most / 100.0).to_i64(), 4)
+        b.tell(1, "${b.jogs} tiny jogs in the board outline were removed; the largest moved an outline end by $far mm.")
+    }
+}
+
+/// Which of the ends met so far a point is, or a new one.
+fn end_at(mut all: Vec<(kicad_plot.P, u64)>, p: kicad_plot.P) -> u64 {
+    for i in 0..all.len() { if apart(all[i].0, p) <= 20000.0 { return i } }
+    all.push((p, 0))
+    all.len() - 1
+}
+
+/// Moves open lines, such as a centre cross, from a component's courtyard to its fabrication layer.
+fn Foot.close_yard(mut f: Foot, yard: i64) {
+    let ends: Vec<(kicad_plot.P, u64)> = []
+    let which: Vec<(u64, u64, u64)> = []
+    for i in 0..f.drawn.len() {
+        let form = f.drawn[i].form
+        if f.drawn[i].layer != yard || (form != Form.Line && form != Form.Arc) { continue }
+        let p = end_at(mut ends, f.drawn[i].a)
+        let q = end_at(mut ends, f.drawn[i].b)
+        if form == Form.Line {
+            if apart(ends[p].0, f.drawn[i].a) <= 1000.0 { f.drawn[i].a = ends[p].0 }
+            if apart(ends[q].0, f.drawn[i].b) <= 1000.0 { f.drawn[i].b = ends[q].0 }
+        }
+        ends[p].1 += 1
+        ends[q].1 += 1
+        which.push((i, p, q))
+    }
+    let hanging: Vec<bool> = Vec.filled(which.len(), false)
+    let open: Vec<u64> = []
+    for i in 0..ends.len() { if ends[i].1 == 1 { open.push(i) } }
+    while true {
+        let node = open.pop() catch { _ => break }
+        for i in 0..which.len() {
+            let (_, p, q) = which[i]
+            if hanging[i] || (p != node && q != node) { continue }
+            hanging[i] = true
+            ends[p].1 -= 1
+            ends[q].1 -= 1
+            let far = if p == node { q } else { p }
+            if ends[far].1 == 1 { open.push(far) }
+        }
+    }
+    let closed = false
+    for h in hanging { if !h { closed = true } }
+    if !closed && which.len() > 2 { return }
+    for i in 0..which.len() { if hanging[i] { f.drawn[which[i].0].layer = if yard == F_YARD { F_FAB } else { B_FAB } } }
+}
+
+/// A component's own layer stack, which it needs once it draws on inner copper.
+fn Board.stack_foot(b: Board, f: Foot) -> Vec<i64> {
+    let used = NO_LAYERS
+    let inner = false
+    let own: Vec<Layers> = []
+    for d in f.drawn { own.push(layers_of([d.layer])) }
+    for t in f.texts { own.push(layers_of([t.layer])) }
+    own.push(layers_of([f.reference.layer]))
+    own.push(layers_of([f.value.layer]))
+    for z in f.zones { own.push(z.layers) }
+    for p in f.pads { own.push(p.layers) }
+    for s in own {
+        used = used.either(s)
+        let copper = s.both(ALL_COPPER).list()
+        if copper.len() == 1 && is_inner(copper[0]) { inner = true }
+    }
+    for p in f.pads { if p.mode == 2 { for l in p.lands { if is_inner(l.layer) && !l.parts.is_empty() { inner = true } } } }
+    if !inner { return [] }
+    let out = copper_of(b.copper)
+    for k in used.list() { if k >= USER_1 && !is_copper(k) { out.push(k) } }
+    out
+}
+
+fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
+    let all: Vec<kicad_plot.P> = []
+    match d.form {
+        .Line | .Box => { all.push(d.a); all.push(d.b) }
+        .Circle => { let r = nearest(length(minus(d.b, d.a))); all.push(plus(d.a, pt(r, r))); all.push(minus(d.a, pt(r, r))) }
+        .Poly => { if !d.rings.is_empty() { all = d.rings[0].points() } }
+        .Arc => {
+            all.push(d.a); all.push(d.b)
+            let c = d.middle()
+            let r = nearest(apart(d.a, c))
+            let ring: Vec<kicad_plot.P> = [d.a]
+            kicad_plot.arc_points(mut ring, d.a, d.m, d.b)
+            // The far points of the circle count when the arc passes them.
+            for q in [pt(c.x + r, c.y), pt(c.x - r, c.y), pt(c.x, c.y + r), pt(c.x, c.y - r)] {
+                let from = bearing_of(minus(d.a, c))
+                let at = turned(bearing_of(minus(q, c)) - from)
+                let mid = turned(bearing_of(minus(d.m, c)) - from)
+                let end = turned(bearing_of(minus(d.b, c)) - from)
+                if if mid <= end { at <= end } else { at >= end } { all.push(q) }
+            }
+        }
+    }
+    let (low, high) = bounds(all)
+    let w = d.width / 2
+    (minus(low, pt(w, w)), plus(high, pt(w, w)))
+}
+
+/// The centre of a circle or an arc.
+fn Drawn.middle(d: Drawn) -> kicad_plot.P {
+    if d.form == Form.Circle { return d.a }
+    if d.c is .Some(c) { return c }
+    let c = kicad_plot.arc_center(kicad_plot.PF { x: d.a.x.to_f64(), y: d.a.y.to_f64() }, kicad_plot.PF { x: d.m.x.to_f64(), y: d.m.y.to_f64() }, kicad_plot.PF { x: d.b.x.to_f64(), y: d.b.y.to_f64() })
+    pt(nearest(c.x), nearest(c.y))
+}
+
+/// Finds the radius a radial dimension stands for: that of a circle or arc around the same centre.
+fn Board.settle_radial(mut b: Board, i: u64) {
+    let at = b.dimensions[i].a
+    let radius: i64 = 0
+    for d in b.drawn { if (d.form == Form.Arc || d.form == Form.Circle) && alike(d.middle(), at) { radius = nearest(apart(d.a, if d.form == Form.Arc { at } else { d.b })); break } }
+    if radius == 0 { for t in b.tracks { if t.round && alike(t.center, at) { radius = nearest(apart(t.a, at)); break } } }
+    let way = minus(b.dimensions[i].b, at)
+    b.dimensions[i].b = plus(at, resized(way, std.num.max(radius, 2)))
+    b.dimensions[i].leader = nearest(length(way)) - radius
+}
+
+fn Words.shift(mut w: Words, by: kicad_plot.P) { w.at = plus(w.at, by) }
+
+fn Zone.shift(mut z: Zone, by: kicad_plot.P) {
+    for i in 0..z.rings.len() { z.rings[i].shift(by) }
+    for i in 0..z.fills.len() { z.fills[i].1.place(0.0, by) }
+}
+
+/// Puts the board in the middle of its sheet.
+fn Board.center(mut b: Board) {
+    let ends: Vec<kicad_plot.P> = []
+    for d in b.drawn { if d.layer == EDGE { let (p, q) = d.box(); ends.push(p); ends.push(q) } }
+    for f in b.foots { for d in f.drawn { if d.layer == EDGE { let (p, q) = d.box(); ends.push(p); ends.push(q) } } }
+    let (low, high) = bounds(ends)
+    let by = pt((297002200 - (high.x - low.x)) / 2 - low.x, (210007200 - (high.y - low.y)) / 2 - low.y)
+    b.origin = plus(b.origin, by)
+    for i in 0..b.foots.len() {
+        b.foots[i].at = plus(b.foots[i].at, by)
+        b.foots[i].reference.shift(by)
+        b.foots[i].value.shift(by)
+        for k in 0..b.foots[i].drawn.len() { b.foots[i].drawn[k].shift(by) }
+        for k in 0..b.foots[i].texts.len() { b.foots[i].texts[k].shift(by) }
+        for k in 0..b.foots[i].pads.len() { b.foots[i].pads[k].at = plus(b.foots[i].pads[k].at, by) }
+        for k in 0..b.foots[i].zones.len() { b.foots[i].zones[k].shift(by) }
+    }
+    for i in 0..b.drawn.len() { b.drawn[i].shift(by) }
+    for i in 0..b.words.len() { b.words[i].shift(by) }
+    for i in 0..b.vias.len() { b.vias[i].at = plus(b.vias[i].at, by) }
+    for i in 0..b.tracks.len() {
+        b.tracks[i].a = plus(b.tracks[i].a, by); b.tracks[i].m = plus(b.tracks[i].m, by)
+        b.tracks[i].b = plus(b.tracks[i].b, by); b.tracks[i].center = plus(b.tracks[i].center, by)
+    }
+    for i in 0..b.zones.len() { b.zones[i].shift(by) }
+    for i in 0..b.dimensions.len() {
+        b.dimensions[i].a = plus(b.dimensions[i].a, by)
+        b.dimensions[i].b = plus(b.dimensions[i].b, by)
+        b.dimensions[i].words.shift(by)
+        b.dimensions[i].settle()
+    }
+}
+
+/// Everything KiCad does after the last record.
+fn Board.finish(mut b: Board) fails { Broken } {
+    for i in 0..b.parts {
+        for p in b.foots[i].pads { if p.mount == Mount.Plated { b.foots[i].through = true } else if p.mount == Mount.Smd && p.layers.both(ALL_COPPER).count() > 0 { b.foots[i].smd = true } }
+        if b.foots[i].through { b.foots[i].smd = false }
+    }
+    b.fold_copper()?
+    for i in 0..b.parts { b.foots[i].stack = b.stack_foot(b.foots[i]) }
+    for at in b.polygons {
+        if at < 0 { continue }
+        let i = at.to_u64()
+        if b.zones[i].priority == 1000 { if b.highest >= 1000 { b.zones[i].priority = b.highest + 1 }; continue }
+        b.zones[i].priority = std.num.max(b.highest - b.zones[i].priority, 0)
+    }
+    for p in b.planes { b.zones[p.1].priority = 0 }
+    for at in b.polygons {
+        if at < 0 { continue }
+        let i = at.to_u64()
+        for k in 0..b.zones[i].fills.len() { let (l, area) = b.zones[i].fills[k].clone(); b.zones[i].fills[k] = (l, area.fractured()) }
+    }
+    b.finish_outline()?
+    for i in 0..b.foots.len() { b.foots[i].close_yard(F_YARD); b.foots[i].close_yard(B_YARD) }
+    for i in 0..b.dimensions.len() { if b.dimensions[i].kind == 1 { b.settle_radial(i) } }
+    b.center()
+}

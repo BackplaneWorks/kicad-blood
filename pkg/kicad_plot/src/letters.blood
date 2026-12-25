@@ -13,8 +13,17 @@ fn count_of(text: str, key: str) -> u64 {
 
 fn push_mm(mut out: std.bytes.Bytes, v: i64) {
     let a = size_of(v)
+    out.push_str("${if v < 0 { "-" } else { "" }}${a / 1000000}")
     let part = "${1000000 + a % 1000000}"
-    out.push_str("${if v < 0 { "-" } else { "" }}${a / 1000000}.${part[1..part.len()]}")
+    let end = part.len()
+    while end > 1 && part.byte(end - 1) == '0' { end -= 1 }
+    if end > 1 { out.push_byte('.'); out.push_str(part[1..end]) }
+}
+
+/// An angle as KiCad writes it, without the end of a whole number.
+fn whole_angle(deg: f64) -> str {
+    let s = "$deg"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
 }
 
 priv fn saved_box(text: str, nodes: [kicad_sexpr.Node], node: u64) -> Option<(u64, u64, str)> {
@@ -76,7 +85,16 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, p
                 b.texts[sub].cache = pcbnew.geom.Span {}
             }
         }
-        let .Some(q) = pcbnew.board.outline_request(b, i) else { continue }
+        let .Some(q) = pcbnew.board.outline_request(b, i) else {
+            // KiCad notes that an empty text has no letters.
+            if b.items[i].kind is .Text | .Field {
+                let t = b.texts[b.items[i].sub]
+                if t.visible && !t.family.is_empty() && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
+                    added.push((start, " (render_cache \"\" ${whole_angle(t.style.deg)})", end))
+                }
+            }
+            continue
+        }
         if !ready {
             if text.contains("(type font)") {
                 if (try kicad_sexpr.tree(text)).ok() is .Some(t) { font.hold(held_fonts(t, 0)) }
@@ -98,7 +116,7 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, p
         // A bar is drawn with a pen, which letters have no place for.
         if parts.is_empty() || parts.any({ g => g.bar }) { continue }
         let out = std.bytes.Bytes.new()
-        out.push_str(" (render_cache ${std.json.encode(shown)} ${st.deg}")
+        out.push_str(" (render_cache ${std.json.encode(shown)} ${whole_angle(st.deg)}")
         for g in parts {
             out.push_str(" (polygon (pts")
             for p in g.pts {
@@ -135,7 +153,7 @@ test "saved letters and boards without fonts are left alone" {
     let out = std.bytes.Bytes.new()
     push_mm(mut out, -1000001)
     push_mm(mut out, 250000)
-    assert out.into_str_lossy() == "-1.0000010.250000"
+    assert out.into_str_lossy() == "-1.0000010.25"
 }
 
 
@@ -148,5 +166,12 @@ test "a saved box records the exact resolved line breaks and only its cache is r
     provide { std.sys.MemFs() } {
         let board = r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal)) (gr_text_box "A B" (start 0 0) (end 20 5) (layer F.Cu) (effects (font (face "X") (size 1 1))) (render_cache "A\nB" 0 (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))))"#
         assert with_letters(board, "", "", FontPlaces {}).is_none()
+    }
+}
+
+test "an empty text is saved as having no letters" {
+    provide { std.sys.MemFs() } {
+        let board = r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal)) (gr_text "" (at 1 2) (layer F.Cu) (effects (font (face "X") (size 1 1)))))"#
+        assert (with_letters(board, "", "", FontPlaces {}) ?? "").contains(r#"(render_cache "" 0)"#)
     }
 }

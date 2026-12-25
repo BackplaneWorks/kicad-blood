@@ -1,0 +1,670 @@
+namespace kicad_import
+
+// The records of an Altium board, read as KiCad reads them.
+
+pub const NO_NET: u64 = 0xffff
+pub const NO_COMPONENT: u64 = 0xffff
+pub const NO_POLYGON: u64 = 0xffff
+pub const BOARD_POLYGON: u64 = 0xfffe
+const ALL_KEPT_OUT: u64 = 0x1f
+
+// Altium's layers: the old numbers up to 82, the new ones for Mechanical 17 and above.
+const A_TOP: u64 = 1
+const A_BOTTOM: u64 = 32
+const A_KEEP_OUT: u64 = 56
+const A_MULTI: u64 = 74
+const A_V7_MECH: u64 = 0x01020000
+
+fn layer_of(old: u64, new: u64) -> u64 { if new >= A_V7_MECH + 17 && new <= A_V7_MECH + 65535 { new } else { old } }
+
+fn numbered(name: str, word: str, most: u64) -> u64 {
+    if !name.starts_with(word) || name.len() == word.len() { return 0 }
+    let tail = name[word.len()..name.len()].clone()
+    for i in 0..tail.len() { if tail.byte(i) < '0' || tail.byte(i) > '9' { return 0 } }
+    if tail.starts_with("0") { return 0 }
+    let n = whole_number(tail).to_u64()
+    if n <= most { n } else { 0 }
+}
+
+/// An Altium layer by the name the records use for it.
+pub fn layer_named(name: str) -> u64 {
+    let mid = numbered(name, "MID", 30)
+    if mid > 0 { return 1 + mid }
+    let plane = numbered(name, "PLANE", 16)
+    if plane > 0 { return 38 + plane }
+    let mech = numbered(name, "MECHANICAL", 65535)
+    if mech > 0 { return if mech <= 16 { 56 + mech } else { A_V7_MECH + mech } }
+    match name {
+        "TOP" => 1, "BOTTOM" => 32, "TOPOVERLAY" => 33, "BOTTOMOVERLAY" => 34, "TOPPASTE" => 35, "BOTTOMPASTE" => 36,
+        "TOPSOLDER" => 37, "BOTTOMSOLDER" => 38, "DRILLGUIDE" => 55, "KEEPOUT" => 56, "DRILLDRAWING" => 73,
+        "MULTILAYER" => 74, "CONNECTIONS" => 75, "BACKGROUND" => 76, "DRCERRORMARKERS" => 77, "SELECTIONS" => 78,
+        "VISIBLEGRID1" => 79, "VISIBLEGRID2" => 80, "PADHOLES" => 81, "VIAHOLES" => 82, _ => 0,
+    }
+}
+
+const KINDS: [str; 30] = [
+    "AssemblyTop", "AssemblyBottom", "AssemblyNotes", "Board", "CoatingTop", "CoatingBottom", "ComponentCenterTop",
+    "ComponentCenterBottom", "ComponentOutlineTop", "ComponentOutlineBottom", "CourtyardTop", "CourtyardBottom",
+    "DesignatorTop", "DesignatorBottom", "Dimensions", "DimensionsTop", "DimensionsBottom", "FabNotes", "GluePointsTop",
+    "GluePointsBottom", "GoldPlatingTop", "GoldPlatingBottom", "ValueTop", "ValueBottom", "VCut", "3DBodyTop",
+    "3DBodyBottom", "RouteToolPath", "Sheet", "BoardShape",
+]
+
+fn kind_named(name: str) -> u64 {
+    for i in 0..KINDS.len() { if KINDS[i] == name { return i + 1 } }
+    0
+}
+
+/// A corner of an outline, or an arc on it.
+@derive(Copy)
+pub struct Corner { round: bool, radius: i64, start: f64, end: f64, at: kicad_plot.P, center: kicad_plot.P }
+
+fn pt(x: i64, y: i64) -> kicad_plot.P { kicad_plot.P { x, y } }
+fn corner(at: kicad_plot.P) -> Corner { Corner { round: false, radius: 0, start: 0.0, end: 0.0, at, center: pt(0, 0) } }
+
+fn Props.at(p: Props, x: str, y: str) -> kicad_plot.P { pt(p.unit(x, "0mil"), -p.unit(y, "0mil")) }
+
+fn corners_of(p: Props) -> (Vec<Corner>, u64) {
+    let out: Vec<Corner> = []
+    let lost: u64 = 0
+    let i: u64 = 0
+    while p.has("VX$i") && p.has("VY$i") {
+        let (radius, a) = p.unit_or_far("R$i", "0mil")
+        let (x, b) = p.unit_or_far("VX$i", "0mil")
+        let (y, c) = p.unit_or_far("VY$i", "0mil")
+        let (cx, d) = p.unit_or_far("CX$i", "0mil")
+        let (cy, e) = p.unit_or_far("CY$i", "0mil")
+        if a || b || c || d || e { lost += 1 }
+        else {
+            out.push(Corner { round: p.int("KIND$i", 0) != 0, radius, start: p.real("SA$i", 0.0), end: p.real("EA$i", 0.0), at: pt(x, -y), center: pt(cx, -cy) })
+        }
+        i += 1
+    }
+    (out, lost)
+}
+
+fn broken(what: str) -> Broken { Broken { what: what.clone() } }
+
+/// A list that must be there.
+fn Reader.listed(mut r: Reader, stream: str) -> Props fails { Broken } {
+    let p = r.props()
+    if p.none() { fail broken("$stream stream has no properties") }
+    if r.bad { fail broken("$stream stream was not parsed correctly") }
+    p
+}
+
+/// How much a mask opens around a drawn thing: `what` is the record's number, `modes` 1 for by rule, 2 by hand.
+pub struct Opening { index: i64, what: u64, mask: bool, paste_mode: i64, paste: i64, solder_mode: i64, solder: i64 }
+
+fn mode_of(s: str) -> i64 { match s { "None" => 0, "Rule" => 1, "Manual" => 2, _ => -1 } }
+
+fn read_opening(mut r: Reader) -> Opening fails { Broken } {
+    let p = r.listed("ExtendedPrimitiveInformation")?
+    let what: u64 = match p.text("PRIMITIVEOBJECTID", "") {
+        "Arc" => 1, "Pad" => 2, "Via" => 3, "Track" => 4, "Text" => 5, "Fill" => 6, "Region" => 11, "Model" => 12, _ => 0,
+    }
+    Opening {
+        index: p.int("PRIMITIVEINDEX", -1), what, mask: p.text("TYPE", "") == "Mask",
+        paste_mode: mode_of(p.text("PASTEMASKEXPANSIONMODE", "")), paste: p.unit("PASTEMASKEXPANSION_MANUAL", "0mil"),
+        solder_mode: mode_of(p.text("SOLDERMASKEXPANSIONMODE", "")), solder: p.unit("SOLDERMASKEXPANSION_MANUAL", "0mil"),
+    }
+}
+
+/// One entry of the board's stack.
+pub struct Tier {
+    id: u64, name: str, next: i64, prev: i64, copper: i64
+    constant: f64, thick: i64, material: str, tangent: f64 = 0.0
+    used: bool, kind: u64
+}
+
+fn read_tier(p: Props, key: str, id: u64) -> Tier {
+    let used = !p.text("${key}MECHENABLED", "").contains("FALSE")
+    Tier {
+        id: p.int("${key}LAYERID", id.to_i64()).to_u64(), name: p.text("${key}NAME", ""),
+        next: p.int("${key}NEXT", 0), prev: p.int("${key}PREV", 0), copper: p.unit("${key}COPTHICK", "1.4mil"),
+        constant: p.real("${key}DIELCONST", 0.0), thick: p.unit("${key}DIELHEIGHT", "60mil"),
+        material: p.text("${key}DIELMATERIAL", "FR-4"), used,
+        kind: if used { kind_named(p.text("${key}MECHKIND", "")) } else { 0 },
+    }
+}
+
+fn dielectric_key(material: str, height: i64, constant: f64) -> str {
+    let c = std.f64.round(constant * 1000.0).to_i64()
+    "$material|$height|$c"
+}
+
+fn read_tiers(p: Props) -> Vec<Tier> {
+    let out: Vec<Tier> = []
+    let i: u64 = 1
+    while p.has("LAYER${i}NAME") { out.push(read_tier(p, "LAYER$i", i)); i += 1 }
+    i = 0
+    while p.has("LAYERV7_${i}NAME") { out.push(read_tier(p, "LAYERV7_$i", 0)); i += 1 }
+    let tangents: Map<str, f64> = Map.new()
+    let unsure: Vec<str> = []
+    for family in ["V9_STACK_LAYER", "LAYER_V8_"] {
+        i = 0
+        while p.has("$family${i}NAME") {
+            let key = "$family$i"
+            i += 1
+            if !p.has("${key}DIELLOSSTANGENT") { continue }
+            let tangent = p.real("${key}DIELLOSSTANGENT", 0.0)
+            let name = dielectric_key(p.text("${key}DIELMATERIAL", ""), p.unit("${key}DIELHEIGHT", "0mil"), p.real("${key}DIELCONST", 0.0))
+            if tangents.lookup(name) is .Some(was) { if std.f64.abs(was - tangent) > 1e-9 { unsure.push(name) } }
+            else { tangents.insert(name, tangent) }
+        }
+    }
+    for u in unsure { let _ = tangents.remove(u) }
+    for k in 0..out.len() {
+        if tangents.lookup(dielectric_key(out[k].material, out[k].thick, out[k].constant)) is .Some(t) { out[k].tangent = t }
+    }
+    // KiCad wants every layer name once.
+    let names: Set<str> = Set.new()
+    for k in 0..out.len() {
+        let base = out[k].name.clone()
+        let n: u64 = 2
+        while names.contains(out[k].name) { out[k].name = "$base $n"; n += 1 }
+        names.insert(out[k].name.clone())
+    }
+    out
+}
+
+pub struct BoardRecord { origin: kicad_plot.P, layers: i64, tiers: Vec<Tier>, corners: Vec<Corner>, lost: u64 }
+
+fn read_board(mut r: Reader) -> BoardRecord fails { Broken } {
+    let p = r.listed("Board6")?
+    let (corners, lost) = corners_of(p)
+    BoardRecord { origin: p.at("ORIGINX", "ORIGINY"), layers: p.int("LAYERSETSCOUNT", 1) + 1, tiers: read_tiers(p), corners, lost }
+}
+
+pub struct Class { name: str, kind: i64, members: Vec<str> }
+
+fn read_class(mut r: Reader) -> Class fails { Broken } {
+    let p = r.listed("Classes6")?
+    let members: Vec<str> = []
+    while p.all.lookup("M${members.len()}") is .Some(m) { members.push(m) }
+    Class { name: p.text("NAME", ""), kind: p.int("KIND", -1), members }
+}
+
+pub struct Component {
+    layer: u64, at: kicad_plot.P, angle: f64, locked: bool, name_on: bool, comment_on: bool, height: i64
+    unique: str, path: str, designator: str, library: str, pattern: str, part_library: str, part: str
+}
+
+fn read_component(mut r: Reader) -> Component fails { Broken } {
+    let p = r.listed("Components6")?
+    let unique = p.text("SOURCEUNIQUEID", "")
+    if unique.starts_with("\\") { unique = unique[1..unique.len()].clone() }
+    Component {
+        layer: layer_named(p.text("LAYER", "")), at: p.at("X", "Y"), angle: p.real("ROTATION", 0.0), locked: p.yes("LOCKED", false),
+        name_on: p.yes("NAMEON", true), comment_on: p.yes("COMMENTON", false), height: p.unit("HEIGHT", "0mil"), unique,
+        path: p.text("SOURCEHIERARCHICALPATH", ""), designator: p.text("SOURCEDESIGNATOR", ""),
+        library: p.unicode("SOURCEFOOTPRINTLIBRARY"), pattern: p.unicode("PATTERN"),
+        part_library: p.text("SOURCECOMPONENTLIBRARY", ""), part: p.text("SOURCELIBREFERENCE", ""),
+    }
+}
+
+/// `kind` is Altium's number: 1 linear, 3 radial, 4 leader, 5 datum, 6 baseline, 7 centre, 9 and 10 diameters.
+/// `unit` is 1 inches, 2 mils, 3 millimetres, 4 centimetres.
+pub struct DimensionRecord {
+    layer: u64, kind: i64, format: str, prefix: str, suffix: str, height: i64, angle: f64
+    line: i64, text_height: i64, text_line: i64, precision: i64, gap: i64, bold: bool, italic: bool, arrow: i64, unit: u64
+    at: kicad_plot.P, points: Vec<kicad_plot.P>, texts: Vec<kicad_plot.P>
+}
+
+fn read_dimension(mut r: Reader) -> DimensionRecord fails { Broken } {
+    r.skip(2)
+    let p = r.listed("Dimensions6")?
+    let points: Vec<kicad_plot.P> = []
+    for i in 0..std.num.max(p.int("REFERENCES_COUNT", 0), 0) { points.push(p.at("REFERENCE${i}POINTX", "REFERENCE${i}POINTY")) }
+    let texts: Vec<kicad_plot.P> = []
+    let i: u64 = 1
+    while p.has("TEXT${i}X") && p.has("TEXT${i}Y") { texts.push(p.at("TEXT${i}X", "TEXT${i}Y")); i += 1 }
+    DimensionRecord {
+        layer: layer_of(layer_named(p.text("LAYER", "")), layer_named(p.text("LAYER_V7", ""))), kind: p.int("DIMENSIONKIND", 0),
+        format: p.text("TEXTFORMAT", ""), prefix: p.text("TEXTPREFIX", ""), suffix: p.text("TEXTSUFFIX", ""),
+        height: p.unit("HEIGHT", "0mil"), angle: p.real("ANGLE", 0.0), line: p.unit("LINEWIDTH", "10mil"),
+        text_height: p.unit("TEXTHEIGHT", "10mil"), text_line: p.unit("TEXTLINEWIDTH", "6mil"), precision: p.int("TEXTPRECISION", 2),
+        gap: p.unit("TEXTGAP", "10mil"), bold: p.yes("BOLD", false), italic: p.yes("ITALIC", false), arrow: p.unit("ARROWSIZE", "60mil"),
+        unit: match p.text("TEXTDIMENSIONUNIT", "Millimeters") { "Inches" => 1, "Mils" => 2, "Millimeters" => 3, "Centimeters" => 4, _ => 0 },
+        at: p.at("X1", "Y1"), points, texts,
+    }
+}
+
+@derive(Copy)
+pub struct P3 { x: f64, y: f64, z: f64 }
+
+pub struct ModelRecord { name: str, id: str, embedded: bool, turn: P3, z: f64 }
+
+fn read_model(mut r: Reader) -> ModelRecord fails { Broken } {
+    let p = r.listed("Model")?
+    ModelRecord {
+        name: p.text("NAME", ""), id: p.text("ID", ""), embedded: p.yes("EMBED", false),
+        turn: P3 { x: p.real("ROTX", 0.0), y: p.real("ROTY", 0.0), z: p.real("ROTZ", 0.0) }, z: p.real("DZ", 0.0),
+    }
+}
+
+fn read_net(mut r: Reader) -> str fails { Broken } { r.listed("Nets6")?.text("NAME", "") }
+
+/// `hatch`: 1 solid, 2 at 45 degrees, 3 at 90, 4 across, 5 up, 6 none.
+pub struct Polygon {
+    layer: u64, net: u64, locked: bool, hatch: u64, grid: i64, track: i64, shortest: i64, octagons: bool, pour: i64
+    corners: Vec<Corner>, lost: u64
+}
+
+fn read_polygon(mut r: Reader) -> Polygon fails { Broken } {
+    let p = r.listed("Polygons6")?
+    let (corners, lost) = corners_of(p)
+    Polygon {
+        layer: layer_of(layer_named(p.text("LAYER", "")), layer_named(p.text("LAYER_V7", ""))), net: low_word(p.int("NET", 0xffff)),
+        locked: p.yes("LOCKED", false), grid: p.unit("GRIDSIZE", "0mil"), track: p.unit("TRACKWIDTH", "0mil"),
+        shortest: p.unit("MINPRIMLENGTH", "0mil"), octagons: p.yes("USEOCTAGONS", false), pour: p.int("POURINDEX", 0),
+        hatch: match p.text("HATCHSTYLE", "") { "Solid" => 1, "45Degree" => 2, "90Degree" => 3, "Horizontal" => 4, "Vertical" => 5, "None" => 6, _ => 0 },
+        corners, lost,
+    }
+}
+
+fn low_word(v: i64) -> u64 { ((v % 0x10000 + 0x10000) % 0x10000).to_u64() }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Unknown, Clearance, Pairs, Height, HoleSize, HoleToHole, Width, Paste, Solder, Plane, Connect, Vias, Outline,
+}
+
+/// `style`: 1 direct, 2 relief, 3 not joined.
+pub struct Rule {
+    name: str, priority: i64, enabled: bool, kind: Kind, one: str, two: str
+    gap: i64, least: i64, most: i64, preferred: i64
+    width: i64, least_width: i64, most_width: i64, hole: i64, least_hole: i64, most_hole: i64
+    plane: i64, solder: i64, paste: i64, air: i64, spoke: i64, entries: i64, style: u64
+}
+
+fn read_rule(mut r: Reader) -> Rule fails { Broken } {
+    r.skip(2)
+    let p = r.listed("Rules6")?
+    let kind = match p.text("RULEKIND", "") {
+        "Clearance" => Kind.Clearance, "BoardOutlineClearance" => Kind.Outline, "DiffPairsRouting" => Kind.Pairs,
+        "Height" => Kind.Height, "HoleSize" => Kind.HoleSize, "HoleToHoleClearance" => Kind.HoleToHole,
+        "RoutingVias" => Kind.Vias, "Width" => Kind.Width, "PasteMaskExpansion" => Kind.Paste,
+        "SolderMaskExpansion" => Kind.Solder, "PlaneClearance" => Kind.Plane, "PolygonConnect" => Kind.Connect, _ => Kind.Unknown,
+    }
+    let out = Rule {
+        name: p.text("NAME", ""), priority: p.int("PRIORITY", 1), enabled: p.yes("ENABLED", true), kind,
+        one: p.text("SCOPE1EXPRESSION", ""), two: p.text("SCOPE2EXPRESSION", ""),
+        gap: 0, least: 0, most: 0, preferred: 0, width: 0, least_width: 0, most_width: 0, hole: 0, least_hole: 0, most_hole: 0,
+        plane: 0, solder: 0, paste: 0, air: 0, spoke: 0, entries: 0, style: 0,
+    }
+    match kind {
+        .Clearance | .Outline | .HoleToHole => { out.gap = p.unit("GAP", "10mil") }
+        .HoleSize => { out.least = p.unit("MINLIMIT", "1mil"); out.most = p.unit("MAXLIMIT", "150mil") }
+        .Vias => {
+            out.width = p.unit("WIDTH", "20mil"); out.least_width = p.unit("MINWIDTH", "20mil"); out.most_width = p.unit("MAXWIDTH", "50mil")
+            out.hole = p.unit("HOLEWIDTH", "10mil"); out.least_hole = p.unit("MINHOLEWIDTH", "10mil"); out.most_hole = p.unit("MAXHOLEWIDTH", "28mil")
+        }
+        .Width => {
+            out.least = p.unit("MINLIMIT", "6mil"); out.most = p.unit("MAXLIMIT", "40mil")
+            out.preferred = p.unit("PREFEREDWIDTH", p.text("PREFERREDWIDTH", "6mil"))
+        }
+        .Paste => { out.paste = p.unit("EXPANSION", "0") }
+        .Solder => { out.solder = p.unit("EXPANSION", "4mil") }
+        .Plane => { out.plane = p.unit("CLEARANCE", "10mil") }
+        .Connect => {
+            out.air = p.unit("AIRGAPWIDTH", "10mil"); out.spoke = p.unit("RELIEFCONDUCTORWIDTH", "10mil"); out.entries = p.int("RELIEFENTRIES", 4)
+            out.style = match p.text("CONNECTSTYLE", "") { "Direct" => 1, "Relief" => 2, "NoConnect" => 3, _ => 0 }
+        }
+        .Unknown | .Pairs | .Height => { }
+    }
+    out
+}
+
+fn Reader.record(mut r: Reader, kind: u64, stream: str) -> u64 fails { Broken } {
+    if r.byte() != kind { fail broken("$stream stream has invalid recordtype") }
+    r.sub()
+}
+
+fn Reader.done(mut r: Reader, stream: str) fails { Broken } {
+    r.end_sub()
+    if r.bad { fail broken("$stream stream was not parsed correctly") }
+}
+
+@derive(Copy)
+pub struct Arc {
+    layer: u64, keep_out: bool, net: u64, polygon: u64, component: u64, center: kicad_plot.P, radius: i64
+    start: f64, end: f64, width: i64, union: u64, bars: u64
+}
+
+fn read_arc(mut r: Reader) -> Arc fails { Broken } {
+    r.record(1, "Arcs6")?
+    let old = r.byte()
+    r.skip(1)
+    let keep_out = r.byte() == 2
+    let net = r.word(); let polygon = r.word(); let component = r.word()
+    r.skip(4)
+    let center = r.at(); let radius = r.unit(); let start = r.real(); let end = r.real(); let width = r.unit()
+    r.skip(2)
+    let left = r.sub_left()
+    let union: u64 = 0
+    let new: u64 = 0
+    if left >= 9 { r.skip(1); union = r.uint(4); new = r.uint(4) }
+    let bars = if left >= 10 { r.byte() } else if keep_out { ALL_KEPT_OUT } else { 0 }
+    r.done("Arcs6")?
+    Arc { layer: layer_of(old, new), keep_out, net, polygon, component, center, radius, start, end, width, union, bars }
+}
+
+pub struct Body {
+    component: u64, name: str, model: str, embedded: bool, at: P3, turn: P3, angle: f64, opacity: f64, projection: i64
+}
+
+fn read_body(mut r: Reader) -> Body fails { Broken } {
+    r.record(12, "ComponentsBodies6")?
+    r.skip(7)
+    let component = r.word()
+    r.skip(9)
+    let p = r.listed("ComponentsBodies6")?
+    r.done("Components6")?
+    Body {
+        component, name: p.text("MODEL.NAME", ""), model: p.text("MODELID", ""), embedded: p.yes("MODEL.EMBED", false),
+        at: P3 { x: p.unit("MODEL.2D.X", "0mil").to_f64(), y: -p.unit("MODEL.2D.Y", "0mil").to_f64(), z: p.unit("MODEL.3D.DZ", "0mil").to_f64() },
+        turn: P3 { x: p.real("MODEL.3D.ROTX", 0.0), y: p.real("MODEL.3D.ROTY", 0.0), z: p.real("MODEL.3D.ROTZ", 0.0) },
+        angle: p.real("MODEL.2D.ROTATION", 0.0), opacity: p.real("BODYOPACITY3D", 1.0), projection: p.int("BODYPROJECTION", 0),
+    }
+}
+
+/// The full stack of a pad's shapes. Holes are 0 round, 1 square, 2 slots; an `alt` of 9 has round corners.
+pub struct Lands {
+    hole: u64, slot: i64, slot_turn: f64, size: Vec<kicad_plot.P>, shape: Vec<u64>, offset: Vec<kicad_plot.P>, alt: Vec<u64>, round: Vec<u64>
+}
+
+/// Shapes are 1 circle, 2 box, 3 octagon; `mode` 0 for one shape, 1 for top, middle and bottom, 2 for one a layer.
+pub struct PadRecord {
+    name: str, layer: u64, tent_top: bool, tent_bottom: bool, locked: bool, test_top: bool, test_bottom: bool
+    net: u64, component: u64, at: kicad_plot.P, top: kicad_plot.P, mid: kicad_plot.P, bottom: kicad_plot.P, hole: i64
+    top_shape: u64, mid_shape: u64, bottom_shape: u64, angle: f64, plated: bool, mode: u64
+    paste: i64, solder: i64, paste_mode: u64, solder_mode: u64, hole_turn: f64, to: u64, from: u64, die: i64, die_delay: i64
+    lands: Option<Lands>
+}
+
+fn Reader.pairs(mut r: Reader, n: u64) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for _ in 0..n { out.push(pt(r.unit(), 0)) }
+    for i in 0..n { out[i].y = -r.unit() }
+    out
+}
+
+fn Reader.bytes(mut r: Reader, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(r.byte()) }
+    out
+}
+
+fn read_pad(mut r: Reader) -> PadRecord fails { Broken } {
+    if r.record(2, "Pads6")? == 0 { fail broken("Pads6 stream has no subrecord1 data") }
+    let name = r.text()
+    if r.sub_left() != 0 { fail broken("Pads6 stream has invalid subrecord1 length") }
+    r.end_sub()
+    for _ in 0..3u64 { r.sub(); r.end_sub() }
+    let n = r.sub()
+    if n < 110 { fail broken("Pads6 stream subrecord5 has length $n, which is unexpected (expected at least 110)") }
+    let layer = r.byte()
+    let flags = r.byte()
+    let more = r.byte()
+    let net = r.word()
+    r.skip(2)
+    let component = r.word()
+    r.skip(4)
+    let at = r.at(); let top = r.size(); let mid = r.size(); let bottom = r.size(); let hole = r.unit()
+    let top_shape = r.byte(); let mid_shape = r.byte(); let bottom_shape = r.byte()
+    let angle = r.real()
+    let plated = r.byte() != 0
+    r.skip(1)
+    let mode = r.byte()
+    r.skip(23)
+    let paste = r.unit(); let solder = r.unit()
+    r.skip(7)
+    let paste_mode = r.byte(); let solder_mode = r.byte()
+    r.skip(3)
+    let hole_turn = 0.0
+    if n == 110 {
+        let v = r.unit()
+        if v != 0 { fail broken("Pads6 stream subrecord5 + 106 has value $v, which is unexpected") }
+    } else {
+        if n < 114 { fail broken("Pads6 stream subrecord5 has length $n, which is unexpected (expected at least 114)") }
+        hole_turn = r.real()
+    }
+    let to: u64 = 0
+    let from: u64 = 0
+    if n >= 120 { to = r.byte(); r.skip(2); from = r.byte() }
+    let die: i64 = 0
+    let die_delay: i64 = 0
+    if n >= 202 { r.skip(40); die = r.unit(); r.skip(32); die_delay = std.f64.round(r.real() * 1e18).to_i64() }
+    r.end_sub()
+    let lands: Option<Lands> = .None
+    if r.sub() >= 596 {
+        let size = r.pairs(29)
+        let shape = r.bytes(29)
+        r.skip(1)
+        let kind = r.byte(); let slot = r.unit(); let slot_turn = r.real()
+        let offset = r.pairs(32)
+        r.skip(1)
+        let alt = r.bytes(32); let round = r.bytes(32)
+        lands = .Some(Lands { hole: kind, slot, slot_turn, size, shape, offset, alt, round })
+    }
+    r.done("Pads6")?
+    PadRecord {
+        name, layer, tent_top: flags & 0x20 != 0, tent_bottom: flags & 0x40 != 0, locked: flags & 4 == 0, test_top: flags & 0x80 != 0, test_bottom: more & 1 != 0,
+        net, component, at, top, mid, bottom, hole, top_shape, mid_shape, bottom_shape, angle, plated, mode,
+        paste, solder, paste_mode, solder_mode, hole_turn, to, from, die, die_delay, lands,
+    }
+}
+
+pub struct ViaRecord {
+    tent_top: bool, tent_bottom: bool, locked: bool, test_top: bool, test_bottom: bool, net: u64, component: u64, at: kicad_plot.P, size: i64, hole: i64
+    first: u64, last: u64, mode: u64, solder_front: i64, solder_back: i64, solder_manual: bool, from_hole: bool, sizes: Vec<i64>
+}
+
+fn read_via(mut r: Reader) -> ViaRecord fails { Broken } {
+    let n = r.record(3, "Vias6")?
+    r.skip(1)
+    let flags = r.byte()
+    let more = r.byte()
+    let net = r.word()
+    r.skip(2)
+    let component = r.word()
+    r.skip(4)
+    let at = r.at(); let size = r.unit(); let hole = r.unit(); let first = r.byte(); let last = r.byte()
+    let out = ViaRecord {
+        tent_top: flags & 0x20 != 0, tent_bottom: flags & 0x40 != 0, locked: flags & 4 == 0, test_top: flags & 0x80 != 0, test_bottom: more & 1 != 0,
+        net, component, at, size, hole, first, last,
+        mode: 0, solder_front: 0, solder_back: 0, solder_manual: false, from_hole: false, sizes: [],
+    }
+    if n > 74 {
+        r.skip(1 + 4 + 1 + 1 + 4 + 4 + 4 + 4)
+        out.solder_front = r.unit()
+        out.solder_back = out.solder_front
+        r.skip(8)
+        out.solder_manual = r.byte() & 2 != 0
+        out.from_hole = r.byte() & 1 != 0
+        r.skip(6)
+        out.mode = r.byte()
+        for _ in 0..32u64 { out.sizes.push(r.unit()) }
+    }
+    if n >= 246 {
+        r.skip(38)
+        let linked = r.byte() & 1 != 0
+        let back = r.unit()
+        if !linked { out.solder_back = back }
+    }
+    r.done("Vias6")?
+    out
+}
+
+@derive(Copy)
+pub struct TrackRecord {
+    layer: u64, keep_out: bool, net: u64, polygon: u64, component: u64, a: kicad_plot.P, b: kicad_plot.P, width: i64, union: u64, bars: u64
+}
+
+fn read_track(mut r: Reader) -> TrackRecord fails { Broken } {
+    r.record(4, "Tracks6")?
+    let old = r.byte()
+    r.skip(1)
+    let keep_out = r.byte() == 2
+    let net = r.word(); let polygon = r.word(); let component = r.word()
+    r.skip(4)
+    let a = r.at(); let b = r.at(); let width = r.unit()
+    r.skip(3)
+    let left = r.sub_left()
+    let union: u64 = 0
+    let new: u64 = 0
+    if left >= 9 { union = r.uint(4); r.skip(1); new = r.uint(4) }
+    let bars = if left >= 10 { r.byte() } else if keep_out { ALL_KEPT_OUT } else { 0 }
+    r.done("Tracks6")?
+    TrackRecord { layer: layer_of(old, new), keep_out, net, polygon, component, a, b, width, union, bars }
+}
+
+/// `font`: 0 strokes, 1 an outline font, 2 a barcode. `place` runs 1 to 9 from top left down, then right.
+pub struct TextRecord {
+    layer: u64, component: u64, at: kicad_plot.P, height: i64, angle: f64, pen: i64
+    bold: bool = false, italic: bool = false, mirrored: bool, inverted: bool = false, frame: bool = false, offset_border: bool = false, placed: bool = false
+    margin: i64 = 0, wide: i64 = 0, high: i64 = 0, offset: i64 = 0, place: u64 = 5
+    comment: bool = false, designator: bool = false, font: u64 = 0, face: str = ""
+    code_margin: kicad_plot.P, code: u64 = 0, code_inverted: bool = false, text: str = ""
+}
+
+fn read_text(mut r: Reader, words: Map<u64, str>) -> TextRecord fails { Broken } {
+    let n = r.record(5, "Texts6")?
+    let old = r.byte()
+    r.skip(6)
+    let component = r.word()
+    r.skip(4)
+    let at = r.at(); let height = r.unit()
+    r.skip(2)
+    let angle = r.real(); let mirrored = r.byte() != 0; let pen = r.unit()
+    let t = TextRecord { layer: 0, component, at, height, angle, pen, mirrored, code_margin: pt(0, 0) }
+    // KiCad leaves the text of such a record for the next one to trip over.
+    if n < 123 { r.end_sub(); return t }
+    t.comment = r.byte() != 0; t.designator = r.byte() != 0
+    r.skip(1)
+    t.font = r.byte(); t.bold = r.byte() != 0; t.italic = r.byte() != 0
+    t.face = r.wide(64)
+    t.inverted = r.byte() != 0
+    t.margin = r.unit()
+    let word = r.uint(4)
+    r.skip(5)
+    t.wide = r.unit(); t.high = r.unit(); t.place = r.byte(); t.offset = r.unit()
+    let left = r.sub_left()
+    let new: u64 = 0
+    if left >= 93 {
+        r.skip(8)
+        t.code_margin = r.size()
+        r.skip(4)
+        t.code = r.byte()
+        r.skip(1)
+        t.code_inverted = r.byte() != 0
+        t.font = r.byte()
+        r.skip(65)
+        new = r.uint(4)
+    }
+    if left >= 103 { t.frame = r.byte() != 0; t.offset_border = r.byte() != 0; r.skip(8) }
+    else { t.frame = t.high != 0 && t.wide != 0 }
+    if left >= 115 { t.placed = r.byte() != 0 }
+    r.end_sub()
+    r.sub()
+    t.text = if words.lookup(word) is .Some(w) { w } else { r.text() }
+    t.text = t.text.replace("\r\n", "\n")
+    if t.font != 1 { t.inverted = false }
+    t.layer = layer_of(old, new)
+    r.done("Texts6")?
+    t
+}
+
+@derive(Copy)
+pub struct Fill { layer: u64, keep_out: bool, net: u64, component: u64, a: kicad_plot.P, b: kicad_plot.P, angle: f64, bars: u64 }
+
+fn read_fill(mut r: Reader) -> Fill fails { Broken } {
+    r.record(6, "Fills6")?
+    let old = r.byte()
+    r.skip(1)
+    let keep_out = r.byte() == 2
+    let net = r.word()
+    r.skip(2)
+    let component = r.word()
+    r.skip(4)
+    let a = r.at(); let b = r.at(); let angle = r.real()
+    let left = r.sub_left()
+    let new: u64 = 0
+    if left >= 9 { r.skip(5); new = r.uint(4) }
+    let bars = if left >= 10 { r.byte() } else if keep_out { ALL_KEPT_OUT } else { 0 }
+    r.done("Fills6")?
+    Fill { layer: layer_of(old, new), keep_out, net, component, a, b, angle, bars }
+}
+
+/// `kind`: 0 copper, 1 cut from a polygon, 2 a dashed outline, 3 not known, 4 a cavity, 5 cut from the board, 6 anything else.
+pub struct Area {
+    layer: u64, keep_out: bool, locked: bool, teardrop: bool, shape_based: bool, net: u64, component: u64, polygon: u64, sub: u64, bars: u64, kind: u64
+    outline: Vec<Corner>, holes: Vec<Vec<Corner>>
+}
+
+fn Reader.real_corner(mut r: Reader) -> Corner { let x = as_unit(r.real()); corner(pt(x, as_unit(-r.real()))) }
+
+fn read_area(mut r: Reader, extended: bool) -> Area fails { Broken } {
+    r.record(11, "Regions6")?
+    let old = r.byte()
+    let flags = r.byte()
+    let locked = flags & 4 == 0
+    let teardrop = flags & 0x10 != 0
+    let keep_out = r.byte() == 2
+    let net = r.word(); let polygon = r.word(); let component = r.word()
+    r.skip(5)
+    let count = r.word()
+    r.skip(2)
+    let p = r.listed("Regions6")?
+    let kind = p.int("KIND", 0)
+    let outline: Vec<Corner> = []
+    let n = r.uint(4)
+    if extended { n += 1 }
+    if n * (if extended { 37u64 } else { 16u64 }) > r.left() { fail broken("Regions6 stream was not parsed correctly") }
+    for _ in 0..n {
+        if !extended { outline.push(r.real_corner()); continue }
+        let round = r.byte() != 0
+        let at = r.at(); let center = r.at(); let radius = r.unit(); let start = r.real()
+        outline.push(Corner { round, radius, start, end: r.real(), at, center })
+    }
+    let holes: Vec<Vec<Corner>> = []
+    for _ in 0..count {
+        let ring: Vec<Corner> = []
+        let m = r.uint(4)
+        if m * 16 > r.left() { fail broken("Regions6 stream was not parsed correctly") }
+        for _ in 0..m { ring.push(r.real_corner()) }
+        holes.push(ring)
+    }
+    r.done("Regions6")?
+    Area {
+        layer: layer_of(old, layer_named(p.text("V7_LAYER", ""))), keep_out, locked, teardrop, shape_based: p.yes("ISSHAPEBASED", false), net, component, polygon,
+        sub: low_word(p.int("SUBPOLYINDEX", 0xffff)), bars: low_word(p.int("KEEPOUTRESTRICTIONS", 0x1f)) & 0xff,
+        kind: if kind == 0 { if p.yes("ISBOARDCUTOUT", false) { 5 } else { 0 } } else if kind > 0 && kind <= 4 { kind.to_u64() } else { 6 },
+        outline, holes,
+    }
+}
+
+/// The numbered texts of a stream, in two bytes a letter.
+fn Reader.words(mut r: Reader) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    while r.left() >= 8 {
+        let index = r.uint(4)
+        let n = r.uint(4)
+        if n <= 2 { n = 0 }
+        if n > r.left() { break }
+        let s = if n == 0 { "" } else { wide_text(r.d, r.pos, n - 2) }
+        r.pos += n
+        if !out.contains(index) { out.insert(index, s) }
+    }
+    out
+}
+
+/// Whether a file holds length tuning, which this reader leaves to KiCad.
+fn has_tuning(mut r: Reader) -> bool {
+    while r.left() >= 4 {
+        let p = r.props()
+        if p.yes("TRACETUNINGVALID", false) && p.int("UNIONINDEX", 0) != 0 { return true }
+    }
+    false
+}

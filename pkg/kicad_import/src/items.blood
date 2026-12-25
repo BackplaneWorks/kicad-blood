@@ -1,0 +1,260 @@
+namespace kicad_import
+
+// A board in memory, on its way from another tool's file to KiCad's.
+// Everything has the board's coordinates; the writer turns a footprint's parts into its own.
+
+const F_CU: i64 = 0
+const B_CU: i64 = 2
+const IN1_CU: i64 = 4
+const F_MASK: i64 = 1
+const B_MASK: i64 = 3
+const F_SILK: i64 = 5
+const B_SILK: i64 = 7
+const F_ADHES: i64 = 9
+const B_ADHES: i64 = 11
+const F_PASTE: i64 = 13
+const B_PASTE: i64 = 15
+const DWGS: i64 = 17
+const CMTS: i64 = 19
+const ECO1: i64 = 21
+const EDGE: i64 = 25
+const MARGIN: i64 = 27
+const B_YARD: i64 = 29
+const F_YARD: i64 = 31
+const B_FAB: i64 = 33
+const F_FAB: i64 = 35
+const USER_1: i64 = 39
+const LOST: i64 = -1
+
+fn is_copper(layer: i64) -> bool { layer >= 0 && layer % 2 == 0 }
+fn is_inner(layer: i64) -> bool { layer >= IN1_CU && layer % 2 == 0 }
+
+/// A set of KiCad's layers.
+@derive(Copy)
+pub struct Layers { low: u64, high: u64 }
+
+const NO_LAYERS: Layers = Layers { low: 0, high: 0 }
+const ALL_COPPER: Layers = Layers { low: 0x5555555555555555, high: 1 }
+
+fn layers_of(ids: [i64]) -> Layers {
+    let out = NO_LAYERS
+    for i in ids { out.put(i) }
+    out
+}
+fn Layers.has(s: Layers, id: i64) -> bool {
+    if id < 0 { return false }
+    let n = id.to_u64()
+    if n < 64 { (s.low >> n) & 1 == 1 } else { (s.high >> (n - 64)) & 1 == 1 }
+}
+fn Layers.put(mut s: Layers, id: i64) {
+    if id < 0 { return }
+    let n = id.to_u64()
+    if n < 64 { s.low |= 1 << n } else { s.high |= 1 << (n - 64) }
+}
+fn Layers.cut(mut s: Layers, id: i64) { if s.has(id) { if id < 64 { s.low ^= 1 << id.to_u64() } else { s.high ^= 1 << (id.to_u64() - 64) } } }
+fn Layers.both(a: Layers, b: Layers) -> Layers { Layers { low: a.low & b.low, high: a.high & b.high } }
+fn Layers.either(a: Layers, b: Layers) -> Layers { Layers { low: a.low | b.low, high: a.high | b.high } }
+fn Layers.less(a: Layers, b: Layers) -> Layers { Layers { low: a.low ^ (a.low & b.low), high: a.high ^ (a.high & b.high) } }
+fn Layers.same(a: Layers, b: Layers) -> bool { a.low == b.low && a.high == b.high }
+fn Layers.list(s: Layers) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..128i64 { if s.has(i) { out.push(i) } }
+    out
+}
+fn Layers.count(s: Layers) -> u64 { s.list().len() }
+
+/// The copper of a board of `n` layers, front to back.
+fn copper_of(n: i64) -> Vec<i64> {
+    let out: Vec<i64> = [F_CU]
+    for i in 1..n - 1 { out.push(2 * i + 2) }
+    if n > 1 { out.push(B_CU) }
+    out
+}
+
+pub fn layer_text(id: i64) -> str {
+    if id == F_CU { return "F.Cu" }
+    if id == B_CU { return "B.Cu" }
+    if is_copper(id) { return "In${id / 2 - 1}.Cu" }
+    if id >= USER_1 { return "User.${(id - 37) / 2}" }
+    match id {
+        1 => "F.Mask", 3 => "B.Mask", 5 => "F.SilkS", 7 => "B.SilkS", 9 => "F.Adhes", 11 => "B.Adhes", 13 => "F.Paste", 15 => "B.Paste",
+        17 => "Dwgs.User", 19 => "Cmts.User", 21 => "Eco1.User", 23 => "Eco2.User", 25 => "Edge.Cuts", 27 => "Margin",
+        29 => "B.CrtYd", 31 => "F.CrtYd", 33 => "B.Fab", 35 => "F.Fab", _ => "",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Form { Line, Box, Arc, Circle, Poly }
+
+/// A drawn shape. A circle has its centre in `a` and a point on it in `b`; an arc runs from `a` over `m` to `b`.
+/// `c` is the centre of an arc made from one. `pen`: 0 solid, 1 whatever is usual, 2 dashes. `rings` hold an outline and then its holes.
+pub struct Drawn {
+    layer: i64 = -1, form: Form, a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, c: Option<kicad_plot.P> = .None, width: i64 = 0, filled: bool = false, pen: u64 = 0
+    rings: Vec<Ring> = [], net: u64 = 0
+}
+
+fn line(a: kicad_plot.P, b: kicad_plot.P, width: i64, layer: i64) -> Drawn { Drawn { layer, form: Form.Line, a, m: a, b, width } }
+
+/// One layer's shape in a pad's stack. `ratio` is that of its round corners, `anchor_box` the kind of a custom shape's anchor.
+@derive(Eq, Copy)
+pub enum Look { Circle, Box, Oval, Soft, Cut, Custom }
+
+pub struct Land {
+    layer: i64, look: Look, size: kicad_plot.P, offset: kicad_plot.P, ratio: f64 = 0.25, chamfer: f64 = 0.2, cut: bool = false
+    anchor_box: bool = false, parts: Vec<Drawn> = [], spoke: Option<f64> = .None, full: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Mount { Smd, Plated, Bare }
+
+/// `mode`: 0 one shape, 1 front, inner and back, 2 one a layer. The first land is the front's.
+pub struct Pad {
+    name: str, net: u64, at: kicad_plot.P, angle: f64, mount: Mount, drill: kicad_plot.P, slot: bool, layers: Layers, mode: u64, lands: Vec<Land>
+    paste: Option<i64> = .None, mask: Option<i64> = .None, tent_front: Option<bool> = .None, tent_back: Option<bool> = .None
+    locked: bool = false, die: i64 = 0, die_delay: i64 = 0, more: bool = false
+}
+
+/// A zone or a rule area. `join`: 0 with spokes, 1 whole, 2 not at all.
+pub struct Zone {
+    layers: Layers, net: u64 = 0, locked: bool = false, rings: Vec<Ring>, priority: i64 = 0, tear: bool = false, join: u64 = 0
+    clear: i64 = 500000, thin: i64 = 250000, gap: i64 = 500000, spoke: i64 = 500000
+    hatched: bool = false, hatch: i64 = 0, hatch_gap: i64 = 0, hatch_turn: i64 = 0
+    rule: bool = false, no_vias: bool = false, no_tracks: bool = false, no_pour: bool = false, no_pads: bool = false
+    filled: bool = false, fills: Vec<(i64, kicad_plot.PolySet)> = []
+}
+
+/// A text, or with `boxed` a text box from `at` of the size `room`.
+/// `across` runs -1 left, 0 middle, 1 right; `down` -1 top, 0 middle, 1 bottom. A `pen` of 0 is KiCad's own choice.
+pub struct Words {
+    text: str, layer: i64, at: kicad_plot.P, angle: f64 = 0.0, wide: i64, high: i64, pen: i64 = 0, bold: bool = false, italic: bool = false
+    mirror: bool = false, across: i64 = 0, down: i64 = 0, face: str = "", knock: bool = false, free: bool = false, hidden: bool = false
+    boxed: bool = false, room: kicad_plot.P, margin: i64 = 0
+}
+
+pub struct Shape3 { file: str, offset: P3, turn: P3, opacity: f64 }
+
+pub struct Foot {
+    lib: str, name: str, back: bool, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
+    path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false
+    drawn: Vec<Drawn> = [], texts: Vec<Words> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
+    shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
+}
+
+pub struct Via {
+    at: kicad_plot.P, size: i64, drill: i64, from: i64, to: i64, kind: u64, net: u64, locked: bool, tent_front: bool, tent_back: bool
+    mode: u64, sizes: Vec<(i64, i64)>
+}
+
+pub struct Track { a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, center: kicad_plot.P, round: bool, width: i64, layer: i64, net: u64 }
+
+/// `kind`: 0 along a line, 1 a radius, 2 a centre mark.
+pub struct Dimension {
+    kind: u64, layer: i64, a: kicad_plot.P, b: kicad_plot.P, height: i64 = 0, leader: i64 = 0, prefix: str = "", suffix: str = "", unit: i64 = 0, unit_text: i64 = 0
+    precision: i64 = 0, line: i64, inward: bool = false, along: bool = true, words: Words
+}
+
+/// The footprint's own coordinates of a point on the board.
+fn Foot.inside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
+    let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
+    pt(nearest(v.x), nearest(v.y))
+}
+
+fn Foot.outside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
+    let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, f.angle)
+    pt(nearest(v.x + f.at.x.to_f64()), nearest(v.y + f.at.y.to_f64()))
+}
+
+/// The angle of a point seen from another, 0 up to a whole turn, as KiCad measures it.
+fn bearing_of(v: kicad_plot.P) -> f64 { kicad_plot.bearing(v.x.to_f64(), v.y.to_f64()) }
+
+/// The angle an arc from `a` to `b` around `c` runs over.
+fn sweep_of(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P) -> f64 {
+    let (from, to) = (bearing_of(minus(a, c)), bearing_of(minus(b, c)))
+    if to == from { return 360.0 }
+    while to < from { to += 360.0 }
+    to - from
+}
+
+/// `(start angle, end angle)` of Altium as a drawn arc, or a circle when it goes all the way.
+fn round_shape(center: kicad_plot.P, radius: i64, start: f64, end: f64, width: i64, layer: i64) -> Drawn {
+    if start == 0.0 && end == 360.0 {
+        return Drawn { layer, form: Form.Circle, a: center, m: center, b: pt(center.x, center.y - radius), width }
+    }
+    let a = plus(center, on_circle(end, radius))
+    let b = kicad_plot.spin_about(a, center, -turned(end - start))
+    let m = kicad_plot.spin_about(a, center, -sweep_of(a, b, center) / 2.0)
+    Drawn { layer, form: Form.Arc, a, m, b, c: .Some(center), width }
+}
+
+/// EDA_ANGLE's sine and cosine, which are exact in the four directions and between them.
+fn on_circle(angle: f64, radius: i64) -> kicad_plot.P {
+    let r = kicad_plot.spin(kicad_plot.PF { x: 1.0, y: 0.0 }, angle)
+    pt(nearest(r.x * radius.to_f64()), nearest(r.y * radius.to_f64()))
+}
+
+fn Drawn.turn(mut d: Drawn, about: kicad_plot.P, angle: f64) {
+    if d.form == Form.Box && angle % 90.0 != 0.0 {
+        let low = pt(std.num.min(d.a.x, d.b.x), std.num.min(d.a.y, d.b.y))
+        let high = pt(std.num.max(d.a.x, d.b.x), std.num.max(d.a.y, d.b.y))
+        let ring = ring_of([low, pt(high.x, low.y), high, pt(low.x, high.y)])
+        d.form = Form.Poly
+        d.rings = [ring]
+    }
+    d.a = kicad_plot.spin_about(d.a, about, angle)
+    d.m = kicad_plot.spin_about(d.m, about, angle)
+    d.b = kicad_plot.spin_about(d.b, about, angle)
+    if d.c is .Some(c) { d.c = .Some(kicad_plot.spin_about(c, about, angle)) }
+    for r in 0..d.rings.len() {
+        for i in 0..d.rings[r].nodes.len() {
+            let n = d.rings[r].nodes[i]
+            d.rings[r].nodes[i] = Node { p: kicad_plot.spin_about(n.p, about, angle), m: kicad_plot.spin_about(n.m, about, angle), e: kicad_plot.spin_about(n.e, about, angle), round: n.round }
+        }
+    }
+}
+
+fn Drawn.shift(mut d: Drawn, by: kicad_plot.P) {
+    d.a = plus(d.a, by); d.m = plus(d.m, by); d.b = plus(d.b, by)
+    if d.c is .Some(c) { d.c = .Some(plus(c, by)) }
+    for r in 0..d.rings.len() { d.rings[r].shift(by) }
+}
+
+fn Ring.shift(mut r: Ring, by: kicad_plot.P) {
+    for i in 0..r.nodes.len() {
+        let n = r.nodes[i]
+        r.nodes[i] = Node { p: plus(n.p, by), m: plus(n.m, by), e: plus(n.e, by), round: n.round }
+    }
+}
+
+/// The area a shape covers, kept inside it or, `outside`, around it.
+fn Drawn.area(d: Drawn, error: i64, outside: bool = false) -> kicad_plot.PolySet {
+    let out = kicad_plot.PolySet.new()
+    match d.form {
+        .Line => out.oval(d.a, d.b, d.width, error, 0, outside),
+        .Arc => out.arc(d.a, d.m, d.b, d.width, error, !outside),
+        .Circle => {
+            let r = nearest(length(minus(d.b, d.a)))
+            if d.filled { out.circle(d.a, r + d.width / 2, error, 0) } else { out.hoop(d.a, r, d.width, error, !outside) }
+        }
+        .Box => {
+            out.add([d.a, pt(d.b.x, d.a.y), d.b, pt(d.a.x, d.b.y)])
+        }
+        .Poly => {
+            let whole = area_of(d.rings)
+            if d.rings.len() > 1 { whole = whole.fractured() }
+            if d.width > 0 { whole = whole.grown(d.width / 2 + (if outside { error } else { 0 }), kicad_plot.Corners.Round, error) }
+            out.append(whole)
+        }
+    }
+    out
+}
+
+test "a box that is turned becomes an outline from its low corner, whichever corners it was given by" {
+    let d = Drawn { layer: F_MASK, form: Form.Box, a: pt(0, 1000), m: pt(0, 0), b: pt(1000, 0), filled: true, pen: 1 }
+    d.turn(pt(500, 500), 90.0)
+    assert d.form == Form.Box
+    d.turn(pt(500, 500), 45.0)
+    assert d.form == Form.Poly
+    let p = d.rings[0].points()
+    assert p.len() == 4
+    assert p[0].x == -207 && p[0].y == 500
+}
