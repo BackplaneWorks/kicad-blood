@@ -70,6 +70,67 @@ pub enum Aperture {
     Obround(f64, f64, f64),
     Polygon(f64, usize, f64, f64),
     Macro(Vec<GerbPrimitive>),
+    Block(Vec<GerbPrimitive>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MirrorMode {
+    #[default]
+    None,
+    X,
+    Y,
+    XY,
+}
+
+/// Active Gerber aperture transformation state (`%LM`, `%LR`, `%LS`).
+/// Per Gerber spec §4.9, transforms apply in order: Mirror -> Rotate (CCW) -> Scale -> Translate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApertureTransform {
+    pub mirror: MirrorMode,
+    pub rotation_deg: f64,
+    pub scale: f64,
+}
+
+impl Default for ApertureTransform {
+    fn default() -> Self {
+        Self {
+            mirror: MirrorMode::None,
+            rotation_deg: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl ApertureTransform {
+    fn is_identity(&self) -> bool {
+        self.mirror == MirrorMode::None
+            && (self.rotation_deg.rem_euclid(360.0)).abs() < 1e-6
+            && (self.scale - 1.0).abs() < 1e-9
+    }
+
+    fn has_rotation(&self) -> bool {
+        let a = self.rotation_deg.rem_euclid(360.0);
+        a > 1e-6 && (360.0 - a) > 1e-6
+    }
+
+    /// Transforms a local scene point (where scene Y = -Gerber Y) by LM -> LR -> LS, then translates by (dx, dy).
+    fn apply_pt(&self, p: XY, dx: f64, dy: f64) -> XY {
+        let (mx, my) = match self.mirror {
+            MirrorMode::None => (p[0], p[1]),
+            MirrorMode::X => (-p[0], p[1]),
+            MirrorMode::Y => (p[0], -p[1]),
+            MirrorMode::XY => (-p[0], -p[1]),
+        };
+        let (rx, ry) = if self.has_rotation() {
+            let rad = self.rotation_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            // CCW rotation in Gerber Y-up maps (sx, sy) -> (sx*cos + sy*sin, -sx*sin + sy*cos) in scene Y-down.
+            (mx * c + my * s, -mx * s + my * c)
+        } else {
+            (mx, my)
+        };
+        [rx * self.scale + dx, ry * self.scale + dy]
+    }
 }
 
 impl Aperture {
@@ -78,7 +139,7 @@ impl Aperture {
             Self::Circle(d, _) => d.max(0.0),
             Self::Rect(w, h, _) | Self::Obround(w, h, _) => w.min(*h).max(0.0),
             Self::Polygon(d, _, _, _) => d.max(0.0),
-            Self::Macro(_) => 0.2,
+            Self::Macro(_) | Self::Block(_) => 0.2,
         }
     }
 }
@@ -149,6 +210,53 @@ impl GerbPrimitive {
             },
             Self::Polygon { pts, clear } => Self::Polygon {
                 pts: pts.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(),
+                clear: *clear ^ invert_polarity,
+            },
+        }
+    }
+
+    fn transformed(&self, xf: &ApertureTransform, dx: f64, dy: f64, invert_polarity: bool) -> Self {
+        if xf.is_identity() {
+            return self.translated(dx, dy, invert_polarity);
+        }
+        let s = xf.scale.max(0.0);
+        match self {
+            Self::Stroke { a, b, width, clear } => Self::Stroke {
+                a: xf.apply_pt(*a, dx, dy),
+                b: xf.apply_pt(*b, dx, dy),
+                width: *width * s,
+                clear: *clear ^ invert_polarity,
+            },
+            Self::Circle { center, radius, clear } => Self::Circle {
+                center: xf.apply_pt(*center, dx, dy),
+                radius: *radius * s,
+                clear: *clear ^ invert_polarity,
+            },
+            Self::Rect { center, w, h, clear } => {
+                if !xf.has_rotation() {
+                    Self::Rect {
+                        center: xf.apply_pt(*center, dx, dy),
+                        w: *w * s,
+                        h: *h * s,
+                        clear: *clear ^ invert_polarity,
+                    }
+                } else {
+                    let hw = *w * 0.5;
+                    let hh = *h * 0.5;
+                    let corners = [
+                        [center[0] - hw, center[1] - hh],
+                        [center[0] + hw, center[1] - hh],
+                        [center[0] + hw, center[1] + hh],
+                        [center[0] - hw, center[1] + hh],
+                    ];
+                    Self::Polygon {
+                        pts: corners.into_iter().map(|p| xf.apply_pt(p, dx, dy)).collect(),
+                        clear: *clear ^ invert_polarity,
+                    }
+                }
+            }
+            Self::Polygon { pts, clear } => Self::Polygon {
+                pts: pts.iter().map(|p| xf.apply_pt(*p, dx, dy)).collect(),
                 clear: *clear ^ invert_polarity,
             },
         }
@@ -716,48 +824,61 @@ fn push_flash(
     ap: &Aperture,
     pos: [f64; 2],
     clear: bool,
+    xf: &ApertureTransform,
     meta: &GerbMeta,
 ) {
     let c = [pos[0], -pos[1]];
+    let origin = [0.0, 0.0];
     let before = prims.len();
     match ap {
         Aperture::Circle(d, hole) => {
             let outer = GerbPrimitive::Circle {
-                center: c,
+                center: origin,
                 radius: (d * 0.5).max(0.0),
-                clear,
+                clear: false,
             };
-            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+            for p in carve_aperture_hole(outer, origin, *hole, false) {
+                prims.push(p.transformed(xf, c[0], c[1], clear));
+            }
         }
         Aperture::Rect(w, h, hole) => {
-            let outer = GerbPrimitive::Rect { center: c, w: *w, h: *h, clear };
-            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+            let outer = GerbPrimitive::Rect {
+                center: origin,
+                w: *w,
+                h: *h,
+                clear: false,
+            };
+            for p in carve_aperture_hole(outer, origin, *hole, false) {
+                prims.push(p.transformed(xf, c[0], c[1], clear));
+            }
         }
         Aperture::Obround(w, h, hole) => {
             let outer = if (w - h).abs() < 1e-6 {
                 GerbPrimitive::Circle {
-                    center: c,
+                    center: origin,
                     radius: (w * 0.5).max(0.0),
-                    clear,
+                    clear: false,
                 }
             } else if w > h {
                 let half = (w - h) * 0.5;
                 GerbPrimitive::Stroke {
-                    a: [c[0] - half, c[1]],
-                    b: [c[0] + half, c[1]],
+                    a: [-half, 0.0],
+                    b: [half, 0.0],
                     width: h.max(0.0),
-                    clear,
+                    clear: false,
                 }
             } else {
                 let half = (h - w) * 0.5;
                 GerbPrimitive::Stroke {
-                    a: [c[0], c[1] - half],
-                    b: [c[0], c[1] + half],
+                    a: [0.0, -half],
+                    b: [0.0, half],
                     width: w.max(0.0),
-                    clear,
+                    clear: false,
                 }
             };
-            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+            for p in carve_aperture_hole(outer, origin, *hole, false) {
+                prims.push(p.transformed(xf, c[0], c[1], clear));
+            }
         }
         Aperture::Polygon(od, sides, rot_deg, hole) => {
             let n = (*sides).max(3);
@@ -766,21 +887,34 @@ fn push_flash(
             let pts = (0..n)
                 .map(|i| {
                     let a = base + (i as f64) * 2.0 * PI / (n as f64);
-                    [pos[0] + r * a.cos(), -(pos[1] + r * a.sin())]
+                    [r * a.cos(), -(r * a.sin())]
                 })
                 .collect();
-            let outer = GerbPrimitive::Polygon { pts, clear };
-            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+            let outer = GerbPrimitive::Polygon { pts, clear: false };
+            for p in carve_aperture_hole(outer, origin, *hole, false) {
+                prims.push(p.transformed(xf, c[0], c[1], clear));
+            }
         }
-        Aperture::Macro(sub) => {
+        Aperture::Macro(sub) | Aperture::Block(sub) => {
             for p in sub {
-                prims.push(p.translated(c[0], c[1], clear));
+                prims.push(p.transformed(xf, c[0], c[1], clear));
             }
         }
     }
     for _ in before..prims.len() {
         metas.push(meta.clone());
     }
+}
+
+struct BlockFrame {
+    code: u32,
+    prims: Vec<GerbPrimitive>,
+    metas: Vec<GerbMeta>,
+    clear: bool,
+    xf: ApertureTransform,
+    in_region: bool,
+    region_pts: Vec<[f64; 2]>,
+    step_repeat: Option<StepRepeat>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -825,6 +959,8 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut trailing_zeros = false;
     let mut unit_scale = 1.0f64; // mm default
     let mut clear = false;
+    let mut xf = ApertureTransform::default();
+    let mut block_stack: Vec<BlockFrame> = Vec::new();
     let mut interp = Interp::Linear;
     let mut multi_quad = true;
     let mut in_region = false;
@@ -895,6 +1031,56 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                     clear = false;
                 } else if cmd == "LPC" {
                     clear = true;
+                } else if let Some(rest) = cmd.strip_prefix("LM") {
+                    xf.mirror = match rest.trim() {
+                        "X" => MirrorMode::X,
+                        "Y" => MirrorMode::Y,
+                        "XY" => MirrorMode::XY,
+                        _ => MirrorMode::None,
+                    };
+                } else if let Some(rest) = cmd.strip_prefix("LR") {
+                    if let Ok(deg) = rest.trim().parse::<f64>() {
+                        if deg.is_finite() {
+                            xf.rotation_deg = deg;
+                        }
+                    }
+                } else if let Some(rest) = cmd.strip_prefix("LS") {
+                    if let Ok(scale) = rest.trim().parse::<f64>() {
+                        if scale.is_finite() && scale > 0.0 {
+                            xf.scale = scale;
+                        }
+                    }
+                } else if let Some(rest) = cmd.strip_prefix("AB") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
+                        flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
+                        if let Some(frame) = block_stack.pop() {
+                            let captured = std::mem::replace(&mut prims, frame.prims);
+                            metas = frame.metas;
+                            clear = frame.clear;
+                            xf = frame.xf;
+                            in_region = frame.in_region;
+                            region_pts = frame.region_pts;
+                            step_repeat = frame.step_repeat;
+                            apertures.insert(frame.code, Aperture::Block(captured));
+                        }
+                    } else if let Some(code_str) = rest.strip_prefix('D') {
+                        if let Ok(code) = code_str.parse::<u32>() {
+                            block_stack.push(BlockFrame {
+                                code,
+                                prims: std::mem::take(&mut prims),
+                                metas: std::mem::take(&mut metas),
+                                clear,
+                                xf,
+                                in_region,
+                                region_pts: std::mem::take(&mut region_pts),
+                                step_repeat: step_repeat.take(),
+                            });
+                            clear = false;
+                            xf = ApertureTransform::default();
+                            in_region = false;
+                        }
+                    }
                 } else if let Some(rest) = cmd.strip_prefix("SR") {
                     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
                     if !rest.is_empty() {
@@ -1170,7 +1356,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 3 => {
                     modal_draw = false;
                     if let Some(ap) = current_ap.and_then(|c| apertures.get(&c)) {
-                        push_flash(&mut prims, &mut metas, ap, next, clear, &cur_meta);
+                        push_flash(&mut prims, &mut metas, ap, next, clear, &xf, &cur_meta);
                     }
                 }
                 _ => {}
@@ -1870,6 +2056,416 @@ pub fn collect_highlight_targets(
     (out, total, has_attrs)
 }
 
+// ---- Measure / Ruler tool & Export to PCBNew (`.kicad_pcb`)
+
+const MEASURE_IDS: [u64; 5] = [
+    u64::MAX - 5,
+    u64::MAX - 4,
+    u64::MAX - 3,
+    u64::MAX - 2,
+    u64::MAX - 1,
+];
+
+/// Computes `(dx, dy_gerber, distance_mm, angle_deg)` between two scene-space points.
+pub fn measure_delta(a: XY, b: XY) -> (f64, f64, f64, f64) {
+    let dx = b[0] - a[0];
+    let dy = -(b[1] - a[1]); // Gerber Y-up
+    let dist = dx.hypot(dy);
+    let angle = dy.atan2(dx).to_degrees();
+    (dx, dy, dist, angle)
+}
+
+fn measure_overlay_items(pts: Option<(XY, XY)>, px_per_mm: f64) -> Vec<Item> {
+    let Some((a, b)) = pts else {
+        return Vec::new();
+    };
+    let ppm = px_per_mm.max(0.1);
+    let main_w = (2.0 / ppm).clamp(0.02, 5.0);
+    let guide_w = (1.0 / ppm).clamp(0.01, 2.5);
+    let mark_r = (4.5 / ppm).clamp(0.05, 10.0);
+    let corner = [b[0], a[1]];
+    vec![
+        Item {
+            id: MEASURE_IDS[0],
+            layer: i32::MAX,
+            color: 0xffe066ff,
+            shape: Shape::Line(a, b, main_w),
+        },
+        Item {
+            id: MEASURE_IDS[1],
+            layer: i32::MAX,
+            color: 0x66d9efaa,
+            shape: Shape::Line(a, corner, guide_w),
+        },
+        Item {
+            id: MEASURE_IDS[2],
+            layer: i32::MAX,
+            color: 0x66d9efaa,
+            shape: Shape::Line(corner, b, guide_w),
+        },
+        Item {
+            id: MEASURE_IDS[3],
+            layer: i32::MAX,
+            color: 0xffe066ff,
+            shape: Shape::Circle(a, mark_r, guide_w),
+        },
+        Item {
+            id: MEASURE_IDS[4],
+            layer: i32::MAX,
+            color: 0xffe066ff,
+            shape: Shape::Circle(b, mark_r, guide_w),
+        },
+    ]
+}
+
+/// Maps a Gerber X2 `%TF.FileFunction` or filename to a canonical KiCad `.kicad_pcb` layer name.
+pub fn gerber_to_kicad_layer(function: &str, filename: &str) -> &'static str {
+    let f = function.to_ascii_lowercase();
+    let n = filename.to_ascii_lowercase();
+    if f.contains("profile") || n.ends_with(".gm1") || n.ends_with(".gko") || n.contains("edge_cuts") || n.contains("edge.cuts") {
+        return "Edge.Cuts";
+    }
+    if f.contains("copper") {
+        if f.contains("top") || f.contains(",l1,") {
+            return "F.Cu";
+        }
+        if f.contains("bot") {
+            return "B.Cu";
+        }
+        // Inner copper L2..L31 -> In1.Cu..In30.Cu
+        if let Some(pos) = f.find(",l") {
+            let digits: String = f[pos + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(num) = digits.parse::<usize>() {
+                if (2..=31).contains(&num) {
+                    const INNER: [&str; 30] = [
+                        "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "In7.Cu",
+                        "In8.Cu", "In9.Cu", "In10.Cu", "In11.Cu", "In12.Cu", "In13.Cu", "In14.Cu",
+                        "In15.Cu", "In16.Cu", "In17.Cu", "In18.Cu", "In19.Cu", "In20.Cu", "In21.Cu",
+                        "In22.Cu", "In23.Cu", "In24.Cu", "In25.Cu", "In26.Cu", "In27.Cu", "In28.Cu",
+                        "In29.Cu", "In30.Cu",
+                    ];
+                    return INNER[num - 2];
+                }
+            }
+        }
+        return "In1.Cu";
+    }
+    if f.contains("soldermask") || n.ends_with(".gts") || n.ends_with(".gbs") || n.contains("_mask") {
+        return if f.contains("bot") || n.ends_with(".gbs") || n.contains("b_mask") {
+            "B.Mask"
+        } else {
+            "F.Mask"
+        };
+    }
+    if f.contains("paste") || n.ends_with(".gtp") || n.ends_with(".gbp") || n.contains("_paste") {
+        return if f.contains("bot") || n.ends_with(".gbp") || n.contains("b_paste") {
+            "B.Paste"
+        } else {
+            "F.Paste"
+        };
+    }
+    if f.contains("legend") || n.ends_with(".gto") || n.ends_with(".gbo") || n.contains("silk") {
+        return if f.contains("bot") || n.ends_with(".gbo") || n.contains("b_silk") {
+            "B.SilkS"
+        } else {
+            "F.SilkS"
+        };
+    }
+    if f.contains("assembly") || n.contains("_fab") {
+        return if f.contains("bot") || n.contains("b_fab") {
+            "B.Fab"
+        } else {
+            "F.Fab"
+        };
+    }
+    if n.ends_with(".gtl") || n.contains("f_cu") {
+        return "F.Cu";
+    }
+    if n.ends_with(".gbl") || n.contains("b_cu") {
+        return "B.Cu";
+    }
+    if n.ends_with(".g1") || n.contains("in1_cu") {
+        return "In1.Cu";
+    }
+    if n.ends_with(".g2") || n.contains("in2_cu") {
+        return "In2.Cu";
+    }
+    if n.ends_with(".g3") || n.contains("in3_cu") {
+        return "In3.Cu";
+    }
+    if n.ends_with(".g4") || n.contains("in4_cu") {
+        return "In4.Cu";
+    }
+    "User.Drawings"
+}
+
+/// Returns true when a [`GerbLayer`] represents an Excellon drill layer.
+pub fn is_drill_layer(layer: &GerbLayer) -> bool {
+    let f = layer.function.to_ascii_lowercase();
+    let n = layer.name.to_ascii_lowercase();
+    f.contains("plated")
+        || n.ends_with(".drl")
+        || n.ends_with(".xln")
+        || n.ends_with(".exc")
+}
+
+/// Exports visible Gerber and Excellon drill layers to a KiCad `.kicad_pcb` S-expression document.
+/// Returns `(pcb_text, exported_item_count)`.
+pub fn export_to_kicad_pcb(layers: &[GerbLayer]) -> (String, usize) {
+    let mut inner_copper: BTreeSet<&'static str> = BTreeSet::new();
+    for layer in layers.iter().filter(|l| l.visible && !is_drill_layer(l)) {
+        let klayer = gerber_to_kicad_layer(&layer.function, &layer.name);
+        if klayer.starts_with("In") && klayer.ends_with(".Cu") {
+            inner_copper.insert(klayer);
+        }
+    }
+
+    let mut out = String::from(
+        "(kicad_pcb\n\
+\t(version 20241229)\n\
+\t(generator \"kicad-blood-gerbview\")\n\
+\t(generator_version \"10.0\")\n\
+\t(general\n\
+\t\t(thickness 1.6)\n\
+\t\t(legacy_teardrops no)\n\
+\t)\n\
+\t(paper \"A4\")\n\
+\t(layers\n\
+\t\t(0 \"F.Cu\" signal)\n",
+    );
+    for (idx, name) in inner_copper.iter().enumerate() {
+        out.push_str(&format!("\t\t({} \"{name}\" signal)\n", idx + 1));
+    }
+    out.push_str(
+        "\t\t(31 \"B.Cu\" signal)\n\
+\t\t(32 \"B.Adhes\" user \"B.Adhesive\")\n\
+\t\t(33 \"F.Adhes\" user \"F.Adhesive\")\n\
+\t\t(34 \"B.Paste\" user)\n\
+\t\t(35 \"F.Paste\" user)\n\
+\t\t(36 \"B.SilkS\" user \"B.Silkscreen\")\n\
+\t\t(37 \"F.SilkS\" user \"F.Silkscreen\")\n\
+\t\t(38 \"B.Mask\" user)\n\
+\t\t(39 \"F.Mask\" user)\n\
+\t\t(40 \"Dwgs.User\" user \"User.Drawings\")\n\
+\t\t(44 \"Edge.Cuts\" user)\n\
+\t\t(48 \"B.Fab\" user)\n\
+\t\t(49 \"F.Fab\" user)\n\
+\t)\n\
+\t(setup\n\
+\t\t(pad_to_mask_clearance 0)\n\
+\t)\n\
+\t(net 0 \"\")\n",
+    );
+
+    let mut count = 0usize;
+    let mut uid = 1u64;
+    let mut next_uuid = || {
+        let id = uid;
+        uid += 1;
+        format!("00000000-0000-4000-8000-{id:012x}")
+    };
+
+    for layer in layers.iter().filter(|l| l.visible) {
+        if is_drill_layer(layer) {
+            let plated = !layer.function.to_ascii_lowercase().contains("nonplated")
+                && !layer.name.to_ascii_lowercase().contains("npth");
+            for prim in &layer.primitives {
+                match prim {
+                    GerbPrimitive::Circle { center, radius, clear: false } if *radius > 0.0 => {
+                        let d = radius * 2.0;
+                        let (kind, size, layers_str) = if plated {
+                            ("thru_hole", d + 0.4, "\"*.Cu\" \"*.Mask\"")
+                        } else {
+                            ("np_thru_hole", d, "\"*.Cu\" \"*.Mask\"")
+                        };
+                        let fp_uuid = next_uuid();
+                        let pad_uuid = next_uuid();
+                        out.push_str(&format!(
+                            "\t(footprint \"GerbView:Drill\"\n\
+\t\t(layer \"F.Cu\")\n\
+\t\t(uuid \"{fp_uuid}\")\n\
+\t\t(at {:.6} {:.6})\n\
+\t\t(pad \"\" {kind} circle\n\
+\t\t\t(at 0 0)\n\
+\t\t\t(size {size:.6} {size:.6})\n\
+\t\t\t(drill {d:.6})\n\
+\t\t\t(layers {layers_str})\n\
+\t\t\t(uuid \"{pad_uuid}\")\n\
+\t\t)\n\
+\t)\n",
+                            center[0], center[1]
+                        ));
+                        count += 1;
+                    }
+                    GerbPrimitive::Stroke { a, b, width, clear: false } if *width > 0.0 => {
+                        let cx = (a[0] + b[0]) * 0.5;
+                        let cy = (a[1] + b[1]) * 0.5;
+                        let len = (b[0] - a[0]).hypot(b[1] - a[1]) + width;
+                        let ang = -(b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+                        let fp_uuid = next_uuid();
+                        let pad_uuid = next_uuid();
+                        out.push_str(&format!(
+                            "\t(footprint \"GerbView:Slot\"\n\
+\t\t(layer \"F.Cu\")\n\
+\t\t(uuid \"{fp_uuid}\")\n\
+\t\t(at {cx:.6} {cy:.6} {ang:.4})\n\
+\t\t(pad \"\" np_thru_hole oval\n\
+\t\t\t(at 0 0)\n\
+\t\t\t(size {len:.6} {width:.6})\n\
+\t\t\t(drill oval {len:.6} {width:.6})\n\
+\t\t\t(layers \"*.Cu\" \"*.Mask\")\n\
+\t\t\t(uuid \"{pad_uuid}\")\n\
+\t\t)\n\
+\t)\n"
+                        ));
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let klayer = gerber_to_kicad_layer(&layer.function, &layer.name);
+        let is_copper = klayer.ends_with(".Cu");
+
+        if let Some(resolved) = &layer.resolved_lpc {
+            for poly in resolved {
+                if poly.len() < 3 {
+                    continue;
+                }
+                let u = next_uuid();
+                out.push_str("\t(gr_poly\n\t\t(pts");
+                for p in poly.iter() {
+                    out.push_str(&format!(" (xy {:.6} {:.6})", p[0], p[1]));
+                }
+                out.push_str(&format!(
+                    ")\n\t\t(stroke (width 0) (type solid))\n\t\t(fill yes)\n\t\t(layer \"{klayer}\")\n\t\t(uuid \"{u}\")\n\t)\n"
+                ));
+                count += 1;
+            }
+            continue;
+        }
+
+        for prim in &layer.primitives {
+            if prim.is_clear() {
+                continue;
+            }
+            match prim {
+                GerbPrimitive::Stroke { a, b, width, .. } => {
+                    let u = next_uuid();
+                    let w = width.max(0.01);
+                    if is_copper {
+                        out.push_str(&format!(
+                            "\t(segment (start {:.6} {:.6}) (end {:.6} {:.6}) (width {w:.6}) (layer \"{klayer}\") (net 0) (uuid \"{u}\"))\n",
+                            a[0], a[1], b[0], b[1]
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "\t(gr_line (start {:.6} {:.6}) (end {:.6} {:.6}) (stroke (width {w:.6}) (type solid)) (layer \"{klayer}\") (uuid \"{u}\"))\n",
+                            a[0], a[1], b[0], b[1]
+                        ));
+                    }
+                    count += 1;
+                }
+                GerbPrimitive::Circle { center, radius, .. } if *radius > 0.0 => {
+                    let d = radius * 2.0;
+                    if is_copper && (klayer == "F.Cu" || klayer == "B.Cu") {
+                        let fp_u = next_uuid();
+                        let pad_u = next_uuid();
+                        out.push_str(&format!(
+                            "\t(footprint \"GerbView:Pad\"\n\t\t(layer \"{klayer}\")\n\t\t(uuid \"{fp_u}\")\n\t\t(at {:.6} {:.6})\n\t\t(pad \"\" smd circle (at 0 0) (size {d:.6} {d:.6}) (layers \"{klayer}\") (uuid \"{pad_u}\"))\n\t)\n",
+                            center[0], center[1]
+                        ));
+                    } else {
+                        let u = next_uuid();
+                        out.push_str(&format!(
+                            "\t(gr_circle (center {:.6} {:.6}) (end {:.6} {:.6}) (stroke (width 0) (type solid)) (fill yes) (layer \"{klayer}\") (uuid \"{u}\"))\n",
+                            center[0], center[1], center[0] + radius, center[1]
+                        ));
+                    }
+                    count += 1;
+                }
+                GerbPrimitive::Rect { center, w, h, .. } if *w > 0.0 && *h > 0.0 => {
+                    if is_copper && (klayer == "F.Cu" || klayer == "B.Cu") {
+                        let fp_u = next_uuid();
+                        let pad_u = next_uuid();
+                        out.push_str(&format!(
+                            "\t(footprint \"GerbView:Pad\"\n\t\t(layer \"{klayer}\")\n\t\t(uuid \"{fp_u}\")\n\t\t(at {:.6} {:.6})\n\t\t(pad \"\" smd rect (at 0 0) (size {w:.6} {h:.6}) (layers \"{klayer}\") (uuid \"{pad_u}\"))\n\t)\n",
+                            center[0], center[1]
+                        ));
+                    } else {
+                        let u = next_uuid();
+                        let x0 = center[0] - w * 0.5;
+                        let y0 = center[1] - h * 0.5;
+                        let x1 = center[0] + w * 0.5;
+                        let y1 = center[1] + h * 0.5;
+                        out.push_str(&format!(
+                            "\t(gr_rect (start {x0:.6} {y0:.6}) (end {x1:.6} {y1:.6}) (stroke (width 0) (type solid)) (fill yes) (layer \"{klayer}\") (uuid \"{u}\"))\n"
+                        ));
+                    }
+                    count += 1;
+                }
+                GerbPrimitive::Polygon { pts, .. } if pts.len() >= 3 => {
+                    let u = next_uuid();
+                    out.push_str("\t(gr_poly\n\t\t(pts");
+                    for p in pts {
+                        out.push_str(&format!(" (xy {:.6} {:.6})", p[0], p[1]));
+                    }
+                    out.push_str(&format!(
+                        ")\n\t\t(stroke (width 0) (type solid))\n\t\t(fill yes)\n\t\t(layer \"{klayer}\")\n\t\t(uuid \"{u}\")\n\t)\n"
+                    ));
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out.push_str(")\n");
+    (out, count)
+}
+
+/// Writes visible Gerber/drill layers to a new `.kicad_pcb` file without clobbering existing files.
+pub fn export_gerbers_to_pcb_file(layers: &[GerbLayer], out_path: &Path) -> Result<usize, String> {
+    let (pcb, count) = export_to_kicad_pcb(layers);
+    if count == 0 {
+        return Err("No visible geometry to export".into());
+    }
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)
+        .map_err(|e| format!("{}: {e}", out_path.display()))?;
+    use std::io::Write;
+    file.write_all(pcb.as_bytes())
+        .map_err(|e| format!("{}: {e}", out_path.display()))?;
+    Ok(count)
+}
+
+fn next_export_pcb_path(base_path: &Path) -> PathBuf {
+    let dir = base_path.parent().unwrap_or(Path::new("."));
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gerbview");
+    let first = dir.join(format!("{stem}-gerbview.kicad_pcb"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let candidate = dir.join(format!("{stem}-gerbview-{n}.kicad_pcb"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
 // ---- GPUI Interactive Gerber Viewer
 
 pub struct GerbView {
@@ -1884,6 +2480,9 @@ pub struct GerbView {
     highlight: GerbHighlight,
     highlight_query: String,
     searching_highlight: bool,
+    measuring: bool,
+    measure_pts: Option<(XY, XY)>,
+    measure_locked: bool,
     dragging: Option<[f64; 2]>,
     message: Option<String>,
 }
@@ -1928,6 +2527,9 @@ impl GerbView {
             highlight: GerbHighlight::None,
             highlight_query: String::new(),
             searching_highlight: false,
+            measuring: false,
+            measure_pts: None,
+            measure_locked: false,
             dragging: None,
             message: None,
         }
@@ -1969,6 +2571,39 @@ impl GerbView {
             self.theme.canvas_bg,
             &self.highlight,
         );
+        self.sync_measure_overlay();
+    }
+
+    fn sync_measure_overlay(&mut self) {
+        let items = measure_overlay_items(self.measure_pts, self.viewport.px_per_mm());
+        self.scene.apply_delta(&MEASURE_IDS, items);
+    }
+
+    pub fn toggle_measure(&mut self, cx: &mut Context<Self>) {
+        self.measuring = !self.measuring;
+        if !self.measuring {
+            self.measure_pts = None;
+            self.measure_locked = false;
+            self.sync_measure_overlay();
+        }
+        cx.notify();
+    }
+
+    pub fn export_pcb(&mut self, cx: &mut Context<Self>) {
+        let out_path = next_export_pcb_path(&self.path);
+        match export_gerbers_to_pcb_file(&self.layers, &out_path) {
+            Ok(count) => {
+                let name = out_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| out_path.display().to_string());
+                self.message = Some(format!("Exported {count} item(s) to {name}"));
+            }
+            Err(why) => {
+                self.message = Some(format!("Export PCB failed: {why}"));
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_highlight(&mut self, highlight: GerbHighlight, cx: &mut Context<Self>) {
@@ -2115,6 +2750,17 @@ impl GerbView {
             "x" => {
                 self.xray = !self.xray;
                 self.rebuild();
+                cx.notify();
+            }
+            "m" => self.toggle_measure(cx),
+            "escape" if self.measuring || self.measure_pts.is_some() => {
+                if self.measure_pts.is_some() {
+                    self.measure_pts = None;
+                    self.measure_locked = false;
+                    self.sync_measure_overlay();
+                } else {
+                    self.measuring = false;
+                }
                 cx.notify();
             }
             "f5" => self.reload(cx),
@@ -2282,6 +2928,7 @@ impl Render for GerbView {
                     .px_2()
                     .py_1()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .bg(t.panel())
@@ -2310,6 +2957,25 @@ impl Render for GerbView {
                             this.rebuild();
                             cx.notify();
                         })),
+                    )
+                    .child(
+                        tool_btn(
+                            "gv-measure",
+                            Icon::Measure,
+                            if self.measuring { "Measure: On" } else { "Measure" },
+                            "Point-to-point ruler tool (M, Esc to clear)",
+                        )
+                        .when(self.measuring, |d| d.bg(t.active()).border_color(t.accent()))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_measure(cx))),
+                    )
+                    .child(
+                        tool_btn(
+                            "gv-export-pcb",
+                            Icon::Export,
+                            "Export PCB",
+                            "Export visible Gerber/drill layers to a KiCad .kicad_pcb file",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.export_pcb(cx))),
                     )
                     .child(
                         tool_btn(
@@ -2349,6 +3015,9 @@ impl Render for GerbView {
                                     };
                                     let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
                                     this.viewport.zoom(e.position, factor);
+                                    if this.measure_pts.is_some() {
+                                        this.sync_measure_overlay();
+                                    }
                                     cx.notify();
                                 },
                             ))
@@ -2368,6 +3037,25 @@ impl Render for GerbView {
                                         this.searching_highlight = false;
                                         cx.notify();
                                     }
+                                    if this.measuring {
+                                        this.viewport.pointer(e.position);
+                                        if let Some(pt) = this.viewport.cursor {
+                                            match (this.measure_pts, this.measure_locked) {
+                                                (Some((start, _)), false) => {
+                                                    this.measure_pts = Some((start, pt));
+                                                    this.measure_locked = true;
+                                                }
+                                                _ => {
+                                                    this.measure_pts = Some((pt, pt));
+                                                    this.measure_locked = false;
+                                                }
+                                            }
+                                            this.message = None;
+                                            this.sync_measure_overlay();
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
                                     this.dragging =
                                         Some([f32::from(e.position.x) as f64, f32::from(e.position.y) as f64]);
                                 }),
@@ -2379,6 +3067,13 @@ impl Render for GerbView {
                                 if let Some(prev) = this.dragging {
                                     this.viewport.pan([cur[0] - prev[0], cur[1] - prev[1]]);
                                     this.dragging = Some(cur);
+                                } else if this.measuring && !this.measure_locked {
+                                    if let (Some((start, _)), Some(pt)) =
+                                        (this.measure_pts, this.viewport.cursor)
+                                    {
+                                        this.measure_pts = Some((start, pt));
+                                        this.sync_measure_overlay();
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -2579,7 +3274,16 @@ impl Render for GerbView {
                     .text_color(t.dim())
                     .child(SharedString::from(format!("Bounds: {dims}")))
                     .child(SharedString::from(
-                        self.message.clone().unwrap_or(cursor_str),
+                        if let Some((a, b)) = self.measure_pts {
+                            let (dx, dy, dist, ang) = measure_delta(a, b);
+                            format!(
+                                "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
+                            )
+                        } else if self.measuring {
+                            format!("Measure: click start point  {cursor_str}")
+                        } else {
+                            self.message.clone().unwrap_or(cursor_str)
+                        },
                     )),
             )
     }
@@ -3122,5 +3826,122 @@ M02*
         let mut hidden = cross;
         hidden.visible = false;
         assert!(!has_visible_highlight_attrs(std::slice::from_ref(&hidden)));
+    }
+
+    #[test]
+    fn aperture_blocks_and_lm_lr_ls_transforms() {
+        let gbr = r#"%FSLAX46Y46*%
+%MOMM*%
+%ADD10R,2.0X1.0*%
+%ADD11C,0.5*%
+%ABD20*%
+%LPD*%
+D10*
+X1000000Y0D03*
+%LPC*%
+D11*
+X1000000Y0D03*
+%AB*%
+%ABD21*%
+D20*
+X0Y0D03*
+%LMX*%
+X0Y0D03*
+%LMN*%
+%AB*%
+%LPD*%
+%LR90*%
+%LS2.0*%
+D21*
+X10000000Y20000000D03*
+%LPC*%
+%LR0*%
+%LS1.0*%
+D20*
+X0Y0D03*
+M02*
+"#;
+        let layer = parse_gerber(PathBuf::from("blocks.gtl"), gbr).unwrap();
+        // D21 contains 2 flashes of D20 (each has 1 dark rect + 1 clear circle = 2 prims -> 4 prims total).
+        // Second flash is D20 under %LPC (2 prims with inverted polarity: 1 clear rect + 1 dark circle).
+        assert_eq!(layer.primitives.len(), 6);
+        // First block flash: D20 had center at (+1, 0) in Gerber -> rotated 90° CCW to (0, +1) -> scaled 2x to (0, +2)
+        // -> translated to (10, 20) -> Gerber (10, 22) -> scene (10, -22).
+        match &layer.primitives[0] {
+            GerbPrimitive::Polygon { pts, clear } => {
+                assert!(!clear, "dark rect inside D20 flashed under LPD stays dark");
+                assert_eq!(pts.len(), 4);
+                let cx = pts.iter().map(|p| p[0]).sum::<f64>() / 4.0;
+                let cy = pts.iter().map(|p| p[1]).sum::<f64>() / 4.0;
+                assert!((cx - 10.0).abs() < 1e-4 && (cy - (-22.0)).abs() < 1e-4, "center=({cx},{cy})");
+            }
+            other => panic!("expected rotated rect polygon, got {other:?}"),
+        }
+        // Clear circle inside D20 under LPD stays clear and scaled 2x (r = 0.25 * 2 = 0.5).
+        match &layer.primitives[1] {
+            GerbPrimitive::Circle { center, radius, clear } => {
+                assert!(*clear);
+                assert!((radius - 0.5).abs() < 1e-6);
+                assert!((center[0] - 10.0).abs() < 1e-4 && (center[1] - (-22.0)).abs() < 1e-4);
+            }
+            other => panic!("expected circle, got {other:?}"),
+        }
+        // Mirrored copy in D21: (-1, 0) -> rotated 90° CCW to (0, -1) -> scaled 2x to (0, -2) -> Gerber (10, 18) -> scene (10, -18).
+        match &layer.primitives[3] {
+            GerbPrimitive::Circle { center, radius, clear } => {
+                assert!(*clear);
+                assert!((radius - 0.5).abs() < 1e-6);
+                assert!((center[0] - 10.0).abs() < 1e-4 && (center[1] - (-18.0)).abs() < 1e-4);
+            }
+            other => panic!("expected mirrored+rotated circle, got {other:?}"),
+        }
+        // D20 flashed under %LPC inverts both polarities: dark rect becomes clear, clear circle becomes dark.
+        assert!(layer.primitives[4].is_clear());
+        assert!(!layer.primitives[5].is_clear());
+    }
+
+    #[test]
+    fn measure_delta_and_overlay_items() {
+        // Scene (0, 0) to (3, -4) represents Gerber (0, 0) to (3, +4): ΔX=+3, ΔY=+4, dist=5, angle=atan2(4,3)
+        let (dx, dy, dist, ang) = measure_delta([0.0, 0.0], [3.0, -4.0]);
+        assert!((dx - 3.0).abs() < 1e-9);
+        assert!((dy - 4.0).abs() < 1e-9);
+        assert!((dist - 5.0).abs() < 1e-9);
+        assert!((ang - 53.130102354).abs() < 1e-4);
+
+        let items = measure_overlay_items(Some(([0.0, 0.0], [3.0, -4.0])), 10.0);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].id, MEASURE_IDS[0]);
+        assert!(measure_overlay_items(None, 10.0).is_empty());
+    }
+
+    #[test]
+    fn export_to_kicad_pcb_maps_layers_and_emits_valid_sexpr() {
+        assert_eq!(gerber_to_kicad_layer("Copper,L1,Top", "a.gbr"), "F.Cu");
+        assert_eq!(gerber_to_kicad_layer("Copper,L2,Inr", "a.gbr"), "In1.Cu");
+        assert_eq!(gerber_to_kicad_layer("Copper,L4,Bot", "a.gbr"), "B.Cu");
+        assert_eq!(gerber_to_kicad_layer("Profile,NP", "a.gm1"), "Edge.Cuts");
+        assert_eq!(gerber_to_kicad_layer("Legend,Top", "a.gto"), "F.SilkS");
+
+        let cu = parse_gerber(PathBuf::from("demo-F_Cu.gtl"), SAMPLE_GERBER).unwrap();
+        let drl = parse_excellon(PathBuf::from("demo-PTH.drl"), SAMPLE_EXCELLON).unwrap();
+        let mut hidden = parse_gerber(PathBuf::from("demo-B_Cu.gbl"), SAMPLE_GERBER).unwrap();
+        hidden.visible = false;
+
+        let (pcb, count) = export_to_kicad_pcb(&[cu.clone(), drl.clone(), hidden]);
+        assert!(count > 0);
+        assert!(pcb.starts_with("(kicad_pcb\n"));
+        assert!(pcb.contains("(layer \"F.Cu\")"));
+        assert!(pcb.contains("(footprint \"GerbView:Drill\""));
+        assert!(pcb.contains("(footprint \"GerbView:Slot\""));
+        assert!(!pcb.contains("(layer \"B.Cu\")"), "hidden layer must be skipped");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out.kicad_pcb");
+        let n = export_gerbers_to_pcb_file(&[cu.clone(), drl.clone()], &out).unwrap();
+        assert_eq!(n, count);
+        assert!(out.exists());
+        // Second write to same path must refuse to clobber.
+        assert!(export_gerbers_to_pcb_file(&[cu, drl], &out).is_err());
     }
 }
