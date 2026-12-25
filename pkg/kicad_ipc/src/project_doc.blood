@@ -1,0 +1,1553 @@
+/// Project, document, path, text-variable, and netclass IPC RPCs (`kiapi.common.commands.*`).
+namespace kicad_ipc
+
+/// All 28 project, document, variant, embedded-file, and plot-settings commands handled by `dispatch_project_doc`.
+pub const PROJECT_DOC_COMMANDS: [(str, str, bool); 28] = [
+    ("kiapi.common.commands.GetPaths", "kiapi.common.commands.GetPathsResponse", false),
+    ("kiapi.common.commands.GetKiCadBinaryPath", "kiapi.common.commands.PathResponse", false),
+    ("kiapi.common.commands.GetPluginSettingsPath", "kiapi.common.commands.StringResponse", false),
+    ("kiapi.common.commands.GetTextVariables", "kiapi.common.project.TextVariables", false),
+    ("kiapi.common.commands.SetTextVariables", "google.protobuf.Empty", false),
+    ("kiapi.common.commands.ExpandTextVariables", "kiapi.common.commands.ExpandTextVariablesResponse", false),
+    ("kiapi.common.commands.GetNetClasses", "kiapi.common.commands.NetClassesResponse", false),
+    ("kiapi.common.commands.SetNetClasses", "google.protobuf.Empty", false),
+    ("kiapi.common.commands.GetNetClassAssignments", "kiapi.common.commands.NetClassAssignmentsResponse", false),
+    ("kiapi.common.commands.SetNetClassAssignments", "google.protobuf.Empty", false),
+    ("kiapi.common.commands.GetVariants", "kiapi.common.commands.VariantsResponse", true),
+    ("kiapi.common.commands.GetCurrentVariant", "kiapi.common.commands.CurrentVariantResponse", true),
+    ("kiapi.common.commands.SetCurrentVariant", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.AddVariant", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.DeleteVariant", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.RenameVariant", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.CopyVariant", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.SetVariantDescription", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.SetTitleBlockInfo", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.SetPageSettings", "kiapi.common.types.PageSettings", true),
+    ("kiapi.board.commands.SetBoardOrigin", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.SaveDocumentAs", "google.protobuf.Empty", true),
+    ("kiapi.common.commands.CreateDocument", "kiapi.common.commands.OpenDocumentResponse", false),
+    ("kiapi.board.commands.GetEmbeddedFiles", "kiapi.common.types.EmbeddedFiles", true),
+    ("kiapi.board.commands.AddEmbeddedFiles", "google.protobuf.Empty", true),
+    ("kiapi.board.commands.SetEmbeddedFiles", "google.protobuf.Empty", true),
+    ("kiapi.board.commands.GetBoardPlotSettings", "kiapi.board.commands.BoardPlotSettingsResponse", true),
+    ("kiapi.board.commands.SetBoardPlotSettings", "google.protobuf.Empty", true),
+]
+
+priv const MMM_REPLACE: u64 = 2
+
+priv fn trim_trailing_sep(p: str) -> str {
+    let n = p.len()
+    while n > 1 && (p.byte(n - 1) == '/' || p.byte(n - 1) == '\\') { n -= 1 }
+    p[0..n].clone()
+}
+
+priv fn same_project_dir(a: str, b: str) -> bool {
+    let na = trim_trailing_sep(a.replace("\\", "/"))
+    let nb = trim_trailing_sep(b.replace("\\", "/"))
+    na == nb
+}
+
+/// Validate `ProjectSpecifier` against the currently open project, returning `(project_name, project_dir)`.
+priv fn resolve_open_project(s: Server, proj_spec: [u8], allow_empty: bool) -> Result<(str, str), Reply> {
+    let req_name = text(proj_spec, 1)
+    let req_path = text(proj_spec, 2)
+    if !allow_empty && (req_name.is_empty() || req_path.is_empty()) {
+        return .Err(refuse(BAD, "a project name and path must be specified"))
+    }
+    if s.docs.is_empty() {
+        return .Err(refuse(BAD, "no project is currently open"))
+    }
+    let open_name = s.docs[0].project.clone()
+    let open_dir = s.docs[0].dir.clone()
+    if !req_name.is_empty() && req_name != open_name {
+        return .Err(refuse(BAD, "the requested project $req_name is not open"))
+    }
+    if !req_path.is_empty() && !same_project_dir(req_path, open_dir) {
+        return .Err(refuse(BAD, "the requested project $req_name is not open at path $req_path"))
+    }
+    .Ok((open_name, open_dir))
+}
+
+priv fn project_file_path(dir: str, name: str) -> str {
+    let d = trim_trailing_sep(dir)
+    if d.is_empty() || d == "." { "${name}.kicad_pro" } else { "$d/${name}.kicad_pro" }
+}
+
+priv fn load_project_json(pro_path: str) -> std.json.Value needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return std.json.object().finish() }
+    std.json.Value.parse(raw) catch { _ => std.json.object().finish() }
+}
+
+priv fn save_project_json(pro_path: str, root: std.json.Value) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode(root)
+    (try std.sys.Fs.write_atomic(pro_path, std.bytes.of_str(encoded))).ok().is_some()
+}
+
+priv fn json_with_key(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.push(key, val)
+    out.finish()
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn user_settings_dir() -> str needs { std.sys.Env } {
+    let cfg = env_or("XDG_CONFIG_HOME", "")
+    if !cfg.is_empty() { return "$cfg/kicad/10.99" }
+    let home = env_or("HOME", "/tmp")
+    "$home/.config/kicad/10.99"
+}
+
+priv fn user_data_dir() -> str needs { std.sys.Env } {
+    let data = env_or("XDG_DATA_HOME", "")
+    if !data.is_empty() { return "$data/kicad/10.99" }
+    let home = env_or("HOME", "/tmp")
+    "$home/.local/share/kicad/10.99"
+}
+
+priv fn valid_plugin_id(id: str) -> bool {
+    if id.is_empty() || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn handle_get_paths(s: Server) -> Reply needs { std.sys.Env } {
+    let udata = user_data_dir()
+    let uset = user_settings_dir()
+    let share = env_or("KICAD_SHARE", "/usr/share/kicad")
+    let syms = env_or("KICAD10_SYMBOL_DIR", "$share/symbols")
+    let fps = env_or("KICAD10_FOOTPRINT_DIR", "$share/footprints")
+    let blocks = env_or("KICAD10_DESIGN_BLOCK_DIR", "$share/design_blocks")
+    let models = env_or("KICAD10_3DMODEL_DIR", "$share/3dmodels")
+    let tmpl = env_or("KICAD10_TEMPLATE_DIR", "$share/template")
+    if s.libraries is .Some(lib) {
+        if !lib.stock.is_empty() {
+            let sh = trim_trailing_sep(lib.stock)
+            if (std.sys.Env.var("KICAD10_SYMBOL_DIR") ?? "").is_empty() { syms = "$sh/symbols" }
+            if (std.sys.Env.var("KICAD10_FOOTPRINT_DIR") ?? "").is_empty() { fps = "$sh/footprints" }
+            if (std.sys.Env.var("KICAD10_DESIGN_BLOCK_DIR") ?? "").is_empty() { blocks = "$sh/design_blocks" }
+            if (std.sys.Env.var("KICAD10_3DMODEL_DIR") ?? "").is_empty() { models = "$sh/3dmodels" }
+            if (std.sys.Env.var("KICAD10_TEMPLATE_DIR") ?? "").is_empty() { tmpl = "$sh/template" }
+        }
+    }
+    let entries: [(u64, str); 8] = [
+        (2, "$udata/3rdparty/plugins"),
+        (3, "$udata/template"),
+        (11, uset),
+        (15, syms),
+        (16, fps),
+        (17, blocks),
+        (18, models),
+        (23, tmpl),
+    ]
+    let o = std.bytes.Bytes.new()
+    for e in entries {
+        let pe = std.bytes.Bytes.new()
+        put_uint(mut pe, 1, e.0)
+        put_text(mut pe, 2, e.1)
+        put_message(mut o, 1, pe)
+    }
+    good("kiapi.common.commands.GetPathsResponse", move o)
+}
+
+priv fn handle_get_binary_path(body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let name = text(body, 1)
+    let found = ""
+    if !name.is_empty() {
+        let path_env = std.sys.Env.var("PATH") ?? ""
+        let start: u64 = 0
+        while start <= path_env.len() {
+            let end = start
+            while end < path_env.len() && path_env.byte(end) != ':' { end += 1 }
+            let dir = path_env[start..end].clone()
+            if !dir.is_empty() {
+                let cand = "${trim_trailing_sep(dir)}/$name"
+                if (try std.sys.Fs.stat(cand)).ok().is_some() {
+                    found = cand
+                    break
+                }
+            }
+            if end >= path_env.len() { break }
+            start = end + 1
+        }
+    }
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, found)
+    good("kiapi.common.commands.PathResponse", move o)
+}
+
+priv fn handle_get_plugin_settings_path(body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let id = text(body, 1)
+    if id.is_empty() { return refuse(BAD, "plugin identifier is missing") }
+    if !valid_plugin_id(id) { return refuse(BAD, "plugin identifier is invalid") }
+    let base = "${user_settings_dir()}/plugins"
+    let _ = try std.sys.Fs.make_dir_all(base)
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, "$base/$id")
+    good("kiapi.common.commands.StringResponse", move o)
+}
+
+priv fn read_text_vars_map(root: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if root.get_view("text_variables") is .Some(tv) {
+        if tv is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(v) { out.insert(keys[i].clone(), v.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn handle_get_text_variables(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc_spec = part(body, 1)
+    if doc_spec.len() == 0 || uint(doc_spec, 1) != DOC_PROJECT {
+        return unhandled("kiapi.common.commands.GetTextVariables")
+    }
+    let (pname, pdir) = match resolve_open_project(s, part(doc_spec, 5), false) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let root = load_project_json(project_file_path(pdir, pname))
+    let vars = read_text_vars_map(root)
+    let o = std.bytes.Bytes.new()
+    for k in vars.keys() {
+        let entry = std.bytes.Bytes.new()
+        put_text(mut entry, 1, k)
+        put_text(mut entry, 2, vars.lookup(k) ?? "")
+        put_message(mut o, 1, entry)
+    }
+    good("kiapi.common.project.TextVariables", move o)
+}
+
+priv fn handle_set_text_variables(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc_spec = part(body, 1)
+    if doc_spec.len() == 0 || uint(doc_spec, 1) != DOC_PROJECT {
+        return unhandled("kiapi.common.commands.SetTextVariables")
+    }
+    let (pname, pdir) = match resolve_open_project(s, part(doc_spec, 5), false) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let pro_path = project_file_path(pdir, pname)
+    let root = load_project_json(pro_path)
+    let vars = if uint(body, 3) == MMM_REPLACE { Map.new() } else { read_text_vars_map(root) }
+    let tv_msg = part(body, 2)
+    for f in every(tv_msg, 1) {
+        let eb = tv_msg[f.from..f.to]
+        let k = text(eb, 1)
+        let v = text(eb, 2)
+        if !k.is_empty() { vars.insert(k, v) }
+    }
+    let tv_obj = std.json.object()
+    for k in vars.keys() {
+        tv_obj.push(k, std.json.Value.Str { value: vars.lookup(k) ?? "" })
+    }
+    let updated = json_with_key(root, "text_variables", tv_obj.finish())
+    if !save_project_json(pro_path, updated) {
+        return refuse(INTERNAL, "failed to save project text variables")
+    }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn expand_vars_once(input: str, vars: Map<str, str>, expand_env: bool, prj_dir: str) -> str needs { std.sys.Env } {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        if i + 2 < input.len() && input.byte(i) == '$' && input.byte(i + 1) == '{' {
+            let e = i + 2
+            while e < input.len() && input.byte(e) != '}' { e += 1 }
+            if e < input.len() {
+                let key = input[i + 2..e].clone()
+                if vars.lookup(key) is .Some(val) {
+                    out.push_str(val)
+                    i = e + 1
+                    continue
+                }
+                if expand_env {
+                    if key == "KIPRJMOD" && !prj_dir.is_empty() {
+                        out.push_str(trim_trailing_sep(prj_dir))
+                        i = e + 1
+                        continue
+                    }
+                    if std.sys.Env.var(key) is .Some(ev) {
+                        out.push_str(ev)
+                        i = e + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn handle_expand_text_variables(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let doc_spec = part(body, 1)
+    if doc_spec.len() == 0 { return unhandled("kiapi.common.commands.ExpandTextVariables") }
+    let dkind = uint(doc_spec, 1)
+    if dkind != DOC_PROJECT && dkind != DOC_PCB && dkind != DOC_SCH {
+        return unhandled("kiapi.common.commands.ExpandTextVariables")
+    }
+    let (pname, pdir) = if !s.docs.is_empty() {
+        (s.docs[0].project.clone(), s.docs[0].dir.clone())
+    } else {
+        ("", "")
+    }
+    let vars = if !pname.is_empty() { read_text_vars_map(load_project_json(project_file_path(pdir, pname))) } else { Map.new() }
+    let expand_env = uint(body, 3) != 0
+    let o = std.bytes.Bytes.new()
+    for f in every(body, 2) {
+        let raw = std.text.from_utf8_slice(body[f.from..f.to]) catch { _ => "" }
+        let expanded = expand_vars_once(raw, vars, expand_env, pdir)
+        put_text(mut o, 1, expanded)
+    }
+    good("kiapi.common.commands.ExpandTextVariablesResponse", move o)
+}
+
+priv fn put_dist_mm(mut o: std.bytes.Bytes, field: u64, mm: f64) {
+    let nm = pcbnew.geom.round(mm * 1_000_000.0)
+    let d = std.bytes.Bytes.new()
+    put_int(mut d, 1, nm)
+    put_message(mut o, field, d)
+}
+
+priv fn read_dist_mm(msg: [u8], field: u64) -> Option<f64> {
+    if !has(msg, field) { return .None }
+    let d = part(msg, field)
+    let nm = int(d, 1)
+    .Some(nm.to_f64() / 1_000_000.0)
+}
+
+priv fn encode_netclass_proto(c: kicad_doc.netclass.Class) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, c.name)
+    if c.priority >= 0 && c.priority < 2147483647 {
+        put_int(mut o, 2, c.priority)
+    }
+    let brd = std.bytes.Bytes.new()
+    if c.values[0] is .Some(v) { put_dist_mm(mut brd, 1, v) } // clearance
+    if c.values[1] is .Some(v) { put_dist_mm(mut brd, 2, v) } // track_width
+    if c.values[6] is .Some(v) { put_dist_mm(mut brd, 3, v) } // diff_pair_width
+    if c.values[7] is .Some(v) { put_dist_mm(mut brd, 4, v) } // diff_pair_gap
+    if !c.profile.is_empty() { put_text(mut brd, 9, c.profile) }
+    if !brd.is_empty() { put_message(mut o, 3, brd) }
+    let sch = std.bytes.Bytes.new()
+    if c.values[8] is .Some(v) { put_dist_mm(mut sch, 1, v * 0.0254) } // wire_width (mils -> mm)
+    if c.values[9] is .Some(v) { put_dist_mm(mut sch, 2, v * 0.0254) } // bus_width (mils -> mm)
+    if !sch.is_empty() { put_message(mut o, 4, sch) }
+    put_uint(mut o, 5, 1) // NCT_EXPLICIT
+    o
+}
+
+priv fn handle_get_netclasses(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let (pname, pdir) = match resolve_open_project(s, part(body, 1), true) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let root = load_project_json(project_file_path(pdir, pname))
+    let ns = kicad_doc.netclass.read(root)
+    let o = std.bytes.Bytes.new()
+    for c in ns.classes {
+        put_message(mut o, 1, encode_netclass_proto(c))
+    }
+    good("kiapi.common.commands.NetClassesResponse", move o)
+}
+
+priv fn class_to_json(c: kicad_doc.netclass.Class) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", std.json.Value.Str { value: c.name.clone() })
+    if c.priority >= 0 { o.push("priority", std.json.Value.from_i64(c.priority)) }
+    if !c.profile.is_empty() { o.push("tuning_profile", std.json.Value.Str { value: c.profile.clone() }) }
+    for k in 0..kicad_doc.netclass.KEYS.len() {
+        if c.values[k] is .Some(v) {
+            o.push(kicad_doc.netclass.KEYS[k], std.json.Value.from_f64(v))
+        }
+    }
+    o.finish()
+}
+
+priv fn handle_set_netclasses(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let (pname, pdir) = match resolve_open_project(s, part(body, 4), true) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let pro_path = project_file_path(pdir, pname)
+    let root = load_project_json(pro_path)
+    let ns = kicad_doc.netclass.read(root)
+    let replace = uint(body, 3) == MMM_REPLACE
+    let keep: Vec<kicad_doc.netclass.Class> = [ns.classes[ns.base].clone()]
+    if !replace {
+        for i in 0..ns.classes.len() {
+            if i != ns.base { keep.push(ns.classes[i].clone()) }
+        }
+    }
+    for f in every(body, 1) {
+        let nb = body[f.from..f.to]
+        let cname = text(nb, 1)
+        if cname.is_empty() { return refuse(BAD, "could not unpack netclass ''") }
+        let at = keep.find_index { c => c.name == cname } ?? keep.len()
+        let cls = if at < keep.len() {
+            keep[at].clone()
+        } else {
+            let vals: Vec<Option<f64>> = []
+            for _ in kicad_doc.netclass.KEYS { vals.push(.None) }
+            kicad_doc.netclass.Class { name: cname.clone(), values: vals }
+        }
+        if has(nb, 2) { cls.priority = int(nb, 2) }
+        if has(nb, 3) {
+            let brd = part(nb, 3)
+            if read_dist_mm(brd, 1) is .Some(v) { cls.values[0] = .Some(v) }
+            if read_dist_mm(brd, 2) is .Some(v) { cls.values[1] = .Some(v) }
+            if read_dist_mm(brd, 3) is .Some(v) { cls.values[6] = .Some(v) }
+            if read_dist_mm(brd, 4) is .Some(v) { cls.values[7] = .Some(v) }
+            if has(brd, 9) { cls.profile = text(brd, 9) }
+        }
+        if has(nb, 4) {
+            let sch = part(nb, 4)
+            if read_dist_mm(sch, 1) is .Some(v) { cls.values[8] = .Some(v / 0.0254) }
+            if read_dist_mm(sch, 2) is .Some(v) { cls.values[9] = .Some(v / 0.0254) }
+        }
+        if at < keep.len() { keep[at] = move cls } else { keep.push(move cls) }
+    }
+    let carr: Vec<std.json.Value> = []
+    for c in keep { carr.push(class_to_json(c)) }
+    let ns_obj = if root.get_view("net_settings") is .Some(v) { v.to_owned() } else { std.json.object().finish() }
+    let ns_upd = json_with_key(ns_obj, "classes", json_list(carr))
+    let updated = json_with_key(root, "net_settings", ns_upd)
+    if !save_project_json(pro_path, updated) {
+        return refuse(INTERNAL, "failed to save project netclasses")
+    }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_get_netclass_assignments(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let (pname, pdir) = match resolve_open_project(s, part(body, 1), false) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let root = load_project_json(project_file_path(pdir, pname))
+    let o = std.bytes.Bytes.new()
+    if root.get_view("net_settings") is .Some(ns) {
+        if ns.get_view("netclass_assignments") is .Some(asgn) {
+            if asgn is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let am = std.bytes.Bytes.new()
+                    put_text(mut am, 1, keys[i])
+                    if values[i].is_array() {
+                        for k in 0..values[i].len() {
+                            if values[i].at_view(k) is .Some(e) {
+                                if e.as_str() is .Some(cn) { put_text(mut am, 2, cn) }
+                            }
+                        }
+                    } else if values[i].as_str() is .Some(cn) {
+                        put_text(mut am, 2, cn)
+                    }
+                    put_message(mut o, 1, am)
+                }
+            }
+        }
+        if ns.get_view("netclass_patterns") is .Some(pats) {
+            if pats.is_array() {
+                for i in 0..pats.len() {
+                    if pats.at_view(i) is .Some(p) {
+                        let pat = if p.get_view("pattern") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        let nc = if p.get_view("netclass") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        let pm = std.bytes.Bytes.new()
+                        put_text(mut pm, 1, pat)
+                        put_text(mut pm, 2, nc)
+                        put_message(mut o, 2, pm)
+                    }
+                }
+            }
+        }
+    }
+    good("kiapi.common.commands.NetClassAssignmentsResponse", move o)
+}
+
+priv fn handle_set_netclass_assignments(s: Server, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let (pname, pdir) = match resolve_open_project(s, part(body, 1), false) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let pro_path = project_file_path(pdir, pname)
+    let root = load_project_json(pro_path)
+    let ns_parsed = kicad_doc.netclass.read(root)
+    let known: Set<str> = Set.new()
+    for c in ns_parsed.classes { known.insert(c.name.clone()) }
+    // Validate incoming assignments & patterns.
+    let new_asgns: Vec<(str, Vec<str>)> = []
+    for f in every(body, 3) {
+        let ab = body[f.from..f.to]
+        let net = text(ab, 1)
+        if net.is_empty() { return refuse(BAD, "net name cannot be empty in a netclass assignment") }
+        let cls_list: Vec<str> = []
+        for cf in every(ab, 2) {
+            let cn = std.text.from_utf8_slice(ab[cf.from..cf.to]) catch { _ => "" }
+            if !known.contains(cn) { return refuse(BAD, "unknown netclass '$cn' in net assignment") }
+            cls_list.push(cn)
+        }
+        new_asgns.push((net, move cls_list))
+    }
+    let new_pats: Vec<(str, str)> = []
+    for f in every(body, 4) {
+        let pb = body[f.from..f.to]
+        let pat = text(pb, 1)
+        let cn = text(pb, 2)
+        if pat.is_empty() { return refuse(BAD, "pattern cannot be empty in a netclass pattern assignment") }
+        if !cn.is_empty() && !known.contains(cn) {
+            return refuse(BAD, "unknown netclass '$cn' in pattern assignment")
+        }
+        new_pats.push((pat, cn))
+    }
+    let replace = uint(body, 2) == MMM_REPLACE
+    let cur_asgns: Map<str, Vec<str>> = Map.new()
+    let cur_pats: Vec<(str, str)> = []
+    if !replace {
+        if root.get_view("net_settings") is .Some(ns) {
+            if ns.get_view("netclass_assignments") is .Some(asgn) {
+                if asgn is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        let list: Vec<str> = []
+                        if values[i].is_array() {
+                            for k in 0..values[i].len() {
+                                if values[i].at_view(k) is .Some(e) {
+                                    if e.as_str() is .Some(cn) { list.push(cn.clone()) }
+                                }
+                            }
+                        } else if values[i].as_str() is .Some(cn) { list.push(cn.clone()) }
+                        cur_asgns.insert(keys[i].clone(), move list)
+                    }
+                }
+            }
+            if ns.get_view("netclass_patterns") is .Some(pats) {
+                if pats.is_array() {
+                    for i in 0..pats.len() {
+                        if pats.at_view(i) is .Some(p) {
+                            let pat = if p.get_view("pattern") is .Some(v) { v.as_str() ?? "" } else { "" }
+                            let nc = if p.get_view("netclass") is .Some(v) { v.as_str() ?? "" } else { "" }
+                            if !pat.is_empty() && !nc.is_empty() { cur_pats.push((pat.clone(), nc.clone())) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pair in new_asgns {
+        if pair.1.is_empty() { let _ = cur_asgns.remove(pair.0) }
+        else { cur_asgns.insert(pair.0.clone(), pair.1.clone()) }
+    }
+    for pair in new_pats {
+        let idx = cur_pats.find_index { x => x.0 == pair.0 } ?? cur_pats.len()
+        if pair.1.is_empty() {
+            if idx < cur_pats.len() { let _ = cur_pats.try_remove(idx) }
+        } else if idx < cur_pats.len() {
+            cur_pats[idx] = (pair.0.clone(), pair.1.clone())
+        } else {
+            cur_pats.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    let aobj = std.json.object()
+    for k in cur_asgns.keys() {
+        let arr: Vec<std.json.Value> = []
+        if cur_asgns.get_view(k) is .Some(v) {
+            for i in 0..v.len() { arr.push(std.json.Value.Str { value: v[i].clone() }) }
+        }
+        aobj.push(k, json_list(arr))
+    }
+    let parr: Vec<std.json.Value> = []
+    for p in cur_pats {
+        let po = std.json.object()
+        po.push("pattern", std.json.Value.Str { value: p.0.clone() })
+        po.push("netclass", std.json.Value.Str { value: p.1.clone() })
+        parr.push(po.finish())
+    }
+    let ns_obj = if root.get_view("net_settings") is .Some(v) { v.to_owned() } else { std.json.object().finish() }
+    let ns_upd = json_with_key(json_with_key(ns_obj, "netclass_assignments", aobj.finish()), "netclass_patterns", json_list(parr))
+    let updated = json_with_key(root, "net_settings", ns_upd)
+    if !save_project_json(pro_path, updated) {
+        return refuse(INTERNAL, "failed to save project netclass assignments")
+    }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+// =========================================================================
+// Shared S-expr splice & document lookup helpers for Batch 2 & 3
+// =========================================================================
+
+priv fn pdoc_find_doc_idx(mut s: Server, spec: [u8], board_only: bool) -> Result<u64, Reply> needs { std.sys.Fs, std.sys.Random } {
+    let kind = uint(spec, 1)
+    if board_only && kind != DOC_PCB { return .Err(unhandled("board")) }
+    let at = if kind == DOC_SCH {
+        schematic_root_index(mut s, text(spec, 4))
+    } else {
+        find_doc(s, kind, text(spec, 4))
+    }
+    let .Some(root) = at else { return .Err(unhandled("doc")) }
+    let idx = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return .Err(refuse(BAD, why)) }
+    .Ok(idx)
+}
+
+priv fn pdoc_splice_top_section(src_text: str, section_name: str, new_block: str) -> str {
+    let nodes = kicad_sexpr.parse(src_text) catch { _ => return src_text.clone() }
+    if nodes.is_empty() || !nodes[0].list { return src_text.clone() }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(src_text, nodes, j) == section_name {
+            let start = nodes[j].start
+            let end = nodes[j].end
+            if new_block.is_empty() {
+                let ls = start
+                while ls > 0 && (src_text.byte(ls - 1) == ' ' || src_text.byte(ls - 1) == '\t') { ls -= 1 }
+                if ls > 0 && src_text.byte(ls - 1) == '\n' { ls -= 1 }
+                return "${src_text[0..ls]}${src_text[end..src_text.len()]}"
+            }
+            return "${src_text[0..start]}$new_block${src_text[end..src_text.len()]}"
+        }
+        j = nodes[j].after
+    }
+    if new_block.is_empty() { return src_text.clone() }
+    let ins = nodes[0].end - 1
+    "${src_text[0..ins]}\n\t$new_block\n${src_text[ins..src_text.len()]}"
+}
+
+priv fn pdoc_splice_setup_child(src_text: str, child_name: str, new_block: str) -> str {
+    let nodes = kicad_sexpr.parse(src_text) catch { _ => return src_text.clone() }
+    if nodes.is_empty() || !nodes[0].list { return src_text.clone() }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && head(src_text, nodes, j) == "setup" {
+            let k = j + 2
+            while k < nodes[j].after {
+                if nodes[k].list && head(src_text, nodes, k) == child_name {
+                    let s0 = nodes[k].start
+                    let e0 = nodes[k].end
+                    if new_block.is_empty() {
+                        let ls = s0
+                        while ls > 0 && (src_text.byte(ls - 1) == ' ' || src_text.byte(ls - 1) == '\t') { ls -= 1 }
+                        if ls > 0 && src_text.byte(ls - 1) == '\n' { ls -= 1 }
+                        return "${src_text[0..ls]}${src_text[e0..src_text.len()]}"
+                    }
+                    return "${src_text[0..s0]}$new_block${src_text[e0..src_text.len()]}"
+                }
+                k = nodes[k].after
+            }
+            if new_block.is_empty() { return src_text.clone() }
+            let ins = nodes[j].end - 1
+            return "${src_text[0..ins]}\n\t\t$new_block\n\t${src_text[ins..src_text.len()]}"
+        }
+        j = nodes[j].after
+    }
+    if new_block.is_empty() { return src_text.clone() }
+    pdoc_splice_top_section(src_text, "setup", "(setup\n\t\t$new_block\n\t)")
+}
+
+// =========================================================================
+// Batch 2A: Variants (8 RPCs)
+// =========================================================================
+
+priv fn pdoc_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn pdoc_eq_ci(a: str, b: str) -> bool { pdoc_ascii_lower(a) == pdoc_ascii_lower(b) }
+
+priv fn pdoc_valid_variant_name(name: str) -> bool {
+    !name.is_empty() && !pdoc_eq_ci(name, "default")
+}
+
+priv fn pdoc_read_variants(src_text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let nodes = kicad_sexpr.parse(src_text) catch { _ => return out }
+    if nodes.is_empty() || !nodes[0].list { return out }
+    let r = Reader { text: src_text.clone(), nodes }
+    let j: u64 = 2
+    while j < r.nodes[0].after {
+        if r.nodes[j].list && head(r.text, r.nodes, j) == "variants" {
+            let k = j + 2
+            while k < r.nodes[j].after {
+                if r.nodes[k].list && head(r.text, r.nodes, k) == "variant" {
+                    let vname = ""
+                    let vdesc = ""
+                    let m = k + 2
+                    let had_child = false
+                    while m < r.nodes[k].after {
+                        if r.nodes[m].list {
+                            had_child = true
+                            match head(r.text, r.nodes, m) {
+                                "name" => { vname = word(r, m, 0) }
+                                "description" => { vdesc = word(r, m, 0) }
+                                _ => {}
+                            }
+                        }
+                        m = r.nodes[m].after
+                    }
+                    if !had_child {
+                        vname = word(r, k, 0)
+                        vdesc = word(r, k, 1)
+                    }
+                    if !vname.is_empty() { out.push((vname, vdesc)) }
+                }
+                k = r.nodes[k].after
+            }
+        }
+        j = r.nodes[j].after
+    }
+    out
+}
+
+priv fn pdoc_render_variants(vars: [(str, str)]) -> str {
+    if vars.is_empty() { return "" }
+    let o = std.bytes.Bytes.new()
+    o.push_str("(variants")
+    for v in vars {
+        o.push_str("\n\t\t(variant\n\t\t\t(name ")
+        o.push_str(quoted(v.0))
+        o.push_str(")")
+        if !v.1.is_empty() {
+            o.push_str("\n\t\t\t(description ")
+            o.push_str(quoted(v.1))
+            o.push_str(")")
+        }
+        o.push_str("\n\t\t)")
+    }
+    o.push_str("\n\t)")
+    o.into_str_lossy()
+}
+
+/// Update per-item `(variant (name "...") ...)` overrides inside footprints/symbols.
+priv fn pdoc_rewrite_item_variants(src_text: str, mode: u64, old_name: str, new_name: str) -> str {
+    // mode: 1 = delete old_name, 2 = rename old_name -> new_name, 3 = copy old_name -> new_name
+    let nodes = kicad_sexpr.parse(src_text) catch { _ => return src_text.clone() }
+    if nodes.is_empty() || !nodes[0].list { return src_text.clone() }
+    let r = Reader { text: src_text.clone(), nodes }
+    let edits: Vec<(u64, u64, str)> = []
+    let i: u64 = 2
+    while i < r.nodes[0].after {
+        if r.nodes[i].list {
+            let h = head(r.text, r.nodes, i)
+            if h == "footprint" || h == "symbol" {
+                let k = i + 2
+                while k < r.nodes[i].after {
+                    if r.nodes[k].list && head(r.text, r.nodes, k) == "variant" {
+                        let vname = ""
+                        let name_node: Option<u64> = .None
+                        let m = k + 2
+                        while m < r.nodes[k].after {
+                            if r.nodes[m].list && head(r.text, r.nodes, m) == "name" {
+                                vname = word(r, m, 0)
+                                name_node = .Some(m)
+                            }
+                            m = r.nodes[m].after
+                        }
+                        if vname.is_empty() { vname = word(r, k, 0) }
+                        if pdoc_eq_ci(vname, old_name) {
+                            if mode == 1 {
+                                let ls = r.nodes[k].start
+                                while ls > 0 && (src_text.byte(ls - 1) == ' ' || src_text.byte(ls - 1) == '\t') { ls -= 1 }
+                                if ls > 0 && src_text.byte(ls - 1) == '\n' { ls -= 1 }
+                                edits.push((ls, r.nodes[k].end, ""))
+                            } else if mode == 2 {
+                                if name_node is .Some(mn) {
+                                    edits.push((r.nodes[mn].start, r.nodes[mn].end, "(name ${quoted(new_name)})"))
+                                }
+                            } else if mode == 3 {
+                                if name_node is .Some(mn) {
+                                    let orig = src_text[r.nodes[k].start..r.nodes[k].end].clone()
+                                    let rel_s = r.nodes[mn].start - r.nodes[k].start
+                                    let rel_e = r.nodes[mn].end - r.nodes[k].start
+                                    let cloned = "${orig[0..rel_s]}(name ${quoted(new_name)})${orig[rel_e..orig.len()]}"
+                                    edits.push((r.nodes[k].end, r.nodes[k].end, "\n\t\t$cloned"))
+                                }
+                            }
+                        }
+                    }
+                    k = r.nodes[k].after
+                }
+            }
+        }
+        i = r.nodes[i].after
+    }
+    if edits.is_empty() { return src_text.clone() }
+    let out = std.bytes.Bytes.with_capacity(src_text.len() + 128)
+    let cur: u64 = 0
+    for e in edits {
+        if e.0 >= cur {
+            out.push_str(src_text[cur..e.0])
+            out.push_str(e.2)
+            cur = e.1
+        }
+    }
+    out.push_str(src_text[cur..src_text.len()])
+    out.into_str_lossy()
+}
+
+priv fn handle_get_variants(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let spec = part(body, 1)
+    let idx = match pdoc_find_doc_idx(mut s, spec, false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    let o = std.bytes.Bytes.new()
+    put_part(mut o, 1, spec)
+    for v in vars {
+        let dv = std.bytes.Bytes.new()
+        put_text(mut dv, 1, v.0)
+        put_text(mut dv, 2, v.1)
+        put_message(mut o, 2, dv)
+    }
+    good("kiapi.common.commands.VariantsResponse", move o)
+}
+
+priv fn handle_add_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let name = text(body, 2)
+    if !pdoc_valid_variant_name(name) { return refuse(BAD, "'$name' is not a valid variant name") }
+    let desc = if has(body, 3) { text(body, 3) } else { "" }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    for v in vars {
+        if pdoc_eq_ci(v.0, name) { return refuse(BAD, "a variant named '$name' already exists") }
+    }
+    vars.push((name, desc))
+    let updated = pdoc_splice_top_section(rendered, "variants", pdoc_render_variants(vars))
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_delete_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let name = text(body, 2)
+    if !pdoc_valid_variant_name(name) { return refuse(BAD, "'$name' is not a valid variant name") }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    let keep: Vec<(str, str)> = []
+    let found = false
+    for v in vars {
+        if pdoc_eq_ci(v.0, name) { found = true } else { keep.push((v.0.clone(), v.1.clone())) }
+    }
+    if !found { return refuse(BAD, "no variant named '$name' exists") }
+    if pdoc_eq_ci(s.docs[idx].meta.current_variant, name) { s.docs[idx].meta.current_variant = "" }
+    let step1 = pdoc_splice_top_section(rendered, "variants", pdoc_render_variants(keep))
+    let updated = pdoc_rewrite_item_variants(step1, 1, name, "")
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_rename_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let old_name = text(body, 2)
+    let new_name = text(body, 3)
+    if !pdoc_valid_variant_name(old_name) { return refuse(BAD, "'$old_name' is not a valid variant name") }
+    if !pdoc_valid_variant_name(new_name) { return refuse(BAD, "'$new_name' is not a valid variant name") }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    let old_at: Option<u64> = .None
+    for i in 0..vars.len() {
+        if pdoc_eq_ci(vars[i].0, old_name) { old_at = .Some(i) }
+        if pdoc_eq_ci(vars[i].0, new_name) { return refuse(BAD, "a variant named '$new_name' already exists") }
+    }
+    let .Some(at) = old_at else { return refuse(BAD, "no variant named '$old_name' exists") }
+    vars[at] = (new_name.clone(), vars[at].1.clone())
+    if pdoc_eq_ci(s.docs[idx].meta.current_variant, old_name) { s.docs[idx].meta.current_variant = new_name.clone() }
+    let step1 = pdoc_splice_top_section(rendered, "variants", pdoc_render_variants(vars))
+    let updated = pdoc_rewrite_item_variants(step1, 2, old_name, new_name)
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_copy_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let old_name = text(body, 2)
+    let new_name = text(body, 3)
+    if !pdoc_valid_variant_name(old_name) { return refuse(BAD, "'$old_name' is not a valid variant name") }
+    if !pdoc_valid_variant_name(new_name) { return refuse(BAD, "'$new_name' is not a valid variant name") }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    let found = false
+    for v in vars {
+        if pdoc_eq_ci(v.0, old_name) { found = true }
+        if pdoc_eq_ci(v.0, new_name) { return refuse(BAD, "a variant named '$new_name' already exists") }
+    }
+    if !found { return refuse(BAD, "no variant named '$old_name' exists") }
+    let desc = if has(body, 4) { text(body, 4) } else { "" }
+    vars.push((new_name.clone(), desc))
+    let step1 = pdoc_splice_top_section(rendered, "variants", pdoc_render_variants(vars))
+    let updated = pdoc_rewrite_item_variants(step1, 3, old_name, new_name)
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_set_variant_description(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let name = text(body, 2)
+    let desc = text(body, 3)
+    if !pdoc_valid_variant_name(name) { return refuse(BAD, "no variant named '$name' exists") }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let vars = pdoc_read_variants(rendered)
+    let found = false
+    for i in 0..vars.len() {
+        if pdoc_eq_ci(vars[i].0, name) {
+            vars[i] = (vars[i].0.clone(), desc.clone())
+            found = true
+        }
+    }
+    if !found { return refuse(BAD, "no variant named '$name' exists") }
+    let updated = pdoc_splice_top_section(rendered, "variants", pdoc_render_variants(vars))
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_set_current_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let name = if has(body, 2) { text(body, 2) } else { "" }
+    if !name.is_empty() {
+        let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+        let vars = pdoc_read_variants(rendered)
+        let exact = ""
+        for v in vars {
+            if pdoc_eq_ci(v.0, name) { exact = v.0.clone() }
+        }
+        if exact.is_empty() { return refuse(BAD, "no variant named '$name' exists") }
+        s.docs[idx].meta.current_variant = exact
+    } else {
+        s.docs[idx].meta.current_variant = ""
+    }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_get_current_variant(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let o = std.bytes.Bytes.new()
+    if !s.docs[idx].meta.current_variant.is_empty() {
+        put_text(mut o, 1, s.docs[idx].meta.current_variant)
+    }
+    good("kiapi.common.commands.CurrentVariantResponse", move o)
+}
+
+// =========================================================================
+// Batch 2B: SetTitleBlockInfo, SetPageSettings, SetBoardOrigin, SaveDocumentAs, CreateDocument
+// =========================================================================
+
+priv fn handle_set_title_block_info(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    if !has(body, 2) { return refuse(BAD, "SetTitleBlockInfo requires title_block") }
+    let tb = part(body, 2)
+    let vals: Vec<str> = []
+    for k in 1u64..14 { vals.push(text(tb, k)) }
+    let o = std.bytes.Bytes.new()
+    o.push_str("(title_block")
+    if !vals[0].is_empty() { o.push_str("\n\t\t(title "); o.push_str(quoted(vals[0])); o.push_str(")") }
+    if !vals[1].is_empty() { o.push_str("\n\t\t(date "); o.push_str(quoted(vals[1])); o.push_str(")") }
+    if !vals[2].is_empty() { o.push_str("\n\t\t(rev "); o.push_str(quoted(vals[2])); o.push_str(")") }
+    if !vals[3].is_empty() { o.push_str("\n\t\t(company "); o.push_str(quoted(vals[3])); o.push_str(")") }
+    for ci in 0u64..9 {
+        if !vals[ci + 4].is_empty() {
+            o.push_str("\n\t\t(comment ${ci + 1} ")
+            o.push_str(quoted(vals[ci + 4]))
+            o.push_str(")")
+        }
+    }
+    o.push_str("\n\t)")
+    let block = o.into_str_lossy()
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let updated = pdoc_splice_top_section(rendered, "title_block", block)
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    for k in 0..13 { s.docs[idx].meta.title[k] = vals[k].clone() }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_set_page_settings(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    if !has(body, 2) { return refuse(BAD, "SetPageSettings requires page_settings") }
+    let ps = part(body, 2)
+    let psize = uint(ps, 1)
+    if psize == 0 || psize > 16 { return refuse(BAD, "SetPageSettings requires page_size") }
+    let names = ["", "A5", "A4", "A3", "A2", "A1", "A0", "A", "B", "C", "D", "E", "GERBER", "USLetter", "USLegal", "USLedger", "User"]
+    let portrait = uint(ps, 4) == 2
+    let custom_sz = Pos { x: 0, y: 0 }
+    let paper_sexpr = ""
+    if psize == 16 {
+        if !has(ps, 2) { return refuse(BAD, "custom page size requires user_page_size") }
+        let uv = part(ps, 2)
+        custom_sz = Pos { x: int(uv, 1), y: int(uv, 2) }
+        portrait = custom_sz.x < custom_sz.y
+        paper_sexpr = "(paper \"User\" ${kicad_scene.millimetres(custom_sz.x)} ${kicad_scene.millimetres(custom_sz.y)})"
+    } else {
+        paper_sexpr = if portrait { "(paper \"${names[psize]}\" portrait)" } else { "(paper \"${names[psize]}\")" }
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render document") }
+    let updated = pdoc_splice_top_section(rendered, "paper", paper_sexpr)
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    s.docs[idx].meta.paper = psize
+    s.docs[idx].meta.size = custom_sz
+    s.docs[idx].meta.portrait = portrait
+    let sheet_file = text(ps, 5)
+    let pro_path = "${s.docs[idx].dir}${s.docs[idx].project}.kicad_pro"
+    if std.sys.Fs.exists(pro_path) ?? false {
+        let root = load_project_json(pro_path)
+        let sec_key = if s.docs[idx].kind == DOC_PCB { "pcbnew" } else { "schematic" }
+        let sec = if root.get_view(sec_key) is .Some(v) { v.to_owned() } else { std.json.object().finish() }
+        let sec_upd = json_with_key(sec, "page_layout_descr_file", std.json.Value.Str { value: sheet_file.clone() })
+        let _ = save_project_json(pro_path, json_with_key(root, sec_key, sec_upd))
+    }
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, s.docs[idx].meta.paper)
+    if s.docs[idx].meta.paper == 16 { put_pos(mut o, 2, s.docs[idx].meta.size) }
+    put_uint(mut o, 4, if s.docs[idx].meta.portrait { 2 } else { 1 })
+    put_text(mut o, 5, sheet_file)
+    good("kiapi.common.types.PageSettings", move o)
+}
+
+priv fn handle_set_board_origin(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let otype = uint(body, 2)
+    let orig = part(body, 3)
+    let p = Pos { x: int(orig, 1), y: int(orig, 2) }
+    let key = match otype {
+        1 => "grid_origin",
+        2 => "aux_axis_origin",
+        _ => return refuse(BAD, "Unexpected origin type"),
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let sexpr = "($key ${kicad_scene.millimetres(p.x)} ${kicad_scene.millimetres(p.y)})"
+    let updated = pdoc_splice_setup_child(rendered, key, sexpr)
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    if otype == 1 { s.docs[idx].meta.grid = p } else { s.docs[idx].meta.drill = p }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_save_document_as(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), false) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let path = file_path(text(body, 2))
+    if path.is_empty() { return refuse(BAD, "path is required") }
+    if !is_abs_path(path) { return refuse(BAD, "path must be absolute: $path") }
+    save_to(s.docs[idx], path) catch { Failed { why } => return refuse(BAD, "failed to save document to '$path': $why") }
+    let (dir, file) = cut(path)
+    let proj = stem(file)
+    let pro_path = "${dir}${proj}.kicad_pro"
+    if !(std.sys.Fs.exists(pro_path) ?? false) {
+        let _ = std.sys.Fs.write(pro_path, std.bytes.of_str("{}")) catch { _ => {} }
+    }
+    s.docs[idx].path = path.clone()
+    s.docs[idx].dir = dir
+    s.docs[idx].file = file
+    s.docs[idx].project = proj
+    s.docs[idx].stamp = stamp(path)
+    s.docs[idx].saved = kicad_doc.sequence(s.docs[idx].src.doc)
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_create_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let kind = uint(body, 1)
+    if kind != DOC_PCB && kind != DOC_SCH {
+        return refuse(UNIMPLEMENTED, "CreateDocument supports boards and schematics")
+    }
+    if find_doc(s, kind, "") is .Some(_) {
+        return refuse(BAD, "a document of this type is already open")
+    }
+    let raw_path = text(body, 2)
+    let path = if raw_path.is_empty() {
+        if kind == DOC_PCB { "/untitled.kicad_pcb" } else { "/untitled.kicad_sch" }
+    } else {
+        file_path(raw_path)
+    }
+    let (dir, file) = cut(path)
+    let proj = stem(file)
+    let template = if kind == DOC_PCB {
+        "(kicad_pcb\n\t(version 20261031)\n\t(generator \"pcbnew\")\n\t(generator_version \"10.0\")\n\t(general\n\t\t(thickness 1.6)\n\t)\n\t(paper \"A4\")\n\t(layers\n\t\t(0 \"F.Cu\" signal)\n\t\t(2 \"B.Cu\" signal)\n\t\t(25 \"Edge.Cuts\" user)\n\t)\n\t(setup\n\t\t(pad_to_mask_clearance 0)\n\t)\n\t(net 0 \"\")\n)\n"
+    } else {
+        "(kicad_sch\n\t(version 20261031)\n\t(generator \"eeschema\")\n\t(generator_version \"10.0\")\n\t(uuid \"00000000-0000-4000-8000-000000000001\")\n\t(paper \"A4\")\n\t(lib_symbols)\n\t(sheet_instances\n\t\t(path \"/\"\n\t\t\t(page \"1\")\n\t\t)\n\t)\n)\n"
+    }
+    let src = kicad_doc.open_owned(template) catch { _ => return refuse(INTERNAL, "failed to create document") }
+    let d = Open {
+        kind,
+        path: path.clone(),
+        file,
+        project: proj,
+        dir,
+        id: fresh_id(),
+        version: 20261031,
+        src,
+        saved: 18446744073709551615,
+        synced: 0,
+        stamp: (0, 0),
+        order: [],
+        known: Set.new(),
+        nets: if kind == DOC_PCB { [""] } else { [] },
+        net_seen: Set.new(),
+        numbered: Map.new(),
+        rules_base: Map.new(),
+        meta: metadata(),
+        sheet: Sheet { copper: if kind == DOC_PCB { 2 } else { 0 }, tent_front: false, tent_back: false },
+        layers: if kind == DOC_PCB { [F_CU, B_CU, 47] } else { [] },
+        frame: [],
+        scene: [],
+        scene_seq: 0,
+        txs: [],
+        grants: [],
+        people: [],
+        lost: [],
+    }
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, specifier(d, 2))
+    s.docs.push(move d)
+    good("kiapi.common.commands.OpenDocumentResponse", move o)
+}
+
+// =========================================================================
+// Batch 3A: EmbeddedFiles (3 RPCs)
+// =========================================================================
+
+priv fn pdoc_eft_to_word(t: u64) -> str {
+    match t {
+        1 => "other",
+        2 => "font",
+        3 => "model",
+        4 => "worksheet",
+        5 => "datasheet",
+        _ => "",
+    }
+}
+
+priv fn pdoc_word_to_eft(w: str) -> u64 {
+    match w {
+        "other" => 1,
+        "font" => 2,
+        "model" => 3,
+        "worksheet" => 4,
+        "datasheet" => 5,
+        _ => 1,
+    }
+}
+
+priv fn pdoc_read_embedded_files(src_text: str) -> Vec<(str, u64, str, str)> {
+    let out: Vec<(str, u64, str, str)> = []
+    let nodes = kicad_sexpr.parse(src_text) catch { _ => return out }
+    if nodes.is_empty() || !nodes[0].list { return out }
+    let r = Reader { text: src_text.clone(), nodes }
+    let j: u64 = 2
+    while j < r.nodes[0].after {
+        if r.nodes[j].list && head(r.text, r.nodes, j) == "embedded_files" {
+            let k = j + 2
+            while k < r.nodes[j].after {
+                if r.nodes[k].list && head(r.text, r.nodes, k) == "file" {
+                    let fname = ""
+                    let ftype: u64 = 1
+                    let fdata = ""
+                    let fhash = ""
+                    let m = k + 2
+                    while m < r.nodes[k].after {
+                        if r.nodes[m].list {
+                            match head(r.text, r.nodes, m) {
+                                "name" => { fname = word(r, m, 0) }
+                                "type" => { ftype = pdoc_word_to_eft(word(r, m, 0)) }
+                                "data" => { fdata = word(r, m, 0) }
+                                "checksum" => { fhash = word(r, m, 0) }
+                                _ => {}
+                            }
+                        }
+                        m = r.nodes[m].after
+                    }
+                    if !fname.is_empty() { out.push((fname, ftype, fdata, fhash)) }
+                }
+                k = r.nodes[k].after
+            }
+        }
+        j = r.nodes[j].after
+    }
+    out
+}
+
+priv fn pdoc_render_embedded_files(files: [(str, u64, str, str)]) -> str {
+    if files.is_empty() { return "" }
+    let o = std.bytes.Bytes.new()
+    o.push_str("(embedded_files")
+    for f in files {
+        o.push_str("\n\t\t(file\n\t\t\t(name ")
+        o.push_str(quoted(f.0))
+        o.push_str(")\n\t\t\t(type ")
+        o.push_str(pdoc_eft_to_word(f.1))
+        o.push_str(")")
+        if !f.2.is_empty() {
+            o.push_str("\n\t\t\t(data ")
+            o.push_str(quoted(f.2))
+            o.push_str(")")
+        }
+        if !f.3.is_empty() {
+            o.push_str("\n\t\t\t(checksum ")
+            o.push_str(quoted(f.3))
+            o.push_str(")")
+        }
+        o.push_str("\n\t\t)")
+    }
+    o.push_str("\n\t)")
+    o.into_str_lossy()
+}
+
+priv fn pdoc_unpack_embedded_files(ef_bytes: [u8]) -> Result<Vec<(str, u64, str, str)>, Reply> {
+    let out: Vec<(str, u64, str, str)> = []
+    for f in every(ef_bytes, 1) {
+        let fb = ef_bytes[f.from..f.to]
+        let name = text(fb, 1)
+        let ftype = uint(fb, 2)
+        if name.is_empty() || ftype < 1 || ftype > 5 {
+            return .Err(refuse(BAD, "embedded file validation failed"))
+        }
+        let data_str = text(fb, 3)
+        let hash = text(fb, 4)
+        out.push((name, ftype, data_str, hash))
+    }
+    .Ok(out)
+}
+
+priv fn handle_get_embedded_files(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let files = pdoc_read_embedded_files(rendered)
+    let o = std.bytes.Bytes.new()
+    for f in files {
+        let ef = std.bytes.Bytes.new()
+        put_text(mut ef, 1, f.0)
+        put_uint(mut ef, 2, f.1)
+        if !f.2.is_empty() { put_part(mut ef, 3, std.bytes.of_str(f.2)) }
+        if !f.3.is_empty() { put_text(mut ef, 4, f.3) }
+        put_message(mut o, 1, ef)
+    }
+    good("kiapi.common.types.EmbeddedFiles", move o)
+}
+
+priv fn handle_add_embedded_files(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let incoming = match pdoc_unpack_embedded_files(part(body, 2)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let cur = pdoc_read_embedded_files(rendered)
+    for f in incoming {
+        let replaced = false
+        for i in 0..cur.len() {
+            if cur[i].0 == f.0 {
+                cur[i] = (f.0.clone(), f.1, f.2.clone(), f.3.clone())
+                replaced = true
+            }
+        }
+        if !replaced { cur.push((f.0.clone(), f.1, f.2.clone(), f.3.clone())) }
+    }
+    let updated = pdoc_splice_top_section(rendered, "embedded_files", pdoc_render_embedded_files(cur))
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+priv fn handle_set_embedded_files(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let incoming = match pdoc_unpack_embedded_files(part(body, 2)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let updated = pdoc_splice_top_section(rendered, "embedded_files", pdoc_render_embedded_files(incoming))
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+// =========================================================================
+// Batch 3B: GetBoardPlotSettings & SetBoardPlotSettings (2 RPCs)
+// =========================================================================
+
+priv fn pdoc_hex_digit(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i64() }
+    -1
+}
+
+/// Parse KiCad 128-bit hex layer mask (e.g. `0x00000000_00000000_55555555_5755f5ff`) into proto `BoardLayer` IDs.
+priv fn pdoc_parse_lset_hex(hex: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nibbles: Vec<u64> = []
+    let start: u64 = if hex.starts_with("0x") || hex.starts_with("0X") { 2 } else { 0 }
+    for i in start..hex.len() {
+        let b = hex.byte(i)
+        if b == '_' { continue }
+        let d = pdoc_hex_digit(b)
+        if d >= 0 { nibbles.push(d.to_u64()) }
+    }
+    let total = nibbles.len()
+    for bit in 0u64..96 {
+        let nib_from_lsb = bit / 4
+        if nib_from_lsb >= total { break }
+        let nib = nibbles[total - 1 - nib_from_lsb]
+        if ((nib >> (bit % 4)) & 1) != 0 {
+            out.push(bit + 3)
+        }
+    }
+    out
+}
+
+/// Format proto `BoardLayer` IDs (`3..=98`) as KiCad's `0xHHHHHHHH_HHHHHHHH_HHHHHHHH_HHHHHHHH`.
+priv fn pdoc_format_lset_hex(layers: [u64]) -> str {
+    let nibs: [u64; 32] = [0; 32]
+    for l in layers {
+        if l >= 3 && l <= 98 {
+            let bit = l - 3
+            let idx = 31 - (bit / 4)
+            nibs[idx] = nibs[idx] | (1u64 << (bit % 4))
+        }
+    }
+    let digits = "0123456789abcdef"
+    let o = std.bytes.Bytes.with_capacity(38)
+    o.push_str("0x")
+    for i in 0u64..32 {
+        if i > 0 && (i % 8) == 0 { o.push_byte('_') }
+        o.push_byte(digits.byte(nibs[i]))
+    }
+    o.into_str_lossy()
+}
+
+priv fn pdoc_sexpr_bool(w: str) -> bool { w == "yes" || w == "true" || w == "1" }
+
+priv fn pdoc_bool_word(b: bool) -> str { if b { "yes" } else { "no" } }
+
+priv fn handle_get_board_plot_settings(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let layers: Vec<u64> = []
+    let common_layers: Vec<u64> = []
+    let mirror = false
+    let bw = false
+    let negative = false
+    let scale = 1.0
+    let sketch_pads = false
+    let hide_dnp = false
+    let sketch_dnp = false
+    let crossout_dnp = false
+    let plot_val = true
+    let plot_ref = true
+    let plot_frame = false
+    let sub_mask = false
+    let plot_pad_num = false
+    let drill_marks: u64 = 2 // PDM_SMALL default
+    let use_aux = false
+    let nodes = kicad_sexpr.parse(rendered) catch { _ => [] }
+    if !nodes.is_empty() && nodes[0].list {
+        let r = Reader { text: rendered.clone(), nodes }
+        let j: u64 = 2
+        while j < r.nodes[0].after {
+            if r.nodes[j].list && head(r.text, r.nodes, j) == "setup" {
+                let k = j + 2
+                while k < r.nodes[j].after {
+                    if r.nodes[k].list && head(r.text, r.nodes, k) == "pcbplotparams" {
+                        let m = k + 2
+                        while m < r.nodes[k].after {
+                            if r.nodes[m].list {
+                                let w = word(r, m, 0)
+                                match head(r.text, r.nodes, m) {
+                                    "layerselection" => { layers = pdoc_parse_lset_hex(w) }
+                                    "plot_on_all_layers_selection" => { common_layers = pdoc_parse_lset_hex(w) }
+                                    "mirror" => { mirror = pdoc_sexpr_bool(w) }
+                                    "plot_black_and_white" => { bw = pdoc_sexpr_bool(w) }
+                                    "psnegative" => { negative = pdoc_sexpr_bool(w) }
+                                    "scale" => { scale = std.num.parse_f64(w) ?? 1.0 }
+                                    "sketchpadsonfab" => { sketch_pads = pdoc_sexpr_bool(w) }
+                                    "hidednponfab" => { hide_dnp = pdoc_sexpr_bool(w) }
+                                    "sketchdnponfab" => { sketch_dnp = pdoc_sexpr_bool(w) }
+                                    "crossoutdnponfab" => { crossout_dnp = pdoc_sexpr_bool(w) }
+                                    "plotvalue" => { plot_val = pdoc_sexpr_bool(w) }
+                                    "plotreference" => { plot_ref = pdoc_sexpr_bool(w) }
+                                    "plotframeref" => { plot_frame = pdoc_sexpr_bool(w) }
+                                    "subtractmaskfromsilk" => { sub_mask = pdoc_sexpr_bool(w) }
+                                    "plotpadnumbers" => { plot_pad_num = pdoc_sexpr_bool(w) }
+                                    "drillshape" => {
+                                        let dm = std.num.parse_u64(w) ?? 1
+                                        drill_marks = match dm { 0 => 1, 2 => 3, _ => 2 }
+                                    }
+                                    "useauxorigin" => { use_aux = pdoc_sexpr_bool(w) }
+                                    _ => {}
+                                }
+                            }
+                            m = r.nodes[m].after
+                        }
+                    }
+                    k = r.nodes[k].after
+                }
+            }
+            j = r.nodes[j].after
+        }
+    }
+    let ps = std.bytes.Bytes.new()
+    if !layers.is_empty() {
+        let lb = std.bytes.Bytes.new()
+        for l in layers { push_varint(mut lb, l) }
+        put_message(mut ps, 1, lb)
+    }
+    if !common_layers.is_empty() {
+        let cb = std.bytes.Bytes.new()
+        for l in common_layers { push_varint(mut cb, l) }
+        put_message(mut ps, 2, cb)
+    }
+    if mirror { put_bool(mut ps, 6, true) }
+    if bw { put_bool(mut ps, 7, true) }
+    if negative { put_bool(mut ps, 8, true) }
+    put_double(mut ps, 9, scale)
+    if sketch_pads { put_bool(mut ps, 10, true) }
+    if hide_dnp { put_bool(mut ps, 11, true) }
+    if sketch_dnp { put_bool(mut ps, 12, true) }
+    if crossout_dnp { put_bool(mut ps, 13, true) }
+    if plot_val { put_bool(mut ps, 14, true) }
+    if plot_ref { put_bool(mut ps, 15, true) }
+    if plot_frame { put_bool(mut ps, 16, true) }
+    if sub_mask { put_bool(mut ps, 17, true) }
+    if plot_pad_num { put_bool(mut ps, 18, true) }
+    put_uint(mut ps, 19, drill_marks)
+    if use_aux { put_bool(mut ps, 20, true) }
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, ps)
+    good("kiapi.board.commands.BoardPlotSettingsResponse", move o)
+}
+
+priv fn handle_set_board_plot_settings(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let idx = match pdoc_find_doc_idx(mut s, part(body, 1), true) {
+        .Ok(i) => i,
+        .Err(r) => return r,
+    }
+    let ps = part(body, 2)
+    let layers = uints(ps, 1)
+    let common = uints(ps, 2)
+    for l in common {
+        if l < 3 || l > 98 { return refuse(BAD, "SetBoardPlotSettings contains an invalid layer $l") }
+    }
+    let dm = match uint(ps, 19) {
+        1 => 0u64,
+        3 => 2u64,
+        _ => 1u64,
+    }
+    let scale = if has(ps, 9) { double(ps, 9) } else { 1.0 }
+    let block = std.bytes.Bytes.new()
+    block.push_str("(pcbplotparams")
+    block.push_str("\n\t\t\t(layerselection ${pdoc_format_lset_hex(layers)})")
+    block.push_str("\n\t\t\t(plot_on_all_layers_selection ${pdoc_format_lset_hex(common)})")
+    block.push_str("\n\t\t\t(mirror ${pdoc_bool_word(uint(ps, 6) != 0)})")
+    block.push_str("\n\t\t\t(plot_black_and_white ${pdoc_bool_word(uint(ps, 7) != 0)})")
+    block.push_str("\n\t\t\t(psnegative ${pdoc_bool_word(uint(ps, 8) != 0)})")
+    block.push_str("\n\t\t\t(scale $scale)")
+    block.push_str("\n\t\t\t(sketchpadsonfab ${pdoc_bool_word(uint(ps, 10) != 0)})")
+    block.push_str("\n\t\t\t(hidednponfab ${pdoc_bool_word(uint(ps, 11) != 0)})")
+    block.push_str("\n\t\t\t(sketchdnponfab ${pdoc_bool_word(uint(ps, 12) != 0)})")
+    block.push_str("\n\t\t\t(crossoutdnponfab ${pdoc_bool_word(uint(ps, 13) != 0)})")
+    block.push_str("\n\t\t\t(plotvalue ${pdoc_bool_word(uint(ps, 14) != 0)})")
+    block.push_str("\n\t\t\t(plotreference ${pdoc_bool_word(uint(ps, 15) != 0)})")
+    block.push_str("\n\t\t\t(plotframeref ${pdoc_bool_word(uint(ps, 16) != 0)})")
+    block.push_str("\n\t\t\t(subtractmaskfromsilk ${pdoc_bool_word(uint(ps, 17) != 0)})")
+    block.push_str("\n\t\t\t(plotpadnumbers ${pdoc_bool_word(uint(ps, 18) != 0)})")
+    block.push_str("\n\t\t\t(drillshape $dm)")
+    block.push_str("\n\t\t\t(useauxorigin ${pdoc_bool_word(uint(ps, 20) != 0)})")
+    block.push_str("\n\t\t)")
+    let rendered = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let updated = pdoc_splice_setup_child(rendered, "pcbplotparams", block.into_str_lossy())
+    if replace_board_text(mut s.docs[idx], move updated) is .Some(err) { return err }
+    good("google.protobuf.Empty", std.bytes.Bytes.new())
+}
+
+/// Unified dispatcher for all 28 project, document, variant, embedded-file, and plot-settings RPCs.
+pub fn dispatch_project_doc(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match c.kind {
+        "kiapi.common.commands.GetPaths" => .Some(handle_get_paths(s)),
+        "kiapi.common.commands.GetKiCadBinaryPath" => .Some(handle_get_binary_path(body)),
+        "kiapi.common.commands.GetPluginSettingsPath" => .Some(handle_get_plugin_settings_path(body)),
+        "kiapi.common.commands.GetTextVariables" => .Some(handle_get_text_variables(s, body)),
+        "kiapi.common.commands.SetTextVariables" => .Some(handle_set_text_variables(s, body)),
+        "kiapi.common.commands.ExpandTextVariables" => .Some(handle_expand_text_variables(s, body)),
+        "kiapi.common.commands.GetNetClasses" => .Some(handle_get_netclasses(s, body)),
+        "kiapi.common.commands.SetNetClasses" => .Some(handle_set_netclasses(s, body)),
+        "kiapi.common.commands.GetNetClassAssignments" => .Some(handle_get_netclass_assignments(s, body)),
+        "kiapi.common.commands.SetNetClassAssignments" => .Some(handle_set_netclass_assignments(s, body)),
+        "kiapi.common.commands.GetVariants" => .Some(handle_get_variants(mut s, body)),
+        "kiapi.common.commands.GetCurrentVariant" => .Some(handle_get_current_variant(mut s, body)),
+        "kiapi.common.commands.SetCurrentVariant" => .Some(handle_set_current_variant(mut s, body)),
+        "kiapi.common.commands.AddVariant" => .Some(handle_add_variant(mut s, body)),
+        "kiapi.common.commands.DeleteVariant" => .Some(handle_delete_variant(mut s, body)),
+        "kiapi.common.commands.RenameVariant" => .Some(handle_rename_variant(mut s, body)),
+        "kiapi.common.commands.CopyVariant" => .Some(handle_copy_variant(mut s, body)),
+        "kiapi.common.commands.SetVariantDescription" => .Some(handle_set_variant_description(mut s, body)),
+        "kiapi.common.commands.SetTitleBlockInfo" => .Some(handle_set_title_block_info(mut s, body)),
+        "kiapi.common.commands.SetPageSettings" => .Some(handle_set_page_settings(mut s, body)),
+        "kiapi.board.commands.SetBoardOrigin" => .Some(handle_set_board_origin(mut s, body)),
+        "kiapi.common.commands.SaveDocumentAs" => .Some(handle_save_document_as(mut s, body)),
+        "kiapi.common.commands.CreateDocument" => .Some(handle_create_document(mut s, body)),
+        "kiapi.board.commands.GetEmbeddedFiles" => .Some(handle_get_embedded_files(mut s, body)),
+        "kiapi.board.commands.AddEmbeddedFiles" => .Some(handle_add_embedded_files(mut s, body)),
+        "kiapi.board.commands.SetEmbeddedFiles" => .Some(handle_set_embedded_files(mut s, body)),
+        "kiapi.board.commands.GetBoardPlotSettings" => .Some(handle_get_board_plot_settings(mut s, body)),
+        "kiapi.board.commands.SetBoardPlotSettings" => .Some(handle_set_board_plot_settings(mut s, body)),
+        _ => .None,
+    }
+}

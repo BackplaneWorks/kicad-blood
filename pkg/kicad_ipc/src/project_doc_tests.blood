@@ -1,0 +1,345 @@
+/// Unit tests for project, path, text-variable, and netclass IPC RPCs.
+namespace kicad_ipc
+
+priv fn pdoc_call(kind: str) -> Call {
+    Call { kind: kind.clone(), client: "test", actor: "test", arrived: 0, now: 0 }
+}
+
+priv fn make_proj_spec(name: str, path: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, name)
+    put_text(mut o, 2, path)
+    o
+}
+
+priv fn make_proj_doc_spec(name: str, path: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, DOC_PROJECT)
+    put_message(mut o, 5, make_proj_spec(name, path))
+    o
+}
+
+test "project_doc GetPaths, GetPluginSettingsPath, TextVariables, and ExpandTextVariables" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        let pro = "/proj/demo.kicad_pro"
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write(pro, std.bytes.of_str(r#"{"text_variables":{"REV":"A"}}"#))?
+        let pcb = "/proj/demo.kicad_pcb"
+        std.sys.Fs.write(pcb, std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, pcb)
+        let _ = open_document(mut s, open_req.view_of())
+
+        // GetPaths returns 8 well-known PathEntry records.
+        let .Some(rp) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetPaths"), []) else { assert false; return }
+        assert rp.code == OK && every(rp.body.view_of(), 1).len() == 8
+
+        // GetPluginSettingsPath validates identifier and returns plugins/<id>.
+        let bad_id = std.bytes.Bytes.new()
+        put_text(mut bad_id, 1, "../evil")
+        let .Some(rbad) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetPluginSettingsPath"), bad_id.view_of()) else { assert false; return }
+        assert rbad.code == BAD
+        let good_id = std.bytes.Bytes.new()
+        put_text(mut good_id, 1, "com.example.tool")
+        let .Some(rgood) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetPluginSettingsPath"), good_id.view_of()) else { assert false; return }
+        assert rgood.code == OK && text(rgood.body.view_of(), 1).ends_with("/plugins/com.example.tool")
+
+        // GetTextVariables reads REV=A; SetTextVariables merges BOARD=X; ExpandTextVariables expands both + KIPRJMOD.
+        let gtv = std.bytes.Bytes.new()
+        put_message(mut gtv, 1, make_proj_doc_spec("demo", "/proj"))
+        let .Some(rtv) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetTextVariables"), gtv.view_of()) else { assert false; return }
+        assert rtv.code == OK && every(rtv.body.view_of(), 1).len() == 1
+
+        let stv = std.bytes.Bytes.new()
+        put_message(mut stv, 1, make_proj_doc_spec("demo", "/proj"))
+        let tv_map = std.bytes.Bytes.new()
+        let e1 = std.bytes.Bytes.new()
+        put_text(mut e1, 1, "BOARD")
+        put_text(mut e1, 2, "X")
+        put_message(mut tv_map, 1, e1)
+        put_message(mut stv, 2, tv_map)
+        put_uint(mut stv, 3, 1) // MMM_MERGE
+        let .Some(rstv) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetTextVariables"), stv.view_of()) else { assert false; return }
+        assert rstv.code == OK
+
+        let exp = std.bytes.Bytes.new()
+        put_message(mut exp, 1, make_proj_doc_spec("demo", "/proj"))
+        put_text(mut exp, 2, r#"r=${REV}-${BOARD} dir=${KIPRJMOD}"#)
+        put_bool(mut exp, 3, true)
+        let .Some(rexp) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.ExpandTextVariables"), exp.view_of()) else { assert false; return }
+        assert rexp.code == OK && text(rexp.body.view_of(), 1) == "r=A-X dir=/proj"
+    }
+}
+
+test "project_doc Get/SetNetClasses and Get/SetNetClassAssignments" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write("/proj/demo.kicad_pro", std.bytes.of_str(r#"{"net_settings":{"meta":{"version":5},"classes":[{"name":"Default","clearance":0.2,"track_width":0.25}]}}"#))?
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+
+        // SetNetClasses adds HV class.
+        let snc = std.bytes.Bytes.new()
+        let hv = std.bytes.Bytes.new()
+        put_text(mut hv, 1, "HV")
+        let brd = std.bytes.Bytes.new()
+        put_dist_mm(mut brd, 1, 0.5)
+        put_message(mut hv, 3, brd)
+        put_message(mut snc, 1, hv)
+        put_uint(mut snc, 3, 1) // MMM_MERGE
+        put_message(mut snc, 4, make_proj_spec("demo", "/proj"))
+        let .Some(rsnc) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetNetClasses"), snc.view_of()) else { assert false; return }
+        assert rsnc.code == OK
+
+        let gnc = std.bytes.Bytes.new()
+        put_message(mut gnc, 1, make_proj_spec("demo", "/proj"))
+        let .Some(rgnc) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetNetClasses"), gnc.view_of()) else { assert false; return }
+        assert rgnc.code == OK && every(rgnc.body.view_of(), 1).len() == 2
+
+        // SetNetClassAssignments rejects unknown class and accepts HV + pattern.
+        let bad_a = std.bytes.Bytes.new()
+        put_message(mut bad_a, 1, make_proj_spec("demo", "/proj"))
+        let a0 = std.bytes.Bytes.new()
+        put_text(mut a0, 1, "/VHV")
+        put_text(mut a0, 2, "Missing")
+        put_message(mut bad_a, 3, a0)
+        let .Some(rba) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetNetClassAssignments"), bad_a.view_of()) else { assert false; return }
+        assert rba.code == BAD && rba.words.contains("unknown netclass 'Missing'")
+
+        let good_a = std.bytes.Bytes.new()
+        put_message(mut good_a, 1, make_proj_spec("demo", "/proj"))
+        let a1 = std.bytes.Bytes.new()
+        put_text(mut a1, 1, "/VHV")
+        put_text(mut a1, 2, "HV")
+        put_message(mut good_a, 3, a1)
+        let p1 = std.bytes.Bytes.new()
+        put_text(mut p1, 1, "/HV_*")
+        put_text(mut p1, 2, "HV")
+        put_message(mut good_a, 4, p1)
+        let .Some(rga) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetNetClassAssignments"), good_a.view_of()) else { assert false; return }
+        assert rga.code == OK
+
+        let gnca = std.bytes.Bytes.new()
+        put_message(mut gnca, 1, make_proj_spec("demo", "/proj"))
+        let .Some(rgnca) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetNetClassAssignments"), gnca.view_of()) else { assert false; return }
+        assert rgnca.code == OK
+        assert every(rgnca.body.view_of(), 1).len() == 1
+        assert every(rgnca.body.view_of(), 2).len() == 1
+    }
+}
+
+priv fn make_pcb_doc_spec(file: str, proj: str, dir: str) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    put_uint(mut d, 1, DOC_PCB)
+    put_text(mut d, 4, file)
+    put_message(mut d, 5, make_proj_spec(proj, dir))
+    d
+}
+
+test "project_doc Variants lifecycle (all 8 RPCs)" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write("/proj/v.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/v.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+
+        let dspec = make_pcb_doc_spec("v.kicad_pcb", "v", "/proj")
+
+        // AddVariant "Alpha"
+        let add1 = std.bytes.Bytes.new()
+        put_message(mut add1, 1, dspec.clone())
+        put_text(mut add1, 2, "Alpha")
+        put_text(mut add1, 3, "first rev")
+        let .Some(r1) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.AddVariant"), add1.view_of()) else { assert false; return }
+        assert r1.code == OK
+
+        // Duplicate case-insensitive rejected
+        let add_dup = std.bytes.Bytes.new()
+        put_message(mut add_dup, 1, dspec.clone())
+        put_text(mut add_dup, 2, "alpha")
+        let .Some(rdup) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.AddVariant"), add_dup.view_of()) else { assert false; return }
+        assert rdup.code == BAD
+
+        // SetCurrentVariant + GetCurrentVariant
+        let scv = std.bytes.Bytes.new()
+        put_message(mut scv, 1, dspec.clone())
+        put_text(mut scv, 2, "Alpha")
+        let .Some(rscv) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetCurrentVariant"), scv.view_of()) else { assert false; return }
+        assert rscv.code == OK
+
+        let gcv = std.bytes.Bytes.new()
+        put_message(mut gcv, 1, dspec.clone())
+        let .Some(rgcv) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetCurrentVariant"), gcv.view_of()) else { assert false; return }
+        assert rgcv.code == OK && text(rgcv.body.view_of(), 1) == "Alpha"
+
+        // CopyVariant -> Beta, SetVariantDescription, RenameVariant -> Gamma
+        let cp = std.bytes.Bytes.new()
+        put_message(mut cp, 1, dspec.clone())
+        put_text(mut cp, 2, "Alpha")
+        put_text(mut cp, 3, "Beta")
+        put_text(mut cp, 4, "copied")
+        let .Some(rcp) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.CopyVariant"), cp.view_of()) else { assert false; return }
+        assert rcp.code == OK
+
+        let sdesc = std.bytes.Bytes.new()
+        put_message(mut sdesc, 1, dspec.clone())
+        put_text(mut sdesc, 2, "Beta")
+        put_text(mut sdesc, 3, "updated desc")
+        let .Some(rsd) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetVariantDescription"), sdesc.view_of()) else { assert false; return }
+        assert rsd.code == OK
+
+        let ren = std.bytes.Bytes.new()
+        put_message(mut ren, 1, dspec.clone())
+        put_text(mut ren, 2, "Alpha")
+        put_text(mut ren, 3, "Gamma")
+        let .Some(rren) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.RenameVariant"), ren.view_of()) else { assert false; return }
+        assert rren.code == OK
+
+        // Current variant followed rename
+        let .Some(rgcv2) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetCurrentVariant"), gcv.view_of()) else { assert false; return }
+        assert rgcv2.code == OK && text(rgcv2.body.view_of(), 1) == "Gamma"
+
+        // GetVariants returns Gamma + Beta
+        let gv = std.bytes.Bytes.new()
+        put_message(mut gv, 1, dspec.clone())
+        let .Some(rgv) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetVariants"), gv.view_of()) else { assert false; return }
+        assert rgv.code == OK && every(rgv.body.view_of(), 2).len() == 2
+
+        // DeleteVariant Gamma resets current variant to default
+        let del = std.bytes.Bytes.new()
+        put_message(mut del, 1, dspec.clone())
+        put_text(mut del, 2, "Gamma")
+        let .Some(rdel) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.DeleteVariant"), del.view_of()) else { assert false; return }
+        assert rdel.code == OK
+
+        let .Some(rgcv3) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.GetCurrentVariant"), gcv.view_of()) else { assert false; return }
+        assert rgcv3.code == OK && text(rgcv3.body.view_of(), 1).is_empty()
+    }
+}
+
+test "project_doc CreateDocument, SetTitleBlockInfo, SetPageSettings, SetBoardOrigin, SaveDocumentAs" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/work")?
+        let cr = std.bytes.Bytes.new()
+        put_uint(mut cr, 1, DOC_PCB)
+        put_text(mut cr, 2, "/work/new.kicad_pcb")
+        let .Some(rcr) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.CreateDocument"), cr.view_of()) else { assert false; return }
+        assert rcr.code == OK && s.docs.len() == 1
+
+        let dspec = make_pcb_doc_spec("new.kicad_pcb", "new", "/work")
+
+        // SetTitleBlockInfo
+        let stb = std.bytes.Bytes.new()
+        put_message(mut stb, 1, dspec.clone())
+        let tb = std.bytes.Bytes.new()
+        put_text(mut tb, 1, "My Board")
+        put_text(mut tb, 3, "2.1")
+        put_text(mut tb, 5, "Note 1")
+        put_message(mut stb, 2, tb)
+        let .Some(rstb) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetTitleBlockInfo"), stb.view_of()) else { assert false; return }
+        assert rstb.code == OK && s.docs[0].meta.title[0] == "My Board" && s.docs[0].meta.title[2] == "2.1" && s.docs[0].meta.title[4] == "Note 1"
+
+        // SetPageSettings (A3 portrait)
+        let sps = std.bytes.Bytes.new()
+        put_message(mut sps, 1, dspec.clone())
+        let ps = std.bytes.Bytes.new()
+        put_uint(mut ps, 1, 3) // A3
+        put_uint(mut ps, 4, 2) // portrait
+        put_message(mut sps, 2, ps)
+        let .Some(rsps) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SetPageSettings"), sps.view_of()) else { assert false; return }
+        assert rsps.code == OK && uint(rsps.body.view_of(), 1) == 3 && uint(rsps.body.view_of(), 4) == 2
+
+        // SetBoardOrigin (grid = 10mm, 20mm)
+        let sbo = std.bytes.Bytes.new()
+        put_message(mut sbo, 1, dspec.clone())
+        put_uint(mut sbo, 2, 1) // BOT_GRID
+        let pt = std.bytes.Bytes.new()
+        put_int(mut pt, 1, 10_000_000)
+        put_int(mut pt, 2, 20_000_000)
+        put_message(mut sbo, 3, pt)
+        let .Some(rsbo) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.SetBoardOrigin"), sbo.view_of()) else { assert false; return }
+        assert rsbo.code == OK && s.docs[0].meta.grid.x == 10_000_000 && s.docs[0].meta.grid.y == 20_000_000
+
+        // SaveDocumentAs
+        let sda = std.bytes.Bytes.new()
+        put_message(mut sda, 1, dspec.clone())
+        put_text(mut sda, 2, "/work/saved.kicad_pcb")
+        let .Some(rsda) = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.SaveDocumentAs"), sda.view_of()) else { assert false; return }
+        assert rsda.code == OK && s.docs[0].path == "/work/saved.kicad_pcb"
+        assert (std.sys.Fs.exists("/work/saved.kicad_pcb") ?? false)
+        assert (std.sys.Fs.exists("/work/saved.kicad_pro") ?? false)
+    }
+}
+
+test "project_doc EmbeddedFiles and BoardPlotSettings" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        let cr = std.bytes.Bytes.new()
+        put_uint(mut cr, 1, DOC_PCB)
+        put_text(mut cr, 2, "/work/plot.kicad_pcb")
+        let _ = dispatch_project_doc(mut s, pdoc_call("kiapi.common.commands.CreateDocument"), cr.view_of())
+        let dspec = make_pcb_doc_spec("plot.kicad_pcb", "plot", "/work")
+
+        // AddEmbeddedFiles + GetEmbeddedFiles + SetEmbeddedFiles
+        let aef = std.bytes.Bytes.new()
+        put_message(mut aef, 1, dspec.clone())
+        let efl = std.bytes.Bytes.new()
+        let ef1 = std.bytes.Bytes.new()
+        put_text(mut ef1, 1, "part.step")
+        put_uint(mut ef1, 2, 3) // EFT_MODEL
+        put_part(mut ef1, 3, std.bytes.of_str("YWJj"))
+        put_text(mut ef1, 4, "DEADBEEF")
+        put_message(mut efl, 1, ef1)
+        put_message(mut aef, 2, efl)
+        let .Some(raef) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.AddEmbeddedFiles"), aef.view_of()) else { assert false; return }
+        assert raef.code == OK
+
+        let gef = std.bytes.Bytes.new()
+        put_message(mut gef, 1, dspec.clone())
+        let .Some(rgef) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.GetEmbeddedFiles"), gef.view_of()) else { assert false; return }
+        assert rgef.code == OK && every(rgef.body.view_of(), 1).len() == 1
+
+        // SetEmbeddedFiles clears when empty
+        let sef = std.bytes.Bytes.new()
+        put_message(mut sef, 1, dspec.clone())
+        let .Some(rsef) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.SetEmbeddedFiles"), sef.view_of()) else { assert false; return }
+        assert rsef.code == OK
+        let .Some(rgef2) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.GetEmbeddedFiles"), gef.view_of()) else { assert false; return }
+        assert rgef2.code == OK && every(rgef2.body.view_of(), 1).is_empty()
+
+        // SetBoardPlotSettings + GetBoardPlotSettings round-trip
+        let sbps = std.bytes.Bytes.new()
+        put_message(mut sbps, 1, dspec.clone())
+        let ps = std.bytes.Bytes.new()
+        let lb = std.bytes.Bytes.new()
+        push_varint(mut lb, 3)  // F.Cu
+        push_varint(mut lb, 34) // B.Cu
+        put_message(mut ps, 1, lb)
+        put_bool(mut ps, 6, true)  // mirror
+        put_bool(mut ps, 7, true)  // bw
+        put_double(mut ps, 9, 1.5)
+        put_uint(mut ps, 19, 3)    // PDM_FULL
+        put_bool(mut ps, 20, true) // use_drill_origin
+        put_message(mut sbps, 2, ps)
+        let .Some(rsbps) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.SetBoardPlotSettings"), sbps.view_of()) else { assert false; return }
+        assert rsbps.code == OK
+
+        let gbps = std.bytes.Bytes.new()
+        put_message(mut gbps, 1, dspec.clone())
+        let .Some(rgbps) = dispatch_project_doc(mut s, pdoc_call("kiapi.board.commands.GetBoardPlotSettings"), gbps.view_of()) else { assert false; return }
+        assert rgbps.code == OK
+        let got = part(rgbps.body.view_of(), 1)
+        assert uints(got, 1).len() == 2
+        assert uint(got, 6) == 1 && uint(got, 7) == 1 && uint(got, 19) == 3 && uint(got, 20) == 1
+    }
+}
