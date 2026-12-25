@@ -91,7 +91,7 @@ fn a_symbol_takes_over_what_its_footprint_says() {
     }
     assert!(!now.contains("\"Old\""));
     assert!(u.warnings[0].contains("Old (1)"), "{:?}", u.warnings);
-    let off = BackOptions { relink: false, references: false, footprints: false, values: false, nets: false, attributes: false, fields: false, units: false };
+    let off = BackOptions { relink: false, references: false, footprints: false, values: false, nets: false, attributes: false, fields: false, units: false, pins: false };
     assert!(case.plan(off).lines.is_empty());
 }
 
@@ -155,6 +155,31 @@ fn units_change_places_before_any_label_does() {
     // No order of the units explains this.
     case.board = footprint("U1", "Q", "/a", &(pad("1", "/Y") + &pad("2", "/Z")));
     assert_eq!(told(&case.all()), ["X → Y, on 1 label", "Y → Z, on 1 label"]);
+}
+
+#[test]
+fn pins_change_places_before_any_label_does() {
+    let label = |t: &str, x: &str| format!(r#"(label "{t}" (at {x} 10 0) (uuid "{t}"))"#);
+    let sheet = |paths: &[(&str, &str, u32)]| symbol("R", "10 10 0", "1k", "a", paths, "") + &label("X", "4.92") + &label("Y", "15.08");
+    let mut case = Case {
+        sheets: vec![("p.kicad_sch", sheet(&[("/top", "R1", 1)]) + &symbol("R", "10 30 0", "1k", "b", &[("/top", "R2", 1)], ""))],
+        board: footprint("R1", "1k", "/a", &(pad("1", "/Y") + &pad("2", "/X"))),
+        nets: vec![("R1", "1", "/X"), ("R1", "2", "/Y")],
+    };
+    let how = BackOptions { pins: true, ..Default::default() };
+    // Only when asked to, as it changes the symbol's drawing.
+    assert_eq!(told(&case.all()), ["X → Y, on 1 label", "Y → X, on 1 label"]);
+    let u = case.plan(how);
+    assert_eq!(told(&u), ["R1 pins 1 and 2 change places"]);
+    let all = text(&u);
+    assert!(all.contains(r#"(symbol (lib_name "R_1") (lib_id "R")"#) && !all.contains("(label") && !all.contains("\"R2\""), "{all}");
+    let def = u.sheets[0].1.iter().find(|n| n.get("lib_id").is_none()).unwrap();
+    let ends: Vec<_> = def.get("symbol").unwrap().all("pin").map(|p| (word(p, "number"), p.get("at").unwrap().compact())).collect();
+    assert_eq!((def.arg(0), def.get("symbol").unwrap().arg(0)), ("R_1".into(), "R_1_1_1".into()));
+    assert_eq!(ends, [("1".into(), "(at 5.08 0 180)".into()), ("2".into(), "(at -5.08 0 0)".into())]);
+    // Not a mutual exchange: the label changes.
+    case.board = footprint("R1", "1k", "/a", &(pad("1", "/Y") + &pad("2", "/Z")));
+    assert_eq!(told(&case.plan(how)), ["X → Y, on 1 label", "Y → Z, on 1 label"]);
 }
 
 fn wire(id: &str, pts: &str) -> String {
@@ -236,6 +261,54 @@ fn a_name_that_runs_through_sheets_changes_on_both_sides() {
     assert!(text(&both("/t/EN")).matches("\"EN\"").count() == 3);
     let split = both("/t/IN");
     assert!(split.lines.is_empty() && split.sheets.is_empty() && split.warnings[0].contains("more than once"), "{:?}", split.warnings);
+}
+
+/// Written on the sheet and saved, both editors find the board's nets. KICAD_TEST_OUT keeps it for KiCad.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder"]
+fn exchanged_pins_give_the_boards_nets() {
+    let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("pins");
+    fs::create_dir_all(&folder).unwrap();
+    let u = |n: u32| format!("30000000-0000-4000-8000-{n:012}");
+    let effects = "(effects (font (size 1.27 1.27)))";
+    let pin = |n: u32, x: f64, turn: u32| format!(r#"(pin passive line (at {x} 0 {turn}) (length 1.27) (name "" {effects}) (number "{n}" {effects}))"#);
+    let part = |n: u32, r: &str, y: u32, turn: u32| format!(
+        r#"(symbol (lib_id "T:R") (at 100 {y} {turn}) (unit 1) (body_style 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (dnp no) (uuid "{}")
+        (property "Reference" "{r}" (at 100 {y} 0) {effects}) (property "Value" "1k" (at 100 {y} 0) {effects}) (property "Footprint" "" (at 100 {y} 0) {effects})
+        (pin "1" (uuid "{}")) (pin "2" (uuid "{}")) (instances (project "pins" (path "/{}" (reference "{r}") (unit 1)))))"#, u(n), u(n + 1), u(n + 2), u(1));
+    let label = |n: u32, t: &str, x: f64, y: f64| format!(r#"(label "{t}" (at {x} {y} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(n));
+    let sheet = format!(
+        r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4")
+        (lib_symbols (symbol "T:R" (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (property "Reference" "R" (at 0 0 0) {effects}) (property "Value" "R" (at 0 0 0) {effects}) (symbol "R_1_1" {} {}) (embedded_fonts no)))
+        {} {} {} {} {} {} (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        u(1), pin(1, -5.08, 0), pin(2, 5.08, 180), part(10, "R1", 50, 0), part(20, "R2", 80, 90),
+        label(30, "X", 94.92, 50.), label(31, "Y", 105.08, 50.), label(32, "X", 100., 85.08), label(33, "Y", 100., 74.92));
+    let root = folder.join("pins.kicad_sch");
+    fs::write(&root, sheet).unwrap();
+    fs::write(folder.join("pins.kicad_pro"), "{}").unwrap();
+    let fp = |r: &str, n: u32, nets: [&str; 2]| footprint(r, "1k", &format!("/{}", u(n)), &(pad("1", nets[0]) + &pad("2", nets[1]))).replace("L:F", "");
+    let board = format!("(kicad_pcb {} {})", fp("R1", 10, ["/Y", "/X"]), fp("R2", 20, ["/Y", "/X"]));
+    let before = nets_of(&root);
+    let options = BackOptions { pins: true, footprints: false, attributes: false, fields: false, ..Default::default() };
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    let plan = plan_back_annotation(&tree, &board, options).unwrap();
+    assert_eq!(told(&plan), ["R1 pins 1 and 2 change places", "R2 pins 1 and 2 change places"], "{:?}", plan.warnings);
+    let mut doc = crate::engine::Document::open(&root).unwrap();
+    let was = doc.text().unwrap();
+    doc.rewrite("Test", &plan.sheets[0].1).unwrap();
+    doc.save().unwrap();
+    // Both share one new drawing.
+    let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+    assert_eq!(now.get("lib_symbols").unwrap().all("symbol").map(|s| s.arg(0)).collect::<Vec<_>>(), ["T:R", "R_1"]);
+    let after = nets_of(&root);
+    for r in ["R1", "R2"] {
+        for (a, b) in [("1", "2"), ("2", "1")] {
+            assert_eq!(after[&(r.to_owned(), a.to_owned())], before[&(r.to_owned(), b.to_owned())]);
+        }
+    }
+    assert!(plan_back_annotation(&tree, &board, options).unwrap().lines.is_empty());
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
 }
 
 fn copy_of(root: &Path, tree: &HierarchyTree, u: &SchematicUpdate, to: &Path) -> PathBuf {

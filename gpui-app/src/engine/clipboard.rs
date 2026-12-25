@@ -472,7 +472,7 @@ pub(super) fn fit_pasted_sheets(
 }
 
 /// The definition under another name, with the drawings inside that repeat it.
-fn renamed(def: &Sexpr, name: &str) -> Sexpr {
+pub(super) fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     let mut out = def.clone();
     let old = def.arg(0);
     let old = old.rsplit(':').next().unwrap_or_default();

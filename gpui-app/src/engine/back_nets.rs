@@ -32,6 +32,11 @@ pub(super) struct Pin {
     /// The net it names by itself, and whether on all sheets.
     names: Option<(String, bool)>,
 }
+impl Pin {
+    pub(super) fn power(&self) -> bool {
+        self.names.is_some()
+    }
+}
 
 /// The symbols that a sheet carries with it.
 pub(super) fn library(sheet: &Sexpr) -> BTreeMap<String, &Sexpr> {
@@ -330,7 +335,7 @@ fn rename(wires: &[&Wire], whole: bool, old: &str, new: &str, copies: &[Copy]) -
 
 pub(super) fn change(
     sheets: &mut Sheets, tree: &HierarchyTree, copies: &[Copy], parts: &[Part], nodes: &Nets,
-    swapped: &BTreeSet<usize>, size: f64,
+    swapped: &BTreeSet<usize>, pins: &BTreeSet<(usize, String)>, size: f64,
 ) {
     let drawing = read(sheets, tree, copies, nodes);
     // What the board calls the net of each pin.
@@ -358,7 +363,7 @@ pub(super) fn change(
                 continue;
             }
             for &c in &p.copies {
-                wanted.insert((c, number), if swapped.contains(&c) { old } else { new });
+                wanted.insert((c, number), if swapped.contains(&c) || pins.contains(&(c, number.clone())) { old } else { new });
             }
         }
     }

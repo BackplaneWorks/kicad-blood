@@ -1748,7 +1748,23 @@ impl Session for Doc {
         Doc::new_drawing(self, kind, layer)
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
-        self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
+        // A symbol's definition goes by its name, and before what is drawn from it.
+        let (defs, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|n| n.key() == "symbol" && n.get("lib_id").is_none());
+        if defs.is_empty() {
+            return self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ());
+        }
+        let mut keys = vec![];
+        for def in &defs {
+            let (name, mut hi, mut lo) = (def.arg(0), 0, 0);
+            status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
+            keys.push((hi, lo));
+        }
+        for n in &items {
+            keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
+        }
+        let batch = Batch { made: (defs.len()..defs.len() + items.len()).collect(), put: defs.into_iter().chain(items).collect(), ..Default::default() };
+        let filed = |n: &crate::editors::sexpr::Sexpr| if n.key() == "symbol" { change_symbol::filed(n) } else { sections::as_filed(n) };
+        self.commit_keyed(actor, label, batch, keys, filed).map(|_| ())
     }
     fn has_redo(&self) -> bool {
         self.redo_count != 0
