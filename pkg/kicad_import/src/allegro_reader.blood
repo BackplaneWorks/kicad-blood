@@ -1,0 +1,307 @@
+namespace kicad_import
+
+// An Allegro board file: a header, its words, and then blocks of 32-bit numbers that name each other by keys.
+// A block is known by where it starts; its numbers are read from the file when they are asked for.
+
+/// A block: its kind and where it starts.
+@derive(Copy)
+struct AlgBlock { kind: u8, at: u64 }
+
+const NO_BLOCK: AlgBlock = AlgBlock { kind: 0, at: 0 }
+
+/// `a` is 1 from version 17.2 on, `b` from 17.4 on; `age` counts the versions from 16.0 as 0.
+struct Alg {
+    d: Vec<u8>, age: u64, a: u64, b: u64
+    blocks: Map<u64, AlgBlock>, words: Map<u64, (u64, u64)>
+    lists: Vec<(u64, u64)>, layer_lists: Vec<u64>, unit: u64 = 0, divisor: u64 = 0, notes: Vec<Note> = []
+}
+
+/// The header's lists, by their place in it.
+const L_SHAPES: u64 = 3
+const L_GRAPHICS: u64 = 4
+const L_NETS: u64 = 5
+const L_AREAS: u64 = 7
+const L_PARTS: u64 = 9
+const L_TEXTS: u64 = 10
+const L_TABLES: u64 = 15
+const L_DEFS: u64 = 19
+
+fn le32(d: [u8], at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 | d[at + 2].to_u64() << 16 | d[at + 3].to_u64() << 24 }
+
+/// Whether KiCad takes a file for an Allegro board.
+pub fn is_allegro(d: [u8]) -> bool {
+    if d.len() >= 0xfb && d[0xf8] == 'a' && d[0xf9] == 'l' && d[0xfa] == 'l' { return true }
+    if d.len() < 4 { return false }
+    if d[3] == 0 && d[2] >= 0x13 && d[2] <= 0x16 { return true }
+    if d[2] == 0 && d[3] >= 0x0f && d[3] <= 0x12 { return true }
+    d.len() >= 20 && d[3] == 0 && d[2] >= 0x0f && d[2] <= 0x12 && le32(d, 4) == 3 && le32(d, 8) == 1 && le32(d, 12) == 3 && le32(d, 16) == 9
+}
+
+/// The version by the file's first number; .None for one before 16.0.
+fn alg_age(magic: u64) -> Option<u64> fails { Broken } {
+    match magic >> 8 {
+        0x1300 => return .Some(0), 0x1302 => return .Some(1), 0x1304 | 0x1305 => return .Some(2), 0x130c => return .Some(3), 0x1310 => return .Some(4), 0x1315 => return .Some(5)
+        0x1404 | 0x1405 | 0x1406 | 0x1407 => return .Some(6), 0x1409 | 0x140e => return .Some(7), 0x1415 => return .Some(8), 0x1500 => return .Some(9), 0x1502 => return .Some(10), 0x1601 => return .Some(11), _ => {}
+    }
+    let (family, top) = (magic >> 16, magic >> 24)
+    if family <= 0x12 || (top >= 0x0f && top <= 0x12 && family & 0xff == 0) { return .None }
+    fail broken("")
+}
+
+/// The number at place `i` of a block; 0 is the one with its kind.
+fn Alg.w(g: Alg, k: AlgBlock, i: u64) -> u64 { le32(g.d, k.at + 4 * i) }
+/// The same with its sign.
+fn Alg.s(g: Alg, k: AlgBlock, i: u64) -> i64 { let v = le32(g.d, k.at + 4 * i).to_i64(); if v >= 2147483648 { v - 4294967296 } else { v } }
+/// Two numbers there, the higher half first, as a real one.
+fn Alg.real(g: Alg, k: AlgBlock, i: u64) -> f64 { std.f64.from_bits(g.w(k, i) << 32 | g.w(k, i + 1)) }
+fn Alg.half(g: Alg, k: AlgBlock, i: u64, high: bool) -> u64 { let v = g.w(k, i); if high { v >> 16 } else { v & 0xffff } }
+
+fn Alg.key(g: Alg, k: AlgBlock) -> u64 { match k.kind { 0x21 => g.w(k, 2), 0x2a => g.w(k, g.size_of_list(k) - 1), 0x35 => g.w(k, 30), 0x27 | 0x3b => 0, _ => g.w(k, 1) } }
+
+/// The numbers of a layer list with its key.
+fn Alg.size_of_list(g: Alg, k: AlgBlock) -> u64 { 2 + g.b + g.half(k, 0, true) * (if g.age < 4 { 9 } else { 3 }) }
+
+/// The class and subclass of a thing's layer, as one number.
+fn Alg.on(g: Alg, k: AlgBlock) -> u64 { g.d[k.at + 2].to_u64() << 8 | g.d[k.at + 3].to_u64() }
+
+/// The key of the block that follows in a list; 0 for none.
+fn Alg.next(g: Alg, k: AlgBlock) -> u64 {
+    match k.kind {
+        0x08 | 0x0d | 0x11 | 0x37 => g.w(k, 3),
+        0x0f => g.w(k, 3 + g.b + (if g.age < 11 { 8 } else { 1 })),
+        0x10 => if g.a == 1 { g.w(k, 2) } else { 0 },
+        0x2b => g.w(k, 8), 0x35 => g.w(k, 1),
+        0x09 | 0x1a | 0x21 | 0x22 | 0x26 | 0x27 | 0x29 | 0x2a | 0x2f | 0x31 | 0x39 | 0x3b | 0x3c | 0x3e => 0,
+        _ => g.w(k, 2),
+    }
+}
+
+/// The block of a key.
+fn Alg.block(g: Alg, key: u64) -> Option<AlgBlock> { if key == 0 { return .None }; g.blocks.lookup(key) }
+
+fn hex(v: u64, digits: u64) -> str {
+    let out = ""
+    let n: u64 = 1
+    while n < 16 && v >> (4 * n) != 0 { n += 1 }
+    for _ in n..digits { out.push("0") }
+    for i in 0..n { let k = (v >> (4 * (n - 1 - i))) & 15; out.push("0123456789abcdef"[k..k + 1]) }
+    out
+}
+
+/// A key the way C's `%#010x` has it.
+fn key_text(v: u64) -> str { if v == 0 { "0000000000" } else { "0x${hex(v, 8)}" } }
+fn kind_text(v: u8) -> str { if v == 0 { "0000" } else { "0x${hex(v.to_u64(), 2)}" } }
+
+fn Alg.warn(mut g: Alg, text: str) { g.notes.push(Note { weight: 1, text: text.clone() }) }
+
+/// The block of a key that must be of one kind; says so when it is not.
+fn Alg.want(mut g: Alg, key: u64, kind: u8) -> Option<AlgBlock> {
+    if key == 0 { return .None }
+    let .Some(k) = g.blocks.lookup(key) else {
+        g.warn("Could not find expected block with key 0x${hex(key, 8)} and type 0x${hex(kind.to_u64(), 2)}")
+        return .None
+    }
+    if k.kind == kind { return .Some(k) }
+    g.warn("Object has unexpected type 0x${hex(k.kind.to_u64(), 2)} (expected 0x${hex(kind.to_u64(), 2)}), with key 0x${hex(key, 8)} , at offset 0x${hex(k.at + 1, 1)} ")
+    .None
+}
+
+/// The blocks of a list from `head` up to `tail`. `by` is the place of the key of the next one, where it is not the usual.
+fn Alg.walk(g: Alg, head: u64, tail: u64, by: u64 = 0) -> Vec<AlgBlock> fails { Broken } {
+    let out: Vec<AlgBlock> = []
+    let key = head
+    let steps: u64 = 0
+    while g.block(key) is .Some(k) {
+        out.push(k)
+        if key == tail { break }
+        key = if by > 0 { g.w(k, by) } else { g.next(k) }
+        if key == tail { break }
+        steps += 1
+        if steps > g.blocks.len() { fail broken("") }
+    }
+    out
+}
+
+fn Alg.list(g: Alg, which: u64) -> Vec<AlgBlock> fails { Broken } { g.walk(g.lists[which].1, g.lists[which].0)? }
+
+/// The text from `at` up to a zero or `most` bytes on; nothing when it is no UTF-8.
+fn Alg.text_at(g: Alg, at: u64, most: u64) -> str {
+    let end = std.bytes.find_byte(g.d, at, at + most, 0)
+    (try std.text.from_utf8_slice(g.d[at..end])).ok() ?? ""
+}
+fn Alg.word(g: Alg, key: u64) -> str { if g.words.lookup(key) is .Some(p) { (try std.text.from_utf8_slice(g.d[p.0..p.1])).ok() ?? "" } else { "" } }
+
+/// 1 from a version on, 0 before it.
+fn Alg.since(g: Alg, v: u64) -> u64 { if g.age >= v { 1 } else { 0 } }
+
+/// How many bytes a block takes; .None when it is of an unknown kind or ends after the file.
+fn Alg.length(g: Alg, k: AlgBlock) -> Option<u64> {
+    let (a, b) = (g.a, g.b)
+    let room = g.d.len() - k.at
+    let n: u64 = match k.kind {
+        0x01 => 20 + a, 0x04 => 5 + b, 0x05 => 15 + 2 * a, 0x06 => 9 + a, 0x07 => 10 + 2 * a, 0x08 => 6 + 2 * a, 0x09 => 11 + a + b, 0x0a => 17 + a + b
+        0x0c => 14 + 2 * a + g.since(9) + (if g.age >= 7 && g.age < 9 { 1 } else { 0 }), 0x0d => 10 + a + b, 0x0e => 15 + 2 * a
+        0x0f => 6 + a + b + (if g.age < 11 { 8 } else { 1 }), 0x10 => 8 + a + b, 0x11 => 6 + b, 0x12 => 6 + g.since(4) + b, 0x14 => 8 + a, 0x15 | 0x16 | 0x17 => 10 + a
+        0x1a => 22, 0x1b => 14 + a, 0x20 => 10 + 10 * b, 0x22 => 10 + a, 0x23 => 17 + 4 * g.since(3) + b, 0x24 => 13 + a, 0x26 => 5 + a + b, 0x28 => 17 + 2 * a, 0x29 => 14
+        0x2b => 17 + g.since(3) + a, 0x2c => 9 + 2 * a, 0x2d => 16 + 2 * a, 0x2e => 9 + a, 0x2f => 8, 0x30 => if a == 1 { 14 + b + g.since(10) } else { 11 }
+        0x32 => 19 + 2 * a, 0x33 => 18 + 2 * a, 0x34 => 8 + a, 0x35 => 31, 0x39 => 15, 0x3a => 4 + b, 0x3e => 11
+        0x38 => 4 + (if g.age < 5 { 5 } else { 2 }) + 7 + b
+        _ => 0,
+    }
+    if n > 0 { return if 4 * n <= room { .Some(4 * n) } else { .None } }
+    // The others tell of their own length.
+    if room < 4 { return .None }
+    match k.kind {
+        0x03 => {
+            let head = 4 * (4 + 2 * a)
+            if head > room { return .None }
+            let what = g.w(k, 3 + a)
+            let (kind, size) = (what & 0xff, what >> 16)
+            n = match kind {
+                0x65 => 0, 0x64 | 0x66 | 0x67 | 0x6a => 4, 0x69 => 8, 0x68 | 0x6b | 0x6d | 0x6e | 0x6f | 0x71 | 0x73 | 0x78 => size, 0xf6 => 80
+                0x6c | 0x70 | 0x74 => {
+                    if head + 4 > room { return .None }
+                    let v = le32(g.d, k.at + head)
+                    if kind == 0x6c { if v > 1000000 { return .None }; 4 + 4 * v } else { 4 + (v >> 16) + 4 * (v & 0xffff) }
+                }
+                _ => if size == 4 || size == 8 { size } else { return .None },
+            }
+            n += head
+            // Only a text ends on a whole number.
+            if ![0x70u64, 0x74].any({ t => t == kind }) { n = (n + 3) / 4 * 4 }
+        }
+        0x1c => {
+            let base = if a == 0 { 4 + 17 + g.since(4) } else { 4 + 44 + 8 * g.since(9) }
+            if 4 * base > room { return .None }
+            let layers = g.pad_layers(k)
+            if layers > 256 { return .None }
+            let parts = g.fixed_parts() + layers * (3 + a)
+            n = 4 * (base + parts * (if a == 0 { 7 } else { 9 }) - (1 - a) + (g.d[k.at + 2].to_u64()) * (if a == 0 { 8 } else { 10 }))
+        }
+        0x1d => { if room < 24 { return .None }; n = 24 + g.half(k, 5, true) * (if g.age == 1 { 48 } else { 56 }) + g.half(k, 5, false) * 256 + 4 * a }
+        0x1e => { let i = 3 + g.since(1); if room < 4 * (i + 2) { return .None }; n = 4 * (i + 2) + (g.w(k, i + 1) + 3) / 4 * 4 + 4 * a }
+        0x1f => {
+            if room < 28 { return .None }
+            let size = g.half(k, 6, true)
+            n = 28 + (if g.age >= 8 { size * 384 + 8 } else if g.age >= 6 { size * 280 + 8 } else if g.age >= 2 { size * 280 + 4 } else { size * 240 + 4 })
+        }
+        0x21 => { if room < 8 { return .None }; n = g.w(k, 1); if n < 12 { return .None } }
+        0x2a => n = 4 * g.size_of_list(k),
+        0x31 => { if room < 24 { return .None }; n = 4 * (6 + b) + (g.half(k, 5, true) + 3) / 4 * 4 }
+        0x36 => {
+            let base = 7 + a + b
+            if 4 * base > room { return .None }
+            let (count, used) = (g.w(k, 3 + a), g.w(k, 4 + a))
+            if count > 1000000 || used > count { return .None }
+            let row = g.def_size(k) ?? return .None
+            n = 4 * base + count * row
+        }
+        0x37 => { if room < 4 * (7 + b) { return .None }; let most = g.w(k, 4); if g.w(k, 5) > most { return .None }; n = 4 * (7 + b + most) }
+        0x3b => { if room < 8 { return .None }; n = 4 * (2 + 32 + 8 + 2 + a) + (g.w(k, 1) + 3) / 4 * 4 }
+        0x3c => { if room < 4 * (3 + b) { return .None }; let count = g.w(k, 2 + b); if count > 1000000 { return .None }; n = 4 * (3 + b + count) }
+        _ => return .None,
+    }
+    if n <= room { .Some(n) } else { .None }
+}
+
+/// The bytes of one row in a table of definitions.
+fn Alg.def_size(g: Alg, k: AlgBlock) -> Option<u64> {
+    let (a, b) = (g.a, g.b)
+    match g.half(k, 0, true) {
+        0x02 => .Some(32 + 56 + (if g.age >= 3 { 12 } else { 0 }) + 8 * a), 0x03 => .Some(32 + 32 * a + 4 * b), 0x05 => .Some(28 + (if g.age >= 8 { 4 } else { 0 }))
+        0x06 => .Some(8 + 200 * (1 - a)), 0x08 => .Some(32 + (if g.age >= 7 && g.age < 11 { 4 } else { 0 }) + 32 * a), 0x0b => .Some(1016), 0x0c => .Some(232), 0x0d => .Some(200), 0x0f => .Some(20)
+        0x10 => .Some(108 + (if g.age >= 9 { 4 } else { 0 })), 0x12 => .Some(1052), _ => .None,
+    }
+}
+
+/// How many layers a stack of pads has, and how many parts of its come before them.
+fn Alg.pad_layers(g: Alg, k: AlgBlock) -> u64 { if g.a == 0 { g.half(k, 12, true) } else { g.half(k, 11, false) } }
+fn Alg.fixed_parts(g: Alg) -> u64 { if g.age < 4 { 10 } else if g.age < 6 { 11 } else { 21 } }
+
+/// Reads the whole file. What KiCad refuses is left to it, but for boards from before 16.0.
+fn read_alg(move d: Vec<u8>) -> Alg fails { Broken } {
+    if d.len() < 0x508 { fail broken("") }
+    let g = Alg { d: move d, age: 0, a: 0, b: 0, blocks: Map.new(), words: Map.new(), lists: [], layer_lists: [] }
+    let magic = le32(g.d, 0)
+    let age = alg_age(magic)?
+    let known = age ?? 0
+    g.age = known
+    g.a = if known >= 6 { 1 } else { 0 }
+    g.b = if known >= 7 { 1 } else { 0 }
+    let late = known >= 9
+    let at: u64 = 4 * (8 + (if late { 16 } else { 7 }))
+    let (end, count) = (if late { le32(g.d, 4 * 10) } else { 0 }, if late { le32(g.d, 4 * 13) } else { 0 })
+    for _ in 0..(if late { 24u64 } else { 23u64 }) { g.lists.push((le32(g.d, at), le32(g.d, at + 4))); at += 8 }
+    at += if known >= 10 { 36 } else { 4 }
+    let name = at
+    at += 68 + 4 * (if late { 9 } else { 17 })
+    g.unit = g.d[at].to_u64()
+    if g.unit < 1 || g.unit > 5 { fail broken("") }
+    at += 8
+    if !late { end = le32(g.d, at + 4); count = le32(g.d, at + 12); at += 16 } else { at += 4 }
+    at += 4 * 53
+    g.divisor = le32(g.d, at)
+    if g.divisor == 0 { fail broken("Board units divisor is 0") }
+    at += 4 + 4 * (if known >= 10 { 102 } else { 110 })
+    for _ in 0..28u64 { g.layer_lists.push(le32(g.d, at + 4)); at += 8 }
+    if age.is_none() {
+        let v = trimmed_end(g.text_at(name, 60))
+        fail broken("This file was created with $v, which uses a binary format that predates Allegro 16.0 and is not supported by this importer.\n\nTo import this design, open it in Cadence Allegro PCB Editor version 16.0 or later and re-save, then import the resulting file.")
+    }
+    at = 0x1200
+    if g.d.len() < at { fail broken("") }
+    for _ in 0..count {
+        if at + 4 >= g.d.len() { fail broken("") }
+        let stop = std.bytes.find_byte(g.d, at + 4, g.d.len(), 0)
+        if stop == g.d.len() { fail broken("") }
+        g.words.insert(le32(g.d, at), (at + 4, stop))
+        at = (stop + 4) / 4 * 4
+    }
+    while at < g.d.len() && g.d[at] != 0 {
+        let k = AlgBlock { kind: g.d[at], at }
+        if k.kind == 0x27 {
+            if end == 0 { return g }
+            if end <= at + 1 || end - 1 > g.d.len() { fail broken("") }
+            at = end - 1
+            continue
+        }
+        let n = g.length(k) ?? fail broken("")
+        let key = g.key(k)
+        if key != 0 { g.blocks.insert(key, k) }
+        at += n
+    }
+    while at < g.d.len() { if g.d[at] != 0 { fail broken("") }; at += 1 }
+    g
+}
+
+/// What a field of a list says: a text or a number.
+enum AlgSaid { Text(str), Number(u64) }
+
+/// The first field with this code that says something.
+fn Alg.field(g: Alg, head: u64, tail: u64, code: u64) -> Option<AlgSaid> fails { Broken } {
+    for k in g.walk(head, tail)? {
+        if k.kind != 0x03 || g.half(k, 0, true) != code { continue }
+        let what = g.w(k, 3 + g.a)
+        let at = 4 + 2 * g.a
+        match what & 0xff {
+            0x68 => return .Some(.Text(g.text_at(k.at + 4 * at, what >> 16))),
+            0x66 | 0x67 | 0x6a => return .Some(.Number(g.w(k, at))),
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "how an Allegro file is known, and its numbers written" {
+    let d: Vec<u8> = []
+    for _ in 0..300u64 { d.push(0) }
+    assert !is_allegro(d)
+    d[2] = 0x15
+    assert is_allegro(d)
+    d[2] = 0x10
+    assert !is_allegro(d)
+    d[4] = 3; d[8] = 1; d[12] = 3; d[16] = 9
+    assert is_allegro(d)
+    assert hex(0xb98a, 8) == "0000b98a" && hex(0x28f8e9, 1) == "28f8e9" && hex(0x2f, 2) == "2f"
+    assert alg_age(0x00130c03)? == .Some(3) && alg_age(0x00120a06)?.is_none()
+}

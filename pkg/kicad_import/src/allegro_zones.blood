@@ -1,0 +1,319 @@
+namespace kicad_import
+
+// Allegro's areas as zones and rule areas, the fills of its copper, and the rest of its copper shapes.
+
+const PRIMES: [u64; 17] = [13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043, 85229, 172933, 351061, 712697, 1447153]
+
+/// The order in which the hash map of KiCad's compiler gives back numbers that were put into it one after another,
+/// starting with `room` buckets or a fresh one; and how many buckets it has then.
+fn hashed_order(keys: [u64], room: u64 = 1) -> (Vec<u64>, u64) {
+    let none: i64 = -2
+    let size = room
+    let head: i64 = -1
+    let next: Vec<i64> = []
+    // What stands before the first of a bucket: a number, or -1 for the head.
+    let before: Vec<i64> = []
+    for _ in 0..size { before.push(none) }
+    for i in 0..keys.len() {
+        if i + 1 > size || size == 1 {
+            let wish = std.num.max(if size == 1 { 12 } else { i + 1 }, 2 * size)
+            for p in PRIMES { if p >= wish { size = p; break } }
+            before = []
+            for _ in 0..size { before.push(none) }
+            let p = head
+            head = -1
+            let first: u64 = 0
+            while p >= 0 {
+                let after = next[p.to_u64()]
+                let b = keys[p.to_u64()] % size
+                if before[b] == none {
+                    next[p.to_u64()] = head
+                    head = p
+                    before[b] = -1
+                    if next[p.to_u64()] >= 0 { before[first] = p }
+                    first = b
+                } else if before[b] == -1 { next[p.to_u64()] = head; head = p }
+                else { let q = before[b].to_u64(); next[p.to_u64()] = next[q]; next[q] = p }
+                p = after
+            }
+        }
+        let b = keys[i] % size
+        let me = i.to_i64()
+        if before[b] == none {
+            next.push(head)
+            if head >= 0 { before[keys[head.to_u64()] % size] = me }
+            head = me
+            before[b] = -1
+        } else if before[b] == -1 { next.push(head); head = me }
+        else { let q = before[b].to_u64(); next.push(next[q]); next[q] = me }
+    }
+    let out: Vec<u64> = []
+    let p = head
+    while p >= 0 { out.push(p.to_u64()); p = next[p.to_u64()] }
+    (out, size)
+}
+
+/// The outline of an area and its holes; .None for what has none.
+fn AlgBoard.area_rings(o: AlgBoard, k: AlgBlock) -> Vec<Ring> {
+    match k.kind {
+        0x0e | 0x24 => [o.rect_ring(k)],
+        0x14 => { let r = o.chain(o.g.w(k, 5 + o.g.a)); r.close(); [r] }
+        0x28 => o.rings(k),
+        _ => [],
+    }
+}
+
+/// The layers of a rule area.
+fn AlgBoard.rule_layers(mut o: AlgBoard, on: u64) -> Layers {
+    let (class, sub) = (on >> 8, on & 0xff)
+    let keep_out = class == 11 || class == 15 || class == 19
+    if sub == 0xfd && (keep_out || class == 10 || class == 14) { return ALL_COPPER }
+    if keep_out && sub == 0xfc { return layers_of([F_CU]) }
+    if keep_out && sub == 0xfb { return layers_of([B_CU]) }
+    layers_of([o.layer(on)])
+}
+
+/// A zone or rule area, and the fills that are to be cut by its outline.
+fn AlgBoard.zone(mut o: AlgBoard, k: AlgBlock, related: [AlgBlock]) -> Option<(Zone, kicad_plot.PolySet, i64)> {
+    let on = o.g.on(k)
+    let class = on >> 8
+    let copper = class == C_ETCH || class == C_BOUNDARY
+    let layer = F_CU
+    if copper {
+        layer = LOST
+        if class == C_ETCH { layer = o.layer(on) } else if (on & 0xff) < o.l.copper { layer = o.layer(C_ETCH << 8 | (on & 0xff)) }
+        if !is_copper(layer) { return .None }
+    }
+    let rings = o.area_rings(k)
+    if rings.is_empty() { return .None }
+    let z = Zone { layers: layers_of([layer]), rings, clear: 0, edge: false, bent: true, stamp: alg_stamp(o.g.key(k), 0) }
+    if !copper {
+        z.rule = true
+        z.layers = o.rule_layers(on)
+        z.no_tracks = class == 15
+        z.no_vias = class == 19
+        z.no_pour = class == 15 || class == 19
+        z.no_parts = class == 11
+        if class == 14 { z.name = "Route Keepin" } else if class == 10 { z.name = "Package Keepin" }
+    }
+    let fill = kicad_plot.PolySet.new()
+    let (net, linked, clash) = (0u64, 0u64, false)
+    for r in related {
+        let key = o.g.key(r)
+        if r.kind == 0x1b {
+            if o.nets.lookup(key) is .Some(n) { net = n } else { o.g.warn("Could not find net key ${key_text(key)} in cache for BOUNDARY ${key_text(o.g.key(k))}") }
+        }
+        if r.kind != 0x28 { continue }
+        if o.fill_at.lookup(key) is .Some(i) {
+            let n = o.fills[i].net
+            if n != 0 { if linked == 0 { linked = n } else if n != linked { clash = true } }
+        }
+        let shape = o.rings(r)
+        if !shape.is_empty() { fill.append(area_of(shape)) }
+        o.used.insert(key)
+    }
+    z.net = if copper && net == 0 && !clash { linked } else { net }
+    if copper && !fill.polys.is_empty() { z.filled = true }
+    .Some((z, fill, layer))
+}
+
+/// The table with the things that belong to an area.
+fn AlgBoard.table_of(mut o: AlgBoard, k: AlgBlock) -> Option<AlgBlock> {
+    let key = o.g.w(k, 12 + o.g.a)
+    for depth in 0..8u64 {
+        if key == 0 { return .None }
+        let t = o.g.block(key) ?? return o.g.want(key, 0x2c)
+        if t.kind == 0x2c { return .Some(t) }
+        if t.kind != 0x26 { return if depth == 0 { o.g.want(key, 0x2c) } else { .None } }
+        key = o.g.w(t, 2)
+    }
+    .None
+}
+
+/// Two outlines are the same when this is.
+fn Ring.same_key(r: Ring) -> str {
+    let all = r.marked()
+    let out = std.bytes.Bytes.new()
+    out.push_str("${all.len()}:")
+    let (low, high) = (pt(9999999999, 9999999999), pt(-9999999999, -9999999999))
+    for p in all { low = pt(std.num.min(low.x, p.0.x), std.num.min(low.y, p.0.y)); high = pt(std.num.max(high.x, p.0.x), std.num.max(high.y, p.0.y)) }
+    out.push_str("${low.x} ${low.y} ${high.x} ${high.y}:")
+    for p in plain_corners(all) { out.push_str("${p.x} ${p.y} ") }
+    out.into_str_lossy()
+}
+
+/// Makes one of the zones that differ in no more than their layers.
+fn merged_zones(move all: Vec<Zone>) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    let known: Map<str, u64> = Map.new()
+    let extra: Vec<Vec<(i64, kicad_plot.PolySet)>> = []
+    let wide: Vec<Layers> = []
+    for z in all {
+        let key = if z.rule { "${z.no_pour} ${z.no_parts} ${z.no_tracks} ${z.no_vias} ${z.no_pads}" } else { "${z.net}" }
+        for r in z.rings { key.push("/"); key.push(r.same_key()) }
+        if known.lookup(key) is .Some(i) {
+            wide[i] = wide[i].either(z.layers)
+            for f in z.fills { extra[i].push(f.clone()) }
+            continue
+        }
+        known.insert(key, out.len())
+        wide.push(z.layers)
+        extra.push([])
+        out.push(z.clone())
+    }
+    for i in 0..out.len() {
+        if wide[i].same(out[i].layers) { continue }
+        out[i].layers = wide[i]
+        out[i].filled = true
+        // Of two fills for a layer the later one counts, and before all the zone's own.
+        for n in 0..extra[i].len() {
+            let f = extra[i][extra[i].len() - 1 - n].clone()
+            if out[i].fill_at(f.0) is .None { out[i].fills.push(f) }
+        }
+    }
+    out
+}
+
+fn AlgBoard.read_zones(mut o: AlgBoard) fails { Broken } {
+    let zones: Vec<Zone> = []
+    let pours: Vec<(u64, i64, kicad_plot.PolySet)> = []
+    let by_table: Map<u64, Option<u64>> = Map.new()
+    for list in [L_SHAPES, L_AREAS] {
+        for k in o.g.list(list)? {
+            if (k.kind != 0x0e || list == L_AREAS) && k.kind != 0x24 && k.kind != 0x28 { continue }
+            let on = o.g.on(k)
+            if !alg_zone(on) { continue }
+            let table: Option<AlgBlock> = .None
+            let related: Vec<AlgBlock> = []
+            if k.kind == 0x28 && list == L_SHAPES {
+                table = o.table_of(k)
+                if table is .Some(t) { if o.g.want(o.g.w(t, 5 + 2 * o.g.a), 0x37) is .Some(p) { for key in o.g.keys_of(p) { if o.g.block(key) is .Some(r) { related.push(r) } } } }
+            }
+            let .Some(made) = o.zone(k, related) else { continue }
+            if table is .Some(t) {
+                if on >> 8 == C_BOUNDARY {
+                    let key = o.g.key(t)
+                    by_table.insert(key, if by_table.contains(key) { .None } else { .Some(zones.len()) })
+                }
+            }
+            let (z, fill, layer) = made
+            if z.filled { pours.push((zones.len(), layer, fill)) }
+            zones.push(z)
+        }
+    }
+    let keys: Vec<u64> = []
+    for f in o.fills { keys.push(f.key) }
+    let (order, _) = hashed_order(keys)
+    for i in order {
+        let f = o.fills[i]
+        if f.net == 0 || o.used.contains(f.key) { continue }
+        let group = o.g.block(o.g.w(f.shape, 12 + o.g.a)) ?? continue
+        if group.kind != 0x26 { continue }
+        let at = (by_table.lookup(o.g.w(group, 3 + o.g.a)) ?? continue) ?? continue
+        if zones[at].rule || zones[at].net != f.net || !zones[at].layers.has(f.layer) { continue }
+        let rings = o.rings(f.shape)
+        let more = if rings.is_empty() { kicad_plot.PolySet.new() } else { area_of(rings).simplified() }
+        zones[at].filled = true
+        o.used.insert(f.key)
+        let done = false
+        for p in 0..pours.len() { if pours[p].0 == at && pours[p].1 == f.layer { pours[p].2.append(more.clone()); done = true; break } }
+        if !done { pours.push((at, f.layer, more)) }
+    }
+    for p in pours {
+        let fill = zones[p.0].whole().with(kicad_plot.Joining.Intersect, p.2).fractured()
+        zones[p.0].fills.push((p.1, fill))
+    }
+    o.b.zones = merged_zones(move zones)
+}
+
+/// Copper shapes that no zone has.
+fn AlgBoard.lay_fills(mut o: AlgBoard) fails { Broken } {
+    let keys: Vec<u64> = []
+    for f in o.fills { keys.push(f.key) }
+    let (order, _) = hashed_order(keys)
+    for i in order {
+        let f = o.fills[i]
+        if o.used.contains(f.key) { continue }
+        let rings = o.rings(f.shape)
+        if rings.is_empty() { continue }
+        let (tear, plane) = (o.g.w(f.shape, if o.g.a == 1 { 5 } else { 10 }) & 0x1000 != 0, o.is_plane(o.g.on(f.shape)))
+        let n: u64 = 0
+        for poly in simple_rings(rings)? {
+            if tear || plane {
+                let z = Zone { layers: layers_of([f.layer]), net: f.net, rings: poly.clone(), clear: 0, edge: false, stamp: alg_stamp(f.key, n) }
+                if tear {
+                    z.tear = true; z.at_pad = true; z.join = 1; z.islands = 1; z.filled = true
+                    z.fills = [(f.layer, marked_area(poly).sewn())]
+                } else { z.thin = 0 }
+                o.b.zones.push(z)
+                n += 1
+                continue
+            }
+            let d = Drawn { layer: f.layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, net: f.net, pen: 0, stamp: alg_stamp(f.key, n) }
+            for one in marked_area(poly).sewn().polys { if !one.is_empty() { d.rings.push(ring_of(one[0])) } }
+            if o.seen.first(d) { o.b.drawn.push(d); n += 1 }
+        }
+    }
+}
+
+/// Lines drawn into planes, as places without copper.
+fn AlgBoard.lay_voids(mut o: AlgBoard) {
+    for layer in copper_of(o.b.copper) {
+        let all = o.voids.remove(layer) ?? continue
+        for poly in all.simplified().polys {
+            let rings: Vec<Ring> = []
+            for p in poly { rings.push(ring_of(p)) }
+            o.b.zones.push(Zone { layers: layers_of([layer]), rings, clear: 0, edge: false, rule: true, no_pour: true, name: "Plane void" })
+        }
+    }
+}
+
+/// Pads and vias in a teardrop have them.
+fn AlgBoard.mark_tears(mut o: AlgBoard) {
+    let tears: Map<u64, Vec<(i64, kicad_plot.PolySet)>> = Map.new()
+    for z in o.b.zones {
+        if !z.tear { continue }
+        let list = tears.remove(z.net) ?? []
+        list.push((z.layers.list()[0], z.whole()))
+        tears.insert(z.net, move list)
+    }
+    if tears.is_empty() { return }
+    for f in 0..o.b.foots.len() { for i in 0..o.b.foots[f].pads.len() {
+        let list = tears.lookup(o.b.foots[f].pads[i].net) ?? continue
+        let (layers, at) = (o.b.foots[f].pads[i].layers, o.b.foots[f].pads[i].at)
+        if list.any({ t => layers.has(t.0) && set_holds(t.1, at) }) { o.b.foots[f].pads[i].tear = true }
+    } }
+    for i in 0..o.b.vias.len() {
+        let v = o.b.vias[i].clone()
+        let list = tears.lookup(v.net) ?? continue
+        let order = copper_of(o.b.copper)
+        let on = NO_LAYERS
+        let inside = false
+        for k in order { if k == v.from { inside = true }; if inside { on.put(k) }; if k == v.to { inside = false } }
+        if list.any({ t => on.has(t.0) && set_holds(t.1, v.at) }) { o.b.vias[i].tear = true }
+    }
+}
+
+test "the order numbers come back from a hash map" {
+    let few: [u64; 4] = [1, 14, 2, 27]
+    let (order, size) = hashed_order(few)
+    assert size == 13 && order.len() == 4 && order[0] == 2 && order[1] == 3 && order[2] == 1 && order[3] == 0
+    let keys: Vec<u64> = []
+    for i in 0..20u64 { keys.push(i * 4) }
+    let (many, room) = hashed_order(keys)
+    assert room == 29 && many.len() == 20
+}
+
+test "the order is that of maps made by GNU's library" {
+    // How many numbers, and a sum over the order in which such a map gave them back.
+    let known: [(u64, u64); 4] = [(13, 8975993438771848518), (14, 3860667600074624729), (40, 9800362199198098116), (300, 14116486083663444268)]
+    for k in known {
+        let keys: Vec<u64> = []
+        let x: u64 = 12345
+        for _ in 0..k.0 { x = (x * 1103515245 + 12345) % 4294967296; keys.push((x / 8) % 16777216) }
+        let sum: u64 = 0
+        let (order, _) = hashed_order(keys)
+        for i in order { sum = sum.wrapping_mul(31).wrapping_add(i) }
+        assert sum == k.1
+    }
+}

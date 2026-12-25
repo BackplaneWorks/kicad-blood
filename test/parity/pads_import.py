@@ -127,6 +127,7 @@ def load(cli, file, side):
     if n in RULED: open(f'{d}/in/{stem}.kicad_dru', 'w').write(RULED[n])
     more = []
     if n in MAPS: json.dump(MAPS[n], open(d + '/map.json', 'w')); more = ['--layer-map', 'map.json']
+    elif os.path.exists(file + '.map'): shutil.copy(file + '.map', d + '/map.json'); more = ['--layer-map', 'map.json']
     r = subprocess.run([cli, 'pcb', 'import', 'in/' + n, '-o', 'out.kicad_pcb', '--report-format', 'json', '--report-file', 'r.json'] + more, cwd=d, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
     said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', r.stdout + r.stderr)
     text = lambda p: open(p).read() if os.path.exists(p) else None

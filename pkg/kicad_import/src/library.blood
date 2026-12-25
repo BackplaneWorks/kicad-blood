@@ -45,7 +45,7 @@ fn mirrored(p: kicad_plot.P, back: bool) -> kicad_plot.P { if back { pt(p.x, -p.
 
 fn Ring.laid(r: Ring, f: Foot) -> Ring {
     let out = r.clone()
-    out.flat = r.marked()
+    out.flat = if f.arcs_at_home { [] } else { r.marked() }
     for i in 0..out.flat.len() { out.flat[i].0 = mirrored(f.inside(out.flat[i].0), f.back) }
     for i in 0..out.nodes.len() {
         let n = out.nodes[i]
@@ -152,14 +152,15 @@ fn Reach4.drawing(mut r: Reach4, d: Drawn) {
         .Poly => { for ring in d.rings { for p in ring.points() { own.meet(p.x, p.y) } } }
         .Arc => {
             own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y)
-            let at = kicad_plot.arc_center(kicad_plot.PF { x: d.a.x.to_f64(), y: d.a.y.to_f64() }, kicad_plot.PF { x: d.m.x.to_f64(), y: d.m.y.to_f64() }, kicad_plot.PF { x: d.b.x.to_f64(), y: d.b.y.to_f64() })
+            let at = kicad_plot.whole_center(d.a, d.m, d.b)
             let c = pt(nearest(at.x), nearest(at.y))
-            let s = nearest(length(minus(d.a, c)))
-            let (from, to) = (bearing_of(minus(d.a, c)), bearing_of(minus(d.b, c)))
+            let (from, to) = (turned(bearing_of(minus(d.a, c))), turned(bearing_of(minus(d.b, c))))
             // Which way round it goes shows in the point between.
-            let half = bearing_of(minus(d.m, c))
+            let half = turned(bearing_of(minus(d.m, c)))
             let straight = if to > from { half > from && half < to } else { half > from || half < to }
             if !straight { let t = from; from = to; to = t }
+            // KiCad has the arcs run one way round, and takes the radius where they start.
+            let s = nearest(length(minus(if straight { d.a } else { d.b }, c)))
             let ways: [(f64, i64, i64); 4] = [(0.0, s, 0), (90.0, 0, s), (180.0, -s, 0), (270.0, 0, -s)]
             for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(c.x + w.1, c.y + w.2) } }
         }
@@ -199,23 +200,31 @@ fn Reach4.pad(mut r: Reach4, p: Pad) {
     }
 }
 
-/// The size KiCad finds for a footprint without its texts.
-fn Foot.reach(f: Foot) -> (i64, i64) {
+/// The size KiCad finds for a footprint without its texts when it stands at `at`. The middles of arcs are rounded there,
+/// so the size can depend on the place.
+fn Foot.reach(f: Foot, at: kicad_plot.P) -> (i64, i64) {
     let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
-    r.around(pt(0, 0), pt(0, 0), 250000)
+    r.around(at, at, 250000)
     let on_side = false
     for p in f.pads { for k in p.layers.list() { if sided(k) { on_side = true } } }
     for d in f.drawn { if sided(d.layer) { on_side = true } }
     for t in f.texts { if sided(t.layer) { on_side = true } }
     for z in f.zones { for k in z.layers.list() { if sided(k) { on_side = true } } }
-    for d in f.drawn { if !(on_side && d.layer >= DWGS && d.layer <= 23) { r.drawing(d) } }
+    for d in f.drawn { if !(on_side && d.layer >= DWGS && d.layer <= 23) { let q = d.clone(); q.shift(at); r.drawing(q) } }
     for t in f.texts {
         if !t.boxed || (on_side && t.layer >= DWGS && t.layer <= 23) { continue }
-        for c in [pt(0, 0), pt(t.room.x, 0), t.room, pt(0, t.room.y)] { let q = plus(t.at, turned_by(c, turned(t.angle))); r.around(q, q, 50000) }
+        for c in [pt(0, 0), pt(t.room.x, 0), t.room, pt(0, t.room.y)] { let q = plus(plus(at, t.at), turned_by(c, turned(t.angle))); r.around(q, q, 50000) }
     }
-    for p in f.pads { r.pad(p) }
-    for z in f.zones { for ring in z.rings { for p in ring.points() { r.meet(p.x, p.y) } } }
+    for p in f.pads { let q = p.clone(); q.at = plus(p.at, at); r.pad(q) }
+    for z in f.zones { for ring in z.rings { for p in ring.moved(at).points() { r.meet(p.x, p.y) } } }
     (r.x1 - r.x0, r.y1 - r.y0)
+}
+
+fn Ring.moved(r: Ring, by: kicad_plot.P) -> Ring {
+    let out = r.clone()
+    out.flat = []
+    for i in 0..r.nodes.len() { let n = r.nodes[i]; out.nodes[i] = Node { p: plus(n.p, by), m: plus(n.m, by), e: plus(n.e, by), round: n.round } }
+    out
 }
 
 fn sort_point(p: kicad_plot.P) -> str { "${sort_number(p.x)}${sort_number(p.y)}" }
@@ -229,7 +238,21 @@ fn Drawn.upright(d: Drawn, angle: f64) -> Drawn {
         out.a = turned_by(turned_by(d.b, angle), -angle)
         out.b = turned_by(turned_by(d.a, angle), -angle)
     }
-    if d.form == Form.Box { out.a = pt(std.num.min(d.a.x, d.b.x), std.num.min(d.a.y, d.b.y)); out.b = pt(std.num.max(d.a.x, d.b.x), std.num.max(d.a.y, d.b.y)) }
+    if d.form == Form.Poly && d.rings.len() == 1 && d.rings[0].nodes.len() == 4 {
+        // An upright polygon of four sides is a box to KiCad.
+        let q: Vec<kicad_plot.P> = []
+        let plain = true
+        for n in d.rings[0].nodes { if n.round { plain = false }; q.push(turned_by(n.p, angle)) }
+        let flat = q[0].y == q[1].y && q[1].x == q[2].x && q[2].y == q[3].y && q[3].x == q[0].x
+        let steep = q[0].x == q[1].x && q[1].y == q[2].y && q[2].x == q[3].x && q[3].y == q[0].y
+        if plain && (flat || steep) {
+            out.form = Form.Box
+            out.rings = []
+            out.a = turned_by(pt(std.num.min(q[0].x, q[2].x), std.num.min(q[0].y, q[2].y)), -angle)
+            out.b = turned_by(pt(std.num.max(q[0].x, q[2].x), std.num.max(q[0].y, q[2].y)), -angle)
+        }
+    }
+    if out.form == Form.Box { let (p, q) = (out.a, out.b); out.a = pt(std.num.min(p.x, q.x), std.num.min(p.y, q.y)); out.b = pt(std.num.max(p.x, q.x), std.num.max(p.y, q.y)) }
     out
 }
 
@@ -272,7 +295,7 @@ fn same_ring(a: Ring, b: Ring) -> bool {
 }
 
 fn same_shape(a: Drawn, b: Drawn, in_pad: bool) -> bool {
-    if a.form != b.form || a.filled != b.filled { return false }
+    if a.form != b.form || a.filled != b.filled || a.rim != b.rim { return false }
     if (in_pad || is_copper(a.layer)) && (a.width != b.width || a.pen != b.pen) { return false }
     if !in_pad && a.layer != b.layer { return false }
     if a.form == Form.Poly {
@@ -306,7 +329,7 @@ fn same_bridge(a: Land, b: Land) -> bool {
 }
 
 fn same_pad(a: Pad, b: Pad, copper: i64) -> bool {
-    if a.odd || b.odd { return false }
+    if a.odd || b.odd || a.tear != b.tear { return false }
     if a.name != b.name || a.die != b.die || a.die_delay != b.die_delay || a.mount != b.mount || a.slot != b.slot || !alike(a.drill, b.drill) { return false }
     if !near(a.at, b.at) || !a.layers.on(copper).same(b.layers.on(copper)) || !same_turn(a, b) { return false }
     if a.mask != b.mask || a.paste != b.paste || a.tent_front != b.tent_front || a.tent_back != b.tent_back { return false }
@@ -325,8 +348,9 @@ fn same_pad(a: Pad, b: Pad, copper: i64) -> bool {
 fn same_zone(a: Zone, b: Zone) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads || a.no_parts != b.no_parts { return false }
     if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
+    if a.name != b.name || a.islands != b.islands { return false }
     if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
-    for i in 0..a.rings.len() { if !same_ring(a.rings[i], b.rings[i]) { return false } }
+    for i in 0..a.rings.len() { if a.rings[i].marked().len() != b.rings[i].marked().len() || !same_ring(a.rings[i], b.rings[i]) { return false } }
     true
 }
 
@@ -342,7 +366,7 @@ fn in_turn(keys: [str]) -> Vec<u64> {
 
 fn Flat.of(f: Foot, copper: i64) -> Flat {
     let foot = f.laid(copper)
-    let (wide, high) = foot.reach()
+    let (wide, high) = foot.reach(f.at)
     Flat { foot, wide, high, angle: f.angle, back: f.back }
 }
 
@@ -366,7 +390,7 @@ fn pad_key(p: Pad) -> str { "${p.name} ${sort_point(p.at)}${sort_point(p.lands[0
 fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     let (f, g) = (a.foot.clone(), b.foot.clone())
     if a.wide != b.wide || a.high != b.high || f.pads.len() != g.pads.len() || f.zones.len() != g.zones.len() || f.drawn.len() + f.texts.len() != g.drawn.len() + g.texts.len() { return false }
-    if f.drawn.len() != g.drawn.len() || f.smd != g.smd || f.through != g.through || f.stack != g.stack { return false }
+    if f.drawn.len() != g.drawn.len() || f.smd != g.smd || f.through != g.through || f.stack != g.stack || f.ties != g.ties { return false }
     let (left, right) = (a.seen(b.back, b.angle), b.seen(b.back, b.angle))
     // KiCad looks at a widened polygon only where it need not turn it.
     let still = !b.back && b.angle == 0.0
@@ -377,8 +401,29 @@ fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
     for p in g.pads { two.push(pad_key(p)) }
     let (x, y) = (in_turn(one), in_turn(two))
     for i in 0..f.pads.len() { if !same_pad(f.pads[x[i]], g.pads[y[i]], copper) { return false } }
-    for i in 0..f.zones.len() { if !same_zone(f.zones[i], g.zones[i]) { return false } }
+    let (u, v) = (f.zones_in_turn(b.back, copper), g.zones_in_turn(b.back, copper))
+    for i in 0..f.zones.len() { if !same_zone(f.zones[u[i]], g.zones[v[i]]) { return false } }
     true
+}
+
+/// The zones in the order KiCad compares them in, seen from a side. Two in one place go by their ids.
+fn Foot.zones_in_turn(f: Foot, back: bool, copper: i64) -> Vec<u64> {
+    if f.zones.len() < 2 { return if f.zones.is_empty() { [] } else { [0] } }
+    let keys: Vec<str> = []
+    for i in 0..f.zones.len() {
+        let z = f.zones[i].clone()
+        let out = std.bytes.Bytes.new()
+        out.push_str(sort_number(z.priority))
+        for k in (if back { z.layers.over_on(copper) } else { z.layers }).list() { out.push_str(sort_number(k)) }
+        out.push_byte(' ')
+        let all: Vec<kicad_plot.P> = []
+        for r in z.rings { for p in r.marked() { all.push(mirrored(p.0, back)) } }
+        out.push_str(sort_number(all.len().to_i64()))
+        for p in all { out.push_str(sort_point(p)) }
+        out.push_str(if z.stamp != 0 { stamp_id(z.stamp) } else { sort_number(i.to_i64()) })
+        keys.push(out.into_str_lossy())
+    }
+    in_turn(keys)
 }
 
 /// A name a file can have, and that no other has, however the letters are cased.
@@ -492,4 +537,13 @@ test "a through pad turned over keeps only the board's own copper" {
     let all = ALL_COPPER.either(layers_of([F_MASK, B_MASK]))
     let left = all.on(4).over(4)
     assert left.same(layers_of([F_CU, IN1_CU, IN1_CU + 2, B_CU, F_MASK, B_MASK]))
+}
+
+test "an upright polygon of four sides is a box, on the side and at the angle where it stands" {
+    let box = Drawn { layer: F_YARD, form: Form.Box, a: pt(300, 200), m: pt(0, 0), b: pt(-300, -200), width: 0 }
+    let ring = Ring.new()
+    for p in [pt(-300, 200), pt(-300, -200), pt(300, -200), pt(300, 200)] { ring.point(p) }
+    let poly = Drawn { layer: F_YARD, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: 50000, rings: [ring] }
+    for turn in [0.0f64, 90.0, 180.0, 270.0] { assert same_shape(box.upright(turn), poly.upright(turn), false) }
+    assert !same_shape(box.upright(30.0), poly.upright(30.0), false)
 }

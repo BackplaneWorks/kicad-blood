@@ -1,0 +1,495 @@
+namespace kicad_import
+
+// Makes a board of an Allegro file: its nets, tracks, drawings and texts, in the order KiCad makes them.
+// Every thing gets an id from the key of its block and its place among those made of it.
+
+/// Copper drawn on a net, which may be the fill of a zone.
+@derive(Copy)
+struct AlgFill { key: u64, shape: AlgBlock, net: u64, layer: i64 }
+
+/// `nets` has the board's number for the key of a net, `fonts` are where the rows of the table of fonts are.
+/// `fills` hold the copper shapes, `used` the keys of those that went into a zone, `voids` the lines drawn into planes.
+struct AlgBoard {
+    g: Alg, b: Board, l: AlgLayers, scale: f64, nets: Map<u64, u64>, fonts: Vec<u64> = []
+    fills: Vec<AlgFill> = [], fill_at: Map<u64, u64>, used: Set<u64>, seen: AlgSeen, voids: Map<i64, kicad_plot.PolySet>
+}
+
+/// A thing made of a block.
+enum AlgItem { Shape(Drawn), Text(Words) }
+
+fn alg_stamp(key: u64, n: u64) -> u64 { key << 32 | n }
+
+/// The id KiCad makes of such a stamp.
+fn stamp_id(stamp: u64) -> str {
+    let space: [u8; 16] = [0x8b, 0x8b, 0x58, 0xe2, 0x3d, 0x21, 0x4a, 0x24, 0x9d, 0xcf, 0x42, 0xe0, 0xf1, 0x40, 0x01, 0xa2]
+    let whole = std.bytes.Bytes.new()
+    for b in space { whole.push_byte(b) }
+    whole.push_str("allegro:${stamp >> 32}:${stamp & 0xffffffff}")
+    let d = std.crypto.sha1(whole.view_of())
+    kicad_scene.uuid_text((big_end(d, 0) & 0xffffffffffff0fff) | 0x5000, (big_end(d, 8) & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+fn alg_held(v: f64) -> i64 { nearest(std.f64.max(-2147483648.0, std.f64.min(v, 2147483647.0))) }
+fn AlgBoard.long(o: AlgBoard, v: i64) -> i64 { alg_held(v.to_f64() * o.scale) }
+fn AlgBoard.spot(o: AlgBoard, x: i64, y: i64) -> kicad_plot.P { pt(alg_held(x.to_f64() * o.scale), alg_held(-y.to_f64() * o.scale)) }
+/// The point whose two numbers are at place `i` of a block.
+fn AlgBoard.at(o: AlgBoard, k: AlgBlock, i: u64) -> kicad_plot.P { o.spot(o.g.s(k, i), o.g.s(k, i + 1)) }
+fn AlgBoard.width(o: AlgBoard, v: i64, layer: i64) -> i64 { let w = o.long(v); if w <= 0 { usual_width(layer) } else { w } }
+
+fn is_line(k: AlgBlock) -> bool { k.kind == 0x15 || k.kind == 0x16 || k.kind == 0x17 }
+
+/// The two ends of a line or an arc.
+fn AlgBoard.ends(o: AlgBoard, k: AlgBlock) -> (kicad_plot.P, kicad_plot.P) { (o.at(k, 6 + o.g.a), o.at(k, 8 + o.g.a)) }
+
+/// The centre of an arc's block.
+fn AlgBoard.center(o: AlgBoard, k: AlgBlock) -> kicad_plot.P { o.spot(nearest(o.g.real(k, 10 + o.g.a)), nearest(o.g.real(k, 12 + o.g.a))) }
+
+/// The middle of an arc's block that does not go all the way round.
+fn AlgBoard.middle(o: AlgBoard, k: AlgBlock, a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P) -> kicad_plot.P {
+    let clockwise = o.g.d[k.at + 3] & 0x40 != 0
+    let sweep = turned(bearing_of(minus(b, c))) - turned(bearing_of(minus(a, c)))
+    if clockwise && sweep < 0.0 { sweep += 360.0 }
+    if !clockwise && sweep > 0.0 { sweep -= 360.0 }
+    kicad_plot.spin_about(a, c, -sweep / 2.0)
+}
+
+/// A line, arc or circle on a layer.
+fn AlgBoard.stroke(o: AlgBoard, k: AlgBlock, layer: i64) -> Option<Drawn> {
+    if !is_line(k) && k.kind != 0x01 { return .None }
+    let (a, b) = o.ends(k)
+    let width = o.width(o.g.s(k, 5 + o.g.a), layer)
+    let out = line(a, b, width, layer)
+    out.pen = 1
+    if is_line(k) { return .Some(out) }
+    let c = o.center(k)
+    if alike(a, b) {
+        out.form = Form.Circle
+        // KiCad's numbers have 32 bits: beyond the largest they go on from the smallest.
+        let far = c.x + o.long(nearest(o.g.real(k, 14 + o.g.a)))
+        out.a = c; out.m = c; out.b = pt(if far > 2147483647 { far - 4294967296 } else { far }, c.y)
+        return .Some(out)
+    }
+    let m = o.middle(k, a, b, c)
+    let far = kicad_plot.arc_center(kicad_plot.real(a), kicad_plot.real(m), kicad_plot.real(b))
+    let (dx, dy) = (far.x - a.x.to_f64(), far.y - a.y.to_f64())
+    let away = std.f64.sqrt(dx * dx + dy * dy)
+    if away <= 536870911.0 { out.form = Form.Arc; out.set_arc(a, m, b) }
+    .Some(out)
+}
+
+/// The outline of the lines and arcs from a key on.
+fn AlgBoard.chain(o: AlgBoard, from: u64) -> Ring {
+    let key = from
+    let r = Ring.new()
+    let steps: u64 = 0
+    while steps < 50000 {
+        let k = o.g.block(key) ?? break
+        if !is_line(k) && k.kind != 0x01 { break }
+        let (a, b) = o.ends(k)
+        if is_line(k) { r.point(a); r.point(b) } else {
+            let c = o.center(k)
+            r.arc(if alike(a, b) { arc_around(c, a, 360.0) } else { Node { p: a, m: o.middle(k, a, b, c), e: b, round: true } })
+        }
+        key = o.g.next(k)
+        steps += 1
+    }
+    r
+}
+
+/// The outline of a shape and then its holes; nothing when it has no area.
+fn AlgBoard.rings(o: AlgBoard, k: AlgBlock) -> Vec<Ring> {
+    let out: Vec<Ring> = []
+    let r = o.chain(o.g.w(k, 8 + 2 * o.g.a))
+    if r.points_open() < 3 { return out }
+    r.close()
+    out.push(r)
+    let key = o.g.w(k, 7 + 2 * o.g.a)
+    let steps: u64 = 0
+    while o.g.block(key) is .Some(h) {
+        if h.kind != 0x34 || steps > 1000000 { break }
+        let one = o.chain(o.g.w(h, 5 + o.g.a))
+        if one.points_open() >= 3 { one.close(); out.push(one) }
+        key = o.g.w(h, 2)
+        steps += 1
+    }
+    out
+}
+
+/// How many points an outline has before it is closed.
+fn Ring.points_open(r: Ring) -> u64 {
+    let way: Vec<kicad_plot.P> = []
+    for n in r.nodes {
+        if way.is_empty() || !alike(way[way.len() - 1], n.p) { way.push(n.p) }
+        if n.round { kicad_plot.arc_points(mut way, n.p, n.m, n.e, r.error) }
+    }
+    way.len()
+}
+
+/// Where the numbers of a rectangle's corners start.
+fn AlgBoard.corners_at(o: AlgBoard, k: AlgBlock) -> u64 { if k.kind == 0x0e { 7 + 2 * o.g.a } else { 5 + o.g.a } }
+fn milli(v: u64) -> f64 { v.to_f64() / 1000.0 }
+
+/// The four corners of a rectangle.
+fn AlgBoard.rect_ring(o: AlgBoard, k: AlgBlock) -> Ring {
+    let i = o.corners_at(k)
+    let (a, b) = (o.at(k, i), o.at(k, i + 2))
+    let angle = milli(o.g.w(k, i + 7))
+    let r = Ring.new()
+    for p in [a, pt(b.x, a.y), b, pt(a.x, b.y)] { r.point(p) }
+    for n in 0..r.nodes.len() { r.nodes[n] = dot(kicad_plot.spin_about(r.nodes[n].p, a, angle)) }
+    r.close()
+    r
+}
+
+fn AlgBoard.rect(mut o: AlgBoard, k: AlgBlock) -> Drawn {
+    let layer = o.layer(o.g.on(k))
+    let i = o.corners_at(k)
+    let a = o.at(k, i)
+    let d = Drawn { layer, form: Form.Box, a, m: a, b: o.at(k, i + 2), pen: 1 }
+    let angle = milli(o.g.w(k, i + 7))
+    if angle != 0.0 { d.turn(a, angle) }
+    d
+}
+
+/// The lines of a graphic. Those in a plane become room its copper leaves.
+fn AlgBoard.strokes(mut o: AlgBoard, k: AlgBlock) -> Vec<Drawn> fails { Broken } {
+    let on = o.g.on(k)
+    let layer = o.layer(on)
+    if layer == F_YARD { layer = o.layer_by_name("PLACE_BOUND_TOP") } else if layer == B_YARD { layer = o.layer_by_name("PLACE_BOUND_BOTTOM") }
+    let empty = o.is_plane(on) || (on >> 8 == C_ANTI && is_copper(layer))
+    let out: Vec<Drawn> = []
+    for s in o.g.walk(o.g.w(k, 5 + o.g.a), o.g.key(k))? {
+        let d = o.stroke(s, layer) ?? continue
+        if !empty { out.push(d); continue }
+        let all = o.voids.remove(layer) ?? kicad_plot.PolySet.new()
+        all.append(d.area(5000))
+        o.voids.insert(layer, move all)
+    }
+    out
+}
+
+/// A shape as a drawn polygon.
+fn AlgBoard.shape(mut o: AlgBoard, k: AlgBlock) -> Option<Drawn> fails { Broken } {
+    let layer = o.layer(o.g.on(k))
+    let rings = o.rings(k)
+    if rings.is_empty() || rings[0].points().len() < 3 { return .None }
+    let filled = o.g.w(k, if o.g.a == 1 { 5 } else { 10 }) & 1 != 0 && layer != EDGE && layer != F_YARD && layer != B_YARD
+    let wide: i64 = 0
+    for s in o.g.walk(o.g.w(k, 8 + 2 * o.g.a), o.g.key(k))? { if is_line(s) || s.kind == 0x01 { wide = o.g.s(s, 5 + o.g.a) }; break }
+    if rings.len() > 1 { rings = fractured_rings(rings)? }
+    .Some(Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width: if wide != 0 || !filled { o.width(wide, layer) } else { 0 }, filled, pen: 1, rings })
+}
+
+/// The corners of a polygon with equal sides.
+fn even_sides(c: kicad_plot.P, n: u64, radius: i64, flat: bool, angle: f64) -> Ring {
+    let long = if flat { (radius.to_f64() / on_unit(180.0 / n.to_f64()).x).to_i64() } else { radius }
+    let first = kicad_plot.spin_about(pt(long, 0), pt(0, 0), angle)
+    let r = Ring.new()
+    for i in 0..n {
+        let v = kicad_plot.spin(kicad_plot.PF { x: first.x.to_f64(), y: first.y.to_f64() }, 360.0 / n.to_f64() * i.to_f64())
+        r.nodes.push(dot(pt(nearest(v.x + c.x.to_f64()), nearest(v.y + c.y.to_f64()))))
+    }
+    r
+}
+
+/// The mark for a kind of hole in a drill drawing.
+fn AlgBoard.marker(mut o: AlgBoard, k: AlgBlock) -> Vec<Drawn> {
+    let layer = o.layer(o.g.on(k))
+    let i = 7 + 2 * o.g.a + o.g.since(9)
+    let c = o.at(k, i)
+    let size = pt(o.long(size_of(o.g.s(k, i + 2))), o.long(size_of(o.g.s(k, i + 3))))
+    let half = pt(size.x / 2, size.y / 2)
+    // The halves of a box are rounded, those of the others cut off.
+    let near_half = pt(nearest(size.x.to_f64() / 2.0), nearest(size.y.to_f64() / 2.0))
+    let d = Drawn { layer, form: Form.Box, a: minus(c, near_half), m: c, b: plus(c, near_half), pen: 1 }
+    let out: Vec<Drawn> = []
+    let sides: u64 = 0
+    let angle: f64 = 90.0
+    match (o.g.w(k, 5) & 0xff) {
+        0x02 => { d.form = Form.Circle; d.a = c; d.b = pt(c.x + half.x, c.y) }
+        0x05 | 0x06 => {}
+        0x0b | 0x0c => { d.rim = std.num.min(size.x, size.y) / 2 }
+        0x04 => {
+            for v in [pt(half.x, 0), pt(0, half.y)] { let l = line(minus(c, v), plus(c, v), 0, layer); l.pen = 1; out.push(l) }
+            return out
+        }
+        0x12 => { sides = 3 }
+        0x07 => { sides = 4 }
+        0x0a => { sides = 5 }
+        0x0f => { sides = 6; angle = 0.0 }
+        0x10 => { sides = 6 }
+        0x03 => { sides = 8; angle = 22.5 }
+        _ => return out,
+    }
+    if sides > 0 { d.form = Form.Poly; d.a = pt(0, 0); d.m = d.a; d.b = d.a; d.rings = [even_sides(c, sides, half.x, sides == 8, angle)] }
+    out.push(d)
+    out
+}
+
+/// A text; nothing when a part of it is missing, which is told.
+fn AlgBoard.words(mut o: AlgBoard, k: AlgBlock) -> Option<Words> {
+    let layer = o.layer(o.g.on(k))
+    let (a, b) = (o.g.a, o.g.b)
+    let (said, place, turn) = if a == 1 { (7 + b, 10 + b, 13 + b) } else { (3 + b, 6 + b, 9 + b) }
+    let key = o.g.w(k, said)
+    let .Some(t) = o.g.want(key, 0x31) else {
+        o.g.warn("Failed to find string graphic (0x31) with key ${key_text(key)} in string wrapper (0x30) with key ${key_text(o.g.key(k))}")
+        return .None
+    }
+    let look = o.g.w(k, 5)
+    let font = look & 0xff
+    if font == 0 || font > o.fonts.len() { o.g.warn("Font def index $font requested, have ${o.fonts.len()} entries"); return .None }
+    let row = AlgBlock { kind: 0, at: o.fonts[font - 1] }
+    let (high, wide, pen) = (o.long(o.g.s(row, 2)), o.long(o.g.s(row, 3)), o.g.s(row, 7 + (if o.g.age >= 7 && o.g.age < 11 { 1 } else { 0 })))
+    let angle = milli(o.g.w(k, turn))
+    let side = (look >> 16) & 0xff
+    let back = look >> 24
+    let w = hold_words(o.g.text_at(t.at + 4 * (6 + b), o.g.half(t, 5, true)), layer, plus(o.at(k, place), kicad_plot.spin_about(pt(0, -(high * 45 / 100)), pt(0, 0), angle)))
+    w.angle = angle
+    w.high = text_size(high); w.wide = text_size(wide)
+    w.pen = if pen > 0 { o.long(pen) } else { nearest(high.to_f64() / 8.0) }
+    w.mirror = back == 1 || back == 3
+    w.across = if side == 1 { -1 } else if side == 2 { 1 } else { 0 }
+    .Some(w)
+}
+
+/// What KiCad draws of a block.
+fn AlgBoard.items(mut o: AlgBoard, k: AlgBlock) -> Vec<AlgItem> fails { Broken } {
+    let out: Vec<AlgItem> = []
+    match k.kind {
+        0x0c => { let all = o.marker(k); for d in all { out.push(.Shape(d.clone())) } }
+        0x0e | 0x24 => out.push(.Shape(o.rect(k))),
+        0x14 => { let all = o.strokes(k)?; for d in all { out.push(.Shape(d.clone())) } }
+        0x28 => if o.shape(k)? is .Some(d) { out.push(.Shape(d)) },
+        0x30 => if o.words(k) is .Some(w) { out.push(.Text(w)) },
+        _ => {}
+    }
+    out
+}
+
+fn AlgBoard.read_fonts(mut o: AlgBoard) fails { Broken } {
+    let met = false
+    for k in o.g.list(L_DEFS)? {
+        if k.kind != 0x36 || o.g.half(k, 0, true) != 0x08 { continue }
+        if met { o.g.warn("Found more than one font definition lists in the 0x36 list."); return }
+        met = true
+        let size = o.g.def_size(k) ?? return
+        for i in 0..o.g.w(k, 3 + o.g.a) { o.fonts.push(k.at + 4 * (7 + o.g.a + o.g.b) + i * size) }
+    }
+}
+
+fn AlgBoard.read_nets(mut o: AlgBoard) fails { Broken } {
+    let known: Map<str, u64> = Map.new()
+    let n: u64 = 1
+    for k in o.g.list(L_NETS)? {
+        if k.kind != 0x1b { continue }
+        let name = o.g.word(o.g.w(k, 3))
+        if name.is_empty() { name = "Net_$n" }
+        n += 1
+        let at = known.lookup(name) ?? o.b.nets.len()
+        if at == o.b.nets.len() { known.insert(name.clone(), at); o.b.nets.push(name) }
+        o.nets.insert(o.g.key(k), at)
+    }
+}
+
+/// Says that a block in a list is of another kind.
+fn Alg.stray(mut g: Alg, k: AlgBlock, kind: u8, name: str) { g.warn("$name has unexpected type ${kind_text(k.kind)} (expected ${kind_text(kind)}), at offset 0x${hex(k.at + 1, 1)} ") }
+
+fn AlgBoard.read_tracks(mut o: AlgBoard) fails { Broken } {
+    for n in o.g.list(L_NETS)? {
+        if n.kind != 0x1b { o.g.stray(n, 0x1b, "Net"); continue }
+        let net = o.nets.lookup(o.g.key(n)) ?? continue
+        for s in o.g.walk(o.g.w(n, 6 + o.g.a), o.g.key(n))? {
+            if s.kind != 0x04 { o.g.stray(s, 0x04, "Net assignment"); continue }
+            for k in o.g.walk(o.g.w(s, 4), o.g.key(s))? {
+                match k.kind {
+                    0x05 => o.read_track(k, net)?,
+                    0x33 => o.read_via(k, net),
+                    0x28 => {
+                        let key = o.g.key(k)
+                        let one = AlgFill { key, shape: k, net, layer: o.layer(o.g.on(k)) }
+                        if o.fill_at.lookup(key) is .Some(i) { o.fills[i] = one } else { o.fill_at.insert(key, o.fills.len()); o.fills.push(one) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn AlgBoard.read_track(mut o: AlgBoard, k: AlgBlock, net: u64) fails { Broken } {
+    let on = o.g.on(k)
+    if on >> 8 == C_ANTI { return }
+    let layer = o.layer(on)
+    let (key, n) = (o.g.key(k), 0u64)
+    for s in o.g.walk(o.g.w(k, 12 + 2 * o.g.a), key)? {
+        if !is_line(s) && s.kind != 0x01 { continue }
+        let (a, b) = o.ends(s)
+        let t = Track { a, m: a, b, center: a, round: !is_line(s), width: o.long(o.g.s(s, 5 + o.g.a)), layer, net, stamp: alg_stamp(key, n) }
+        if t.round { t.center = o.center(s); t.m = o.middle(s, a, b, t.center) }
+        n += 1
+        o.b.tracks.push(t)
+    }
+}
+
+fn AlgBoard.read_via(mut o: AlgBoard, k: AlgBlock, net: u64) {
+    let .Some(s) = o.g.want(o.g.w(k, 9 + 2 * o.g.a), 0x1c) else { return }
+    let layers = o.g.pad_layers(s)
+    let size: i64 = 0
+    if layers > 0 { let p = o.g.pad_part(s, o.g.fixed_parts() + 2); if p.kind != 0 { size = o.long(p.wide) } }
+    let (all, first) = (o.l.copper, o.g.d[s.at + 3].to_u64())
+    let last = first + layers - (if layers > 0 { 1 } else { 0 })
+    let v = Via { at: o.at(k, 6 + 2 * o.g.a), size, drill: o.long(o.g.s(s, if o.g.a == 1 { 16 } else { 4 })), from: F_CU, to: B_CU, kind: 0, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true, stamp: alg_stamp(o.g.key(k), 0) }
+    if layers > 1 && layers < all {
+        v.kind = if first == 0 || last + 1 == all { 1 } else { 2 }
+        v.from = nth_copper(first, all)
+        v.to = nth_copper(last, all)
+    }
+    if v.drill == 0 { v.drill = size / 2 }
+    if v.size <= 0 { v.size = v.drill * 2 }
+    o.b.vias.push(v)
+}
+
+/// Puts the things a block of the board makes on it, those that are not there yet.
+fn AlgBoard.lay(mut o: AlgBoard, all: [AlgItem], key: u64) {
+    let n: u64 = 0
+    for i in all {
+        match i {
+            .Shape(s) => if o.seen.first(s) { let d = s.clone(); d.stamp = alg_stamp(key, n); o.b.drawn.push(d) },
+            .Text(t) => if o.seen.first_words(t) { let w = t.clone(); w.stamp = alg_stamp(key, n); o.b.words.push(w) },
+        }
+        n += 1
+    }
+}
+
+fn AlgBoard.read_shapes(mut o: AlgBoard) fails { Broken } {
+    for list in [L_AREAS, L_SHAPES, L_GRAPHICS] {
+        for k in o.g.list(list)? {
+            let good = match list { L_AREAS => k.kind == 0x24 || k.kind == 0x28, L_SHAPES => k.kind == 0x0e || k.kind == 0x24 || k.kind == 0x28, _ => k.kind == 0x14 }
+            if !good || alg_zone(o.g.on(k)) { continue }
+            let all = o.items(k)?
+            o.lay(all, o.g.key(k))
+        }
+    }
+    for k in o.g.list(L_TEXTS)? {
+        if k.kind != 0x30 { continue }
+        let w = o.words(k) ?? continue
+        if o.g.w(k, if o.g.a == 1 { 8 + o.g.b } else { 10 }) != 0 { continue }
+        o.lay([.Text(w)], o.g.key(k))
+    }
+}
+
+/// The keys an array of them has.
+fn Alg.keys_of(g: Alg, k: AlgBlock) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(g.w(k, 4), g.w(k, 5)) { out.push(g.w(k, 7 + g.b + i)) }
+    out
+}
+
+/// The tables whose things belong together.
+fn AlgBoard.read_tables(mut o: AlgBoard) fails { Broken } {
+    for t in o.g.list(L_TABLES)? {
+        if t.kind != 0x2c || o.g.half(t, 0, true) != 0x110 { continue }
+        let (key, name) = (o.g.key(t), o.g.word(o.g.w(t, 3 + 3 * o.g.a)))
+        let c = Cluster { members: [], name }
+        for p in o.g.walk(o.g.w(t, 5 + 2 * o.g.a), key)? {
+            if p.kind != 0x37 { continue }
+            for m in o.g.keys_of(p) {
+                let k = o.g.block(m) ?? continue
+                let all = o.items(k)?
+                for i in all {
+                    let stamp = alg_stamp(key, c.members.len())
+                    match i {
+                        .Shape(s) => if o.seen.first(s) { let d = s.clone(); d.stamp = stamp; c.members.push((3, o.b.drawn.len())); o.b.drawn.push(d) },
+                        .Text(x) => if o.seen.first_words(x) { let w = x.clone(); w.stamp = stamp; c.members.push((4, o.b.words.len())); o.b.words.push(w) },
+                    }
+                }
+            }
+        }
+        if c.members.is_empty() { continue }
+        c.stamp = alg_stamp(key, c.members.len())
+        o.b.clusters.push(c)
+    }
+}
+
+/// Drawings that were met before.
+struct AlgSeen { shapes: Map<u64, Vec<u64>>, all: Vec<(Drawn, Vec<kicad_plot.P>)>, words: Set<str> }
+
+fn AlgSeen.new() -> AlgSeen { AlgSeen { shapes: Map.new(), all: [], words: Set.new() } }
+
+fn mixed(h: u64, v: i64) -> u64 { let x = (h ^ (if v < 0 { ~((-v - 1).to_u64()) } else { v.to_u64() })).wrapping_mul(0x9e3779b97f4a7c15); x ^ (x >> 29) }
+fn two_off(a: kicad_plot.P, b: kicad_plot.P) -> bool { size_of(a.x - b.x) <= 2 && size_of(a.y - b.y) <= 2 }
+
+/// Whether no drawing like this one was met: the same, but for two nanometres in the middle of an arc and the corners of a polygon.
+fn AlgSeen.first(mut s: AlgSeen, d: Drawn) -> bool {
+    let h: u64 = 0
+    for v in [d.layer, d.net.to_i64(), (match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4 }), d.a.x, d.a.y, d.b.x, d.b.y, d.width] { h = mixed(h, v) }
+    let way: Vec<kicad_plot.P> = []
+    for r in d.rings { for p in r.points() { way.push(p) } }
+    h = mixed(h, way.len().to_i64())
+    // A corner two nanometres off may be in the next cell.
+    let cells: Vec<u64> = []
+    if way.is_empty() { cells.push(h) } else {
+        for x in [way[0].x - 2, way[0].x + 2] { for y in [way[0].y - 2, way[0].y + 2] { let c = mixed(mixed(h, x >> 4), y >> 4); if !cells.any({ o => o == c }) { cells.push(c) } } }
+    }
+    for c in cells {
+        let near = s.shapes.lookup(c) ?? continue
+        for i in near {
+            let o = s.all[i].0
+            if o.form != d.form || o.layer != d.layer || o.net != d.net || o.width != d.width || o.filled != d.filled || o.pen != d.pen || o.rim != d.rim || !alike(o.a, d.a) || !alike(o.b, d.b) || s.all[i].1.len() != way.len() { continue }
+            if d.form == Form.Arc && !two_off(o.m, d.m) { continue }
+            let same = true
+            for p in 0..way.len() { if !two_off(way[p], s.all[i].1[p]) { same = false; break } }
+            if same { return false }
+        }
+    }
+    let home = if way.is_empty() { h } else { mixed(mixed(h, way[0].x >> 4), way[0].y >> 4) }
+    let bare = d.clone()
+    bare.rings = []
+    let at = s.all.len()
+    s.all.push((bare, way))
+    let list = s.shapes.remove(home) ?? []
+    list.push(at)
+    s.shapes.insert(home, move list)
+    true
+}
+
+fn AlgSeen.first_words(mut s: AlgSeen, w: Words) -> bool { s.words.insert("${w.layer} ${w.at.x} ${w.at.y} ${turned(w.angle)} ${w.wide} ${w.high} ${w.pen} ${w.mirror} ${w.across} ${w.text}") }
+
+/// A board of Allegro's. `map` says where layers are to go.
+pub fn read_allegro(move data: Vec<u8>, map: Vec<(str, str)>) -> Board fails { Broken } {
+    let g = read_alg(move data)?
+    let base = match g.unit { 1 => 25400.0, 2 => 25400000.0, 3 => 1000000.0, 4 => 10000000.0, _ => 1000.0 }
+    let scale = base / g.divisor.to_f64()
+    let o = AlgBoard { g: move g, b: Board.new(), l: AlgLayers.new(), scale, nets: Map.new(), fill_at: Map.new(), used: Set.new(), seen: AlgSeen.new(), voids: Map.new() }
+    o.b.thick = 1600000
+    for m in map { o.b.given.insert(m.0.clone(), m.1.clone()) }
+    o.read_fonts()?
+    o.read_layers()?
+    o.read_nets()?
+    o.read_tracks()?
+    o.read_shapes()?
+    o.read_zones()?
+    o.read_tables()?
+    o.lay_fills()?
+    o.read_parts()?
+    o.lay_voids()
+    o.mark_tears()
+    for n in o.g.notes { o.b.notes.push(n.clone()) }
+    o.b.tell_unmet(map)
+    o.b.clone()
+}
+
+/// Tells of layers that were asked for and that the file does not have.
+fn Board.tell_unmet(mut b: Board, map: [(str, str)]) {
+    let met: Set<str> = Set.new()
+    for l in b.layer_names { met.insert(l.0.clone()) }
+    for m in map { if !met.contains(m.0) { b.late.push("Layer map entry '${m.0}' does not match any source layer in the imported file; it will be ignored") } }
+}
+
+/// The ids of the rule areas on copper layers that the board does not have.
+pub fn Board.wide_zones(b: Board) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for z in b.zones { if z.rule && z.stamp != 0 && z.layers.both(ALL_COPPER).less(b.enabled).count() > 0 { let _ = out.insert(stamp_id(z.stamp)) } }
+    out
+}
