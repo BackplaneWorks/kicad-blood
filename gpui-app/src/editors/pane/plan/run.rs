@@ -88,6 +88,31 @@ fn verdict(found: &HashMap<String, Found>) -> String {
     }
 }
 
+/// RoutePlan names each new zone "plan:<plane id>". A zone remains present
+/// even when unfilled. Read all its names at one revision, including unsaved edits.
+fn poured_planes(doc: &mut Document, plan: &crate::plan::Plan) -> Result<HashSet<String>, String> {
+    let _turn = doc.turn()?;
+    let mut ids = HashSet::new();
+    for zone in doc.zones()?.into_iter().filter(|z| !z.rule) {
+        let fields = doc.properties(zone.id)?;
+        let name = fields.iter().find(|f| f.0 == "Zone name")
+            .ok_or("Cannot check the names of the board's zones")?;
+        if let Some(id) = name.1.strip_prefix("plan:") {
+            ids.insert(id.to_owned());
+        }
+        // A person can rename a zone. Match its footprint too, without
+        // preventing distinct planes of the same net on the same layer.
+        if let Some(net) = doc.class_net(zone.id)? {
+            for p in &plan.planes {
+                if p.net == net && zone.layers.contains(&p.layer) && zone.outline == p.outline {
+                    ids.insert(p.id.clone());
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
 impl KicadBloodPane {
     pub(super) fn run_plan(&mut self, run: Run, cx: &mut Context<Self>) {
         if let Some(on) = &mut self.ui.plan.run {
@@ -109,8 +134,13 @@ impl KicadBloodPane {
         }
         let view = self.ui.plan.view.clone().ok_or("This board has no routing plan")?;
         let picked: BTreeSet<String> = view.selected.iter().filter(|id| view.plan.layer_of(id).is_some()).cloned().collect();
-        let (anew, ids) = view.plan.to_route(&picked)?;
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
+        let (anew, ids) = if view.plan.planes.iter().any(|p| picked.is_empty() || picked.contains(&p.id)) {
+            let present = poured_planes(&mut sheet.doc, &view.plan)?;
+            view.plan.to_route_on(&picked, |p| present.contains(&p.id))?
+        } else {
+            view.plan.to_route(&picked)?
+        };
         if !anew.is_empty() {
             sheet.plan.decide(&Decision::Again(anew))?;
         }
@@ -261,6 +291,25 @@ impl KicadBloodPane {
 #[cfg(test)]
 mod tests {
     use super::{Found, Step, Tally, agents, found, verdict};
+
+    #[test]
+    #[ignore = "requires Blood and a board with a RoutePlan zone"]
+    fn live_plan_zone_prevents_duplicate_pour() {
+        let board = std::path::PathBuf::from(std::env::var_os("PLAN_BOARD").unwrap());
+        let mut doc = crate::engine::Document::open(&board).unwrap();
+        let source = std::fs::read_to_string(board.with_extension("kicad_plan")).unwrap();
+        let mut plan = crate::plan::Plan::parse(&source).unwrap();
+        let present = super::poured_planes(&mut doc, &plan).unwrap();
+        let plane = plan.planes.iter().find(|p| present.contains(&p.id)).unwrap();
+        let mut renamed = plane.clone();
+        let picked = [plane.id.clone()].into_iter().collect();
+        assert!(plan.to_route_on(&picked, |p| present.contains(&p.id)).unwrap_err().contains("already"));
+        renamed.id = "other-name".into();
+        plan.planes = vec![renamed];
+        assert!(super::poured_planes(&mut doc, &plan).unwrap().contains("other-name"));
+        plan.planes[0].outline[0][0][0] += 1.;
+        assert!(!super::poured_planes(&mut doc, &plan).unwrap().contains("other-name"));
+    }
 
     #[test]
     fn answers_are_read_and_said() {

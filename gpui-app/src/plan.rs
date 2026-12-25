@@ -469,14 +469,30 @@ impl Plan {
     /// Of these the ones to route, or all that is approved when none is picked. The first are
     /// those that were routed before or failed, and need a new start.
     pub fn to_route(&self, picked: &BTreeSet<String>) -> Result<(BTreeSet<String>, Vec<String>), String> {
-        let corridors = self.corridors.iter().map(|c| (&c.id, c.status, true));
-        let items: Vec<_> = corridors.chain(self.planes.iter().map(|p| (&p.id, p.status, false))).filter(|i| picked.is_empty() || picked.contains(i.0)).collect();
-        let ready = |s: Status| matches!(s, Status::Approved | Status::Routing);
-        // A plane that is there already would be poured twice.
-        let again = |s: Status, corridor: bool| !picked.is_empty() && (s == Status::Failed || corridor && s.done());
-        let anew: BTreeSet<String> = items.iter().filter(|i| again(i.1, i.2)).map(|i| i.0.clone()).collect();
-        let ids: Vec<String> = items.iter().filter(|i| ready(i.1) || again(i.1, i.2)).map(|i| i.0.clone()).collect();
+        self.to_route_on(picked, |plane| plane.status.done())
+    }
+
+    /// The plan file outlives Undo on the board. A person may pick a completed
+    /// plane to pour again only when its zone is absent from the live document.
+    pub(crate) fn to_route_on(&self, picked: &BTreeSet<String>, present: impl Fn(&Plane) -> bool) -> Result<(BTreeSet<String>, Vec<String>), String> {
+        let mut anew = BTreeSet::new();
+        let mut ids = vec![];
+        let mut existing = false;
+        let corridors = self.corridors.iter().map(|c| (&c.id, c.status, None));
+        let planes = self.planes.iter().map(|p| (&p.id, p.status, Some(p)));
+        for (id, status, plane) in corridors.chain(planes) {
+            if !picked.is_empty() && !picked.contains(id) { continue }
+            let retry = !picked.is_empty() && (status == Status::Failed || status.done());
+            if !retry && !matches!(status, Status::Approved | Status::Routing) { continue }
+            if plane.is_some_and(&present) {
+                existing = true;
+                continue;
+            }
+            if retry { anew.insert(id.clone()); }
+            ids.push(id.clone());
+        }
         if ids.is_empty() {
+            if existing { return Err("The plane already has a zone on the board".into()) }
             return Err(if picked.is_empty() { "Nothing in the plan is approved yet. Approve what is to be routed" } else { "Approve what you picked first. Only that is routed" }.into());
         }
         Ok((anew, ids))
@@ -833,6 +849,23 @@ pub(crate) mod tests {
         assert_eq!((&anew, now), (&ids(&["c-2"]), vec!["c-2".to_string()]));
         let plan = plan.decide(&Decision::Again(anew)).unwrap();
         assert_eq!((plan.corridors[0].status, plan.corridors[1].status), (Status::Proposed, Status::Approved));
+    }
+
+    #[test]
+    fn only_a_picked_missing_plane_is_poured_again() {
+        let picked = ids(&["p-1"]);
+        for status in ["routed", "verified"] {
+            let plan = Plan::parse(&SAMPLE.replace(r#""approved""#, &format!(r#""{status}""#))).unwrap();
+            assert!(plan.to_route_on(&ids(&[]), |_| false).is_err());
+            assert!(plan.to_route_on(&picked, |_| true).unwrap_err().contains("already"));
+            let (again, route) = plan.to_route_on(&picked, |_| false).unwrap();
+            assert_eq!(again, picked);
+            assert_eq!(route, ["p-1"]);
+            let approved = plan.decide(&Decision::Again(again)).unwrap();
+            assert_eq!(approved.planes[0].status, Status::Approved);
+            assert!(approved.to_route_on(&picked, |_| true).is_err());
+            assert_eq!(plan.to_route_on(&ids(&["c-2", "p-1"]), |_| true).unwrap().1, ["c-2"]);
+        }
     }
 
     #[test]
