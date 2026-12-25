@@ -4,13 +4,14 @@
 //! - Update PCB from Schematic (`F8`) & Back-Annotation dialog (live schematic↔PCB diff preview)
 //! - SPICE Simulation Runner & GPUI Waveform Viewer (`ngspice -b` integration)
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ContentMask, MouseButton, PathBuilder, Pixels, SharedString, Window, canvas, div,
-    point, prelude::*, px, rgb,
+    point, prelude::*, px, rgb, rgba,
 };
 
 use super::schematic_hierarchy::HierarchyTree;
@@ -741,8 +742,43 @@ pub struct SpiceWaveform {
     pub x_label: String,
     pub x: Vec<f64>,
     pub y: Vec<f64>,
+    /// Phase in degrees (`-180..=180`) for complex AC waveforms; empty for real TRAN/DC waveforms.
+    pub phase_deg: Vec<f64>,
     pub color: u32,
     pub visible: bool,
+}
+
+impl SpiceWaveform {
+    pub fn is_complex(&self) -> bool {
+        !self.phase_deg.is_empty() && self.phase_deg.len() == self.y.len()
+    }
+
+    pub fn mag_db(mag: f64) -> f64 {
+        20.0 * mag.max(1e-12).log10()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpicePlotUi {
+    cursors_enabled: bool,
+    c1_frac: f64,
+    c2_frac: f64,
+    active_cursor: u8,
+    show_phase: bool,
+    plot_x_range: Option<(f64, f64)>,
+}
+
+impl Default for SpicePlotUi {
+    fn default() -> Self {
+        Self {
+            cursors_enabled: false,
+            c1_frac: 0.25,
+            c2_frac: 0.75,
+            active_cursor: 0,
+            show_phase: true,
+            plot_x_range: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -765,6 +801,7 @@ pub struct SpiceSimState {
     pub result: Option<SpiceRunResult>,
     pub error: Option<String>,
     probe: SpiceProbe,
+    ui: Rc<RefCell<SpicePlotUi>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -922,6 +959,7 @@ impl Default for SpiceSimState {
             result: None,
             error: None,
             probe: SpiceProbe::Idle,
+            ui: Rc::new(RefCell::new(SpicePlotUi::default())),
         }
     }
 }
@@ -1639,12 +1677,154 @@ fn fmt_eng(v: f64) -> String {
     }
 }
 
-fn waveform_range_summary(waveforms: &[SpiceWaveform]) -> Option<String> {
+/// Returns true when visible waveforms represent a complex AC frequency sweep suitable for a
+/// dual-axis log-frequency Bode plot (magnitude dB + phase degrees).
+pub fn is_bode_plot(waveforms: &[SpiceWaveform]) -> bool {
+    let mut has_complex = false;
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+        if wf.is_complex() {
+            has_complex = true;
+            if wf.x.iter().any(|&xv| !xv.is_finite() || xv <= 0.0) {
+                return false;
+            }
+        }
+    }
+    has_complex
+}
+
+/// Linearly interpolate `y` at `target_x` over a sorted waveform axis.
+pub fn sample_waveform_at(x: &[f64], y: &[f64], target_x: f64) -> Option<f64> {
+    if x.is_empty() || x.len() != y.len() || !target_x.is_finite() {
+        return None;
+    }
+    if x.len() == 1 || target_x <= x[0] {
+        return Some(y[0]);
+    }
+    let last = x.len() - 1;
+    if target_x >= x[last] {
+        return Some(y[last]);
+    }
+    let idx = x.partition_point(|&v| v < target_x);
+    if idx == 0 {
+        return Some(y[0]);
+    }
+    let (x0, x1) = (x[idx - 1], x[idx]);
+    let (y0, y1) = (y[idx - 1], y[idx]);
+    let span = x1 - x0;
+    if span.abs() < 1e-18 {
+        return Some(y0);
+    }
+    let t = (target_x - x0) / span;
+    Some(y0 + t * (y1 - y0))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorSignalReadout {
+    pub name: String,
+    pub color: u32,
+    pub y1: f64,
+    pub y2: f64,
+    pub dy: f64,
+    pub phase1_deg: Option<f64>,
+    pub phase2_deg: Option<f64>,
+    pub dphase_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorReadout {
+    pub x_label: String,
+    pub is_bode: bool,
+    pub x1: f64,
+    pub x2: f64,
+    pub dx: f64,
+    pub inv_dx: Option<f64>,
+    pub signals: Vec<CursorSignalReadout>,
+}
+
+/// Compute `C1`/`C2` cursor coordinates, `ΔX`, `1/|ΔX|`, and interpolated per-signal `Y1`/`Y2`/`ΔY`
+/// (with dB magnitude and phase degrees for AC Bode plots).
+pub fn compute_cursor_readout(
+    waveforms: &[SpiceWaveform],
+    c1_frac: f64,
+    c2_frac: f64,
+) -> Option<CursorReadout> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut x_label = "x".to_string();
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+        if !wf.x_label.is_empty() {
+            x_label = wf.x_label.clone();
+        }
+        for &xv in &wf.x {
+            min_x = min_x.min(xv);
+            max_x = max_x.max(xv);
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return None;
+    }
+    let bode = is_bode_plot(waveforms);
+    let f1 = c1_frac.clamp(0.0, 1.0);
+    let f2 = c2_frac.clamp(0.0, 1.0);
+    let (x1, x2) = if bode {
+        let lmin = min_x.log10();
+        let lmax = max_x.log10();
+        (10.0_f64.powf(lmin + f1 * (lmax - lmin)), 10.0_f64.powf(lmin + f2 * (lmax - lmin)))
+    } else {
+        (min_x + f1 * (max_x - min_x), min_x + f2 * (max_x - min_x))
+    };
+    let dx = x2 - x1;
+    let inv_dx = (dx.abs() > 1e-15).then(|| 1.0 / dx.abs());
+
+    let mut signals = Vec::new();
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+        let Some(raw_y1) = sample_waveform_at(&wf.x, &wf.y, x1) else {
+            continue;
+        };
+        let Some(raw_y2) = sample_waveform_at(&wf.x, &wf.y, x2) else {
+            continue;
+        };
+        if bode && wf.is_complex() {
+            let db1 = SpiceWaveform::mag_db(raw_y1);
+            let db2 = SpiceWaveform::mag_db(raw_y2);
+            let p1 = sample_waveform_at(&wf.x, &wf.phase_deg, x1);
+            let p2 = sample_waveform_at(&wf.x, &wf.phase_deg, x2);
+            let dp = p1.zip(p2).map(|(a, b)| b - a);
+            signals.push(CursorSignalReadout {
+                name: wf.name.clone(),
+                color: wf.color,
+                y1: db1,
+                y2: db2,
+                dy: db2 - db1,
+                phase1_deg: p1,
+                phase2_deg: p2,
+                dphase_deg: dp,
+            });
+        } else {
+            signals.push(CursorSignalReadout {
+                name: wf.name.clone(),
+                color: wf.color,
+                y1: raw_y1,
+                y2: raw_y2,
+                dy: raw_y2 - raw_y1,
+                phase1_deg: None,
+                phase2_deg: None,
+                dphase_deg: None,
+            });
+        }
+    }
+    Some(CursorReadout { x_label, is_bode: bode, x1, x2, dx, inv_dx, signals })
+}
+
+fn waveform_range_summary(waveforms: &[SpiceWaveform], show_phase: bool) -> Option<String> {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
+    let mut min_ph = f64::INFINITY;
+    let mut max_ph = f64::NEG_INFINITY;
     let mut x_label = "x";
+    let bode = is_bode_plot(waveforms);
     for wf in waveforms.iter().filter(|w| w.visible) {
         if !wf.x_label.is_empty() {
             x_label = &wf.x_label;
@@ -1653,13 +1833,38 @@ fn waveform_range_summary(waveforms: &[SpiceWaveform]) -> Option<String> {
             min_x = min_x.min(xv);
             max_x = max_x.max(xv);
         }
-        for &yv in &wf.y {
-            min_y = min_y.min(yv);
-            max_y = max_y.max(yv);
+        if bode && wf.is_complex() {
+            for &yv in &wf.y {
+                let db = SpiceWaveform::mag_db(yv);
+                min_y = min_y.min(db);
+                max_y = max_y.max(db);
+            }
+            for &pv in &wf.phase_deg {
+                min_ph = min_ph.min(pv);
+                max_ph = max_ph.max(pv);
+            }
+        } else {
+            for &yv in &wf.y {
+                min_y = min_y.min(yv);
+                max_y = max_y.max(yv);
+            }
         }
     }
     if !min_x.is_finite() || !min_y.is_finite() {
         return None;
+    }
+    if bode {
+        let mut s = format!(
+            "{x_label} (log): [{} Hz .. {} Hz]   Mag: [{:.1} .. {:.1} dB]",
+            fmt_eng(min_x),
+            fmt_eng(max_x),
+            min_y,
+            max_y,
+        );
+        if show_phase && min_ph.is_finite() && max_ph.is_finite() {
+            s.push_str(&format!("   Phase (dashed): [{min_ph:.1}° .. {max_ph:.1}°]"));
+        }
+        return Some(s);
     }
     Some(format!(
         "{x_label}: [{} .. {}]   Y: [{} .. {}]",
@@ -1671,10 +1876,12 @@ fn waveform_range_summary(waveforms: &[SpiceWaveform]) -> Option<String> {
 }
 
 /// Parse tabular `ngspice -b` stdout from `.print` and `.op` directives into structured waveforms.
+/// Handles multi-table / multi-page output (such as `.print ac v(out) v(in)` emitting separate
+/// `Index frequency <sig>` tables) and both `re,\tim` and `re,im` complex AC formats.
 pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
     let mut waveforms: Vec<SpiceWaveform> = Vec::new();
     let mut op_values: Vec<(String, f64)> = Vec::new();
-    let mut headers: Vec<String> = Vec::new();
+    let mut active_indices: Vec<usize> = Vec::new();
     let mut in_table = false;
     let mut op_table_cols: Vec<String> = Vec::new();
 
@@ -1694,22 +1901,31 @@ pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
                 // Operating point table: `Index v(in) v(out)` (no X-axis column)
                 op_table_cols = cols[1..].to_vec();
                 in_table = false;
+                active_indices.clear();
                 continue;
             }
             op_table_cols.clear();
+            active_indices.clear();
             if cols.len() >= 3 {
                 let x_label = cols[1].clone();
-                headers = cols[2..].to_vec();
-                if waveforms.is_empty() {
-                    for (idx, h) in headers.iter().enumerate() {
+                for h in &cols[2..] {
+                    if let Some(existing) = waveforms
+                        .iter()
+                        .position(|w| w.name == *h && w.x_label == x_label)
+                    {
+                        active_indices.push(existing);
+                    } else {
+                        let idx = waveforms.len();
                         waveforms.push(SpiceWaveform {
                             name: h.clone(),
                             x_label: x_label.clone(),
                             x: Vec::new(),
                             y: Vec::new(),
+                            phase_deg: Vec::new(),
                             color: TRACE_PALETTE[idx % TRACE_PALETTE.len()],
                             visible: true,
                         });
+                        active_indices.push(idx);
                     }
                 }
                 in_table = true;
@@ -1730,29 +1946,66 @@ pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
             }
         }
 
-        if in_table {
+        if in_table && !active_indices.is_empty() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 + headers.len()
-                && parts[0].parse::<usize>().is_ok()
-            {
+            if parts.len() >= 2 + active_indices.len() && parts[0].parse::<usize>().is_ok() {
                 if let Ok(xv) = parts[1].parse::<f64>() {
-                    for (col_idx, wf) in waveforms.iter_mut().enumerate() {
-                        // Handle complex AC values "re,im" by taking magnitude
-                        let raw_y = parts[2 + col_idx].trim_end_matches(',');
-                        let yv = if let Some((re, im)) = raw_y.split_once(',') {
-                            match (re.parse::<f64>(), im.parse::<f64>()) {
-                                (Ok(r), Ok(i)) => (r * r + i * i).sqrt(),
-                                _ => continue,
+                    let mut tok_idx = 2;
+                    let mut parsed: Vec<(usize, f64, Option<f64>)> = Vec::with_capacity(active_indices.len());
+                    let mut ok = true;
+                    for &wf_idx in &active_indices {
+                        if tok_idx >= parts.len() {
+                            ok = false;
+                            break;
+                        }
+                        let tok = parts[tok_idx];
+                        tok_idx += 1;
+                        if let Some(re_str) = tok.strip_suffix(',') {
+                            // ngspice AC format: `<re>,\t<im>` (whitespace after comma)
+                            if tok_idx >= parts.len() {
+                                ok = false;
+                                break;
                             }
-                        } else if let Ok(v) = raw_y.parse::<f64>() {
-                            v
+                            let im_str = parts[tok_idx];
+                            tok_idx += 1;
+                            match (re_str.parse::<f64>(), im_str.parse::<f64>()) {
+                                (Ok(r), Ok(i)) => {
+                                    parsed.push((wf_idx, (r * r + i * i).sqrt(), Some(i.atan2(r).to_degrees())));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else if let Some((re_str, im_str)) = tok.split_once(',') {
+                            // Compact complex format: `<re>,<im>`
+                            match (re_str.parse::<f64>(), im_str.parse::<f64>()) {
+                                (Ok(r), Ok(i)) => {
+                                    parsed.push((wf_idx, (r * r + i * i).sqrt(), Some(i.atan2(r).to_degrees())));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else if let Ok(v) = tok.parse::<f64>() {
+                            parsed.push((wf_idx, v, None));
                         } else {
-                            continue;
-                        };
-                        wf.x.push(xv);
-                        wf.y.push(yv);
+                            ok = false;
+                            break;
+                        }
                     }
-                    continue;
+                    if ok && parsed.len() == active_indices.len() {
+                        for (wf_idx, yv, ph) in parsed {
+                            let wf = &mut waveforms[wf_idx];
+                            wf.x.push(xv);
+                            wf.y.push(yv);
+                            if let Some(deg) = ph {
+                                wf.phase_deg.push(deg);
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -1826,83 +2079,211 @@ pub enum SpiceSimAction {
 
 pub type SpiceSimCallback = Rc<dyn Fn(SpiceSimAction, &mut Window, &mut App)>;
 
-fn render_waveform_plot(waveforms: Vec<SpiceWaveform>, theme: &Theme) -> impl IntoElement {
+fn render_waveform_plot(
+    waveforms: Vec<SpiceWaveform>,
+    ui: Rc<RefCell<SpicePlotUi>>,
+    theme: &Theme,
+) -> impl IntoElement {
     let bg = theme.canvas_bg();
     let grid = theme.line();
+    let c1_color = theme.accent();
+    let c2_color = theme.warn();
+    let ui_paint = ui.clone();
+    let ui_left = ui.clone();
+    let ui_right = ui;
 
-    canvas(
-        |_, _, _| (),
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
-            window.with_content_mask(Some(ContentMask { bounds }), |w| {
-                w.paint_quad(gpui::fill(bounds, bg));
-
-                let bx = f32::from(bounds.origin.x) as f64;
-                let by = f32::from(bounds.origin.y) as f64;
-                let bw = f32::from(bounds.size.width) as f64;
-                let bh = f32::from(bounds.size.height) as f64;
-                let pad_l = 16.0;
-                let pad_r = 12.0;
-                let pad_t = 12.0;
-                let pad_b = 16.0;
-                let pw = (bw - pad_l - pad_r).max(1.0);
-                let ph = (bh - pad_t - pad_b).max(1.0);
-
-                // 4x4 gridlines
-                let mut gpath = PathBuilder::stroke(px(1.0));
-                for step in 0..=4 {
-                    let frac = step as f64 / 4.0;
-                    let gx = bx + pad_l + frac * pw;
-                    let gy = by + pad_t + frac * ph;
-                    gpath.move_to(point(px(gx as f32), px((by + pad_t) as f32)));
-                    gpath.line_to(point(px(gx as f32), px((by + pad_t + ph) as f32)));
-                    gpath.move_to(point(px((bx + pad_l) as f32), px(gy as f32)));
-                    gpath.line_to(point(px((bx + pad_l + pw) as f32), px(gy as f32)));
+    div()
+        .w_full()
+        .h(px(240.0))
+        .cursor_crosshair()
+        .on_mouse_down(MouseButton::Left, move |ev, window, _| {
+            let mut st = ui_left.borrow_mut();
+            if let Some((x0, pw)) = st.plot_x_range {
+                let mx = f32::from(ev.position.x) as f64;
+                let frac = ((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0);
+                st.cursors_enabled = true;
+                if ev.modifiers.shift || st.active_cursor == 1 {
+                    st.c2_frac = frac;
+                } else {
+                    st.c1_frac = frac;
                 }
-                if let Ok(path) = gpath.build() {
-                    w.paint_path(path, grid);
-                }
+                window.refresh();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, window, _| {
+            let mut st = ui_right.borrow_mut();
+            if let Some((x0, pw)) = st.plot_x_range {
+                let mx = f32::from(ev.position.x) as f64;
+                let frac = ((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0);
+                st.cursors_enabled = true;
+                st.c2_frac = frac;
+                window.refresh();
+            }
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+                    window.with_content_mask(Some(ContentMask { bounds }), |w| {
+                        w.paint_quad(gpui::fill(bounds, bg));
 
-                let mut min_x = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                let mut min_y = f64::INFINITY;
-                let mut max_y = f64::NEG_INFINITY;
-                for wf in waveforms.iter().filter(|w| w.visible) {
-                    for &xv in &wf.x {
-                        min_x = min_x.min(xv);
-                        max_x = max_x.max(xv);
-                    }
-                    for &yv in &wf.y {
-                        min_y = min_y.min(yv);
-                        max_y = max_y.max(yv);
-                    }
-                }
-                if !min_x.is_finite() || !min_y.is_finite() {
-                    return;
-                }
-                let span_x = (max_x - min_x).max(1e-12);
-                let span_y = (max_y - min_y).max(1e-9);
+                        let bx = f32::from(bounds.origin.x) as f64;
+                        let by = f32::from(bounds.origin.y) as f64;
+                        let bw = f32::from(bounds.size.width) as f64;
+                        let bh = f32::from(bounds.size.height) as f64;
+                        let pad_l = 16.0;
+                        let pad_r = 16.0;
+                        let pad_t = 12.0;
+                        let pad_b = 16.0;
+                        let pw = (bw - pad_l - pad_r).max(1.0);
+                        let ph = (bh - pad_t - pad_b).max(1.0);
 
-                for wf in waveforms.iter().filter(|w| w.visible && w.x.len() >= 2) {
-                    let mut trace = PathBuilder::stroke(px(1.8));
-                    for (idx, (&xv, &yv)) in wf.x.iter().zip(wf.y.iter()).enumerate() {
-                        let sx = bx + pad_l + ((xv - min_x) / span_x) * pw;
-                        let sy = by + pad_t + (1.0 - (yv - min_y) / span_y) * ph;
-                        let pt = point(px(sx as f32), px(sy as f32));
-                        if idx == 0 {
-                            trace.move_to(pt);
-                        } else {
-                            trace.line_to(pt);
+                        let (cursors_enabled, c1_frac, c2_frac, show_phase) = {
+                            let mut st = ui_paint.borrow_mut();
+                            st.plot_x_range = Some((bx + pad_l, pw));
+                            (st.cursors_enabled, st.c1_frac, st.c2_frac, st.show_phase)
+                        };
+
+                        let bode = is_bode_plot(&waveforms);
+                        let mut min_x = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for wf in waveforms.iter().filter(|w| w.visible) {
+                            for &xv in &wf.x {
+                                min_x = min_x.min(xv);
+                                max_x = max_x.max(xv);
+                            }
+                            if bode && wf.is_complex() {
+                                for &yv in &wf.y {
+                                    let db = SpiceWaveform::mag_db(yv);
+                                    min_y = min_y.min(db);
+                                    max_y = max_y.max(db);
+                                }
+                            } else {
+                                for &yv in &wf.y {
+                                    min_y = min_y.min(yv);
+                                    max_y = max_y.max(yv);
+                                }
+                            }
                         }
-                    }
-                    if let Ok(path) = trace.build() {
-                        w.paint_path(path, rgb(wf.color));
-                    }
-                }
-            });
-        },
-    )
-    .w_full()
-    .h(px(240.0))
+
+                        // Gridlines (logarithmic decades for Bode X-axis, 4x4 linear otherwise)
+                        let mut gpath = PathBuilder::stroke(px(1.0));
+                        for step in 0..=4 {
+                            let frac = step as f64 / 4.0;
+                            let gy = by + pad_t + frac * ph;
+                            gpath.move_to(point(px((bx + pad_l) as f32), px(gy as f32)));
+                            gpath.line_to(point(px((bx + pad_l + pw) as f32), px(gy as f32)));
+                        }
+                        if bode && min_x.is_finite() && max_x.is_finite() && max_x > min_x {
+                            let lmin = min_x.log10();
+                            let lmax = max_x.log10();
+                            let lspan = (lmax - lmin).max(1e-6);
+                            let d_start = lmin.floor() as i32;
+                            let d_end = lmax.ceil() as i32;
+                            for dec in d_start..=d_end {
+                                let frac = (dec as f64 - lmin) / lspan;
+                                if (-0.001..=1.001).contains(&frac) {
+                                    let gx = bx + pad_l + frac.clamp(0.0, 1.0) * pw;
+                                    gpath.move_to(point(px(gx as f32), px((by + pad_t) as f32)));
+                                    gpath.line_to(point(px(gx as f32), px((by + pad_t + ph) as f32)));
+                                }
+                            }
+                        } else {
+                            for step in 0..=4 {
+                                let frac = step as f64 / 4.0;
+                                let gx = bx + pad_l + frac * pw;
+                                gpath.move_to(point(px(gx as f32), px((by + pad_t) as f32)));
+                                gpath.line_to(point(px(gx as f32), px((by + pad_t + ph) as f32)));
+                            }
+                        }
+                        if let Ok(path) = gpath.build() {
+                            w.paint_path(path, grid);
+                        }
+
+                        if !min_x.is_finite() || !min_y.is_finite() {
+                            return;
+                        }
+                        if bode && (max_y - min_y) < 10.0 {
+                            let mid = 0.5 * (min_y + max_y);
+                            min_y = mid - 5.0;
+                            max_y = mid + 5.0;
+                        }
+                        let span_x = (max_x - min_x).max(1e-12);
+                        let lmin = if bode { min_x.log10() } else { 0.0 };
+                        let lspan = if bode { (max_x.log10() - lmin).max(1e-6) } else { 1.0 };
+                        let span_y = (max_y - min_y).max(1e-9);
+
+                        let x_to_px = |xv: f64| -> f64 {
+                            let u = if bode {
+                                (xv.max(1e-18).log10() - lmin) / lspan
+                            } else {
+                                (xv - min_x) / span_x
+                            };
+                            bx + pad_l + u.clamp(0.0, 1.0) * pw
+                        };
+
+                        for wf in waveforms.iter().filter(|w| w.visible && w.x.len() >= 2) {
+                            // Primary trace: linear Y (TRAN/DC) or Magnitude dB (AC Bode, left axis)
+                            let mut trace = PathBuilder::stroke(px(1.8));
+                            for (idx, (&xv, &yv)) in wf.x.iter().zip(wf.y.iter()).enumerate() {
+                                let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                                let sx = x_to_px(xv);
+                                let sy = by + pad_t + (1.0 - (val - min_y) / span_y) * ph;
+                                let pt = point(px(sx as f32), px(sy as f32));
+                                if idx == 0 {
+                                    trace.move_to(pt);
+                                } else {
+                                    trace.line_to(pt);
+                                }
+                            }
+                            if let Ok(path) = trace.build() {
+                                w.paint_path(path, rgb(wf.color));
+                            }
+
+                            // Secondary Bode trace: Phase degrees (right axis, -180°..+180°, dashed)
+                            if bode && show_phase && wf.is_complex() {
+                                let mut ptrace = PathBuilder::stroke(px(1.2));
+                                let mut prev: Option<(f64, f64, f64)> = None;
+                                for (&xv, &deg) in wf.x.iter().zip(wf.phase_deg.iter()) {
+                                    let sx = x_to_px(xv);
+                                    let sy = by + pad_t + (1.0 - (deg + 180.0) / 360.0) * ph;
+                                    if let Some((px0, py0, prev_deg)) = prev {
+                                        // Skip drawing across ±180° phase wrap discontinuities
+                                        if (deg - prev_deg).abs() <= 180.0 {
+                                            let mx = px0 + (sx - px0) * 0.6;
+                                            let my = py0 + (sy - py0) * 0.6;
+                                            ptrace.move_to(point(px(px0 as f32), px(py0 as f32)));
+                                            ptrace.line_to(point(px(mx as f32), px(my as f32)));
+                                        }
+                                    }
+                                    prev = Some((sx, sy, deg));
+                                }
+                                if let Ok(path) = ptrace.build() {
+                                    let phase_rgba = (wf.color << 8) | 0xA8;
+                                    w.paint_path(path, rgba(phase_rgba));
+                                }
+                            }
+                        }
+
+                        // Interactive C1 / C2 measurement cursors
+                        if cursors_enabled {
+                            for (frac, col) in [(c1_frac, c1_color), (c2_frac, c2_color)] {
+                                let cx_px = bx + pad_l + frac.clamp(0.0, 1.0) * pw;
+                                let mut cpath = PathBuilder::stroke(px(1.3));
+                                cpath.move_to(point(px(cx_px as f32), px((by + pad_t) as f32)));
+                                cpath.line_to(point(px(cx_px as f32), px((by + pad_t + ph) as f32)));
+                                if let Ok(path) = cpath.build() {
+                                    w.paint_path(path, col);
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
 }
 
 pub fn render_spice_sim_dialog(
@@ -1945,9 +2326,209 @@ pub fn render_spice_sim_dialog(
         .map(|r| r.waveforms.clone())
         .unwrap_or_default();
 
-    let mut legend = div().flex().flex_row().flex_wrap().gap_2();
+    let (cursors_enabled, c1_frac, c2_frac, active_cursor, show_phase) = {
+        let st = state.ui.borrow();
+        (st.cursors_enabled, st.c1_frac, st.c2_frac, st.active_cursor, st.show_phase)
+    };
+    let bode = is_bode_plot(&waveforms);
+    let cursor_readout = if cursors_enabled {
+        compute_cursor_readout(&waveforms, c1_frac, c2_frac)
+    } else {
+        None
+    };
+
+    // Interactive cursor & Bode phase controls bar
+    let ui_cur_toggle = state.ui.clone();
+    let ui_c1 = state.ui.clone();
+    let ui_c2 = state.ui.clone();
+    let ui_step_l = state.ui.clone();
+    let ui_step_r = state.ui.clone();
+    let ui_phase = state.ui.clone();
+    let tools_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(2.0))
+                        .cursor_pointer()
+                        .bg(if cursors_enabled { theme.active() } else { theme.raise() })
+                        .border_1()
+                        .border_color(if cursors_enabled { theme.accent() } else { theme.line() })
+                        .text_size(px(10.0))
+                        .text_color(if cursors_enabled { theme.text() } else { theme.dim() })
+                        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                            let mut st = ui_cur_toggle.borrow_mut();
+                            st.cursors_enabled = !st.cursors_enabled;
+                            window.refresh();
+                        })
+                        .child("Cursors"),
+                )
+                .when(cursors_enabled, |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if active_cursor == 0 { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(theme.accent())
+                            .text_size(px(10.0))
+                            .text_color(theme.accent())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                ui_c1.borrow_mut().active_cursor = 0;
+                                window.refresh();
+                            })
+                            .child("C1"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if active_cursor == 1 { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(theme.warn())
+                            .text_size(px(10.0))
+                            .text_color(theme.warn())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                ui_c2.borrow_mut().active_cursor = 1;
+                                window.refresh();
+                            })
+                            .child("C2"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(theme.line())
+                            .text_size(px(10.0))
+                            .text_color(theme.dim())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_step_l.borrow_mut();
+                                if st.active_cursor == 1 {
+                                    st.c2_frac = (st.c2_frac - 0.02).clamp(0.0, 1.0);
+                                } else {
+                                    st.c1_frac = (st.c1_frac - 0.02).clamp(0.0, 1.0);
+                                }
+                                window.refresh();
+                            })
+                            .child("<"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(theme.line())
+                            .text_size(px(10.0))
+                            .text_color(theme.dim())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_step_r.borrow_mut();
+                                if st.active_cursor == 1 {
+                                    st.c2_frac = (st.c2_frac + 0.02).clamp(0.0, 1.0);
+                                } else {
+                                    st.c1_frac = (st.c1_frac + 0.02).clamp(0.0, 1.0);
+                                }
+                                window.refresh();
+                            })
+                            .child(">"),
+                    )
+                })
+                .when(bode, |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(if show_phase { theme.active() } else { theme.raise() })
+                            .border_1()
+                            .border_color(if show_phase { theme.accent() } else { theme.line() })
+                            .text_size(px(10.0))
+                            .text_color(if show_phase { theme.text() } else { theme.dim() })
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_phase.borrow_mut();
+                                st.show_phase = !st.show_phase;
+                                window.refresh();
+                            })
+                            .child(if show_phase { "Phase: On" } else { "Phase: Off" }),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.faint())
+                .child("Click plot: C1 · Right/Shift+click: C2"),
+        );
+
+    let mut legend = div().flex().flex_row().flex_wrap().items_center().gap_2();
+    if waveforms.len() > 1 {
+        let hidden_indices: Vec<usize> = waveforms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| (!w.visible).then_some(i))
+            .collect();
+        let visible_indices: Vec<usize> = waveforms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.visible.then_some(i))
+            .collect();
+        let cb_all = on_action.clone();
+        let cb_none = on_action.clone();
+        legend = legend
+            .child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .bg(theme.raise())
+                    .border_1()
+                    .border_color(theme.line())
+                    .text_size(px(10.0))
+                    .text_color(theme.dim())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        for idx in &hidden_indices {
+                            cb_all(SpiceSimAction::ToggleTrace(*idx), window, cx);
+                        }
+                    })
+                    .child("All"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .bg(theme.raise())
+                    .border_1()
+                    .border_color(theme.line())
+                    .text_size(px(10.0))
+                    .text_color(theme.dim())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        for idx in &visible_indices {
+                            cb_none(SpiceSimAction::ToggleTrace(*idx), window, cx);
+                        }
+                    })
+                    .child("None"),
+            );
+    }
     for (idx, wf) in waveforms.iter().enumerate() {
         let cb = on_action.clone();
+        let mark = if wf.visible { "✓" } else { "○" };
         legend = legend.child(
             div()
                 .flex()
@@ -1959,22 +2540,22 @@ pub fn render_spice_sim_dialog(
                 .cursor_pointer()
                 .bg(if wf.visible { theme.raise() } else { theme.bg() })
                 .border_1()
-                .border_color(rgb(wf.color))
+                .border_color(if wf.visible { rgb(wf.color) } else { theme.line() })
                 .text_size(px(10.0))
                 .text_color(if wf.visible { theme.text() } else { theme.faint() })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(SpiceSimAction::ToggleTrace(idx), window, cx);
                 })
-                .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(wf.color)))
+                .child(div().w(px(8.0)).h(px(8.0)).bg(if wf.visible { rgb(wf.color) } else { theme.line() }))
                 .child(SharedString::from(format!(
-                    "{} ({} pts)",
+                    "{mark} {} ({} pts)",
                     wf.name,
                     wf.y.len()
                 ))),
         );
     }
 
-    let axis_summary = waveform_range_summary(&waveforms);
+    let axis_summary = waveform_range_summary(&waveforms, show_phase);
     let op_values = state
         .result
         .as_ref()
@@ -2002,8 +2583,8 @@ pub fn render_spice_sim_dialog(
         .bg(theme.overlay_backdrop())
         .child(
             div()
-                .w(px(720.0))
-                .h(px(480.0))
+                .w(px(760.0))
+                .h(px(540.0))
                 .flex()
                 .flex_col()
                 .bg(theme.panel())
@@ -2062,11 +2643,12 @@ pub fn render_spice_sim_dialog(
                         .flex_col()
                         .p_3()
                         .gap_2()
+                        .child(tools_bar)
                         .child(
                             div()
                                 .border_1()
                                 .border_color(theme.line())
-                                .child(render_waveform_plot(waveforms, theme)),
+                                .child(render_waveform_plot(waveforms, state.ui.clone(), theme)),
                         )
                         .when_some(axis_summary, |el, summary| {
                             el.child(
@@ -2075,6 +2657,62 @@ pub fn render_spice_sim_dialog(
                                     .text_color(theme.dim())
                                     .child(SharedString::from(summary)),
                             )
+                        })
+                        .when_some(cursor_readout, |el, cr| {
+                            let inv_str = match cr.inv_dx {
+                                Some(inv) if cr.is_bode => format!("   1/|Δf|: {} s", fmt_eng(inv)),
+                                Some(inv) => format!("   1/|ΔX|: {} Hz", fmt_eng(inv)),
+                                None => String::new(),
+                            };
+                            let x_unit = if cr.is_bode { " Hz" } else { "" };
+                            let header = format!(
+                                "C1: {}{x_unit}   C2: {}{x_unit}   ΔX: {}{x_unit}{inv_str}",
+                                fmt_eng(cr.x1),
+                                fmt_eng(cr.x2),
+                                fmt_eng(cr.dx),
+                            );
+                            let mut box_el = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .px_2()
+                                .py_1()
+                                .bg(theme.bg())
+                                .border_1()
+                                .border_color(theme.line())
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text())
+                                        .child(SharedString::from(header)),
+                                );
+                            for sig in cr.signals.iter().take(3) {
+                                let line = if cr.is_bode {
+                                    if let (Some(p1), Some(p2), Some(dp)) = (sig.phase1_deg, sig.phase2_deg, sig.dphase_deg) {
+                                        format!(
+                                            "{}: {:.2} dB → {:.2} dB (Δ {:+.2} dB)  |  φ {:.1}° → {:.1}° (Δ {:+.1}°)",
+                                            sig.name, sig.y1, sig.y2, sig.dy, p1, p2, dp
+                                        )
+                                    } else {
+                                        format!("{}: {:.2} dB → {:.2} dB (Δ {:+.2} dB)", sig.name, sig.y1, sig.y2, sig.dy)
+                                    }
+                                } else {
+                                    format!(
+                                        "{}: Y1={}   Y2={}   ΔY={}",
+                                        sig.name,
+                                        fmt_eng(sig.y1),
+                                        fmt_eng(sig.y2),
+                                        fmt_eng(sig.dy)
+                                    )
+                                };
+                                box_el = box_el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(sig.color))
+                                        .child(SharedString::from(line)),
+                                );
+                            }
+                            el.child(box_el)
                         })
                         .child(legend)
                         .when(!op_values.is_empty(), |el| {
@@ -2215,7 +2853,7 @@ mod tests {
         assert_eq!(tran.waveforms.len(), 2);
         assert!(tran.waveforms[0].x.len() > 10);
         assert!(tran.waveforms[1].y.iter().any(|&v| v > 1.0));
-        assert!(waveform_range_summary(&tran.waveforms).is_some());
+        assert!(waveform_range_summary(&tran.waveforms, true).is_some());
 
         // AC sweep & DC sweep via apply_analysis_to_deck
         let ac_base = "* AC RC\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 100n\n.end\n";
@@ -2559,6 +3197,84 @@ printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
         assert_eq!(
             find_ngspice_with(None, Some(&win_exe), &[], &[], true).unwrap(),
             win_con
+        );
+    }
+
+    #[test]
+    fn parse_ngspice_ac_multi_table_extracts_magnitude_and_phase_and_cursors() {
+        // Real ngspice -b `.print ac v(out) v(in)` format: whitespace after comma + separate tables per signal.
+        let sample = "\
+Index   frequency       v(out)
+--------------------------------------------------------------------------------
+0\t1.000000e+02\t9.900990e-01,\t-9.900990e-02
+1\t1.000000e+03\t5.000000e-01,\t-5.000000e-01
+2\t1.000000e+04\t9.900990e-03,\t-9.900990e-02
+\x0c
+Index   frequency       v(in)
+--------------------------------------------------------------------------------
+0\t1.000000e+02\t1.000000e+00,\t0.000000e+00
+1\t1.000000e+03\t1.000000e+00,\t0.000000e+00
+2\t1.000000e+04\t1.000000e+00,\t0.000000e+00
+";
+        let res = parse_ngspice_output(sample);
+        assert_eq!(res.waveforms.len(), 2, "must create separate waveforms for v(out) and v(in)");
+        assert_eq!(res.waveforms[0].name, "v(out)");
+        assert_eq!(res.waveforms[1].name, "v(in)");
+        assert!(res.waveforms[0].is_complex());
+        assert!(is_bode_plot(&res.waveforms));
+
+        // At 1 kHz: v(out) = 0.5 - j0.5 -> |v| = 1/sqrt(2) (-3.0103 dB), phase = -45 deg.
+        let mag_1k = res.waveforms[0].y[1];
+        assert!((SpiceWaveform::mag_db(mag_1k) - (-3.0103)).abs() < 1e-3);
+        assert!((res.waveforms[0].phase_deg[1] - (-45.0)).abs() < 1e-6);
+        assert!((res.waveforms[1].y[1] - 1.0).abs() < 1e-9);
+
+        // Log-frequency cursor at frac=0.5 between 100 Hz and 10 kHz lands on 1 kHz exactly.
+        let cr = compute_cursor_readout(&res.waveforms, 0.0, 0.5).unwrap();
+        assert!(cr.is_bode);
+        assert!((cr.x1 - 100.0).abs() < 1e-6);
+        assert!((cr.x2 - 1000.0).abs() < 1e-4);
+        assert!((cr.dx - 900.0).abs() < 1e-4);
+        assert!((cr.inv_dx.unwrap() - (1.0 / 900.0)).abs() < 1e-9);
+        assert_eq!(cr.signals.len(), 2);
+        assert!((cr.signals[0].y2 - (-3.0103)).abs() < 1e-3);
+        assert!((cr.signals[0].phase2_deg.unwrap() - (-45.0)).abs() < 1e-4);
+
+        // Hiding v(out) leaves only v(in) in cursor readout.
+        let mut hidden = res.waveforms.clone();
+        hidden[0].visible = false;
+        let cr_vis = compute_cursor_readout(&hidden, 0.0, 0.5).unwrap();
+        assert_eq!(cr_vis.signals.len(), 1);
+        assert_eq!(cr_vis.signals[0].name, "v(in)");
+    }
+
+    #[test]
+    fn live_ngspice_rc_lowpass_ac_bode_matches_fc_1khz() {
+        if find_ngspice().is_err() {
+            return;
+        }
+        // 1 kOhm + 159.15494 nF => fc = 1 / (2*pi*R*C) = 1.000 kHz (-3.01 dB, -45 deg).
+        let deck = "\
+RC Lowpass AC Test
+V1 in 0 DC 0 AC 1
+R1 in out 1k
+C1 out 0 159.15494n
+.ac dec 10 10 100k
+.print ac v(out) v(in)
+.end
+";
+        let res = run_ngspice(deck).expect("live ngspice AC sweep should succeed");
+        assert_eq!(res.waveforms.len(), 2);
+        assert!(is_bode_plot(&res.waveforms));
+        // Midpoint in log10(10..100k) is 1000 Hz (frac = 0.5).
+        let cr = compute_cursor_readout(&res.waveforms, 0.0, 0.5).unwrap();
+        assert!((cr.x2 - 1000.0).abs() < 1.0, "expected 1 kHz, got {}", cr.x2);
+        let out_sig = cr.signals.iter().find(|s| s.name == "v(out)").unwrap();
+        assert!((out_sig.y2 - (-3.0103)).abs() < 0.05, "expected -3.01 dB, got {}", out_sig.y2);
+        assert!(
+            (out_sig.phase2_deg.unwrap() - (-45.0)).abs() < 0.5,
+            "expected -45 deg, got {:?}",
+            out_sig.phase2_deg
         );
     }
 }
