@@ -1,0 +1,158 @@
+namespace pcbnew.router
+
+@derive(std.Json)
+priv struct MovedQuery {
+    uuids: Vec<str>, dx: i64, dy: i64,
+    going: Vec<str> = [],
+    rules: str = "", project: str = "",
+    slack: i64 = 500,
+    copper: i64 = 0, edge: i64 = 0, hole: i64 = 0,
+    cached_pours: bool = false,
+}
+
+@derive(std.Json)
+priv struct MovedHit { item: str, uuid: str }
+
+/// Rigid translation preview. Source slots and obstacle trees remain fixed.
+/// Rebuild the UUID lookup only when splice/delete/restore changes slots.
+pub fn snapshot_moved_hits(mut snap: Snapshot,input: str) -> Option<str> fails { std.json.Bad } {
+    let m = std.json.decode<MovedQuery>(input)?
+    if m.uuids.is_empty() { return .None }
+    for v in [m.slack,m.copper,m.edge,m.hole] {
+        if v < 0 || v > 1000000000 { return .None }
+    }
+    for v in [m.dx,m.dy] { if v < -4294967295 || v > 4294967295 { return .None } }
+    if snap.move_ids.is_empty() {
+        for i in 0..snap.board.items.len() {
+            let id = snap.board.items[i].uuid.lower()
+            if id.is_empty() { continue }
+            let slot = if snap.move_ids.lookup(id).is_some() { pcbnew.board.NONE } else { i }
+            snap.move_ids.insert(move id,slot)
+        }
+    }
+    let skip: Set<u64> = Set.new()
+    let slots: Vec<u64> = []
+    let d = pcbnew.geom.pt(m.dx,m.dy)
+    for id in m.uuids {
+        let .Some(i) = snap.move_ids.lookup(id.lower()) else { return .None }
+        if i == pcbnew.board.NONE || !skip.insert(i) { return .None }
+        if !(snap.board.items[i].kind is .Pad | .Via | .Track | .Arc) { return .None }
+        let box_ = pcbnew.geom.box_slide(snap.board.items[i].bb,d)
+        if box_.x0 < -2147483648 || box_.y0 < -2147483648 || box_.x1 > 2147483647 || box_.y1 > 2147483647 { return .None }
+        slots.push(i)
+    }
+    for id in m.going {
+        let .Some(i) = snap.move_ids.lookup(id.lower()) else { return .None }
+        if i == pcbnew.board.NONE { return .None }
+        let _ = skip.insert(i)
+    }
+    let q = BoardQuery { net:"",path:[],project:m.project.clone(),rules:m.rules.clone(),
+        copper:m.copper,edge:m.edge,hole:m.hole,cached_pours:.Some(m.cached_pours) }
+    if (snap.configured.is_empty() || !matches_query(snap.configured[0],q)) && local_index(mut snap,q) {
+        let original = snap.board.setup.clone()
+        snap.board.setup = snap.local_setup[0].clone()
+        let result = moved_pairs(mut snap.board,snap.local_index[0],slots,skip,d,m.slack)
+        snap.board.setup = move original
+        return .Some(result)
+    }
+    if snap.configured.is_empty() || !matches_query(snap.configured[0],q) {
+        let .Some(state) = configure(snap.board,q) else { return .None }
+        snap.configured = [move state]
+    }
+    .Some(configured_moves(mut snap.configured[0],slots,skip,d,m.slack))
+}
+
+priv fn configured_moves(mut state: RuleBoard,slots: Vec<u64>,skip: Set<u64>,d: pcbnew.geom.P,slack: i64) -> str {
+    moved_pairs(mut state.board,state.index,slots,skip,d,slack)
+}
+
+// A stack can reuse a primitive on several layers. Translate it only once.
+// Keep the original item slot for pad properties and pairwise predicates.
+priv fn move_geometry(mut b: pcbnew.board.Board,i: u64,parts: Vec<Obstacle>,d: pcbnew.geom.P) {
+    let seen: Set<u64> = Set.new()
+    for p in parts { if seen.insert(p.prim) { b.geo.slide(p.prim,d) } }
+    b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb,d)
+    b.items[i].at = pcbnew.geom.add(b.items[i].at,d)
+    b.items[i].end = pcbnew.geom.add(b.items[i].end,d)
+    b.items[i].mid = pcbnew.geom.add(b.items[i].mid,d)
+    b.items[i].ha = pcbnew.geom.add(b.items[i].ha,d)
+    b.items[i].hb = pcbnew.geom.add(b.items[i].hb,d)
+}
+
+priv fn moved_pairs(mut b: pcbnew.board.Board,idx: BoardIndex,slots: Vec<u64>,skip: Set<u64>,
+                    d: pcbnew.geom.P,slack: i64) -> str {
+    let hits: Vec<MovedHit> = []
+    for i in slots {
+        let parts: Vec<Obstacle> = []
+        obstacles_for(mut parts,b,i,idx.limits)
+        move_geometry(mut b,i,parts,d)
+        let found: Set<u64> = Set.new()
+        let kind = b.items[i].kind
+        for a in parts {
+            if a.kind == .Disallow { continue }
+            let prim = b.geo.prims[a.prim]
+            let target = rect_of(prim.bb,std.num.max(idx.reach,a.gap))
+            for k in live_entries(idx,target) {
+                let e = idx.entries[k]
+                if (a.layers & e.layers) == 0 || skip.contains(e.item) || found.contains(e.item) { continue }
+                if kind == .Pad {
+                    if e.exact {
+                        let zone = b.items[e.item].sub
+                        let parent = b.items[e.item].fp
+                        let other = parent == pcbnew.board.NONE || parent != b.items[i].fp
+                        if !b.zones[zone].no_pads && !(other && b.zones[zone].no_footprints) { continue }
+                    }
+                } else if (kind == .Via && !e.vias) || (kind != .Via && !e.tracks) { continue }
+                let gap = moved_gap(b,idx.compiled[0],a,e,idx.limits)
+                if gap < 0 { continue }
+                let limit = if slack < gap { gap-slack } else { gap }
+                if strikes(b,prim,e,limit) {
+                    let _ = found.insert(e.item)
+                    hits.push(MovedHit { item:b.items[i].uuid.clone(),uuid:b.items[e.item].uuid.clone() })
+                }
+            }
+        }
+        move_geometry(mut b,i,parts,pcbnew.geom.pt(-d.x,-d.y))
+    }
+    std.json.encode(hits)
+}
+
+// Unlike a circular candidate via, a slot or offset pad has no single
+// annular width. Apply each constraint to its actual pair of primitives.
+priv fn moved_gap(b: pcbnew.board.Board,r: pcbnew.rules.Rules,a: Obstacle,e: Obstacle,limits: BoardLimits) -> i64 {
+    // PNS ITEM::CollisionClearance exempts free pins before the keepout
+    // and edge tests unless a physical rule requires the full resolver.
+    if (a.free_pad || e.free_pad) && !physical_enabled(r) { return -1 }
+    if e.exact || e.kind == .Disallow { return 0 }
+    let i = a.item
+    let j = e.item
+    let hole = a.kind == .HoleClearance || e.kind == .HoleClearance
+    let both = a.kind == .HoleClearance && e.kind == .HoleClearance
+    let waive = !both && ((a.net > 0 && a.net == e.net) || (!hole && e.kind != .Edge && (a.free_pad || e.free_pad)))
+    if waive && !physical_enabled(r) { return -1 }
+    let ct = if e.kind == .Edge { pcbnew.rules.Ct.Edge }
+        else if both { pcbnew.rules.Ct.HoleToHole }
+        else if hole { pcbnew.rules.Ct.HoleClearance }
+        else if pcbnew.rules.has_rules(r,.PairGap) && pcbnew.rules.coupled(r,b,i,j) { pcbnew.rules.Ct.PairGap }
+        else { pcbnew.rules.Ct.Clearance }
+    let gap = if waive { -1 } else if ct == .Edge { limits.edge }
+        else if hole { limits.hole } else { limits.copper }
+    let mask = a.layers & e.layers & b.enabled
+    if mask == 0 { return -1 }
+    for layer in 0..64u64 {
+        if !pcbnew.board.has(mask,layer) { continue }
+        if !waive {
+            let at = if both { 64u64 } else { layer }
+            gap = std.num.max(gap,minimum(pcbnew.rules.find(r,b,ct,i,j,at)))
+        }
+        if physical_enabled(r) {
+            let g = minimum(pcbnew.rules.find(r,b,.Physical,i,j,layer))
+            if g > 0 { gap = std.num.max(gap,g) }
+            if hole {
+                let h = minimum(pcbnew.rules.find(r,b,.PhysicalHole,i,j,layer))
+                if h > 0 { gap = std.num.max(gap,h) }
+            }
+        } else if both { break }
+    }
+    gap
+}

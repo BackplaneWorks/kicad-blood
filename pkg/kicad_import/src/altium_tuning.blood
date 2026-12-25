@@ -1,0 +1,143 @@
+namespace kicad_import
+
+// Length tuning: the wave Altium drew stays as it is, and KiCad's pattern around it remembers the straight way it replaced.
+
+/// A tuned way. `other` is the second way of a pair.
+pub struct Tuning {
+    union: u64, name: str = "Tuning Pattern", pair: bool, soft: bool, gap: i64, most: i64, least: i64, corner: i64, single: bool
+    way: Vec<kicad_plot.P>, other: Vec<kicad_plot.P>, layer: i64 = 0, width: i64 = 0, net: u64 = 0, pair_gap: i64 = 0
+}
+
+fn Props.way(p: Props, name: str) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    let i: u64 = 0
+    while p.has("$name$i.X1") {
+        for end in ["1", "2"] {
+            let at = pt(p.unit("$name$i.X$end", "0mil"), -p.unit("$name$i.Y$end", "0mil"))
+            if out.is_empty() || !alike(out[out.len() - 1], at) { out.push(at) }
+        }
+        i += 1
+    }
+    out
+}
+
+fn Board.read_tunings(mut b: Board, mut r: Reader) fails { Broken } {
+    while r.left() >= 4 {
+        let p = r.props()
+        if p.none() { fail broken("SmartUnions stream has no props") }
+        if r.bad { fail broken("SmartUnions stream was not parsed correctly") }
+        let union = p.int("UNIONINDEX", 0)
+        if !p.yes("TRACETUNINGVALID", false) || union == 0 { continue }
+        let part = p.real("MITTERRADIUSRATIO", 0.0)
+        let least = std.num.max(p.unit("MINAMPLITUDE", "0mil"), 0)
+        b.tunings.push(Tuning {
+            union: union.to_u64(), pair: !p.text("TUNEDOBJECTDIFFPAIR", "").is_empty(), soft: p.int("STYLE", 0) != 0, gap: p.unit("GAP", "0mil"),
+            most: std.num.max(p.unit("AMPLITUDE", "0mil"), least), least, single: p.yes("SINGLESIDE", false), way: p.way("LINE"), other: p.way("LINEOTHER"),
+            corner: if part > 0.0 { std.num.min(nearest(part * 100.0), 100) } else { 80 },
+        })
+    }
+    r.whole("SmartUnions6")?
+}
+
+fn Board.name_tunings(mut b: Board, mut r: Reader) fails { Broken } {
+    let _ = r.uint(4)
+    let names = r.words()
+    r.whole("UnionNames")?
+    for i in 0..b.tunings.len() { if names.lookup(b.tunings[i].union) is .Some(n) { if !n.is_empty() { b.tunings[i].name = n.clone() } } }
+}
+
+/// The square of how far a point is from a line between two others.
+fn away(p: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P) -> f64 {
+    let d = minus(b, a)
+    let all = d.x.to_f64() * d.x.to_f64() + d.y.to_f64() * d.y.to_f64()
+    let part = if all == 0.0 { 0.0 } else { ((p.x - a.x).to_f64() * d.x.to_f64() + (p.y - a.y).to_f64() * d.y.to_f64()) / all }
+    let k = if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }
+    let far = apart(p, pt(a.x + nearest(d.x.to_f64() * k), a.y + nearest(d.y.to_f64() * k)))
+    far * far
+}
+
+/// Keeps the tunings whose copper and straight way are both there, and takes the rest from their copper.
+fn Board.settle_tunings(mut b: Board) {
+    let kept: Vec<Tuning> = []
+    for one in b.tunings {
+        let t = one.clone()
+        if t.way.len() < 2 || (t.pair && t.other.len() < 2) { continue }
+        let best: Option<f64> = .None
+        for x in b.tracks {
+            if x.union != t.union { continue }
+            if best is .None { t.layer = x.layer; t.width = x.width }
+            let far = away(t.way[0], x.a, x.b)
+            if far < (best ?? 1e300) { best = .Some(far); t.net = x.net }
+        }
+        if best is .None { continue }
+        if t.pair {
+            let near = 1e300
+            for i in 1..t.way.len() { near = std.f64.min(near, away(t.other[0], t.way[i - 1], t.way[i])) }
+            t.pair_gap = std.num.max(std.f64.floor(std.f64.sqrt(near)).to_i64() - t.width, 0)
+        }
+        kept.push(move t)
+    }
+    b.tunings = move kept
+    if b.tunings.len() > 0 { b.tell(0, "Imported ${b.tunings.len()} length-tuning pattern(s).") }
+}
+
+fn Tuning.shift(mut t: Tuning, by: kicad_plot.P) {
+    for i in 0..t.way.len() { t.way[i] = plus(t.way[i], by) }
+    for i in 0..t.other.len() { t.other[i] = plus(t.other[i], by) }
+}
+
+fn Board.tuned(b: Board, union: u64) -> bool { union != 0 && b.tunings.any({ t => t.union == union }) }
+
+/// An id that a pattern can name its copper by.
+fn id_of(words: str) -> str {
+    let hi: u64 = 14695981039346656037
+    let lo: u64 = 1099511628211
+    for i in 0..words.len() { hi = (hi ^ words.byte(i).to_u64()).wrapping_mul(1099511628211); lo = (lo ^ hi).wrapping_mul(1099511628211) }
+    kicad_scene.uuid_text((hi & 0xffffffffffff0fff) | 0x4000, (lo & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+fn track_id(b: Board, i: u64) -> str { let t = b.tracks[i]; id_of("tuned $i ${mm2(t.a)} ${mm2(t.b)} ${b.nets[t.net]}") }
+
+fn Sheet.way(mut s: Sheet, name: str, points: [kicad_plot.P]) {
+    s.put("($name (pts")
+    for p in points { s.put("(xy ${mm2(p)})") }
+    s.put("))")
+}
+
+fn Sheet.tuning(mut s: Sheet, b: Board, i: u64) {
+    let t = b.tunings[i].clone()
+    s.put("(generated (uuid ${quoted(id_of("tuning $i ${t.name} ${mm2(t.way[0])}"))})(type tuning_pattern)(name ${quoted(t.name)})(layer ${quoted(layer_text(t.layer))})")
+    s.way("base_line", t.way)
+    if t.pair { s.way("base_line_coupled", t.other) }
+    s.put("(corner_radius_percent ${t.corner})(end (xy ${mm2(t.way[t.way.len() - 1])}))(initial_side \"left\")(is_time_domain no)")
+    s.put("(last_diff_pair_gap ${as_mm(t.pair_gap)})(last_netname ${quoted(b.nets[t.net])})(last_status \"tuned\")(last_track_width ${as_mm(t.width)})(last_tuning_length 0)")
+    s.put("(max_amplitude ${as_mm(t.most)})(min_amplitude ${as_mm(t.least)})(min_spacing ${as_mm(t.gap)})(origin (xy ${mm2(t.way[0])}))(override_custom_rules no)")
+    s.put("(rounded ${yes_no(t.soft)})(single_sided ${yes_no(t.single)})(target_delay 1000000)(target_delay_max 1000000)(target_delay_min 0)")
+    s.put("(target_length 1000000)(target_length_max 1000000)(target_length_min 0)(target_skew 0)(target_skew_max 0.1)(target_skew_min -0.1)")
+    s.put("(tuning_mode ${quoted(if t.pair { "diff_pair" } else { "single" })})(members")
+    let ids: Vec<str> = []
+    for k in 0..b.tracks.len() { if b.tracks[k].union == t.union { ids.push(track_id(b, k)) } }
+    ids.sort()
+    for id in ids { s.put(" ${quoted(id)}") }
+    s.put("))")
+}
+
+/// A length as KiCad writes a pattern's: ten digits that count.
+fn as_mm(v: i64) -> str { real_text(v.to_f64() / 1000000.0) }
+
+test "a tuned pair keeps its straight ways and takes gap, width and net from its copper" {
+    let b = Board.new()
+    b.nets.push("P"); b.nets.push("N")
+    let blank = Track { a: pt(0, 0), m: pt(0, 0), b: pt(1000000, 0), center: pt(0, 0), round: false, width: 200000, layer: F_CU, net: 1, union: 7 }
+    let second = blank
+    second.a = pt(0, 500000); second.b = pt(1000000, 500000); second.net = 2
+    b.tracks.push(second); b.tracks.push(blank)
+    let one = Tuning { union: 7, pair: true, soft: true, gap: 0, most: 1, least: 0, corner: 80, single: false, way: [pt(0, 0), pt(1000000, 0)], other: [pt(0, 500000), pt(1000000, 500000)] }
+    let lost = one.clone()
+    lost.union = 8
+    b.tunings.push(one); b.tunings.push(lost)
+    b.settle_tunings()
+    assert b.tunings.len() == 1
+    assert b.tunings[0].pair_gap == 300000 && b.tunings[0].width == 200000 && b.tunings[0].net == 1
+    assert b.tuned(7) && !b.tuned(8) && !b.tuned(0)
+}

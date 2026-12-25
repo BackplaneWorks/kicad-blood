@@ -56,6 +56,22 @@ fn copper_stays_when_the_library_moves_its_origin() {
     assert_eq!(pads, PadChanges::default());
 }
 
+/// They are in board coordinates in both files, and the library's origin is 0, 0.
+#[test]
+fn dimensions_and_barcodes_are_compared_where_the_part_is() {
+    let barcode = |at: &str, id: &str| format!(r#"(barcode (at {at}) (layer "F.SilkS") (size 3 3) (text "A") (uuid "{id}"))"#);
+    let measure = |pts: &str, id: &str| format!(r#"(dimension (type center) (layer "F.Fab") (uuid "{id}") (pts {pts}) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (extension_offset 0)))"#);
+    let old = part("", &(barcode("11 18 90", "b1") + &measure("(xy 10 20) (xy 11 19)", "d1")));
+    let library = |x: f64| {
+        let mut new = parse(&format!(r#"(footprint "R:R_0402" (layer "F.Cu") (descr "old") (attr smd) {} {})"#, barcode(&format!("{x} 1 0"), "b2"), measure("(xy 0 0) (xy 1 1)", "d2"))).unwrap();
+        board_edits::carry(&mut new, [0.; 2], 90., [0.; 2]).unwrap();
+        new
+    };
+    assert!(updated(&old, &library(2.), false).unwrap().part.is_none());
+    let new = updated(&old, &library(3.), false).unwrap().part.unwrap();
+    assert_eq!((new.get("barcode").unwrap().xy("at"), word(new.get("dimension").unwrap(), "uuid")), (Some([11., 17.]), "d1".into()));
+}
+
 #[test]
 fn pads_come_and_go() {
     let old = part(

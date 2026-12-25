@@ -33,6 +33,7 @@ A refused request answers `{"ok": false, "error"}`.
 | `plan.verify` | board | `current`, `client?` | `plan`, `verified`, `reports`; DRC errors, missing connections and lengths are measured on the board |
 | `QueryTraceLengthSkew` | board | `nets`, `board_thickness_nm?`, `prop_delay_ps_per_mm?` | per net lengths, `skew_nm` |
 | `route.board_hits`, `route.board_walk` | board | see `router_board.blood` | preview against the board's copper |
+| `route.moved_hits` | board | `uuids`, `dx`, `dy`, `going?`, `rules?`, `project?`, `slack?`, `copper?`, `edge?`, `hole?`, `cached_pours?` | `[{"item","uuid"},...]`: rigid translation collision preview against indexed routing obstacles (`router_moved.blood`) |
 | `route.board_hits` with `shove: true` | board | `net`, `path`, `mate_net?`, `mate_path?`, `mate_gap?` | `path`, `replaced`, `displaced`, `ids_required`: what must move for one or two lanes; KB_E_INVALID when there is no way. Format in `pkg/pcbnew/ROUTER.md` |
 | `route.stage` | board | `tx`, `net`, `legs`, `remove?`, `copper?`, `edge?`, `hole?`, `force?` | `ok`, `uuids`, `hits`; staged in `tx`, `kb_tx_commit` makes it one undo step |
 | `RefillZones`, `zone.patch`, `zone.commit` | board | see `engine.blood` | |

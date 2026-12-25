@@ -500,3 +500,325 @@ priv fn put_class_color(mut o: std.bytes.Bytes, num: u64, c: Classes, own: Vec<u
         return
     }
 }
+
+priv fn br_mm(nm: i64) -> f64 { nm.to_f64() / 1_000_000.0 }
+
+priv fn br_mm_atom(nm: i64) -> str {
+    let v = br_mm(nm)
+    "$v"
+}
+
+priv fn br_setup_set(move setup: kicad_sexpr.Tree, key: str, move child: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let items = setup.items()
+    if items.is_empty() {
+        return .List([kicad_sexpr.atom("setup"), move child])
+    }
+    for i in 1..items.len() {
+        if items[i].head() == key {
+            items[i] = move child
+            return .List(move items)
+        }
+    }
+    items.push(move child)
+    .List(move items)
+}
+
+priv fn br_setup_atom(move setup: kicad_sexpr.Tree, key: str, val: str) -> kicad_sexpr.Tree {
+    br_setup_set(move setup, key, .List([kicad_sexpr.atom(key), kicad_sexpr.atom(val)]))
+}
+
+priv fn br_setup_sides(move setup: kicad_sexpr.Tree, key: str, front: bool, back: bool) -> kicad_sexpr.Tree {
+    let f = kicad_sexpr.Tree.List([kicad_sexpr.atom("front"), kicad_sexpr.atom(if front { "yes" } else { "no" })])
+    let b = kicad_sexpr.Tree.List([kicad_sexpr.atom("back"), kicad_sexpr.atom(if back { "yes" } else { "no" })])
+    br_setup_set(move setup, key, .List([kicad_sexpr.atom(key), move f, move b]))
+}
+
+priv fn br_drc_exclusion_to_json(raw: [u8]) -> Option<std.json.Value> {
+    let mk = part(raw, 1)
+    let code = uint(mk, 1)
+    let rule_name = ""
+    for c in CHECKS {
+        if c.1 == code && !c.0.is_empty() {
+            rule_name = c.0.clone()
+            break
+        }
+    }
+    if rule_name.is_empty() { return .None }
+    let pos = part(mk, 2)
+    let x = int(pos, 1)
+    let y = int(pos, 2)
+    let ids: Vec<str> = []
+    for sp in every(mk, 3) {
+        let uid = text(mk[sp.from..sp.to], 1)
+        if !uid.is_empty() { ids.push(uid) }
+    }
+    let id1 = if ids.len() > 0 { ids[0].clone() } else { "00000000-0000-0000-0000-000000000000" }
+    let id2 = if ids.len() > 1 { ids[1].clone() } else { "00000000-0000-0000-0000-000000000000" }
+    let line = if rule_name == "copper_sliver" || rule_name == "generic_warning" || rule_name == "generic_error" {
+        let lname = layer_text(uint(mk, 4))
+        "$rule_name|$x|$y|$id1|$lname"
+    } else if rule_name == "starved_thermal" {
+        let lname = layer_text(uint(mk, 4))
+        "$rule_name|$x|$y|$id1|$id2|$lname"
+    } else {
+        "$rule_name|$x|$y|$id1|$id2"
+    }
+    let comment = text(raw, 2)
+    if comment.is_empty() {
+        .Some(std.json.Value.Str(line))
+    } else {
+        .Some(json_list([std.json.Value.Str(line), std.json.Value.Str(comment)]))
+    }
+}
+
+/// Native IPC `kiapi.board.commands.SetBoardDesignRules`.
+priv fn handle_set_board_design_rules(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+    let rules = part(body, 2)
+
+    let pro_path = project_file_path(s.docs[idx].dir, s.docs[idx].project)
+    let root = load_project_json(pro_path)
+    let board_obj = if root.get_view("board") is .Some(v) && v.is_object() { v.to_owned() } else { std.json.object().finish() }
+    let ds_obj = if board_obj.get_view("design_settings") is .Some(v) && v.is_object() { v.to_owned() } else { std.json.object().finish() }
+    let rules_obj = if ds_obj.get_view("rules") is .Some(v) && v.is_object() { v.to_owned() } else { std.json.object().finish() }
+
+    let setup = board_setup(s.docs[idx]) catch { _ => return refuse(INTERNAL, "cannot read the board") }
+    let setup_changed = false
+
+    // 1. constraints
+    if has(rules, 1) {
+        let con = part(rules, 1)
+        for m in LEAST {
+            let v = int(part(con, m.0), 1)
+            if v < m.3 || v > m.4 {
+                return refuse(BAD, "Invalid board design rules: ${m.1}: value out of range")
+            }
+            rules_obj = json_with_key(rules_obj, m.1, std.json.Value.from_f64(br_mm(v)))
+        }
+        let spokes = int(con, 14)
+        if spokes < 0 || spokes > 99 {
+            return refuse(BAD, "Invalid board design rules: min_resolved_spokes: value out of range")
+        }
+        rules_obj = json_with_key(rules_obj, "min_resolved_spokes", std.json.Value.from_i64(spokes))
+    }
+
+    // 2. predefined_sizes
+    if has(rules, 2) {
+        let ps = part(rules, 2)
+        let tw: Vec<std.json.Value> = [std.json.Value.from_f64(0.0)]
+        for sp in every(ps, 1) {
+            let sub = ps[sp.from..sp.to]
+            tw.push(std.json.Value.from_f64(br_mm(int(part(sub, 1), 1))))
+        }
+        ds_obj = json_with_key(ds_obj, "track_widths", json_list(tw))
+
+        let z_via = std.json.object()
+        z_via.push("diameter", std.json.Value.from_f64(0.0))
+        z_via.push("drill", std.json.Value.from_f64(0.0))
+        let vd: Vec<std.json.Value> = [z_via.finish()]
+        for sp in every(ps, 2) {
+            let sub = ps[sp.from..sp.to]
+            let o = std.json.object()
+            o.push("diameter", std.json.Value.from_f64(br_mm(int(part(sub, 1), 1))))
+            o.push("drill", std.json.Value.from_f64(br_mm(int(part(sub, 2), 1))))
+            vd.push(o.finish())
+        }
+        ds_obj = json_with_key(ds_obj, "via_dimensions", json_list(vd))
+
+        let z_dp = std.json.object()
+        z_dp.push("gap", std.json.Value.from_f64(0.0))
+        z_dp.push("via_gap", std.json.Value.from_f64(0.0))
+        z_dp.push("width", std.json.Value.from_f64(0.0))
+        let dp: Vec<std.json.Value> = [z_dp.finish()]
+        for sp in every(ps, 3) {
+            let sub = ps[sp.from..sp.to]
+            let o = std.json.object()
+            o.push("width", std.json.Value.from_f64(br_mm(int(part(sub, 1), 1))))
+            o.push("gap", std.json.Value.from_f64(br_mm(int(part(sub, 2), 1))))
+            o.push("via_gap", std.json.Value.from_f64(br_mm(int(part(sub, 3), 1))))
+            dp.push(o.finish())
+        }
+        ds_obj = json_with_key(ds_obj, "diff_pair_dimensions", json_list(dp))
+    }
+
+    // 3. solder_mask_paste
+    if has(rules, 3) {
+        let mp = part(rules, 3)
+        let mtc = int(part(mp, 3), 1)
+        if mtc < 0 || mtc > 25000000 {
+            return refuse(BAD, "Invalid board design rules: solder_mask_to_copper_clearance: value out of range")
+        }
+        rules_obj = json_with_key(rules_obj, "solder_mask_to_copper_clearance", std.json.Value.from_f64(br_mm(mtc)))
+        setup = br_setup_atom(move setup, "pad_to_mask_clearance", br_mm_atom(int(part(mp, 1), 1)))
+        setup = br_setup_atom(move setup, "solder_mask_min_width", br_mm_atom(int(part(mp, 2), 1)))
+        setup = br_setup_atom(move setup, "pad_to_paste_clearance", br_mm_atom(int(part(mp, 4), 1)))
+        let ratio = double(mp, 5)
+        setup = br_setup_atom(move setup, "pad_to_paste_clearance_ratio", "$ratio")
+        setup = br_setup_atom(move setup, "allow_soldermask_bridges_in_footprints", if uint(mp, 6) != 0 { "yes" } else { "no" })
+        setup_changed = true
+    }
+
+    // 4. teardrops
+    if has(rules, 4) {
+        let td = part(rules, 4)
+        let opt = std.json.object()
+        opt.push("td_onvia", std.json.Value.Bool(uint(td, 1) != 0))
+        opt.push("td_onpthpad", std.json.Value.Bool(uint(td, 2) != 0))
+        opt.push("td_onsmdpad", std.json.Value.Bool(uint(td, 3) != 0))
+        opt.push("td_ontrackend", std.json.Value.Bool(uint(td, 4) != 0))
+        opt.push("td_onroundshapesonly", std.json.Value.Bool(uint(td, 5) != 0))
+        if has(td, 7) { opt.push("td_ontjunction", std.json.Value.Bool(uint(td, 7) != 0)) }
+        ds_obj = json_with_key(ds_obj, "teardrop_options", json_list([opt.finish()]))
+
+        let tparams: Vec<std.json.Value> = []
+        for sp in every(td, 6) {
+            let sub = td[sp.from..sp.to]
+            let tgt = uint(sub, 1)
+            if tgt == 0 { continue }
+            let tname = match tgt {
+                1 => "td_round_shape",
+                2 => "td_rect_shape",
+                3 => "td_track_end",
+                4 => "td_t_junction",
+                _ => return refuse(BAD, "unknown teardrop target"),
+            }
+            let p = part(sub, 2)
+            let po = std.json.object()
+            po.push("td_target_name", std.json.Value.Str(tname))
+            po.push("td_enabled", std.json.Value.Bool(uint(p, 1) != 0))
+            po.push("td_maxlen", std.json.Value.from_f64(br_mm(int(part(p, 2), 1))))
+            po.push("td_maxheight", std.json.Value.from_f64(br_mm(int(part(p, 3), 1))))
+            po.push("td_length_ratio", std.json.Value.from_f64(double(p, 4)))
+            po.push("td_height_ratio", std.json.Value.from_f64(double(p, 5)))
+            po.push("td_width_to_size_filter_ratio", std.json.Value.from_f64(double(p, 6)))
+            po.push("td_curve_segcount", std.json.Value.from_i64(if uint(p, 7) != 0 { 5 } else { 0 }))
+            po.push("td_allow_use_two_tracks", std.json.Value.Bool(uint(p, 8) != 0))
+            po.push("td_on_pad_in_zone", std.json.Value.Bool(uint(p, 9) != 0))
+            tparams.push(po.finish())
+        }
+        if !tparams.is_empty() {
+            ds_obj = json_with_key(ds_obj, "teardrop_parameters", json_list(tparams))
+        }
+    }
+
+    // 5. via_protection
+    if has(rules, 5) {
+        let vp = part(rules, 5)
+        setup = br_setup_sides(move setup, "tenting", uint(vp, 1) != 0, uint(vp, 2) != 0)
+        setup = br_setup_sides(move setup, "covering", uint(vp, 3) != 0, uint(vp, 4) != 0)
+        setup = br_setup_sides(move setup, "plugging", uint(vp, 5) != 0, uint(vp, 6) != 0)
+        setup = br_setup_atom(move setup, "capping", if uint(vp, 7) != 0 { "yes" } else { "no" })
+        setup = br_setup_atom(move setup, "filling", if uint(vp, 8) != 0 { "yes" } else { "no" })
+        setup_changed = true
+    }
+
+    // 6. severities (validate every entry before mutating)
+    let sev_spans = every(rules, 6)
+    let sevs = std.json.object()
+    for sp in sev_spans {
+        let sub = rules[sp.from..sp.to]
+        let code = uint(sub, 1)
+        let sev = uint(sub, 2)
+        let sword = match sev {
+            1 => "warning",
+            2 => "error",
+            4 => "ignore",
+            _ => return refuse(BAD, "DRC severity must be error, warning, or ignore"),
+        }
+        for chk in CHECKS {
+            if chk.1 == code && !chk.0.is_empty() {
+                sevs.push(chk.0, std.json.Value.Str(sword))
+                break
+            }
+        }
+    }
+    if !sev_spans.is_empty() {
+        ds_obj = json_with_key(ds_obj, "rule_severities", sevs.finish())
+    }
+
+    // 7. exclusions
+    let ex_spans = every(rules, 7)
+    let ex_list: Vec<std.json.Value> = []
+    for sp in ex_spans {
+        if br_drc_exclusion_to_json(rules[sp.from..sp.to]) is .Some(v) {
+            ex_list.push(move v)
+        }
+    }
+    ds_obj = json_with_key(ds_obj, "drc_exclusions", json_list(ex_list))
+
+    ds_obj = json_with_key(ds_obj, "rules", move rules_obj)
+    board_obj = json_with_key(board_obj, "design_settings", move ds_obj)
+    root = json_with_key(root, "board", move board_obj)
+
+    if setup_changed {
+        let edits: Vec<kicad_doc.Edit> = [edit(s.docs[idx], kicad_doc.section_id("setup"), .Some(setup.pretty().trim()))]
+        if apply_edits(mut s.docs[idx], c, "SetBoardDesignRules", move edits) is .Some(err) { return err }
+    }
+    if !save_project_json(pro_path, root) {
+        return refuse(INTERNAL, "failed to write $pro_path")
+    }
+    rules_reply(s.docs[idx])
+}
+
+test "board_rules SetBoardDesignRules updates constraints, sizes, mask, via protection, and severities" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/br")?
+        std.sys.Fs.write("/br/b.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (setup (pad_to_mask_clearance 0.05)))"#))?
+        std.sys.Fs.write("/br/b.kicad_pro", std.bytes.of_str("{}"))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/br/b.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+
+        let dspec = std.bytes.Bytes.new()
+        put_uint(mut dspec, 1, DOC_PCB)
+        put_text(mut dspec, 4, "b.kicad_pcb")
+
+        // Invalid severity rejected
+        let bad_sev = std.bytes.Bytes.new()
+        put_uint(mut bad_sev, 1, 5)
+        put_uint(mut bad_sev, 2, 0)
+        let bad_rules = std.bytes.Bytes.new()
+        put_message(mut bad_rules, 6, bad_sev)
+        let bad_req = std.bytes.Bytes.new()
+        put_message(mut bad_req, 1, dspec.clone())
+        put_message(mut bad_req, 2, bad_rules)
+        let c0 = Call { kind: "kiapi.board.commands.SetBoardDesignRules", client: "test", actor: "test", arrived: 0, now: 0 }
+        assert handle_set_board_design_rules(mut s, c0, bad_req.view_of()).code == BAD
+
+        // Valid constraints + mask + via protection + severity
+        let con = std.bytes.Bytes.new()
+        put_distance(mut con, 4, 150000) // min_track_width = 0.15mm
+        put_int(mut con, 14, 3)          // min_resolved_spokes = 3
+        let mp = std.bytes.Bytes.new()
+        put_distance(mut mp, 1, 75000)   // mask_expansion = 0.075mm
+        put_bool(mut mp, 6, true)        // allow_soldermask_bridges_in_footprints
+        let vp = std.bytes.Bytes.new()
+        put_bool(mut vp, 1, false)       // tent_front = false
+        put_bool(mut vp, 7, true)        // cap = true
+        let sev = std.bytes.Bytes.new()
+        put_uint(mut sev, 1, 5)          // clearance
+        put_uint(mut sev, 2, 1)          // warning
+        let rmsg = std.bytes.Bytes.new()
+        put_message(mut rmsg, 1, con)
+        put_message(mut rmsg, 3, mp)
+        put_message(mut rmsg, 5, vp)
+        put_message(mut rmsg, 6, sev)
+        let req = std.bytes.Bytes.new()
+        put_message(mut req, 1, dspec)
+        put_message(mut req, 2, rmsg)
+        let rep = handle_set_board_design_rules(mut s, c0, req.view_of())
+        assert rep.words == ""
+        assert rep.code == OK
+        let got = part(rep.body.view_of(), 1)
+        assert int(part(part(got, 1), 4), 1) == 150000
+        assert int(part(got, 1), 14) == 3
+        assert int(part(part(got, 3), 1), 1) == 75000
+        assert uint(part(got, 3), 6) == 1
+        assert uint(part(got, 5), 1) == 0
+        assert uint(part(got, 5), 7) == 1
+    }
+}

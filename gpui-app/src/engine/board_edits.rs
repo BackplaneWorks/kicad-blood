@@ -17,6 +17,8 @@ pub(super) struct Batch {
     pub made: Vec<usize>,
     /// Sheets only: what is written may need junctions, or leave some without a purpose.
     pub join: bool,
+    /// Boards only: new pieces by their UUID, and the item that each was a part of. They go into its group.
+    pub born: Vec<(String, u64)>,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -151,6 +153,8 @@ pub(super) fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
                 }
                 // Both use GetPosition() in board coordinates, even inside a footprint.
                 "barcode" | "image" => map_points(c, f),
+                // KiCad writes a dimension's points and text in board coordinates too.
+                "dimension" => move_to(c, f),
                 "property" | "fp_text" | "fp_text_box" => {
                     if let Some(rc) = c.get_mut("render_cache") {
                         map_render_cache(rc, f);
@@ -354,9 +358,6 @@ pub(super) fn flip_pad(pad: &mut Sexpr) {
 
 /// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
 pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
-    if let Some(odd) = fp.items().iter().find(|c| c.key() == "dimension") {
-        return Err(format!("Footprints with a {} cannot be flipped yet", odd.key()));
-    }
     move_to(fp, &|p| [2. * x - p[0], p[1]]);
     let half = |a: f64| 180. - a;
     if let Some(t) = fp.get_mut("transform") {
@@ -409,6 +410,9 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 }
             }
             "barcode" => plates::flip(c),
+            // Moved already. Its text goes round with the footprint. KiCad 17.4 turns the height of a horizontal
+            // or vertical one the other way, which leaves its line on the wrong side of what it measures.
+            "dimension" => flip_dimension(c, half),
             // FOOTPRINT::Flip mirrors drawings top-to-bottom and then turns the
             // footprint 180 degrees. move_to already reflected the board centre.
             "image" => pictures::flip_in_footprint(c)?,
@@ -449,6 +453,22 @@ fn flip_hatch(zone: &mut Sexpr, axis: f64) {
         turn(o);
     }
 }
+/// What is left to do for a dimension whose points are mirrored left to right already. `angle` is for its text.
+fn flip_dimension(n: &mut Sexpr, angle: impl Fn(f64) -> f64) {
+    let vertical = n.get("orientation").is_some_and(|o| o.num(0) == Some(1.));
+    if n.get("type").is_some_and(|t| t.arg(0) == "aligned" || vertical) {
+        if let Some(h) = n.get("height").and_then(|h| h.num(0)) {
+            n.set(list("height", [num(-h)]));
+        }
+    }
+    if let Some(t) = n.get_mut("gr_text") {
+        map_angle(t, angle);
+        flip_text(t);
+        // KiCad draws the letters anew.
+        t.items_mut().retain(|c| c.key() != "render_cache");
+    }
+    settle_text(n);
+}
 /// Any other board item, left to right about `x`.
 fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
     let kind = n.key().to_string();
@@ -471,18 +491,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
         "gr_ellipse" | "gr_ellipse_arc" => ellipses::mirror(n, Mirror::Horizontal),
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
-        "dimension" => {
-            let vertical = n.get("orientation").is_some_and(|o| o.num(0) == Some(1.));
-            let across = n.get("type").is_some_and(|t| t.arg(0) == "aligned" || vertical);
-            if across {
-                if let Some(h) = n.get("height").and_then(|h| h.num(0)) {
-                    n.set(list("height", [num(-h)]));
-                }
-            }
-            if let Some(t) = n.get_mut("gr_text") {
-                map_angle(t, |a| 180. - a);
-            }
-        }
+        "dimension" => flip_dimension(n, |a| -a),
         _ => {}
     }
     Ok(())
@@ -778,7 +787,10 @@ impl Doc {
                     self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
-            Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,
+            Edit::Drag { ids, delta } => batch = match self.drag_block(ids, *delta)? {
+                Some(block) => block,
+                None => self.drag(ids, *delta)?,
+            },
             Edit::Zone { points, spec, .. } if self.kind == KB_DOC_SCHEMATIC && spec.keepout.is_some() => {
                 batch.put.push(sheet_rule_area::make(points)?);
             }
@@ -932,7 +944,10 @@ impl Doc {
     }
 
     /// Commit a batch as one undoable step. Gives the ids of what it wrote.
-    pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
+    pub(super) fn commit_batch(&mut self, actor: &str, label: &str, mut batch: Batch) -> R<Vec<u64>> {
+        if self.kind == KB_DOC_BOARD {
+            self.settle_groups(&mut batch)?;
+        }
         let mut keys = vec![];
         for n in &batch.put {
             let identity = identity(n);
@@ -1409,6 +1424,43 @@ pub(super) fn bend(fixed: XY, from: XY, to: XY, board: bool) -> Vec<XY> {
 fn anchor(n: &Sexpr) -> Option<XY> {
     n.get("transform").and_then(|t| t.xy("translate")).or_else(|| n.xy("at")).or_else(|| n.xy("center"))
 }
+/// Pictures, barcodes and dimensions of a footprint are written in board coordinates. Turn them `by` degrees
+/// about where it was, and take them to where it is now.
+pub(super) fn carry(fp: &mut Sexpr, was: XY, by: f64, now: XY) -> R<()> {
+    let along = [now[0] - was[0], now[1] - was[1]];
+    for c in fp.items_mut() {
+        match c.key() {
+            "image" => pictures::turn(c, was, by)?,
+            "barcode" => {
+                map_points(c, &rotate_ccw(was, by));
+                map_angle(c, |a| a + by);
+            }
+            "dimension" => {
+                map_points(c, &rotate_ccw(was, by));
+                if let Some(t) = c.get_mut("gr_text") {
+                    map_angle(t, |a| a + by);
+                    t.items_mut().retain(|c| c.key() != "render_cache");
+                }
+                settle_text(c);
+            }
+            _ => continue,
+        }
+        shift(c, along);
+    }
+    Ok(())
+}
+/// The text of a dimension says what it measures and goes where its settings put it, as KiCad does after
+/// every change. A horizontal one measures something else once its footprint has turned.
+fn settle_text(n: &mut Sexpr) {
+    let Some(mut d) = dimensions::Dimension::read(n) else { return };
+    d.settle();
+    let Some(t) = n.get_mut("gr_text") else { return };
+    t.items_mut()[1] = quote(&d.words.text);
+    if let Some(at) = t.get_mut("at") {
+        (at.items_mut()[1], at.items_mut()[2]) = (num(d.words.at[0]), num(d.words.at[1]));
+        set_angle(at, turned(d.words.angle));
+    }
+}
 /// Pads and texts store their angle on the board, so they turn with the footprint.
 fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
@@ -1420,13 +1472,7 @@ fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
         map_angle(fp, |_| angle);
     }
     if let Some(origin) = origin {
-        for picture in fp.items_mut().iter_mut().filter(|c| pictures::is(c)) {
-            pictures::turn(picture, origin, by)?;
-        }
-        for barcode in fp.items_mut().iter_mut().filter(|c| c.key() == "barcode") {
-            map_points(barcode, &rotate_ccw(origin, by));
-            map_angle(barcode, |a| a + by);
-        }
+        carry(fp, origin, by, origin)?;
     }
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
         if c.key() == "fp_text_box" {

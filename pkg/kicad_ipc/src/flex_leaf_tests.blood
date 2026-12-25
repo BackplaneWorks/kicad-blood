@@ -30,3 +30,36 @@ test "a folded board comes first in an assembly with all its solids" {
         assert text.is_empty() || text.contains("requires a board structure with bend definitions")
     }
 }
+
+test "parts of a folded board go with it, and none may stand in a bend" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let s = meta_test_server("/board.kicad_pcb")
+        let cube = kicad_cli.step.export_step_default(kicad_cli.model.parse_board(std.sys.Fs.read_text("/board.kicad_pcb") ?? "", "cube"))
+        std.sys.Fs.write("/cube.step", std.bytes.of_str(cube)) ?? ()
+        std.sys.Fs.write("/mesh.wrl", std.bytes.of_str("#VRML V2.0 utf8\n")) ?? ()
+        let build = flex_build()
+        std.sys.Fs.write("/flex.kicad_pcb.backplane.json", std.bytes.of_str(build)) ?? ()
+        let call = meta_call("kiapi.backplane.ExportAssemblyStep", "human")
+        // The board stays left of x = 10, bends for 3.14 mm at most and stands upright beyond.
+        for (x, model, folded, why) in [
+            ("30", "/cube.step", "true", ""), ("5", "/cube.step", "true", ""), ("11", "/cube.step", "false", ""),
+            ("11", "/cube.step", "true", "Cannot place component P1 in a bend strip."), ("30", "/mesh.wrl", "true", "Cannot use VRML models"),
+            ("30", "/mesh.wrl", "false", "Cannot use VRML models"), ("30", "/gone.step", "true", "")
+        ] {
+            let part = "(footprint \"x:p\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000021\") (at $x 10) (property \"Reference\" \"P1\" (at 0 0) (layer \"F.SilkS\") (uuid \"00000000-0000-4000-8000-000000000022\")) (attr smd) (model \"$model\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))"
+            let board = "(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (44 \"Edge.Cuts\" user)) $part)"
+            std.sys.Fs.write("/flex.kicad_pcb", std.bytes.of_str(board)) ?? ()
+            let body = std.bytes.Bytes.new()
+            put_text(mut body, 2, "{\"instances\":[{\"id\":\"F\",\"kind\":\"board\",\"source\":\"/flex.kicad_pcb\",\"folded\":$folded}]}")
+            put_text(mut body, 3, "/parts.step")
+            let reply = handle_assembly(s, call, body.view_of())
+            assert uint(reply.body.view_of(), 1) == (if why.is_empty() { 1u64 } else { 2u64 })
+            assert text(reply.body.view_of(), 5).contains(why)
+            if !why.is_empty() { continue }
+            let data = std.sys.Fs.read_text("/parts.step") ?? ""
+            assert data.contains("'P1'") == !model.contains("gone")
+            // Upright, the part's own z runs along the board's x.
+            assert data.contains("DIRECTION('',(-1.000000000000000,0.000000000000000,") || data.contains("DIRECTION('',(1.000000000000000,0.000000000000000,") || x != "30" || model.contains("gone")
+        }
+    }
+}

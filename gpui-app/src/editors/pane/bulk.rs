@@ -431,7 +431,9 @@ impl Form {
                 if to.is_empty() {
                     return Err("Choose where a layer goes".into());
                 }
-                let moved = |l: &Line| !matches!(l.class, Class::Through | Class::Footprint) && l.layers.iter().any(|y| to.contains_key(y));
+                let moved = |l: &Line| !matches!(l.class, Class::Through | Class::Footprint)
+                    // The mask over an exposed track goes where its copper does.
+                    && l.layers.iter().any(|y| to.contains_key(y) && (l.class != Class::Track || y.ends_with(".Cu")));
                 let n = self.lines.iter().filter(|l| moved(l)).count();
                 if n == 0 {
                     return Err("Nothing is on these layers".into());

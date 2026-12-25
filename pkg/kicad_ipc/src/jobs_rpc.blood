@@ -539,20 +539,27 @@ priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8],
         }
         let bdir = std.path.parent(board_path) catch { _ => "." }
         let sel = kicad_cli.models3d_glb.Selection {}
-        if folded && (fmt > 2 || !board_only || no_board_body) { return job_err("a folded board can only be exported to STEP without components so far") }
+        if folded && fmt > 2 { return job_err("a folded board can only be exported to STEP so far") }
         if fmt == 0 || fmt == 1 || fmt == 2 {
             let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(out_path), timestamp: kicad_cli.plot.timestamp() }
             let layout = kicad_cli.gerber.load_structure(board_path) ?? pcbnew.structure.Structure {}
-            let step = if board_only && (folded || !pcbnew.structure.is_empty(layout)) {
-                let solids = kicad_cli.step.flex_solids(model, raw, layout, if folded { .Some(1.0) } else { .None }, use_drill_origin) catch {
+            let flex: Option<kicad_cli.step.FlexBoard> = .None
+            if folded || !pcbnew.structure.is_empty(layout) {
+                flex = .Some(kicad_cli.step.flex_board(model, raw, layout, if folded { .Some(1.0) } else { .None }, use_drill_origin) catch {
                     pcbnew.structure.Bad { why } => return job_err(why)
-                }
-                kicad_cli.step.export_solids(model.name, solids, file)
+                })
+            }
+            let step = if board_only && flex is .Some(made) {
+                kicad_cli.step.export_solids(model.name, made.solids, file)
             } else if board_only {
                 kicad_cli.step.export_step(model, sopts, file)
             } else {
                 provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
-                    let (txt, _) = kicad_cli.step.assembly_step(model, raw, bdir, no_dnp, subst_models, use_drill_origin, no_board_body, sel, file)
+                    let (txt, _) = kicad_cli.step.assembly_step(model, raw, bdir, no_dnp, subst_models, use_drill_origin, no_board_body, sel, file, false, flex)
+                    if txt.is_empty() {
+                        let why = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+                        if !why.trim().is_empty() { return job_err(why.trim()) }
+                    }
                     txt
                 }
             }
@@ -694,7 +701,7 @@ priv struct TaskRecord {
     result_body: std.bytes.Bytes
 }
 
-priv const JOBS_TASK_COMMANDS: [(str, str, bool); 21] = [
+priv const JOBS_TASK_COMMANDS: [(str, str, bool); 24] = [
     ("kiapi.board.tasks.StartRefillZonesTask", "kiapi.common.tasks.StartTaskResponse", true),
     ("kiapi.board.tasks.StartDrcTask", "kiapi.common.tasks.StartTaskResponse", true),
     ("kiapi.board.tasks.GetDrcTaskResult", "kiapi.board.tasks.DrcTaskResult", false),
@@ -703,12 +710,15 @@ priv const JOBS_TASK_COMMANDS: [(str, str, bool); 21] = [
     ("kiapi.common.tasks.GetTaskStatus", "kiapi.common.tasks.TaskStatusResponse", false),
     ("kiapi.backplane.embed.RunChecks", "kiapi.backplane.embed.RunChecksResponse", true),
     ("kiapi.board.commands.ImportSpecctraSession", "kiapi.board.commands.ImportSpecctraSessionResponse", true),
+    ("kiapi.board.commands.SetBoardDesignRules", "kiapi.board.commands.BoardDesignRulesResponse", true),
     ("kiapi.common.commands.AddLibraryTableEntry", "kiapi.common.types.LibraryCommandStatus", true),
     ("kiapi.common.commands.UpdateLibraryTableEntry", "kiapi.common.types.LibraryCommandStatus", true),
     ("kiapi.common.commands.DeleteLibraryTableEntry", "kiapi.common.types.LibraryCommandStatus", true),
     ("kiapi.common.commands.ReloadLibrary", "kiapi.common.types.LibraryCommandStatus", false),
     ("kiapi.common.commands.LoadAllLibraries", "kiapi.common.types.LibraryCommandStatus", false),
     ("kiapi.common.commands.SearchLibraries", "kiapi.common.commands.SearchLibrariesResponse", false),
+    ("kiapi.common.commands.GetLibraryItems", "kiapi.common.commands.LibraryItemsResponse", false),
+    ("kiapi.common.commands.FocusOnItems", "google.protobuf.Empty", false),
     ("kiapi.common.commands.UpdateBoardFromSchematic", "kiapi.common.commands.ForwardAnnotationResponse", true),
     ("kiapi.common.commands.UpdateSchematicFromBoard", "kiapi.common.commands.BackAnnotationResponse", true),
     ("kiapi.backplane.AnnotateSchematic", "kiapi.backplane.AnnotateSchematicResponse", true),
@@ -884,6 +894,9 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     if dispatch_sch_workflow(mut s, c, body) is .Some(reply) { return .Some(reply) }
     if dispatch_annotation(mut s, c, body) is .Some(reply) { return .Some(reply) }
     if dispatch_lib_manage(s, c, body) is .Some(reply) { return .Some(reply) }
+    if c.kind == "kiapi.board.commands.SetBoardDesignRules" {
+        return .Some(handle_set_board_design_rules(mut s, c, body))
+    }
     if c.kind == "kiapi.board.commands.ImportSpecctraSession" {
         let doc = part(body, 1)
         let .Some(idx) = find_doc(s, DOC_PCB, text(doc, 4)) else { return .Some(unhandled(c.kind)) }

@@ -1,0 +1,83 @@
+namespace kicad_cli.import_job
+
+// The footprint library that goes with an imported board, and its line in the project's table.
+
+const TABLE: str = "fp-lib-table"
+
+/// Makes the project's library of the board's footprints beside the board and links them to it, as KiCad does.
+/// Returns what KiCad says of it.
+fn library(mut b: kicad_import.Board, board: str, source: str, kept: [kicad_import.Kept]) -> Vec<kicad_import.Note> needs { std.sys.Fs, std.sys.Env } {
+    let nick = "${stem_of(source)}-import-fps"
+    let was: Vec<(str, str)> = []
+    for f in b.foots { was.push((if f.name.is_empty() { "" } else { f.lib.clone() }, f.name.clone())) }
+    let (items, notes) = b.make_library(nick, kept)
+    if items.is_empty() { return [] }
+    let folder = kicad_cli.paths.parent(board)
+    let here = kicad_cli.paths.join(folder, TABLE)
+    let home = kicad_cli.paths.join(folder, "$nick.pretty")
+    let table = std.sys.Fs.read_text(here) ?? ""
+    let named = "(name ${kicad_sexpr.quote(nick)})"
+    let row = "(lib $named (type \"KiCad\") (uri ${kicad_sexpr.quote("$${KIPRJMOD}/$nick.pretty")}) (options \"kicad_import_cache=1\") (descr \"\"))"
+    let managed = false
+    let wrong = ""
+    if table.contains(named) {
+        for line in table.split("\n") { if line.contains(named) && line.contains("kicad_import_cache") { managed = true } }
+        if !managed { wrong = "A footprint library named '$nick' is already registered; leaving imported footprints unresolved." }
+    }
+    let there = std.sys.Fs.exists(home) ?? false
+    if wrong.is_empty() && !managed && there { wrong = "A library already exists at '$home'; leaving imported footprints unresolved." }
+    let folder = kicad_cli.paths.parent(home)
+    if wrong.is_empty() && !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) {
+        wrong = "Error writing imported footprint cache '$nick': Cannot create footprint library '$home.tmp'."
+    }
+    if wrong.is_empty() && !published(home, items, there) { wrong = "Could not publish imported footprint cache to '$home'." }
+    if wrong.is_empty() && !managed {
+        let rows = if table.is_empty() { "(fp_lib_table\n\t(version 7)\n)\n" } else { table }
+        let end = rows.len()
+        while end > 0 && rows.byte(end - 1) != ')' { end -= 1 }
+        if end > 0 { end -= 1 }
+        // KiCad keeps the table as it was beside the new one.
+        if !table.is_empty() { std.sys.Fs.write("$here.bak", std.bytes.of_str(table)) catch { _ => {} } }
+        std.sys.Fs.write_atomic(here, std.bytes.of_str("${rows[0..end]}\t$row\n)\n")) catch { _ => { wrong = "Error saving project footprint library table; imported footprints left unresolved." } }
+    }
+    let out: Vec<kicad_import.Note> = []
+    for n in notes { if n.weight == 0 || wrong.is_empty() { out.push(n.clone()) } }
+    if !wrong.is_empty() {
+        out.push(kicad_import.Note { weight: 2, text: wrong })
+        for i in 0..was.len() { b.foots[i].lib = was[i].0.clone(); b.foots[i].name = was[i].1.clone() }
+    }
+    out
+}
+
+/// Empties a library an import made before and takes it away. One that holds anything but footprints stays.
+fn cleared(home: str) -> bool needs { std.sys.Fs } {
+    let names = std.sys.Fs.list(home) catch { _ => return false }
+    for n in names { if !n.name.ends_with(".kicad_mod") { return false } }
+    for n in names { std.sys.Fs.remove(kicad_cli.paths.join(home, n.name)) catch { _ => return false } }
+    std.sys.Fs.remove(home) catch { _ => return false }
+    true
+}
+
+/// Writes the library next to where it goes and puts it there when it is whole.
+fn published(home: str, items: [kicad_import.Item], replace: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let side = "$home.tmp"
+    if (std.sys.Fs.exists(side) ?? false) && !cleared(side) { return false }
+    std.sys.Fs.make_dir_all(side) catch { _ => return false }
+    let top = kicad_sexpr.tree("(kicad_footprint_lib (version 20261031) (generator \"kicad_footprint_editor\") (generator_version \"10.99\"))") catch { _ => return false }
+    for i in items {
+        let text = i.text.clone()
+        if text.contains("(face ") {
+            // Letters are worked out on a board, with the footprint where it was found but unturned.
+            let head = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)) "
+            if kicad_cli.plot.lettered(home, "$head$text)") is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
+        }
+        let t = (kicad_sexpr.tree(text) catch { _ => return false }).without(["transform"])
+        let parts = top.items().clone()
+        parts.push(kicad_cli.upgrade.saved_footprint(t, "footprint ${i.name}"))
+        let whole: kicad_sexpr.Tree = .List(move parts)
+        std.sys.Fs.write(kicad_cli.paths.join(side, "${i.name}.kicad_mod"), std.bytes.of_str(whole.pretty())) catch { _ => return false }
+    }
+    if replace && !cleared(home) { return false }
+    std.sys.Fs.rename(side, home) catch { _ => return false }
+    true
+}

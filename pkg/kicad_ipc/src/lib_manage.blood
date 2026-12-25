@@ -393,6 +393,72 @@ priv fn lib_search_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> R
     good("kiapi.common.commands.SearchLibrariesResponse", move out)
 }
 
+priv fn lib_get_items_in(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let typ = uint(body, 1)
+    if typ < 1 || typ > 3 { return unhandled("kiapi.common.commands.GetLibraryItems") }
+    let wanted: Set<str> = Set.new()
+    for sp in every(body, 2) {
+        let nick = std.bytes.to_str(body[sp.from..sp.to]) ?? ""
+        if !nick.is_empty() { wanted.insert(nick) }
+    }
+    let fname = lib_table_filename(typ)
+    let rows: Vec<RpcLibRow> = []
+    let index: Map<str, u64> = Map.new()
+    let global = kicad_cli.erc.global_table(home, fname)
+    let _ = rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0)
+    if !dir.is_empty() {
+        let _ = rpc_lib_rows(mut rows, mut index, home, dir, kicad_cli.paths.join(dir, fname), 2, false, 0)
+    }
+    let out = std.bytes.Bytes.new()
+    for r in rows {
+        if r.disabled { continue }
+        if !wanted.is_empty() && !wanted.contains(r.name) { continue }
+        let expanded = home.path(r.uri, dir)
+        if typ == 2 {
+            let entries = std.sys.Fs.list(expanded) catch { _ => [] }
+            let names: Vec<str> = []
+            for de in entries {
+                if de.name.ends_with(".kicad_mod") {
+                    names.push(de.name[0..de.name.len() - 10].clone())
+                }
+            }
+            names.sort()
+            for item in names {
+                let lid = std.bytes.Bytes.new()
+                put_text(mut lid, 1, r.name)
+                put_text(mut lid, 2, item)
+                put_message(mut out, 1, lid)
+            }
+        } else if typ == 1 {
+            let raw = std.sys.Fs.read_text(expanded) catch { _ => continue }
+            let names = lib_scan_symbols(raw)
+            names.sort()
+            for item in names {
+                let lid = std.bytes.Bytes.new()
+                put_text(mut lid, 1, r.name)
+                put_text(mut lid, 2, item)
+                put_message(mut out, 1, lid)
+            }
+        } else if typ == 3 {
+            let entries = std.sys.Fs.list(expanded) catch { _ => [] }
+            let names: Vec<str> = []
+            for de in entries {
+                if de.name.ends_with(".kicad_block") {
+                    names.push(de.name[0..de.name.len() - 12].clone())
+                }
+            }
+            names.sort()
+            for item in names {
+                let lid = std.bytes.Bytes.new()
+                put_text(mut lid, 1, r.name)
+                put_text(mut lid, 2, item)
+                put_message(mut out, 1, lid)
+            }
+        }
+    }
+    good("kiapi.common.commands.LibraryItemsResponse", move out)
+}
+
 priv fn dispatch_lib_manage(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
     let dir = if s.docs.is_empty() { "" } else { trim_trailing_slash(s.docs[0].dir) }
     match c.kind {
@@ -402,6 +468,8 @@ priv fn dispatch_lib_manage(s: Server, c: Call, body: [u8]) -> Option<Reply> nee
         "kiapi.common.commands.ReloadLibrary" => .Some(lib_reload_in(lib_manage_home(), dir, body)),
         "kiapi.common.commands.LoadAllLibraries" => .Some(lib_load_all_in(body)),
         "kiapi.common.commands.SearchLibraries" => .Some(lib_search_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.GetLibraryItems" => .Some(lib_get_items_in(lib_manage_home(), dir, body)),
+        "kiapi.common.commands.FocusOnItems" => .Some(refuse(UNIMPLEMENTED, "FocusOnItems is not available in headless mode")),
         _ => .None,
     }
 }
@@ -476,6 +544,19 @@ test "lib_manage Add/Update/Delete, Reload, LoadAll, and SearchLibraries match K
         assert hits.len() == 1
         let h0 = sr.body.view_of()[hits[0].from..hits[0].to]
         assert text(h0, 1) == "MyLib" && text(h0, 2) == "R_0603"
+
+        // GetLibraryItems on footprints (sorted, filtered, unknown, invalid type)
+        let gq = std.bytes.Bytes.new()
+        put_uint(mut gq, 1, 2)
+        put_text(mut gq, 2, "MyLib")
+        let gr = lib_get_items_in(home, "/prj", gq.view_of())
+        assert gr.code == OK
+        let gitems = every(gr.body.view_of(), 1)
+        assert gitems.len() == 2
+        assert text(gr.body.view_of()[gitems[0].from..gitems[0].to], 2) == "C_0402"
+        assert text(gr.body.view_of()[gitems[1].from..gitems[1].to], 2) == "R_0603"
+        let gbad = std.bytes.Bytes.new()
+        assert lib_get_items_in(home, "/prj", gbad.view_of()).code == UNHANDLED
 
         // Delete entry -> LCS_OK, second delete -> LCS_NOT_FOUND
         let del_req = std.bytes.Bytes.new()

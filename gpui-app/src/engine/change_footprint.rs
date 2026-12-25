@@ -264,17 +264,27 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
     }
     let pad_changes = tie_pads(&old_pads, &mut new_pads, origin);
 
+    // These are in board coordinates, and `new` stands at the board's origin.
+    let on_board = |c: &Sexpr| matches!(c.key(), "barcode" | "image" | "dimension");
+    let there = out.at(&["transform", "translate"]).or_else(|| out.get("at"));
+    let there = there.map_or([0.; 2], |p| [p.num(0).unwrap_or(0.), p.num(1).unwrap_or(0.)]);
+
     // What is the same stays as the board has it, and where it is in the file.
     let evens: Vec<(usize, Sexpr)> = out.items().iter().enumerate().filter(|(_, c)| is_drawing(c)).map(|(i, c)| (i, even(c, turn))).collect();
     let mut stays = vec![false; out.items().len()];
     let mut fresh = vec![];
     let mut taken = new_pads.into_iter();
     for c in new.items().iter().filter(|c| is_drawing(c)) {
-        let tied = if c.key() == "pad" { taken.next().ok_or("Lost a pad")? } else { c.clone() };
-        let shape = even(c, turn);
+        let mut tied = if c.key() == "pad" { taken.next().ok_or("Lost a pad")? } else { c.clone() };
+        if on_board(&tied) {
+            board_edits::shift(&mut tied, there);
+        }
+        let shape = even(if on_board(c) { &tied } else { c }, turn);
+        // Turned and rounded once here and once by KiCad.
+        let by = if on_board(c) { 2.1e-6 } else { 0.9e-6 };
         let free = |i: &usize| !stays[*i];
         // Two pads that look alike keep apart by their place, which is part of the look.
-        match evens.iter().filter(|(i, _)| free(i)).find(|(_, e)| alike(e, &shape)) {
+        match evens.iter().filter(|(i, _)| free(i)).find(|(_, e)| within(e, &shape, by)) {
             Some(&(i, _)) => stays[i] = true,
             None => fresh.push(tied),
         }

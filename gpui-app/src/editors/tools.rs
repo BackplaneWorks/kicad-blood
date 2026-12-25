@@ -672,6 +672,7 @@ pub trait Picker {
 }
 
 const PAIR_BLOCKED: &str = "The pair cannot get here within the rules";
+const BLOCK_BLOCKED: &str = "There is no room for it there. Ctrl+click puts it down anyway";
 const NO_ROOM: &str = "There is no room for this stack here";
 const BLOCKED: &str = "The track cannot get here within the rules";
 
@@ -1251,6 +1252,10 @@ impl Tools {
         let on = self.held.is_none() && self.each.is_none() && (drag || !picked) && !self.selection.is_empty();
         on.then(|| (self.ids(), if picked { from } else { self.grabbed }, self.free))
     }
+    /// Whether it is dragged with what is joined to it, not only moved.
+    pub fn drags(&self) -> bool {
+        matches!(self.phase, Phase::Carry { drag: true, .. })
+    }
     /// What was picked up stays where it is.
     pub fn let_go(&mut self) {
         (self.pulled, self.held, self.dragged) = (None, None, None);
@@ -1267,7 +1272,8 @@ impl Tools {
     }
     /// Where there is no room it stays as it last was.
     pub fn led(&mut self, lead: Dragged) {
-        if lead.clear {
+        // A block is shown where it would lie all the same.
+        if lead.clear || self.has_hold().is_some_and(|h| h.block().is_some()) {
             self.dragged = Some(lead);
         }
     }
@@ -1643,6 +1649,11 @@ impl Tools {
                 self.cancel();
                 return vec![];
             }
+            // As in KiCad, Ctrl puts a block down where it has no room.
+            if !mods.ctrl && self.has_hold().is_some_and(|h| h.block().is_some()) && self.dragged.as_ref().is_some_and(|d| !d.clear) {
+                doc.refuse(BLOCK_BLOCKED);
+                return vec![];
+            }
             return self.drop_carried();
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
@@ -2006,7 +2017,7 @@ impl Tools {
         };
         let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
         self.pulled = None;
-        if held.is_some() && !copy {
+        if held.is_some_and(|h| h.block().is_none()) && !copy {
             let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone });
             return edit.into_iter().collect();
         }
@@ -2231,7 +2242,14 @@ impl Tools {
             }
             Phase::Carry { .. } if self.has_hold().is_some() => {
                 let Some(lead) = &self.dragged else { return vec![] };
-                let mut out: Vec<Item> = lead.runs.iter().flat_map(|(layer, width, points)| run(points, *width, color(layer))).collect();
+                let block = self.has_hold().and_then(|h| h.block());
+                let shade = |layer: &str| if lead.clear { color(layer) } else { 0xffe14dff };
+                let mut out: Vec<Item> = lead.runs.iter().flat_map(|(layer, width, points)| run(points, *width, shade(layer))).collect();
+                if let (Some(ids), Phase::Carry { from, .. }) = (block, &self.phase) {
+                    let (d, ids) = (sub(lead.to, *from), ids.iter().collect::<std::collections::HashSet<_>>());
+                    let tint = |c: u32| if lead.clear { (c & !0xff) | 0xb0 } else { 0xffe14db0 };
+                    out.extend(items.iter().filter(|i| ids.contains(&i.id)).map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: tint(i.color), ..*i }));
+                }
                 out.extend(lead.vias.iter().map(|(at, size)| item(0xd0d0d0c0, Shape::Circle(*at, size / 2., 0.))));
                 out.extend(lead.pushed.iter().map(giving_way));
                 out
@@ -2504,6 +2522,30 @@ mod tests {
         assert_eq!(t.ids(), [2]);
         click(&mut t, [50., 50.], 1, NONE);
         assert!(t.selection.is_empty());
+    }
+
+    #[test]
+    fn a_block_without_room_waits_for_ctrl() {
+        #[derive(Default)]
+        struct Says(usize);
+        impl Picker for Says {
+            fn hit(&mut self, _: XY) -> Option<u64> { Some(1) }
+            fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+            fn refuse(&mut self, _: &str) { self.0 += 1 }
+        }
+        let mut says = Says::default();
+        let mut t = Tools::default();
+        t.point([0., 0.]);
+        t.pick_up(true, false, &mut says);
+        assert!(t.drags() && t.to_hold().is_some());
+        t.take_hold(Some(Held::block_of(vec![1])));
+        t.moved([5., 0.], 0.1);
+        t.led(Dragged { aim: [5., 0.], to: [5., 0.], clear: false, ..Dragged::default() });
+        assert!(t.down([5., 0.], [5., 0.], 1, NONE, &mut says).is_empty());
+        assert!(says.0 == 1 && t.drags(), "it is still in hand");
+        assert_eq!(t.down([5., 0.], [5., 0.], 1, Mods { shift: false, ctrl: true }, &mut says), [Edit::Drag { ids: vec![1], delta: [5., 0.] }]);
+        assert!(!t.drags());
     }
 
     #[test]

@@ -1,0 +1,430 @@
+namespace kicad_import
+
+// The library KiCad makes of the footprints on an imported board: one of each, and one more for each placed version that differs.
+
+/// KiCad takes places this close for the same.
+const SLACK: i64 = 10
+
+/// A footprint the way a library has it, and what two of them must share to be the same.
+struct Flat { foot: Foot, wide: i64, high: i64, angle: f64, back: bool }
+
+struct Reach4 { x0: i64, y0: i64, x1: i64, y1: i64, any: bool }
+
+fn Reach4.meet(mut r: Reach4, x: i64, y: i64) {
+    if !r.any { r.x0 = x; r.x1 = x; r.y0 = y; r.y1 = y; r.any = true; return }
+    r.x0 = std.num.min(r.x0, x); r.x1 = std.num.max(r.x1, x); r.y0 = std.num.min(r.y0, y); r.y1 = std.num.max(r.y1, y)
+}
+fn Reach4.around(mut r: Reach4, a: kicad_plot.P, b: kicad_plot.P, room: i64) {
+    r.meet(std.num.min(a.x, b.x) - room, std.num.min(a.y, b.y) - room)
+    r.meet(std.num.max(a.x, b.x) + room, std.num.max(a.y, b.y) + room)
+}
+
+/// The layer on the other side of a board with `copper` layers.
+fn other_side(k: i64, copper: i64) -> i64 {
+    if is_inner(k) { return if copper >= 4 { IN1_CU + 2 * std.num.min(std.num.max(copper - 3 - (k - IN1_CU) / 2, 0), copper - 3) } else { k } }
+    match k {
+        0 => 2, 2 => 0, 1 => 3, 3 => 1, 5 => 7, 7 => 5, 9 => 11, 11 => 9, 13 => 15, 15 => 13, 29 => 31, 31 => 29, 33 => 35, 35 => 33, _ => k,
+    }
+}
+
+fn Layers.over(s: Layers, copper: i64) -> Layers {
+    let out = NO_LAYERS
+    for k in s.list() { out.put(other_side(k, copper)) }
+    out
+}
+
+fn sided(k: i64) -> bool { is_copper(k) || (k >= 1 && k <= 15) || (k >= B_YARD && k <= F_FAB) }
+
+fn mirrored(p: kicad_plot.P, back: bool) -> kicad_plot.P { if back { pt(p.x, -p.y) } else { p } }
+
+fn Ring.laid(r: Ring, f: Foot) -> Ring {
+    let out = r.clone()
+    for i in 0..out.nodes.len() {
+        let n = out.nodes[i]
+        out.nodes[i] = Node { p: mirrored(f.inside(n.p), f.back), m: mirrored(f.inside(n.m), f.back), e: mirrored(f.inside(n.e), f.back), round: n.round }
+    }
+    out
+}
+
+fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
+    let out = d.clone()
+    out.net = 0
+    out.a = mirrored(f.inside(d.a), f.back); out.m = mirrored(f.inside(d.m), f.back); out.b = mirrored(f.inside(d.b), f.back)
+    out.c = .None
+    if f.back {
+        out.layer = other_side(d.layer, copper)
+        if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
+    }
+    for i in 0..d.rings.len() { out.rings[i] = d.rings[i].laid(f) }
+    out
+}
+
+/// A shape in a pad, on the pad's other side.
+fn Drawn.over(d: Drawn) -> Drawn {
+    let out = d.clone()
+    out.a.y = -d.a.y; out.m.y = -d.m.y; out.b.y = -d.b.y
+    if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
+    for i in 0..d.rings.len() { for j in 0..d.rings[i].nodes.len() { let n = d.rings[i].nodes[j]; out.rings[i].nodes[j] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
+    out
+}
+
+fn Words.laid(w: Words, f: Foot, copper: i64) -> Words {
+    let out = w.clone()
+    out.at = mirrored(f.inside(w.at), f.back)
+    out.angle = turned(w.angle - f.angle)
+    if f.back {
+        out.angle = turned(180.0 - out.angle)
+        out.layer = other_side(w.layer, copper)
+        out.room.y = -w.room.y
+        if sided(w.layer) { out.mirror = !w.mirror }
+    }
+    out
+}
+
+fn Pad.laid(p: Pad, f: Foot, copper: i64) -> Pad {
+    let out = p.clone()
+    out.net = 0
+    out.at = mirrored(f.inside(p.at), f.back)
+    out.angle = turned(p.angle - f.angle)
+    if !f.back { return out }
+    out.angle = turned(-out.angle)
+    out.layers = p.layers.over(copper)
+    out.tent_front = p.tent_back
+    out.tent_back = p.tent_front
+    let lands: Vec<Land> = []
+    let ways: Vec<i64> = if p.mode == 0 { [F_CU] } else if p.mode == 1 { [F_CU, IN1_CU, B_CU] } else { copper_of(copper) }
+    for k in ways {
+        let from = if p.mode == 0 { 0u64 } else if p.mode == 1 && k == IN1_CU { 1u64 } else { p.land_on(other_side(k, copper)) }
+        let l = p.lands[from].clone()
+        l.layer = k
+        l.offset.y = -l.offset.y
+        for i in 0..l.parts.len() { l.parts[i] = p.lands[from].parts[i].over() }
+        lands.push(move l)
+    }
+    out.lands = move lands
+    out
+}
+
+/// The footprint unturned on the front, at its own zero point.
+fn Foot.laid(f: Foot, copper: i64) -> Foot {
+    let out = f.clone()
+    for i in 0..f.drawn.len() { out.drawn[i] = f.drawn[i].laid(f, copper) }
+    for i in 0..f.texts.len() { out.texts[i] = f.texts[i].laid(f, copper) }
+    for i in 0..f.pads.len() { out.pads[i] = f.pads[i].laid(f, copper) }
+    for i in 0..f.zones.len() {
+        out.zones[i].net = 0
+        if f.back { out.zones[i].layers = f.zones[i].layers.over(copper) }
+        for j in 0..f.zones[i].rings.len() { out.zones[i].rings[j] = f.zones[i].rings[j].laid(f) }
+    }
+    out.reference = f.reference.laid(f, copper)
+    out.value = f.value.laid(f, copper)
+    out.turned_over = f.back
+    out.back = false
+    out.angle = 0.0
+    out.at = pt(0, 0)
+    out.path = ""
+    out
+}
+
+fn Reach4.drawing(mut r: Reach4, d: Drawn) {
+    let own = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+    match d.form {
+        .Line | .Box => { own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y) }
+        .Circle => { let s = nearest(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
+        .Poly => { for ring in d.rings { for p in ring.points() { own.meet(p.x, p.y) } } }
+        .Arc => {
+            own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y)
+            let at = kicad_plot.arc_center(kicad_plot.PF { x: d.a.x.to_f64(), y: d.a.y.to_f64() }, kicad_plot.PF { x: d.m.x.to_f64(), y: d.m.y.to_f64() }, kicad_plot.PF { x: d.b.x.to_f64(), y: d.b.y.to_f64() })
+            let c = pt(nearest(at.x), nearest(at.y))
+            let s = nearest(length(minus(d.a, c)))
+            let (from, to) = (bearing_of(minus(d.a, c)), bearing_of(minus(d.b, c)))
+            // Which way round it goes shows in the point between.
+            let half = bearing_of(minus(d.m, c))
+            let straight = if to > from { half > from && half < to } else { half > from || half < to }
+            if !straight { let t = from; from = to; to = t }
+            let ways: [(f64, i64, i64); 4] = [(0.0, s, 0), (90.0, 0, s), (180.0, -s, 0), (270.0, 0, -s)]
+            for w in ways { if (if to > from { from < w.0 && to > w.0 } else { from < w.0 || to > w.0 }) { own.meet(c.x + w.1, c.y + w.2) } }
+        }
+    }
+    if own.any { let room = std.num.max(0, d.width) / 2; r.around(pt(own.x0, own.y0), pt(own.x1, own.y1), room) }
+}
+
+fn turned_by(p: kicad_plot.P, angle: f64) -> kicad_plot.P { if angle == 0.0 { p } else { kicad_plot.spin_about(p, pt(0, 0), angle) } }
+
+fn Reach4.pad(mut r: Reach4, p: Pad) {
+    for l in p.lands {
+        let at = p.at
+        if l.offset.x != 0 || l.offset.y != 0 { at = plus(at, turned_by(l.offset, p.angle)) }
+        let look = if l.look == Look.Custom { if l.anchor_box { Look.Box } else { Look.Circle } } else { l.look }
+        let half = pt(l.size.x / 2, l.size.y / 2)
+        if look == Look.Circle || (look == Look.Oval && l.size.x == l.size.y) { r.around(at, at, l.size.x / 2) }
+        else if look == Look.Oval {
+            let w = std.num.min(half.x, half.y)
+            let way = turned_by(pt(half.x - w, half.y - w), p.angle)
+            r.around(minus(at, way), plus(at, way), (2 * w + 1) / 2)
+        } else {
+            let round: i64 = if look == Look.Soft { nearest(std.num.min(l.size.x, l.size.y).to_f64() * l.ratio) } else { 0 }
+            half = minus(half, pt(round, round))
+            if round > 0 && half.x < 100 && half.y < 100 { r.around(at, at, round) }
+            else { for c in [pt(-half.x, half.y), pt(half.x, half.y), pt(half.x, -half.y), pt(-half.x, -half.y)] { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, round) } }
+        }
+        for d in l.parts {
+            for ring in d.rings { for c in ring.points() { let q = plus(at, turned_by(c, p.angle)); r.around(q, q, d.width / 2) } }
+            if d.form != Form.Poly { let q = d.clone(); q.turn(pt(0, 0), p.angle); q.shift(at); r.drawing(q) }
+        }
+    }
+    if p.drill.x > 0 {
+        let half = pt(p.drill.x / 2, p.drill.y / 2)
+        let w = if p.slot { std.num.min(half.x, half.y) } else { half.x }
+        let way = if p.slot { turned_by(pt(half.x - w, half.y - w), p.angle) } else { pt(0, 0) }
+        r.around(minus(p.at, way), plus(p.at, way), (2 * w + 1) / 2)
+    }
+}
+
+/// The size KiCad finds for a footprint without its texts.
+fn Foot.reach(f: Foot) -> (i64, i64) {
+    let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
+    r.around(pt(0, 0), pt(0, 0), 250000)
+    let on_side = false
+    for p in f.pads { for k in p.layers.list() { if sided(k) { on_side = true } } }
+    for d in f.drawn { if sided(d.layer) { on_side = true } }
+    for t in f.texts { if sided(t.layer) { on_side = true } }
+    for z in f.zones { for k in z.layers.list() { if sided(k) { on_side = true } } }
+    for d in f.drawn { if !(on_side && d.layer >= DWGS && d.layer <= 23) { r.drawing(d) } }
+    for t in f.texts {
+        if !t.boxed || (on_side && t.layer >= DWGS && t.layer <= 23) { continue }
+        for c in [pt(0, 0), pt(t.room.x, 0), t.room, pt(0, t.room.y)] { let q = plus(t.at, turned_by(c, turned(t.angle))); r.around(q, q, 50000) }
+    }
+    for p in f.pads { r.pad(p) }
+    for z in f.zones { for ring in z.rings { for p in ring.points() { r.meet(p.x, p.y) } } }
+    (r.x1 - r.x0, r.y1 - r.y0)
+}
+
+fn sort_point(p: kicad_plot.P) -> str { "${sort_number(p.x)}${sort_number(p.y)}" }
+fn sort_number(v: i64) -> str { let s = "${v + 5000000000000}"; "${"0000000000000000"[0..16 - s.len()]}$s" }
+
+/// A drawing with its ends the way round KiCad compares them. It swaps a line's on the board, at the footprint's `angle`,
+/// where they are rounded.
+fn Drawn.upright(d: Drawn, angle: f64) -> Drawn {
+    let out = d.clone()
+    if d.form == Form.Line && (d.a.x > d.b.x || (d.a.x == d.b.x && d.a.y < d.b.y)) {
+        out.a = turned_by(turned_by(d.b, angle), -angle)
+        out.b = turned_by(turned_by(d.a, angle), -angle)
+    }
+    if d.form == Form.Box { out.a = pt(std.num.min(d.a.x, d.b.x), std.num.min(d.a.y, d.b.y)); out.b = pt(std.num.max(d.a.x, d.b.x), std.num.max(d.a.y, d.b.y)) }
+    out
+}
+
+fn Drawn.place(d: Drawn) -> str {
+    let kind: u64 = match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4 }
+    let out = "${sort_number(d.layer)}$kind"
+    if d.form == Form.Poly {
+        let points = if d.rings.is_empty() { [] } else { d.rings[0].points() }
+        out.push(sort_number(points.len().to_i64()))
+        for p in points { out.push(sort_point(p)) }
+    } else { out.push(sort_point(d.a)); out.push(sort_point(d.b)); if d.form == Form.Arc { out.push(sort_point(d.m)) } }
+    out.push(sort_number(d.width))
+    out
+}
+
+fn near(a: kicad_plot.P, b: kicad_plot.P) -> bool { size_of(a.x - b.x) <= SLACK && size_of(a.y - b.y) <= SLACK }
+
+/// Whether two outlines have the same corners, from whichever they start.
+fn same_ring(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
+    if a.len() != b.len() { return false }
+    if a.is_empty() { return true }
+    for from in 0..a.len() {
+        let i: u64 = 0
+        while i < a.len() && near(a[i], b[(i + from) % b.len()]) { i += 1 }
+        if i == a.len() { return true }
+    }
+    false
+}
+
+fn same_shape(a: Drawn, b: Drawn, in_pad: bool) -> bool {
+    if a.form != b.form || a.filled != b.filled { return false }
+    if (in_pad || is_copper(a.layer)) && (a.width != b.width || a.pen != b.pen) { return false }
+    if !in_pad && a.layer != b.layer { return false }
+    if a.form == Form.Poly {
+        if a.rings.is_empty() || b.rings.is_empty() { return false }
+        return same_ring(a.rings[0].points(), b.rings[0].points())
+    }
+    near(a.a, b.a) && near(a.b, b.b) && (a.form != Form.Arc || apart(a.m, b.m) <= 500.0)
+}
+
+fn same_turn(a: Pad, b: Pad) -> bool {
+    let d = size_of(nearest((a.angle - b.angle) * 100000.0)) % 36000000
+    if d > 18000000 { d = 36000000 - d }
+    if d <= 1 { return true }
+    if a.mode != b.mode || a.slot != b.slot { return false }
+    let round = (!a.slot || a.drill.x == a.drill.y) && (!b.slot || b.drill.x == b.drill.y)
+    let half = true
+    for i in 0..a.lands.len() {
+        let l = a.lands[i].look
+        if i >= b.lands.len() || l != b.lands[i].look { return false }
+        if l != Look.Circle { round = false }
+        if l == Look.Cut || l == Look.Custom { half = false }
+        for o in [a.lands[i].offset, b.lands[i].offset] { if o.x != 0 || o.y != 0 { return false } }
+    }
+    round || (half && size_of(d - 18000000) <= 1)
+}
+
+fn Land.usual_spoke(l: Land) -> f64 { if l.look == Look.Circle || (l.look == Look.Custom && !l.anchor_box) { 45.0 } else { 90.0 } }
+
+fn same_bridge(a: Land, b: Land) -> bool {
+    a.full == b.full && (a.spoke ?? a.usual_spoke()) == (b.spoke ?? b.usual_spoke()) && (a.look != Look.Custom || a.anchor_box == b.anchor_box)
+}
+
+fn same_pad(a: Pad, b: Pad, copper: i64) -> bool {
+    if a.name != b.name || a.die != b.die || a.die_delay != b.die_delay || a.mount != b.mount || a.slot != b.slot || !alike(a.drill, b.drill) { return false }
+    if !near(a.at, b.at) || !a.layers.same(b.layers) || !same_turn(a, b) { return false }
+    if a.mask != b.mask || a.paste != b.paste || a.tent_front != b.tent_front || a.tent_back != b.tent_back { return false }
+    let ways: Vec<i64> = if a.mode == 0 && b.mode == 0 { [F_CU] } else { copper_of(copper) }
+    for k in ways {
+        let (l, o) = (a.lands[a.land_on(k)].clone(), b.lands[b.land_on(k)].clone())
+        if l.look != o.look || !alike(l.size, o.size) || !near(l.offset, o.offset) || l.parts.len() != o.parts.len() { return false }
+        if (l.look == Look.Soft || l.look == Look.Cut) && std.f64.abs(l.ratio - o.ratio) > 0.00001 { return false }
+        if l.look == Look.Cut && std.f64.abs(l.chamfer - o.chamfer) > 0.00001 { return false }
+        if !same_bridge(l, o) { return false }
+        for i in 0..l.parts.len() { if !same_shape(l.parts[i], o.parts[i], true) { return false } }
+    }
+    true
+}
+
+fn same_zone(a: Zone, b: Zone) -> bool {
+    if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads { return false }
+    if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
+    if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
+    for i in 0..a.rings.len() { if !same_ring(a.rings[i].points(), b.rings[i].points()) { return false } }
+    true
+}
+
+/// Things in the order of their keys.
+fn in_turn(keys: [str]) -> Vec<u64> {
+    let rows: Vec<(str, u64)> = []
+    for i in 0..keys.len() { rows.push((keys[i].clone(), i)) }
+    rows.sort()
+    let out: Vec<u64> = []
+    for r in rows { out.push(r.1) }
+    out
+}
+
+fn Flat.of(f: Foot, copper: i64) -> Flat {
+    let foot = f.laid(copper)
+    let (wide, high) = foot.reach()
+    Flat { foot, wide, high, angle: f.angle, back: f.back }
+}
+
+/// The drawings in KiCad's order, seen from the side and at the angle of a footprint on the board.
+fn Flat.seen(a: Flat, back: bool, angle: f64) -> Vec<Drawn> {
+    let rows: Vec<Drawn> = []
+    let keys: Vec<str> = []
+    for d in a.foot.drawn {
+        let row = if back { d.over().upright(angle) } else { d.upright(angle) }
+        keys.push(row.place())
+        rows.push(row)
+    }
+    let out: Vec<Drawn> = []
+    for i in in_turn(keys) { out.push(rows[i].clone()) }
+    out
+}
+
+fn pad_key(p: Pad) -> str { "${p.name} ${sort_point(p.at)}${sort_point(p.lands[0].size)}" }
+
+/// Whether `b`, which stands on the board, is what `a` of the library is.
+fn Flat.same(a: Flat, b: Flat, copper: i64) -> bool {
+    let (f, g) = (a.foot.clone(), b.foot.clone())
+    if a.wide != b.wide || a.high != b.high || f.pads.len() != g.pads.len() || f.zones.len() != g.zones.len() || f.drawn.len() + f.texts.len() != g.drawn.len() + g.texts.len() { return false }
+    if f.drawn.len() != g.drawn.len() || f.smd != g.smd || f.through != g.through || f.stack != g.stack { return false }
+    let (left, right) = (a.seen(b.back, b.angle), b.seen(b.back, b.angle))
+    for i in 0..left.len() { if !same_shape(left[i], right[i], false) { return false } }
+    let one: Vec<str> = []
+    let two: Vec<str> = []
+    for p in f.pads { one.push(pad_key(p)) }
+    for p in g.pads { two.push(pad_key(p)) }
+    let (x, y) = (in_turn(one), in_turn(two))
+    for i in 0..f.pads.len() { if !same_pad(f.pads[x[i]], g.pads[y[i]], copper) { return false } }
+    for i in 0..f.zones.len() { if !same_zone(f.zones[i], g.zones[i]) { return false } }
+    true
+}
+
+/// A name a file can have, and that no other has, however the letters are cased.
+fn free_name(name: str, mut taken: Set<str>) -> str {
+    let n: u64 = 0
+    loop {
+        let out = std.bytes.Bytes.new()
+        let whole = if n > 0 { "${name}_$n" } else { name.clone() }
+        for i in 0..whole.len() { let c = whole.byte(i); out.push_byte(if c == '/' || c == '\\' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' { '_' } else { c }) }
+        let fit = out.into_str_lossy()
+        if !taken.contains(lower(fit)) { taken.insert(lower(fit)); return fit }
+        n += 1
+    }
+}
+
+/// One footprint of the library: its name there, and what its file says. Its letters are those of the place in `text`.
+pub struct Item { name: str, text: str }
+
+/// Finds the footprints for a library called `nick`, links the board's to them, and tells what KiCad does.
+/// `kept` are the model files. Returns the library with its messages: (weight, text).
+pub fn Board.make_library(mut b: Board, nick: str, kept: [Kept]) -> (Vec<Item>, Vec<Note>) {
+    let items: Vec<Item> = []
+    let notes: Vec<Note> = []
+    let renames: Vec<Note> = []
+    let places: Map<str, u64> = Map.new()
+    let groups: Vec<(str, str, u64)> = []
+    let members: Vec<Vec<u64>> = []
+    for i in 0..b.foots.len() {
+        let (lib, name) = (b.foots[i].lib.clone(), b.foots[i].name.clone())
+        if name.is_empty() { b.foots[i].lib = ""; continue }
+        let key = "$lib\n$name"
+        if places.lookup(key) is .Some(at) { members[at].push(i); continue }
+        places.insert(move key, members.len())
+        groups.push((lib, name, members.len()))
+        members.push([i])
+    }
+    groups.sort()
+    let taken: Set<str> = Set.new()
+    for g in groups {
+        let (lib, name, which) = g
+        let found: Vec<(Flat, str)> = []
+        let first = ""
+        for i in members[which].clone() {
+            let me = Flat.of(b.foots[i], b.copper)
+            let at = found.len()
+            for k in 0..found.len() { if found[k].0.same(me, b.copper) { at = k; break } }
+            if at == found.len() {
+                let called = free_name(name, mut taken)
+                let s = Sheet { out: std.bytes.Bytes.new() }
+                let own = me.foot.clone()
+                own.lib = ""
+                own.name = called.clone()
+                own.reference.text = "REF**"
+                own.locked = false
+                own.at = b.foots[i].at
+                for t in 0..own.drawn.len() { own.drawn[t].shift(own.at) }
+                for t in 0..own.texts.len() { own.texts[t].at = plus(own.texts[t].at, own.at) }
+                for t in 0..own.pads.len() { own.pads[t].at = plus(own.pads[t].at, own.at) }
+                for t in 0..own.zones.len() { for r in 0..own.zones[t].rings.len() { own.zones[t].rings[r].shift(own.at) } }
+                own.reference.at = plus(own.reference.at, own.at)
+                own.value.at = plus(own.value.at, own.at)
+                s.foot(own, b, kept, true)
+                items.push(Item { name: called.clone(), text: s.out.into_str_lossy() })
+                found.push((me, called))
+            }
+            b.foots[i].name = found[at].1.clone()
+            b.foots[i].lib = nick.clone()
+            if first.is_empty() { first = found[at].1.clone() }
+        }
+        if found.len() > 1 { notes.push(Note { weight: 0, text: "Imported footprint '$name' has ${found.len()} differing placed versions; each is kept as its own library item." }) }
+        if first != name { renames.push(Note { weight: 1, text: "Imported footprint '$name' from '$lib' was renamed to '$first' in the import cache." }) }
+    }
+    for r in renames { notes.push(r.clone()) }
+    (move items, move notes)
+}
+
+test "names in a library are free of path letters and unique without regard to case" {
+    let taken: Set<str> = Set.new()
+    assert free_name("R/0402", mut taken) == "R_0402"
+    assert free_name("r_0402", mut taken) == "r_0402_1"
+    assert free_name("C", mut taken) == "C"
+}

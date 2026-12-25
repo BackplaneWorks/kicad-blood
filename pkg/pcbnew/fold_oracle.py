@@ -26,8 +26,8 @@ def ours(probe, board, how):
     return rows[0]["error"] if rows and "error" in rows[0] else rows
 
 
-def theirs(reader, board, how, out, only="--no-components"):
-    args = [CLI, "pcb", "export", "step", only, "-f", "-o", out]
+def theirs(reader, board, how, out, only="--no-components", cli=None):
+    args = [cli or CLI, "pcb", "export", "step", only, "-f", "-o", out]
     if how != "flat":
         args += [f"--fold-percent={how}"]
     # KiCad first writes to a file of one fixed name next to the result.
@@ -300,16 +300,32 @@ def part(q, rng, k, tmp, tally):
     x, y = (rng.uniform(min(p[j] for p in pts), max(p[j] for p in pts)) / 1e6 for j in (0, 1))
     x, y = round(x, 4), round(y, 4)
     side = rng.choice(["F", "B"])
+    off, turn = (f"{rng.choice([0, 1.3])} 0 {rng.choice([0, 0.4])}", f"{rng.choice([0, 90])} 0 {rng.choice([0, 30])}") if q.cli else ("0 0 0", "0 0 0")
     text = re.sub(r'\(model "[^"]*"', '(model "none.step"', pathlib.Path(src).read_text()).rstrip()
     text = text[:-1] + (f'(footprint "x:part" (layer "{side}.Cu") (uuid "00000000-0000-4000-8000-000000000100") (at {x} {y} {rng.choice([0, 90, 180])})'
                         f'(property "Reference" "P1" (at 0 0 0) (layer "{side}.SilkS") (uuid "00000000-0000-4000-8000-000000000101"))'
-                        f' (attr smd) (model "{tmp}/block.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))\n)\n')
+                        f' (attr smd) (model "{tmp}/block.step" (offset (xyz {off})) (scale (xyz 1 1 1)) (rotate (xyz {turn}))))\n)\n')
     pathlib.Path(to).write_text(text)
 
     def run(fold):
         return theirs(q.reader, to, fold, f"{tmp}/p{k}_{fold}/x.step", "--no-board-body")
 
     flat, got = run("flat"), run(how)
+    if q.cli:
+        for fold, kicad in (("flat", flat), (how, got)):
+            mine = theirs(q.reader, to, fold, f"{tmp}/p{k}_{fold}_ours/x.step", "--no-board-body", q.cli)
+            if isinstance(kicad, str) or isinstance(mine, str):
+                # KiCad gives up on some tangled boards before it comes to the part.
+                last = [x if not isinstance(x, str) else [line for line in x.splitlines() if "Cannot place component" in line] for x in (kicad, mine)]
+                if last[0] != last[1] and not tangled(to):
+                    return [f"export of a part at {x}, {y} {fold}: ours {str(mine)[-300:]!r}, KiCad {str(kicad)[-300:]!r}"]
+                continue
+            off = max(abs(a - b) for a, b in zip(mine[0][1:], kicad[0][1:]))
+            if len(mine) != len(kicad) or off > 1e-5:
+                return [f"export of a part at {x}, {y} {side} {fold}: off by {off:.6f} mm, ours {mine}, KiCad {kicad}"]
+            tally["parts exported alike"] += 1
+        # Turned parts do not fill their boxes, which the comparison below goes by.
+        return []
     said = json.loads(subprocess.run([q.probe, "seat", to, how, str(round(x * 1e6)), str(round(y * 1e6))], capture_output=True, text=True).stdout)
     if said and "error" in said:
         tally["parts refused"] += 1
@@ -343,7 +359,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("probe"), ap.add_argument("reader"), ap.add_argument("boards", nargs="+")
     ap.add_argument("--random", type=int, default=0), ap.add_argument("--parts", type=int, default=0), ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--jobs", type=int, default=4), ap.add_argument("--keep")
+    ap.add_argument("--jobs", type=int, default=4), ap.add_argument("--keep"), ap.add_argument("--cli", help="our kicad-cli, to compare its placed parts too")
     q = ap.parse_args()
     tally = collections.defaultdict(float)
     with tempfile.TemporaryDirectory() as tmp:
