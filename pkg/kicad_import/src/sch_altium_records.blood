@@ -1,0 +1,265 @@
+namespace kicad_import
+
+// The records of Altium's schematics: their two kinds of files, lengths, choices and texts, read as KiCad does.
+// All lengths are in KiCad's 100 nm units for schematics, with y down.
+
+const ALT_BINARY: str = "Protel for Windows - Schematic Capture Binary File Version 5.0"
+const ALT_ASCII: str = "Protel for Windows - Schematic Capture Ascii File Version 5.0"
+const MIL: i64 = 254
+
+/// A length in 10 mil and in millionths of an inch, on KiCad's 1 um raster.
+fn alt_length(whole: i64, part: i64) -> i64 {
+    let most = 845493757.0
+    let v = ((2540 * whole).to_f64() + (MIL * part).to_f64() / 10000.0) / 10.0
+    kicad_plot.near(std.num.max(-most, std.num.min(most, v))) * 10
+}
+
+fn Props.length(p: Props, key: str) -> i64 { alt_length(p.int(key, 0), p.int("${key}_FRAC", 0)) }
+/// Distances along a sheet symbol count in 100 mil.
+fn Props.reach(p: Props, key: str) -> i64 { alt_length(p.int(key, 0) * 10, p.int("${key}_FRAC1", 0)) }
+fn Props.spot(p: Props, key: str) -> kicad_plot.P { pt(p.length("$key.X"), -p.length("$key.Y")) }
+
+fn Props.corners(p: Props) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    let n = p.int("LOCATIONCOUNT", 0)
+    let i: i64 = 1
+    while i <= n && i <= 1000000 { out.push(pt(p.length("X$i"), -p.length("Y$i"))); i += 1 }
+    out
+}
+
+/// One of the numbers up to `most`; `other` when it is none of them.
+fn Props.choice(p: Props, key: str, most: i64, other: i64, least: i64 = 0) -> i64 {
+    let v = p.int(key, other)
+    if v < least || v > most { other } else { v }
+}
+
+/// The width of a border; 0 is the thinnest line there is.
+fn Props.border(p: Props) -> i64 { let w = p.length("LINEWIDTH"); if w == 0 { MIL } else { w } }
+
+/// 0 solid, 1 dashes, 2 dots, 3 both.
+fn Props.dashes(p: Props) -> str {
+    match p.choice("LINESTYLE", 3, p.choice("LINESTYLEEXT", 3, 0)) { 1 => "dash", 2 => "dot", 3 => "dash_dot", _ => "solid" }
+}
+
+fn alt_color(c: i64, alpha: str = "1") -> str { "${c & 0xff} ${(c >> 8) & 0xff} ${(c >> 16) & 0xff} $alpha" }
+
+fn same_word(a: str, b: str) -> bool { lower(a) == lower(b) }
+
+/// The records of a text file. A line that ends in `|>` goes on in the next one.
+struct AltLines { d: Vec<u8>, pos: u64 = 0, bad: bool = false }
+
+fn AltLines.more(l: AltLines) -> bool { !l.bad && l.pos < l.d.len() }
+
+fn AltLines.props(mut l: AltLines) -> Props {
+    let whole: Vec<u8> = []
+    while true {
+        if l.pos >= l.d.len() { l.bad = true; return Props { all: Map.new() } }
+        let end = std.num.min(find_byte(l.d, '\n', l.pos), l.d.len())
+        let from = l.pos
+        l.pos = end + 1
+        let on = end - from > 2 && l.d[end - 2] == '|' && l.d[end - 1] == '>'
+        let to = if on { end - 2 } else { end }
+        for k in from..to { whole.push(l.d[k]) }
+        if !on { break }
+    }
+    let binary = whole.len() >= 7 && narrow(whole[0..7]) == "|BINARY"
+    let out = read_props(whole, false)
+    if binary { return out }
+    // The kind counts only when it comes before the text.
+    let kind = ""
+    let seen = false
+    let end: u64 = 0
+    while end < whole.len() {
+        let bar = find_byte(whole, '|', end)
+        let equal = find_byte(whole, '=', end)
+        let start = if bar <= equal { bar + 1 } else { end }
+        end = if start >= whole.len() { NO_ENTRY } else { find_byte(whole, '|', start) }
+        if equal >= end { continue }
+        let key = upper(trimmed(narrow(whole[start..equal])))
+        if key == "RECORD" && !seen { kind = out.all.lookup("RECORD") ?? ""; seen = true }
+        if key == "DESIGNATOR" || key == "NAME" || key == "TEXT" {
+            if !seen { out.all.insert("RECORD", ""); seen = true }
+            if kind != "4" && kind != "33" { if out.all.lookup(key) is .Some(v) { out.all.insert(key.clone(), overbars_once(v)) } }
+        }
+    }
+    out
+}
+
+fn overbars_once(v: str) -> str { if v.contains("\\") { overbars(v) } else { v.clone() } }
+
+/// A file packed into a schematic.
+struct AltPacked { name: str, data: Vec<u8> }
+
+fn alt_packed(p: Props) -> AltPacked fails { Broken } {
+    let size = p.int("DATA_LEN", 0)
+    let hex = p.text("DATA", "")
+    if hex.len().to_i64() != size * 2 { fail broken("Invalid binary file hex data size. Chars expected: ${size * 2}, hex string length: ${hex.len()}") }
+    let out: Vec<u8> = []
+    let held: u8 = 0
+    for k in 0..hex.len() / 2 {
+        let (a, b) = (alt_hex(hex.byte(2 * k)), alt_hex(hex.byte(2 * k + 1)))
+        // What is no number leaves the last one.
+        if a < 16 { held = if b < 16 { a * 16 + b } else { a } }
+        out.push(held)
+    }
+    AltPacked { name: p.text("NAME", ""), data: out }
+}
+
+fn alt_hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// The text without what KiCad would take for a variable.
+fn alt_plain(s: str) -> str {
+    if !s.contains("{") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if depth == 0 && (c == '$' || c == '@') && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            out.push_byte('\\'); out.push_byte(c); out.push_byte('{')
+            depth = 1
+            i += 2
+            continue
+        }
+        if depth > 0 && c == '{' { depth += 1 } else if depth > 0 && c == '}' { depth -= 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn find_from(s: str, c: u8, from: u64) -> u64 {
+    for k in from..s.len() { if s.byte(k) == c { return k } }
+    NO_ENTRY
+}
+
+/// Altium's names for what is on a sheet, in KiCad's words.
+const ALT_LABEL_WORDS: [(str, str); 11] = [
+    ("SHEETNUMBER", "#"), ("SHEETTOTAL", "##"), ("TITLE", "TITLE"), ("REVISION", "REVISION"), ("DATE", "ISSUE_DATE"),
+    ("CURRENTDATE", "CURRENT_DATE"), ("CURRENTTIME", "CURRENT_TIME_LOCALE"), ("COMPANYNAME", "COMPANY"),
+    ("DOCUMENTNAME", "FILENAME"), ("DOCUMENTFULLPATHANDNAME", "FILEPATH"), ("PROJECTNAME", "PROJECTNAME"),
+]
+const ALT_FIELD_WORDS: [(str, str); 2] = [("COMMENT", "VALUE"), ("VALUE", "ALTIUM_VALUE")]
+const ALT_NO_WORDS: [(str, str); 0] = []
+
+/// `='a'+Name` with a variable for the name. `unknown` gets the names that are not in `words`.
+fn alt_words(s: str, words: [(str, str)], mut unknown: Vec<str>) -> str {
+    if !s.starts_with("=") { return alt_plain(s) }
+    let out = ""
+    let held = ""
+    let start: u64 = 1
+    while true {
+        let plus = find_from(s, '+', start)
+        let quote = find_from(s, '\'', start)
+        if quote < plus {
+            let end = std.num.min(find_from(s, '\'', quote + 1), s.len())
+            held.push(s[quote + 1..end])
+            start = end + 1
+        } else {
+            let from = std.num.min(start, s.len())
+            let name = trimmed(s[from..std.num.max(from, std.num.min(plus, s.len()))])
+            if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { name = name[1..name.len() - 1].clone() }
+            if !name.is_empty() {
+                name = upper(name)
+                let known = false
+                for w in words { if w.0 == name { name = w.1.clone(); known = true; break } }
+                if !known { unknown.push(name.clone()) }
+                out.push(alt_plain(held))
+                out.push(r"${")
+                out.push(name)
+                out.push("}")
+                held = ""
+            }
+            if plus == NO_ENTRY { break }
+            start = plus + 1
+        }
+    }
+    out.push(alt_plain(held))
+    out
+}
+
+fn alt_text(s: str) -> str { let none: Vec<str> = []; alt_words(s, ALT_NO_WORDS, mut none) }
+
+fn alt_pin_name(s: str) -> str {
+    if s.starts_with("\\") && !s[1..s.len()].contains("\\") { return "~{${s[1..s.len()]}}" }
+    overbars_once(s)
+}
+
+/// Several numbers on one pin are written `[1,2]`.
+fn alt_pin_number(s: str) -> str {
+    let whole = trimmed(s)
+    if !whole.contains(",") { return whole }
+    let out: Vec<str> = []
+    for part in whole.split(",") {
+        let one = trimmed(part)
+        if one.is_empty() { continue }
+        let safe = std.bytes.Bytes.new()
+        for k in 0..one.len() { let c = one.byte(k); if c == '[' || c == ']' || c == ',' || c == '-' || c == '\\' { safe.push_byte('\\') }; safe.push_byte(c) }
+        out.push(safe.into_str_lossy())
+    }
+    if out.len() == 0 { return whole }
+    if out.len() == 1 { return out[0].clone() }
+    let all = ""
+    for i in 0..out.len() { if i > 0 { all.push(",") }; all.push(out[i]) }
+    "[$all]"
+}
+
+/// The name of a library without what KiCad allows in none.
+fn alt_library(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..s.len() { let c = s.byte(k); out.push_byte(if c < ' ' || c == '\\' || c == ':' { '_' } else { c }) }
+    out.into_str_lossy()
+}
+
+fn alt_id(library: str, name: str) -> str {
+    let out = alt_library(library)
+    if !out.is_empty() { out.push(":") }
+    for c in name.chars() {
+        match c {
+            '\\' => out.push("{backslash}"), '<' => out.push("{lt}"), '>' => out.push("{gt}"), ':' => out.push("{colon}"), '"' => out.push("{dblquote}"),
+            '\n' => {},
+            '\r' => {},
+            _ => { let one = std.bytes.Bytes.new(); put_letter(mut one, c.to_u64()); out.push(one.into_str_lossy()) }
+        }
+    }
+    out
+}
+
+/// The name of a file of Windows, without its folder and ending.
+fn alt_stem(path: str) -> str {
+    let from: u64 = 0
+    for k in 0..path.len() { let c = path.byte(k); if c == '\\' || c == '/' || (c == ':' && k == 1) { from = k + 1 } }
+    let leaf = path[from..path.len()].clone()
+    let k = leaf.len()
+    while k > 0 { k -= 1; if leaf.byte(k) == '.' { return leaf[0..k].clone() } }
+    leaf
+}
+
+test "lengths, words and names of Altium's schematics" {
+    assert alt_length(10, 0) == 25400
+    assert alt_length(1, 50000) == 3810
+    assert alt_length(-3, -99999) == -10160
+    let none: Vec<str> = []
+    assert alt_words("='Page '+SheetNumber+' of '+SheetTotal", ALT_LABEL_WORDS, mut none) == r"Page ${#} of ${##}"
+    assert alt_words("=Drawn by", ALT_LABEL_WORDS, mut none) == r"${DRAWN BY}" && none[0] == "DRAWN BY"
+    assert alt_words(r"='$'+'{A}'", ALT_LABEL_WORDS, mut none) == r"\${A}"
+    assert alt_plain(r"${a{b}} ${c}") == r"\${a{b}} \${c}"
+    assert alt_pin_name("\\RESET") == "~{RESET}" && alt_pin_name("R\\S\\T") == "~{RS}T"
+    assert alt_pin_number(" 1, 2 ,") == "[1,2]" && alt_pin_number("7") == "7"
+    assert alt_id("a:b", "x/<1>") == "a_b:x/{lt}1{gt}"
+    assert alt_stem("C:\\lib\\Misc Devices.IntLib") == "Misc Devices"
+}
+
+test "records of a text file" {
+    let text = "|HEADER=x\n|RECORD=2|NAME=A\\B|\\|>\n|X=1\r\n|NAME=q\\|RECORD=2"
+    let l = AltLines { d: std.bytes.of_str(text).view_of().to_vec() }
+    assert l.props().text("HEADER", "") == "x"
+    let p = l.props()
+    assert p.int("RECORD", -1) == 2 && p.text("NAME", "") == "~{A}B" && p.int("X", 0) == 1
+    assert l.props().text("RECORD", "?") == "" && !l.more()
+}
+
+/// Whether KiCad knows a pin's mark by this number.
+fn alt_pin_mark(n: i64) -> bool { n >= 0 && n <= 34 && n != 7 && !(n >= 14 && n <= 16) && !(n >= 18 && n <= 21) && !(n >= 26 && n <= 29) && n != 31 }

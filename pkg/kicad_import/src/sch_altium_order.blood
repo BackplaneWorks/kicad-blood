@@ -1,0 +1,218 @@
+namespace kicad_import
+
+// The order KiCad comes to a sheet's symbols in once an Altium file is read. Symbols of one name that look different are
+// numbered in that order, and the library keeps the first. It comes from the tree a sheet keeps its items in, by kind
+// and place, so what was put on the sheet when, and how much room KiCad thought it takes at that time, all count.
+
+/// What AltPage.counts has, in its order: parts, lines, bus entries, junctions, crosses, texts, shapes, images, labels, sheets.
+const ALT_PARTS: u64 = 0
+const ALT_LINES: u64 = 1
+const ALT_LABELS: u64 = 8
+const ALT_BOXES: u64 = 9
+
+/// Something that happened to a sheet: `what` of a sort came to be on it, or left it again.
+struct AltStep { sort: u64, what: u64, gone: bool = false, kind: i64 = 0, room: SchBox = SchBox {} }
+
+/// Notes what came since the last time, sort by sort.
+fn AltPage.mark(mut s: AltPage) {
+    let now = s.counts()
+    for k in 0..10u64 { while s.marked[k] < now[k] { s.steps.push(AltStep { sort: k, what: s.marked[k] }); s.marked[k] += 1 } }
+}
+
+fn alt_pen(w: i64, usual: i64) -> i64 { if w > 0 { w } else { usual } }
+
+/// KiCad's number for the kind of an item, and its box with the pen around it. `early`: a symbol has no look yet, only a place.
+fn AltPage.room_of_one(s: AltPage, sort: u64, i: u64, looks: [AltLook], mut m: SchMeasure, early: bool) -> (i64, SchBox) fails { Broken } {
+    match sort {
+        0 => {
+            let look = looks[s.parts[i].look]
+            if early && !look.power {
+                let at = s.parts[i].pose.at
+                return (20, SchBox { set: true, x0: at.x - 50800, y0: at.y - 50800, x1: at.x + 50800, y1: at.y + 50800 })
+            }
+            (20, m.item(alt_tree(s.parts[i].text(look))?, alt_tree(look.text())?, "${s.parts[i].look}"))
+        }
+        1 => {
+            let w = s.lines[i]
+            let pen = alt_pen(w.line.width, if w.kind == 1 { 3048 } else { 1524 })
+            let e = SchBox {}
+            e.add(w.a.x, w.a.y)
+            e.add(w.b.x, w.b.y)
+            e = e.grown(pen / 2)
+            e.x1 += 1
+            e.y1 += 1
+            (11, e.grown(pen))
+        }
+        2 => (9, m.item(alt_tree(alt_entry(s.entries[i]))?).grown(1524)),
+        3 => (7, m.item(alt_tree("(junction (at ${alt_spot(s.joints[i])}) (diameter 0))")?)),
+        4 => (8, m.item(alt_tree("(no_connect (at ${alt_spot(s.crosses[i])}))")?).grown(1524)),
+        5 => {
+            let t = alt_tree(s.texts[i].text_of(false))?
+            if s.texts[i].room.is_some() { (4, m.item(t).grown(s.texts[i].line.width)) } else { (3, m.item(t).grown(letters_of(t).pen())) }
+        }
+        6 => (1, m.item(alt_tree(s.shapes[i].text(false))?).grown(s.shapes[i].line.width)),
+        7 => { let g = s.images[i]; (12, box_around_middle(g.at, g.size.x, g.size.y)) }
+        8 => { let t = alt_tree(s.labels[i].text_of())?; (if s.labels[i].shape.is_empty() { 15 } else { 17 }, m.item(t).grown(letters_of(t).pen())) }
+        _ => (23, m.item(alt_tree(s.boxes[i].text())?).grown(1524)),
+    }
+}
+
+/// What the variables of a sheet's texts say now: KiCad asks the first sheet, which gets its title when its file is read.
+fn AltState.name_words(mut a: AltState) {
+    let words: Map<str, str> = Map.new()
+    let names = a.told.keys()
+    for n in names { words.insert(n.clone(), a.told.lookup(n) ?? "") }
+    let p = if a.titled { a.pages[0].clone() } else { AltPage { file: "" } }
+    for w in [
+        ("TITLE", p.title.clone()), ("ISSUE_DATE", p.date.clone()), ("REVISION", p.issue.clone()), ("COMPANY", p.company.clone()), ("#", a.page.clone()), ("##", "1"),
+        ("FILENAME", alt_leaf(a.source)), ("FILEPATH", a.source.clone()), ("PROJECTNAME", a.stem.clone()),
+        // Any day and time will do, being as long as today's.
+        ("CURRENT_DATE", "2026-01-01"), ("CURRENT_TIME_LOCALE", "10:00:00"),
+    ] { words.insert(w.0.clone(), w.1.clone()) }
+    a.ruler.words = words.clone()
+    // A variable can name others.
+    for n in words.keys() {
+        let text = words.lookup(n) ?? ""
+        for _ in 0..10 { if !text.contains(r"${") { break }; text = a.ruler.shown(text, .List([])) }
+        words.insert(n.clone(), text)
+    }
+    a.ruler.words = words
+}
+
+/// Measures what has been marked since the last time.
+fn AltState.note(mut a: AltState) fails { Broken } {
+    let now = a.now
+    a.pages[now].mark()
+    if a.pages[now].measured == a.pages[now].steps.len() { return }
+    a.name_words()
+    while a.pages[now].measured < a.pages[now].steps.len() {
+        let k = a.pages[now].measured
+        let q = a.pages[now].steps[k]
+        if !q.gone {
+            let (kind, room) = a.pages[now].room_of_one(q.sort, q.what, a.looks, mut a.ruler, true)?
+            a.pages[now].steps[k].kind = kind
+            a.pages[now].steps[k].room = room
+        }
+        a.pages[now].measured += 1
+    }
+}
+
+/// The tree as it is now, and the steps still on it by their place in `steps`.
+fn AltPage.tree(s: AltPage) -> kicad_plot.ItemOrder {
+    let o = kicad_plot.ItemOrder.new()
+    let ids: Map<str, u64> = Map.new()
+    for k in 0..s.steps.len() {
+        let q = s.steps[k]
+        let key = "${q.sort}/${q.what}"
+        if q.gone { if ids.lookup(key) is .Some(i) { let _ = o.remove(i) }; continue }
+        if !q.room.set { continue }
+        ids.insert(key, k)
+        o.add(q.kind, pt(q.room.x0, q.room.y0), pt(q.room.x1, q.room.y1), k)
+    }
+    o
+}
+
+/// Moves what came to a page after `from` down by `by`, and puts each back into the tree, as big as it is by now.
+fn AltState.lower_page(mut a: AltState, page: u64, from: [u64; 10], by: i64) fails { Broken } {
+    a.pages[page].lower(from, by)
+    a.name_words()
+    for k in a.pages[page].tree().items() {
+        let (sort, what) = (a.pages[page].steps[k].sort, a.pages[page].steps[k].what)
+        if what < from[sort] { continue }
+        let (kind, room) = a.pages[page].room_of_one(sort, what, a.looks, mut a.ruler, false)?
+        a.pages[page].steps.push(AltStep { sort, what, gone: true })
+        a.pages[page].steps.push(AltStep { sort, what, kind, room })
+        a.pages[page].measured += 2
+    }
+}
+
+/// Everything of a sort in the order KiCad comes to it now, with its room.
+fn AltPage.with_rooms(s: AltPage, sort: u64) -> Vec<(u64, SchBox)> {
+    let out: Vec<(u64, SchBox)> = []
+    for k in s.tree().items() { if s.steps[k].sort == sort { out.push((s.steps[k].what, s.steps[k].room)) } }
+    out
+}
+
+/// Whether two rooms touch.
+fn alt_touch(a: SchBox, b: SchBox) -> bool { a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0 }
+
+/// Everything of a sort in the order KiCad comes to it now.
+fn AltPage.in_order(s: AltPage, sort: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in s.tree().items() { if s.steps[k].sort == sort { out.push(s.steps[k].what) } }
+    out
+}
+
+/// The places of the symbols among `parts`: as KiCad gives them their looks, and as it comes to them after that.
+/// Then the sheet symbols on the page in the order it comes to them from then on.
+fn AltPage.symbol_order(s: AltPage, looks: [AltLook], mut m: SchMeasure) -> (Vec<u64>, Vec<u64>, Vec<u64>) fails { Broken } {
+    let o = s.tree()
+    let first: Vec<u64> = []
+    let steps: Vec<u64> = []
+    for k in o.items() { if s.steps[k].sort == ALT_PARTS { first.push(s.steps[k].what); steps.push(k) } }
+    for k in steps { let _ = o.remove(k) }
+    for k in steps {
+        let (kind, e) = s.room_of_one(ALT_PARTS, s.steps[k].what, looks, mut m, false)?
+        o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), k)
+    }
+    let then: Vec<u64> = []
+    let boxes: Vec<u64> = []
+    for k in o.items() { if s.steps[k].sort == ALT_PARTS { then.push(s.steps[k].what) } else if s.steps[k].sort == ALT_BOXES { boxes.push(s.steps[k].what) } }
+    (first, then, boxes)
+}
+
+/// The sheets below `s`, each when KiCad first comes to it.
+fn AltState.visit(a: AltState, s: u64, boxes: [Vec<u64>], mut out: Vec<u64>) {
+    if out.contains(s) { return }
+    out.push(s)
+    for i in boxes[s] { let b = a.pages[s].boxes[i]; if !b.gone && b.to != NO_ENTRY { a.visit(b.to, boxes, mut out) } }
+}
+
+/// std::hash of a wxString: its characters are 32 bits wide.
+fn alt_hash(name: str) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let marks: Vec<u64> = []
+    for c in name.chars() { marks.push(c.to_u64()) }
+    let h: u64 = 0xc70f6907 ^ (marks.len() * 4).wrapping_mul(m)
+    let i: u64 = 0
+    while i + 1 < marks.len() {
+        let d = (marks[i] | (marks[i + 1] << 32)).wrapping_mul(m)
+        d = (d ^ (d >> 47)).wrapping_mul(m)
+        h = (h ^ d).wrapping_mul(m)
+        i += 2
+    }
+    if i < marks.len() { h = (h ^ marks[i]).wrapping_mul(m) }
+    h = (h ^ (h >> 47)).wrapping_mul(m)
+    h ^ (h >> 47)
+}
+
+fn alt_hang(mut row: Vec<(u64, u64)>, x: (u64, u64), room: u64) {
+    let at: u64 = 0
+    for i in 0..row.len() { if row[i].0 % room == x.0 % room { at = i; break } }
+    let whole = row[0..at].to_vec()
+    whole.push(x)
+    for i in at..row.len() { whole.push(row[i]) }
+    row = move whole
+}
+
+/// Texts in the order of the hash table of the C++ library that KiCad collects its messages in; `all` as they came.
+fn alt_hashed(all: [str]) -> Vec<str> {
+    let row: Vec<(u64, u64)> = []
+    let room: u64 = 0
+    for k in 0..all.len() {
+        if k + 1 > room {
+            for p in [13u64, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043] { if p > room && p > k { room = p; break } }
+            let old = row.clone()
+            row = []
+            for x in old { alt_hang(mut row, x, room) }
+        }
+        alt_hang(mut row, (alt_hash(all[k]), k), room)
+    }
+    let out: Vec<str> = []
+    for x in row { out.push(all[x.1].clone()) }
+    out
+}
+
+test "messages come in the order of KiCad's hash table" {
+    assert alt_hashed(["PowerNet", "GroundNet", "SwitchingNode", "FeedbackNet"]) == ["FeedbackNet", "SwitchingNode", "GroundNet", "PowerNet"]
+}

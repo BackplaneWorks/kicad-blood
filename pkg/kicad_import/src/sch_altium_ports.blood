@@ -1,0 +1,244 @@
+namespace kicad_import
+
+// What touches what on a sheet of Altium's: ports become labels where a wire ends, harnesses and buses get names KiCad knows as buses.
+
+struct AltPort { name: str, harness: str, at: kicad_plot.P, wide: i64, upright: bool, shape: str }
+
+struct AltHarnessPort { at: kicad_plot.P, entry: kicad_plot.P }
+struct AltHarness { key: i64, name: str = "", at: kicad_plot.P, size: kicad_plot.P, ports: Vec<AltHarnessPort> = [] }
+
+fn alt_port_shape(p: Props) -> str { match p.choice("IOTYPE", 3, 0) { 1 => "output", 2 => "input", 3 => "bidirectional", _ => "passive" } }
+
+fn alt_port(p: Props) -> AltPort {
+    AltPort { name: p.text("NAME", ""), harness: p.text("HARNESSTYPE", ""), at: p.spot("LOCATION"), wide: p.length("WIDTH"), upright: p.choice("STYLE", 7, 0) >= 4, shape: alt_port_shape(p) }
+}
+
+/// Whether `p` is at most `reach` from the line between `a` and `b`.
+fn alt_hit(p: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P, reach: i64) -> bool {
+    let (d, v) = (minus(b, a), minus(p, a))
+    let long = (d.x * d.x + d.y * d.y).to_f64()
+    let t = if long == 0.0 { 0.0 } else { std.num.max(0.0, std.num.min(1.0, (d.x * v.x + d.y * v.y).to_f64() / long)) }
+    let (x, y) = (v.x.to_f64() - t * d.x.to_f64(), v.y.to_f64() - t * d.y.to_f64())
+    let r = reach.to_f64()
+    x * x + y * y <= r * r
+}
+
+fn AltWire.pen(w: AltWire) -> i64 { if w.line.width > 0 { w.line.width } else if w.kind == 1 { 12 * MIL } else { 6 * MIL } }
+fn AltWire.meets(w: AltWire, p: kicad_plot.P, reach: i64) -> bool { alt_hit(p, w.a, w.b, reach + w.pen() / 2) }
+
+/// SCH_SCREEN::IsTerminalPoint. The labels of a sheet that is being read don't count.
+fn AltPage.ends_at(s: AltPage, p: kicad_plot.P, bus: bool, looks: [AltLook]) -> bool fails { Broken } {
+    for b in s.boxes { for q in b.pins { if alt_same(q.at, p) { return true } } }
+    let kind: i64 = if bus { 1 } else { 0 }
+    for w in s.lines { if w.kind == kind && w.meets(p, 1) { return true } }
+    if bus { return false }
+    for e in s.entries { if alt_hit(p, e.0, plus(e.0, e.1), 1) { return true } }
+    for j in s.joints { if alt_hit(p, j, j, 18 * MIL) { return true } }
+    for i in 0..s.parts.len() {
+        let part = s.parts[i]
+        let look = looks[part.look]
+        for q in look.pins {
+            if (q.unit != 0 && q.unit != part.unit) || (q.style != 0 && q.style != part.style) || !alt_same(part.pose.on_sheet(q.at), p) { continue }
+            // KiCad looks for symbols in the tree of the sheet, which has one that is being read as a square around its place.
+            for k in s.steps { if k.sort == ALT_PARTS && k.what == i && alt_touch(k.room, SchBox { set: true, x0: p.x, y0: p.y, x1: p.x, y1: p.y }) { return true } }
+        }
+    }
+    false
+}
+
+fn alt_within(p: kicad_plot.P, at: kicad_plot.P, size: kicad_plot.P, by: i64) -> bool {
+    p.x >= at.x - by && p.x <= at.x + size.x + by && p.y >= at.y - by && p.y <= at.y + size.y + by
+}
+
+/// A label for the port. False when nothing is at either end.
+fn AltPage.add_port(mut s: AltPage, port: AltPort, offset: kicad_plot.P, harnesses: [AltHarness], looks: [AltLook]) -> bool fails { Broken } {
+    let from = plus(port.at, offset)
+    let to = plus(from, if port.upright { pt(0, -port.wide) } else { pt(port.wide, 0) })
+    let (wire, bus) = (s.ends_at(from, false, looks)?, s.ends_at(from, true, looks)?)
+    let (wire_end, bus_end) = (s.ends_at(to, false, looks)?, s.ends_at(to, true, looks)?)
+    let found = wire || bus || wire_end || bus_end
+    if !found {
+        for h in harnesses {
+            if !same_word(h.name, port.harness) { continue }
+            if alt_within(from, h.at, h.size, 10) { bus = true; found = true; break }
+            if alt_within(to, h.at, h.size, 10) { bus_end = true; found = true; break }
+        }
+    }
+    let start = wire || bus
+    let text = if port.harness.is_empty() { port.name.clone() } else { "${port.name}{${port.harness}}" }
+    let way: i64 = if port.upright { if start { 90 } else { 270 } } else if start { 0 } else { 180 }
+    s.labels.push(AltLabel { text, at: if start { from } else { to }, way, shape: port.shape.clone() })
+    s.mark()
+    if (wire && wire_end) || (bus && bus_end) {
+        s.lines.push(AltWire { a: from, b: to, kind: if wire && wire_end { 0 } else { 1 }, line: AltLine { width: 2 * MIL } })
+        s.mark()
+    }
+    found
+}
+
+fn AltWire.box(w: AltWire) -> SchBox {
+    let e = SchBox {}
+    e.add(w.a.x, w.a.y)
+    e.add(w.b.x, w.b.y)
+    e = e.grown(w.pen() / 2)
+    e.x1 += 1
+    e.y1 += 1
+    e
+}
+
+/// The first label on the buses that go on from `from`, among `buses`.
+fn AltPage.label_along(s: AltPage, from: kicad_plot.P, buses: [u64], labels: [(u64, SchBox)], mut seen: Set<u64>) -> Option<u64> {
+    for i in buses {
+        let w = s.lines[i]
+        if seen.contains(i) || (!alt_same(w.a, from) && !alt_same(w.b, from)) { continue }
+        seen.insert(i)
+        for k in labels { if s.labels[k.0].shape.is_empty() && alt_touch(k.1, w.box()) && w.meets(s.labels[k.0].at, 0) { return .Some(k.0) } }
+        if s.label_along(if alt_same(w.a, from) { w.b } else { w.a }, buses, labels, mut seen) is .Some(k) { return .Some(k) }
+    }
+    .None
+}
+
+fn AltState.bus(mut a: AltState, from: kicad_plot.P, to: kicad_plot.P, line: AltLine) { a.pages[a.now].lines.push(AltWire { a: from, b: to, kind: 1, line: line.clone() }); a.pages[a.now].mark() }
+
+/// Joins the entries of every harness by a bus with its name. What lies in one is taken in the order of KiCad's tree.
+fn AltState.join_harnesses(mut a: AltState) fails { Broken } {
+    let n = a.now
+    a.note()?
+    let buses: Vec<u64> = []
+    for i in a.pages[n].in_order(ALT_LINES) { if a.pages[n].lines[i].kind == 1 { buses.push(i) } }
+    let all = a.harnesses.clone()
+    for h in all {
+        a.note()?
+        let room = SchBox { set: true, x0: h.at.x, y0: h.at.y, x1: h.at.x + h.size.x, y1: h.at.y + h.size.y }
+        let from = pt(0, 0)
+        let main = NO_ENTRY
+        for (i, r) in a.pages[n].with_rooms(ALT_LINES) {
+            let w = a.pages[n].lines[i]
+            if w.kind != 1 || !alt_touch(r, room) { continue }
+            main = i
+            if alt_within(w.a, h.at, h.size, 0) { from = w.a } else if alt_within(w.b, h.at, h.size, 0) { from = w.b }
+        }
+        if main == NO_ENTRY {
+            for (i, r) in a.pages[n].with_rooms(ALT_LABELS) {
+                if a.pages[n].labels[i].shape.is_empty() || !alt_touch(r, room) { continue }
+                from = a.pages[n].labels[i].at
+                let mid = plus(h.at, pt(h.size.x / 2, h.size.y / 2))
+                main = a.pages[n].lines.len()
+                a.bus(from, if size_of(mid.x - from.x) > size_of(mid.y - from.y) { pt(mid.x, from.y) } else { pt(from.x, mid.y) }, AltLine {})
+                a.note()?
+                break
+            }
+        }
+        if main == NO_ENTRY { continue }
+        let bus = a.pages[n].lines[main].clone()
+        let seen: Set<u64> = Set.new()
+        if a.pages[n].label_along(from, buses, a.pages[n].with_rooms(ALT_LABELS), mut seen) is .Some(k) {
+            if !a.pages[n].labels[k].text.starts_with("{") { a.pages[n].labels[k].text = "${a.pages[n].labels[k].text}{${h.name}}" }
+        } else {
+            let back = bus.b.x < bus.a.x
+            a.pages[n].labels.push(AltLabel { text: "{${h.name}}", at: bus.a, way: if back { 180 } else { 0 }, across: if back { 1 } else { -1 }, down: 1 })
+            a.pages[n].mark()
+        }
+        let count = h.ports.len()
+        if count == 0 || (count > 1 && h.ports[0].at.y == h.ports[count - 1].at.y) { continue }
+        let (low, high) = (h.ports[0].entry, h.ports[0].entry)
+        for p in h.ports { if p.entry.y > low.y { low = p.entry }; if p.entry.y < high.y { high = p.entry } }
+        let line = AltLine { width: bus.line.width, color: bus.line.color.clone() }
+        a.bus(low, high, line)
+        let (d, e) = (minus(bus.a, high), minus(bus.a, low))
+        let last = if d.x * d.x + d.y * d.y < e.x * e.x + e.y * e.y { high } else { low }
+        if last.y != bus.a.y {
+            let side = pt(last.x + (if bus.a.x < last.x { -100 * MIL } else { 100 * MIL }), last.y)
+            let level = pt(side.x, bus.a.y)
+            a.bus(last, side, line)
+            a.bus(side, level, line)
+            last = level
+        }
+        a.bus(last, bus.a, line)
+    }
+}
+
+/// A label with one name on a bus is a bus of one.
+fn AltPage.name_buses(mut s: AltPage) {
+    for i in 0..s.labels.len() {
+        if !s.labels[i].shape.is_empty() || alt_is_bus(s.labels[i].text) { continue }
+        for w in s.lines {
+            if w.kind != 1 || !w.meets(s.labels[i].at, 0) { continue }
+            let t = s.labels[i].text.clone()
+            s.labels[i].text = if t.contains(" ") || t.contains(",") { "{\"${t.replace("\\", "\\\\").replace("\"", "\\\"")}\"}" } else { "{$t}" }
+            break
+        }
+    }
+}
+
+fn alt_marks(c: u8) -> bool { c == '_' || c == '^' || c == '~' }
+
+fn alt_digits(s: str, mut at: u64) -> Option<i64> {
+    let from = at
+    let v: i64 = 0
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' && v < 0x100000000000 { v = v * 10 + (s.byte(at) - '0').to_i64(); at += 1 }
+    if at == from { .None } else { .Some(v) }
+}
+
+/// NET_SETTINGS::ParseBusVector and ParseBusGroup: `A[0..3]`, or `A{B C}`.
+fn alt_is_bus(text: str) -> bool { let s = eeschema.erc.unescape(text); alt_is_row(s) || alt_is_group(s) }
+
+fn alt_is_row(s: str) -> bool {
+    let (i, depth, quoted): (u64, i64, bool) = (0, 0, false)
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' && (i == 0 || s.byte(i - 1) != '\\') { quoted = !quoted; i += 1; continue }
+        if quoted { i += if c == '\\' { 2 } else { 1 }; continue }
+        if c == '{' { if i == 0 || !alt_marks(s.byte(i - 1)) { return false }; depth += 1; i += 1; continue }
+        if c == '}' { depth -= 1; i += 1; continue }
+        if c == '\\' && i + 1 < s.len() && s.byte(i + 1) == ' ' { i += 2; continue }
+        if c == ' ' || c == ']' { return false }
+        if c == '[' { break }
+        i += 1
+    }
+    i += 1
+    let first = alt_digits(s, mut i) ?? return false
+    if i + 1 >= s.len() || s.byte(i) != '.' || s.byte(i + 1) != '.' { return false }
+    i += 2
+    let last = alt_digits(s, mut i) ?? return false
+    if i >= s.len() || s.byte(i) != ']' { return false }
+    i += 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '}' { depth -= 1 } else if c != '+' && c != '-' && c != 'P' && c != 'N' { return false }
+        i += 1
+    }
+    depth == 0 && first != last
+}
+
+fn alt_is_group(s: str) -> bool {
+    let (i, depth, quoted, inside): (u64, i64, bool, bool) = (0, 0, false, false)
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' && (i == 0 || s.byte(i - 1) != '\\') { quoted = !quoted; i += 1; continue }
+        if quoted { i += if c == '\\' { 2 } else { 1 }; continue }
+        if c == '{' {
+            if i > 0 && alt_marks(s.byte(i - 1)) { depth += 1 } else if inside || depth != 0 { return false } else { inside = true }
+            i += 1
+            continue
+        }
+        if c == '}' { if inside && depth == 0 { return true }; depth -= 1; i += 1; continue }
+        if c == '\\' && i + 1 < s.len() && s.byte(i + 1) == ' ' { i += 2; continue }
+        if !inside && (c == ' ' || c == '[' || c == ']') { return false }
+        i += 1
+    }
+    false
+}
+
+test "names of buses" {
+    for s in ["A[0..3]", "~{BE[0..3]}", "D_{[1..2]}", "X{A B}", "{A}", "USB{D+,D-}", "A[7..0]P"] { assert alt_is_bus(s) }
+    for s in ["A", "~{A}", "A[3]", "A[1..1]", "A B[0..1]", "A{B", "A[0..3", ""] { assert !alt_is_bus(s) }
+}
+
+test "a port gets its label where the wire is, and a harness its bus" {
+    let s = AltPage { file: "" }
+    s.lines.push(AltWire { a: pt(25400, 0), b: pt(50800, 0), kind: 0 })
+    assert s.add_port(AltPort { name: "IN", harness: "", at: pt(0, 0), wide: 25400, upright: false, shape: "input" }, pt(0, 0), [], [])?
+    assert s.labels[0].way == 180 && s.labels[0].at.x == 25400
+    assert !s.add_port(AltPort { name: "X", harness: "", at: pt(0, 90000), wide: 25400, upright: false, shape: "input" }, pt(0, 0), [], [])?
+}

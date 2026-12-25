@@ -1,0 +1,368 @@
+namespace kicad_import
+
+// What an Altium schematic draws: symbols with their pins and fields, shapes, texts and pictures, on a sheet or in a symbol.
+
+/// How a symbol lies: quarter turns counterclockwise, then mirrored left to right.
+@derive(Copy)
+struct AltPose { at: kicad_plot.P, turn: i64 = 0, mirrored: bool = false }
+
+/// From the symbol to the sheet, without the place.
+fn AltPose.swung(q: AltPose, p: kicad_plot.P) -> kicad_plot.P {
+    let out = match q.turn { 1 => pt(p.y, -p.x), 2 => pt(-p.x, -p.y), 3 => pt(-p.y, p.x), _ => p }
+    if q.mirrored { pt(-out.x, out.y) } else { out }
+}
+fn AltPose.on_sheet(q: AltPose, p: kicad_plot.P) -> kicad_plot.P { plus(q.swung(p), q.at) }
+fn AltPose.in_symbol(q: AltPose, p: kicad_plot.P) -> kicad_plot.P {
+    let v = minus(p, q.at)
+    let v = if q.mirrored { pt(-v.x, v.y) } else { v }
+    match q.turn { 1 => pt(-v.y, v.x), 2 => pt(-v.x, -v.y), 3 => pt(v.y, -v.x), _ => v }
+}
+
+/// `(at ...)` and `(mirror ...)`. KiCad has several ways to say the same and takes the first of its list.
+fn AltPose.text(q: AltPose) -> str {
+    let (angle, mirror): (i64, str) = if !q.mirrored { (q.turn * 90, "") } else { match q.turn { 1 => (270, "(mirror x)"), 2 => (0, "(mirror x)"), 3 => (90, "(mirror x)"), _ => (0, "(mirror y)") } }
+    "(at ${alt_spot(q.at)} $angle)$mirror"
+}
+
+fn alt_same(a: kicad_plot.P, b: kicad_plot.P) -> bool { a.x == b.x && a.y == b.y }
+fn alt_mm(v: i64) -> str { kicad_sexpr.unfixed(v, 4) }
+fn alt_spot(p: kicad_plot.P) -> str { "${alt_mm(p.x)} ${alt_mm(p.y)}" }
+
+/// Where a text lies against its place. `across`: -1 it starts there, 0 its middle, 1 its end; `down`: -1 its top, 1 its bottom. `upright`: turned to read upwards.
+@derive(Copy)
+struct AltLie { across: i64 = 0, down: i64 = 0, upright: bool = false }
+
+fn alt_lie(p: Props) -> AltLie { alt_lie_of(p.choice("JUSTIFICATION", 8, 0), p.choice("ORIENTATION", 3, 0)) }
+
+fn alt_lie_of(kind: i64, way: i64) -> AltLie {
+    let across = kind % 3 - 1
+    AltLie { across: if way == 2 || way == 3 { -across } else { across }, down: 1 - kind / 3, upright: way == 1 || way == 3 }
+}
+
+/// For the field of a symbol, whose texts KiCad turns with it.
+fn AltLie.of_field(l: AltLie, q: AltPose) -> AltLie {
+    let flip = q.mirrored != (match q.turn { 1 => !l.upright, 2 => true, 3 => l.upright, _ => false })
+    AltLie { across: if flip { -l.across } else { l.across }, down: l.down, upright: l.upright != (q.turn == 1 || q.turn == 3) }
+}
+
+/// For a text drawn in a symbol.
+fn AltLie.of_drawing(l: AltLie, q: AltPose) -> AltLie {
+    let out = l
+    if q.mirrored { if l.upright { out.down = -l.down } else { out.across = -l.across } }
+    let k: i64 = 0
+    while k < q.turn {
+        if !out.upright { out.across = -out.across }
+        out.upright = !out.upright
+        k += 1
+    }
+    out
+}
+
+fn AltLie.text(l: AltLie) -> str {
+    if l.across == 0 && l.down == 0 { return "" }
+    let across = if l.across < 0 { " left" } else if l.across > 0 { " right" } else { "" }
+    let down = if l.down < 0 { " top" } else if l.down > 0 { " bottom" } else { "" }
+    "(justify$across$down)"
+}
+
+struct AltFont { size: i64, bold: bool = false, italic: bool = false }
+
+fn AltFont.new() -> AltFont { AltFont { size: 50 * MIL } }
+
+fn alt_effects(f: AltFont, l: AltLie) -> str {
+    let size = alt_mm(std.num.max(10, std.num.min(f.size, 2500000)))
+    "(effects (font (size $size $size)${if f.bold { "(bold yes)" } else { "" }}${if f.italic { "(italic yes)" } else { "" }})${l.text()})"
+}
+
+struct AltField { name: str, text: str = "", at: kicad_plot.P, lie: AltLie = AltLie {}, shown: bool = false, named: bool = false }
+
+fn AltField.text_of(f: AltField) -> str {
+    "(property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} (at ${alt_spot(f.at)} ${if f.lie.upright { "90" } else { "0" }})${if f.shown { "" } else { "(hide yes)" }}(show_name ${if f.named { "yes" } else { "no" }})(do_not_autoplace no)${alt_effects(AltFont.new(), f.lie)})"
+}
+
+/// The line of a shape. A `width` of -1 draws none, 0 is as usual.
+struct AltLine { width: i64 = 0, style: str = "default", color: Option<str> = .None }
+
+fn AltLine.text(l: AltLine) -> str { "(stroke (width ${alt_mm(l.width)})(type ${l.style})${if l.color is .Some(c) { "(color $c)" } else { "" }})" }
+
+@derive(Copy, Eq)
+enum AltForm { Circle, Box, Arc, Curve, Poly }
+
+/// `fill`: none, outline, background or color. `unit` and `style` are of a symbol, 0 for all.
+/// A circle has its centre and a point to its right in `at`, an arc its centre, start and end.
+struct AltShape { form: AltForm, at: Vec<kicad_plot.P>, line: AltLine = AltLine {}, fill: str = "none", paint: str = "", unit: i64 = 0, style: i64 = 0 }
+
+/// The middle of an arc that runs clockwise on the screen from `a` to `b`.
+fn alt_middle(c: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P {
+    let (v, w) = (minus(a, c), minus(b, c))
+    let from = std.f64.atan2(v.y.to_f64(), v.x.to_f64()) * 180.0 / 3.141592653589793
+    let to = std.f64.atan2(w.y.to_f64(), w.x.to_f64()) * 180.0 / 3.141592653589793
+    let span = to - from
+    while span <= 0.0 { span += 360.0 }
+    while span > 360.0 { span -= 360.0 }
+    let half = span / 2.0
+    if half == 90.0 { return plus(c, pt(-v.y, v.x)) }
+    if half == 180.0 { return plus(c, pt(-v.x, -v.y)) }
+    let r = half * 3.141592653589793 / 180.0
+    let (s, k) = (std.f64.sin(r), std.f64.cos(r))
+    plus(c, pt(kicad_plot.near(v.x.to_f64() * k - v.y.to_f64() * s), kicad_plot.near(v.x.to_f64() * s + v.y.to_f64() * k)))
+}
+
+fn alt_side(up: bool, p: kicad_plot.P) -> kicad_plot.P { if up { pt(p.x, -p.y) } else { p } }
+
+/// `up`: with y up, as a symbol of a library has it.
+fn AltShape.text(s: AltShape, up: bool) -> str {
+    let place = match s.form {
+        AltForm.Circle => {
+            let r = pt(s.at[1].x - s.at[0].x, s.at[1].y - s.at[0].y)
+            "(circle (center ${alt_spot(alt_side(up, s.at[0]))})(radius ${alt_mm(size_of(r.x))})"
+        }
+        AltForm.Box => "(rectangle (start ${alt_spot(alt_side(up, s.at[0]))})(end ${alt_spot(alt_side(up, s.at[1]))})",
+        AltForm.Arc => "(arc (start ${alt_spot(alt_side(up, s.at[1]))})(mid ${alt_spot(alt_side(up, alt_middle(s.at[0], s.at[1], s.at[2])))})(end ${alt_spot(alt_side(up, s.at[2]))})",
+        _ => {
+            let out = if s.form == AltForm.Curve { "(bezier (pts" } else { "(polyline (pts" }
+            for p in s.at { out.push("(xy ${alt_spot(alt_side(up, p))})") }
+            out.push(")")
+            out
+        }
+    }
+    "$place${s.line.text()}(fill (type ${s.fill})${if s.fill == "color" { "(color ${s.paint})" } else { "" }}))"
+}
+
+/// A text, or with a `room` a box whose corner `at` is, with the text in it.
+struct AltText { text: str, at: kicad_plot.P, lie: AltLie, font: AltFont, room: Option<kicad_plot.P> = .None, line: AltLine = AltLine {}, fill: str = "none", paint: str = "", unit: i64 = 0, style: i64 = 0 }
+
+fn AltText.text_of(t: AltText, up: bool) -> str {
+    let said = kicad_sexpr.quote(t.text)
+    let sim = if up { "" } else { "(exclude_from_sim no)" }
+    let at = if up { pt(t.at.x, -t.at.y) } else { t.at }
+    if t.room is .Some(r) {
+        let r = if up { pt(r.x, -r.y) } else { r }
+        // What KiCad's two kinds of boxes begin with.
+        let edge = if up { "1.016" } else { "0.9525" }
+        return "(text_box $said$sim(at ${alt_spot(at)} 0)(size ${alt_spot(r)})(margins $edge $edge $edge $edge)${t.line.text()}(fill (type ${t.fill})${if t.fill == "color" { "(color ${t.paint})" } else { "" }})${alt_effects(t.font, t.lie)})"
+    }
+    // Symbols of a library count angles in tenths.
+    let angle = if !t.lie.upright { "0" } else if up { "900" } else { "90" }
+    "(text $said$sim(at ${alt_spot(at)} $angle)${alt_effects(t.font, t.lie)})"
+}
+
+struct AltPin { name: str, number: str, at: kicad_plot.P, way: i64, long: i64, kind: str, shape: str, hidden: bool, name_size: i64, number_size: i64, unit: i64, style: i64 }
+
+fn AltPin.text(p: AltPin) -> str {
+    let (a, b) = (alt_mm(p.name_size), alt_mm(p.number_size))
+    "(pin ${p.kind} ${p.shape} (at ${alt_mm(p.at.x)} ${alt_mm(-p.at.y)} ${p.way})(length ${alt_mm(p.long)})${if p.hidden { "(hide yes)" } else { "" }}(name ${kicad_sexpr.quote(p.name)} (effects (font (size $a $a))))(number ${kicad_sexpr.quote(p.number)} (effects (font (size $b $b)))))"
+}
+
+/// A symbol as a library has it.
+struct AltLook {
+    id: str, about: str = "", units: i64 = 1, styles: i64 = 1, power: bool = false, value: str = "", value_at: kicad_plot.P, words: str = "", filters: str = ""
+    no_names: bool = false, no_numbers: bool = false, pins: Vec<AltPin> = [], shapes: Vec<AltShape> = [], texts: Vec<AltText> = []
+}
+
+/// Names or numbers that no pin shows are hidden for the whole symbol.
+fn AltLook.settle(mut k: AltLook) {
+    let (names, numbers) = (false, false)
+    for p in k.pins {
+        if p.name_size > 0 && !p.name.is_empty() { names = true }
+        if p.number_size > 0 && !p.number.is_empty() { numbers = true }
+    }
+    if !names { for i in 0..k.pins.len() { k.pins[i].name_size = 50 * MIL }; k.no_names = true }
+    if !numbers { for i in 0..k.pins.len() { k.pins[i].number_size = 50 * MIL }; k.no_numbers = true }
+}
+
+fn alt_into(mut boxes: Map<(i64, i64), str>, mut keys: Vec<(i64, i64)>, at: (i64, i64), text: str) {
+    if boxes.lookup(at) is .Some(had) { boxes.insert(at, "$had$text") } else { keys.push(at); boxes.insert(at, text.clone()) }
+}
+
+fn AltLook.text(k: AltLook) -> str {
+    let name = kicad_sexpr.unquote(kicad_sexpr.quote(k.id))
+    let colon = find_from(name, ':', 0)
+    if colon != NO_ENTRY { name = name[colon + 1..name.len()].clone() }
+    let out = "(symbol ${kicad_sexpr.quote(name)}"
+    if k.power { out.push("(power global)") }
+    if k.styles > 1 {
+        out.push("(body_styles")
+        let i: i64 = 1
+        while i <= k.styles { out.push(" \"Display $i\""); i += 1 }
+        out.push(")")
+    }
+    if k.no_numbers { out.push("(pin_numbers (hide yes))") }
+    if k.no_names { out.push("(pin_names (hide yes))") }
+    out.push("(exclude_from_sim no)(in_bom yes)(on_board yes)(in_pos_files yes)(duplicate_pin_numbers_are_jumpers no)")
+    let zero = pt(0, 0)
+    out.push(AltField { name: "Reference", text: if k.power { "#PWR" } else { "" }, at: zero, shown: !k.power }.text_of())
+    out.push(AltField { name: "Value", text: k.value.clone(), at: pt(k.value_at.x, -k.value_at.y), shown: true }.text_of())
+    out.push(AltField { name: "Footprint", at: zero }.text_of())
+    out.push(AltField { name: "Datasheet", at: zero }.text_of())
+    out.push(AltField { name: "Description", text: k.about.clone(), at: zero }.text_of())
+    if !k.words.is_empty() { out.push(AltField { name: "ki_keywords", text: k.words.clone(), at: zero }.text_of()) }
+    if !k.filters.is_empty() { out.push(AltField { name: "ki_fp_filters", text: k.filters.replace(" ", "{space}"), at: zero }.text_of()) }
+    // Every unit in every style is there, with nothing in it too.
+    let boxes: Map<(i64, i64), str> = Map.new()
+    let keys: Vec<(i64, i64)> = []
+    let u: i64 = 1
+    while u <= k.units {
+        let s: i64 = 1
+        while s <= k.styles { alt_into(mut boxes, mut keys, (u, s), ""); s += 1 }
+        u += 1
+    }
+    for s in k.shapes { alt_into(mut boxes, mut keys, (s.unit, s.style), s.text(true)) }
+    for t in k.texts { alt_into(mut boxes, mut keys, (t.unit, t.style), t.text_of(true)) }
+    for p in k.pins { alt_into(mut boxes, mut keys, (p.unit, p.style), p.text()) }
+    keys.sort()
+    for at in keys { out.push("(symbol ${kicad_sexpr.quote("${name}_${at.0}_${at.1}")}${boxes.lookup(at) ?? ""})") }
+    out.push("(embedded_fonts no))")
+    out
+}
+
+/// A symbol on a sheet; `look` is its number among the design's looks.
+struct AltPart { pose: AltPose, id: str, look: u64, unit: i64 = 1, style: i64 = 1, fields: Vec<AltField>, ways: str = "" }
+
+fn alt_part(at: kicad_plot.P, id: str, look: u64) -> AltPart {
+    let fields: Vec<AltField> = []
+    for name in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { fields.push(AltField { name: name.clone(), at }) }
+    AltPart { pose: AltPose { at }, id: id.clone(), look, fields }
+}
+
+/// `look` gives the pins, which the file lists in their own order.
+fn AltPart.text(p: AltPart, look: AltLook) -> str {
+    let out = "(symbol (lib_name \"look/${p.look}\")(lib_id ${kicad_sexpr.quote(p.id)})${p.pose.text()}(unit ${p.unit})(body_style ${p.style})(exclude_from_sim no)(in_bom yes)(on_board yes)(in_pos_files yes)(dnp no)"
+    for f in p.fields { out.push(f.text_of()) }
+    for q in look.pins { if q.style == 0 || q.style == p.style { out.push("(pin ${kicad_sexpr.quote(q.number)})") } }
+    out.push("${p.ways})")
+    out
+}
+
+/// The numbers of KiCad's default colours for Altium's shapes, 0 for black and 255 for red.
+const ALT_BLUE: i64 = 0xff0000
+
+/// A shape's line in a symbol: usual colours and widths are left to KiCad.
+fn alt_part_line(p: Props, usual: i64) -> AltLine {
+    let c = p.int("COLOR", 0) & 0xffffff
+    let w = p.border()
+    AltLine { width: if w == 2540 { 0 } else { w }, style: "solid", color: if c == usual || c == ALT_BLUE { .None } else { .Some(alt_color(c)) } }
+}
+
+fn alt_sheet_line(p: Props) -> AltLine { AltLine { width: p.border(), style: "solid", color: .Some(alt_color(p.int("COLOR", 0))) } }
+
+fn AltShape.fill_on_sheet(mut s: AltShape, p: Props) {
+    if p.yes("ISSOLID", false) { s.fill = "color"; s.paint = alt_color(p.int("AREACOLOR", 0)) }
+}
+
+fn AltShape.fill_in_part(mut s: AltShape, p: Props, usual: i64) {
+    let (area, line) = (p.int("AREACOLOR", 0), p.int("COLOR", 0))
+    if p.yes("ISSOLID", false) {
+        if area == line { s.fill = "outline" }
+        else if area & 0xffffff == usual { s.fill = "background" }
+        else { s.fill = "color"; s.paint = alt_color(area, if p.yes("TRANSPARENT", false) { "0.5" } else { "1" }) }
+    }
+    if area == line && s.line.width == MIL { s.line.width = -1 }
+    if s.form == AltForm.Circle && s.line.width == 0 && size_of(s.at[1].x - s.at[0].x) <= 10 * MIL { s.fill = "outline" }
+}
+
+/// The four curves of a whole ellipse, from its right end on.
+fn alt_ellipse(c: kicad_plot.P, wide: i64, high: i64) -> Vec<Vec<kicad_plot.P>> {
+    let step = -3.141592653589793 / 2.0
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let (sin, cos) = (std.f64.sin(step), std.f64.cos(step))
+    let first: [(f64, f64); 4] = [(1.0, 0.0), (1.0, k), (cos + k * sin, sin - k * cos), (cos, sin)]
+    let out: Vec<Vec<kicad_plot.P>> = []
+    for i in 0..4u64 {
+        let one: Vec<kicad_plot.P> = []
+        for q in first {
+            let (x, y) = q
+            // A quarter turn back for every curve.
+            for _ in 0..i { let t = x; x = y; y = -t }
+            one.push(pt((x * wide.to_f64() + c.x.to_f64()).to_i64(), (y * high.to_f64() + c.y.to_f64()).to_i64()))
+        }
+        out.push(one)
+    }
+    out
+}
+
+fn alt_poly(spots: [(i64, i64)]) -> AltShape {
+    let at: Vec<kicad_plot.P> = []
+    for s in spots { at.push(pt(s.0 * MIL, s.1 * MIL)) }
+    AltShape { form: AltForm.Poly, at, line: AltLine { width: 10 * MIL, style: "solid" } }
+}
+
+fn alt_ring(y: i64, r: i64, w: i64) -> AltShape {
+    AltShape { form: AltForm.Circle, at: [pt(0, y * MIL), pt(r * MIL, y * MIL)], line: AltLine { width: w * MIL, style: "solid" } }
+}
+
+/// The drawing of a power port, and where its name goes.
+fn alt_power_shapes(style: i64) -> (Vec<AltShape>, i64) {
+    let out: Vec<AltShape> = []
+    if style == 0 || style == 1 {
+        out.push(alt_poly([(0, 0), (0, 50)]))
+        out.push(if style == 0 { alt_ring(75, 25, 5) } else { alt_poly([(-25, 50), (25, 50), (0, 100), (-25, 50)]) })
+        return (out, 150)
+    }
+    if style == 3 {
+        out.push(alt_poly([(0, 0), (0, 72)]))
+        let wave = alt_poly([(30, 50), (30, 87), (-30, 63), (-30, 100)])
+        wave.form = AltForm.Curve
+        wave.line.width = 5 * MIL
+        out.push(wave)
+        return (out, 150)
+    }
+    if style >= 4 && style <= 7 {
+        out.push(alt_poly([(0, 0), (0, 100)]))
+        if style == 4 { let rows: [(i64, i64); 4] = [(100, 100), (70, 130), (40, 160), (10, 190)]; for q in rows { out.push(alt_poly([(-q.0, q.1), (q.0, q.1)])) } }
+        if style == 5 { out.push(alt_poly([(-100, 100), (100, 100), (0, 200), (-100, 100)])) }
+        if style == 6 { out.push(alt_poly([(-150, 200), (-100, 100), (100, 100), (50, 200)])); out.push(alt_poly([(0, 100), (-50, 200)])) }
+        if style == 7 { out.push(alt_poly([(-25, 50), (0, 100), (25, 50)])); return (out, 150) }
+        return (out, 250)
+    }
+    if style == 8 || style == 9 {
+        out.push(alt_poly([(0, 0), (0, 160)]))
+        let rows: [(i64, i64); 3] = [(100, 160), (60, 200), (20, 240)]
+        for q in rows { out.push(alt_poly([(-q.0, q.1), (q.0, q.1)])) }
+        if style == 8 { return (out, -300) }
+        out.push(alt_ring(160, 120, 10))
+        return (out, 350)
+    }
+    if style == 10 {
+        out.push(alt_poly([(0, 0), (0, 200)]))
+        out.push(alt_poly([(-100, 200), (100, 200)]))
+        return (out, 250)
+    }
+    out.push(alt_poly([(0, 0), (0, 100)]))
+    out.push(alt_poly([(-50, 100), (50, 100)]))
+    (out, 150)
+}
+
+const ALT_POWER_NAMES: [str; 11] = ["CIRCLE", "ARROW", "BAR", "WAVE", "POWER_GROUND", "SIGNAL_GROUND", "EARTH", "GOST_ARROW", "GOST_POWER_GROUND", "GOST_EARTH", "GOST_BAR"]
+const ALT_PIN_KINDS: [str; 8] = ["input", "bidirectional", "output", "open_collector", "passive", "tri_state", "open_emitter", "power_in"]
+
+/// The size of a picture in pixels and its dots per inch. None for one that this does not know.
+fn alt_picture(d: [u8]) -> Option<(i64, i64, i64)> {
+    if d.len() > 54 && d[0] == 'B' && d[1] == 'M' {
+        let high = small_number(d, 22, 4)
+        let per_cm = small_number(d, 38, 4) / 100
+        // Pictures from the top down count their lines below zero.
+        if high >= 0x80000000 { high = 0x100000000 - high }
+        return .Some((small_number(d, 18, 4).to_i64(), high.to_i64(), if per_cm > 1 { kicad_plot.near(per_cm.to_f64() * 2.54) } else { 300 }))
+    }
+    let (w, h, dots, _) = kicad_plot.png_facts(d) ?? return .None
+    .Some((w.to_i64(), h.to_i64(), dots))
+}
+
+test "symbols turned and mirrored" {
+    for turn in [0i64, 1, 2, 3] { for mirrored in [false, true] {
+        let q = AltPose { at: pt(100, 200), turn, mirrored }
+        assert alt_same(q.in_symbol(q.on_sheet(pt(30, 7))), pt(30, 7))
+    } }
+    assert AltPose { at: pt(0, 0), turn: 1 }.on_sheet(pt(10, 0)).y == -10
+    assert AltPose { at: pt(0, 0), turn: 1, mirrored: true }.text() == "(at 0 0 270)(mirror x)"
+}
+
+test "the middle of an arc and an ellipse" {
+    let m = alt_middle(pt(0, 0), pt(1000, 0), pt(-1000, 0))
+    assert m.x == 0
+    assert m.y == 1000
+    let e = alt_ellipse(pt(100, 100), 1000, 500)
+    let ends = "${e[0][0].x} ${e[0][0].y} ${e[0][3].x} ${e[0][3].y} ${e[1][3].x} ${e[1][3].y} ${e[3][3].x} ${e[3][3].y}"
+    assert ends == "1100 100 100 -400 -900 99 1100 100"
+}

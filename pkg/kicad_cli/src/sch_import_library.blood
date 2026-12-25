@@ -43,13 +43,21 @@ fn interface(t: kicad_sexpr.Tree) -> str {
     out
 }
 
+/// How many pins the first body style has, those stacked in one number apart, and how many units there are.
 fn pins_and_units(t: kicad_sexpr.Tree) -> str {
-    let all = interface(t).split("\n")
-    "${all.len()}:${all[0]}"
+    let pins: u64 = 0
+    for u in t.parts() {
+        if !listed(u, "symbol") { continue }
+        let bits = u.arg(0).split("_")
+        if bits.len() > 2 && !(bits[bits.len() - 1] is "0" | "1") { continue }
+        for p in u.parts() { if listed(p, "pin") { pins += eeschema.connectivity.expand_stacked_pin_numbers(p.value("number", 0)).len() } }
+    }
+    "$pins:${interface(t).split("\n")[0]}"
 }
 
 /// The symbols one sheet file keeps, by name.
-struct Kept { trees: Map<str, kicad_sexpr.Tree>, texts: Map<str, str> }
+/// `once`: a numbered one is for one symbol only.
+struct Kept { trees: Map<str, kicad_sexpr.Tree>, texts: Map<str, str>, once: bool = false }
 
 fn is_count(s: str) -> bool {
     if s.is_empty() { return false }
@@ -70,12 +78,11 @@ fn Kept.add(mut k: Kept, look: kicad_sexpr.Tree, text: str, id: str, own: str) -
     if there == .Some(text.clone()) { return own.clone() }
     if k.texts.lookup(id) == .Some(text.clone()) { return "" }
     let item = split_id(id).1
-    let names: Vec<str> = []
-    for n in k.texts.keys() { if n.starts_with("${item}_") && is_count(n[item.len() + 1..n.len()]) { names.push(n.clone()) } }
-    names.sort()
-    for n in names { if k.texts.lookup(n) == .Some(text.clone()) { return n.clone() } }
     let count: u64 = 1
-    while k.texts.contains("${item}_$count") { count += 1 }
+    while k.texts.lookup("${item}_$count") is .Some(had) {
+        if !k.once && had == text { return "${item}_$count" }
+        count += 1
+    }
     let name = "${item}_$count"
     k.trees.insert(name.clone(), named_part(look, name))
     k.texts.insert(name.clone(), text.clone())
@@ -144,8 +151,10 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
     // Each placed symbol as its sheet first keeps it.
     let made: Map<str, (kicad_sexpr.Tree, str)> = Map.new()
     let placed: Vec<Placed> = []
+    let per_sheet: Vec<Vec<u64>> = []
     for s in 0..d.sheets.len() {
-        let kept = Kept { trees: Map.new(), texts: Map.new() }
+        let before = placed.len()
+        let kept = Kept { trees: Map.new(), texts: Map.new(), once: d.numbered_once }
         for i in 0..d.sheets[s].items.len() {
             let t = d.sheets[s].items[i]
             if !listed(t, "symbol") { continue }
@@ -161,12 +170,19 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
             let name = kept.add(look, text, id, "")
             placed.push(Placed { sheet: s, item: i, id: id, look, text, own: name })
         }
+        let order = d.sheets[s].library_order
+        let own: Vec<u64> = []
+        for k in 0..placed.len() - before { own.push(before + (if order.len() == placed.len() - before { order[k] } else { k })) }
+        per_sheet.push(own)
     }
+
+    let turns: Vec<u64> = []
+    for s in 0..d.sheets.len() { for i in per_sheet[if d.sheet_order.len() == d.sheets.len() { d.sheet_order[s] } else { s }] { turns.push(i) } }
 
     // Where the parts of each kind of symbol go.
     let by_id: Map<str, Vec<u64>> = Map.new()
     let ids: Vec<(str, str)> = []
-    for i in 0..placed.len() {
+    for i in turns {
         if split_id(placed[i].id).1.is_empty() { continue }
         if !by_id.contains(placed[i].id) { ids.push(split_id(placed[i].id)) }
         Map.push_entry(mut by_id, placed[i].id.clone(), i)
@@ -267,7 +283,7 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
 
     // The sheets keep the symbols under the names they are linked by now.
     let kept: Vec<Kept> = []
-    for _ in d.sheets { kept.push(Kept { trees: Map.new(), texts: Map.new() }) }
+    for _ in d.sheets { kept.push(Kept { trees: Map.new(), texts: Map.new(), once: d.numbered_once }) }
     for p in placed {
         let name = kept[p.sheet].add(p.look, p.text, p.id, p.own)
         let rest = d.sheets[p.sheet].items[p.item].without(["lib_id", "lib_name"]).items()
@@ -290,6 +306,8 @@ test "a sheet keeps symbols that look different under names of their own" {
     let t = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\"))")?
     assert k.add(t, "a", "l:R", "") == "" && k.add(t, "a", "l:R", "") == ""
     assert k.add(t, "b", "l:R", "") == "R_1" && k.add(t, "c", "l:R", "") == "R_2" && k.add(t, "b", "l:R", "") == "R_1"
+    k.once = true
+    assert k.add(t, "b", "l:R", "") == "R_3" && k.add(t, "b", "l:R", "R_3") == "R_3"
     assert k.trees.lookup("l:R") is .Some(x) && x.parts()[2].arg(0) == "R_1_1"
     assert k.trees.lookup("R_2") is .Some(x) && x.arg(0) == "R_2" && x.parts()[2].arg(0) == "R_2_1_1"
 }

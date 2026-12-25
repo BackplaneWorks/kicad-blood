@@ -1,0 +1,160 @@
+namespace kicad_import
+
+// One sheet of an Altium schematic on its way to KiCad: what is on it, how much room that takes, and how it is written.
+
+/// `kind`: 0 a wire, 1 a bus, 2 a drawn line.
+struct AltWire { a: kicad_plot.P, b: kicad_plot.P, kind: i64, line: AltLine = AltLine {} }
+
+/// `way`: 0 the text goes to the right, 90 up, 180 left, 270 down. `shape` is empty for a label of the sheet's own.
+struct AltLabel { text: str, at: kicad_plot.P, way: i64, down: i64 = 0, across: i64 = 0, shape: str = "" }
+
+struct AltImage { at: kicad_plot.P, size: kicad_plot.P, scale: str, data: str }
+
+struct AltSheetPin { text: str, at: kicad_plot.P, way: i64, shape: str }
+
+struct AltSheetBox {
+    at: kicad_plot.P, size: kicad_plot.P, color: str, fill: str = "", page: str = "#", suffix: str = "", word: str
+    name: AltField, file: AltField, pins: Vec<AltSheetPin> = []
+    /// Its number among the sheets, `NO_ENTRY` until it is read.
+    to: u64 = NO_ENTRY
+    gone: bool = false
+}
+
+struct AltPage {
+    file: str, paper: str = "(paper \"A4\")", title: str = "", date: str = "", issue: str = "", company: str = ""
+    parts: Vec<AltPart> = [], lines: Vec<AltWire> = [], entries: Vec<(kicad_plot.P, kicad_plot.P)> = [], joints: Vec<kicad_plot.P> = []
+    crosses: Vec<kicad_plot.P> = [], texts: Vec<AltText> = [], shapes: Vec<AltShape> = [], images: Vec<AltImage> = [], labels: Vec<AltLabel> = [], boxes: Vec<AltSheetBox> = []
+    /// What came when, how much of each sort that covers, and how many steps have a room.
+    steps: Vec<AltStep> = [], marked: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], measured: u64 = 0
+}
+
+/// How many of everything there are.
+fn AltPage.counts(s: AltPage) -> [u64; 10] {
+    [s.parts.len(), s.lines.len(), s.entries.len(), s.joints.len(), s.crosses.len(), s.texts.len(), s.shapes.len(), s.images.len(), s.labels.len(), s.boxes.len()]
+}
+
+/// Moves all that came after `from` down by `by`.
+fn AltPage.lower(mut s: AltPage, from: [u64; 10], by: i64) {
+    let d = pt(0, by)
+    for i in from[0]..s.parts.len() {
+        s.parts[i].pose.at = plus(s.parts[i].pose.at, d)
+        for k in 0..s.parts[i].fields.len() { s.parts[i].fields[k].at = plus(s.parts[i].fields[k].at, d) }
+    }
+    for i in from[1]..s.lines.len() { s.lines[i].a = plus(s.lines[i].a, d); s.lines[i].b = plus(s.lines[i].b, d) }
+    for i in from[2]..s.entries.len() { s.entries[i] = (plus(s.entries[i].0, d), s.entries[i].1) }
+    for i in from[3]..s.joints.len() { s.joints[i] = plus(s.joints[i], d) }
+    for i in from[4]..s.crosses.len() { s.crosses[i] = plus(s.crosses[i], d) }
+    for i in from[5]..s.texts.len() { s.texts[i].at = plus(s.texts[i].at, d) }
+    for i in from[6]..s.shapes.len() { for k in 0..s.shapes[i].at.len() { s.shapes[i].at[k] = plus(s.shapes[i].at[k], d) } }
+    for i in from[7]..s.images.len() { s.images[i].at = plus(s.images[i].at, d) }
+    for i in from[8]..s.labels.len() { s.labels[i].at = plus(s.labels[i].at, d) }
+    for i in from[9]..s.boxes.len() {
+        s.boxes[i].at = plus(s.boxes[i].at, d)
+        s.boxes[i].name.at = plus(s.boxes[i].name.at, d)
+        s.boxes[i].file.at = plus(s.boxes[i].file.at, d)
+        for k in 0..s.boxes[i].pins.len() { s.boxes[i].pins[k].at = plus(s.boxes[i].pins[k].at, d) }
+    }
+}
+
+/// The room of all that came after `from`.
+fn AltPage.room(s: AltPage, from: [u64; 10], looks: [AltLook], mut m: SchMeasure) -> SchBox fails { Broken } {
+    let e = SchBox {}
+    for i in from[0]..s.parts.len() { e.merge(m.item(alt_tree(s.parts[i].text(looks[s.parts[i].look]))?, alt_tree(looks[s.parts[i].look].text())?, "${s.parts[i].look}")) }
+    for i in from[1]..s.lines.len() { e.merge(m.item(alt_tree(s.lines[i].text())?)) }
+    for i in from[2]..s.entries.len() { e.merge(m.item(alt_tree(alt_entry(s.entries[i]))?)) }
+    for i in from[3]..s.joints.len() { e.merge(m.item(alt_tree("(junction (at ${alt_spot(s.joints[i])}) (diameter 0))")?)) }
+    for i in from[4]..s.crosses.len() { e.merge(m.item(alt_tree("(no_connect (at ${alt_spot(s.crosses[i])}))")?)) }
+    for i in from[5]..s.texts.len() { e.merge(m.item(alt_tree(s.texts[i].text_of(false))?)) }
+    for i in from[6]..s.shapes.len() { e.merge(m.item(alt_tree(s.shapes[i].text(false))?)) }
+    for i in from[7]..s.images.len() { let g = s.images[i]; e.add(g.at.x - g.size.x / 2, g.at.y - g.size.y / 2); e.add(g.at.x + g.size.x / 2, g.at.y + g.size.y / 2) }
+    for i in from[8]..s.labels.len() { e.merge(m.item(alt_tree(s.labels[i].text_of())?)) }
+    for i in from[9]..s.boxes.len() { if !s.boxes[i].gone { e.merge(m.item(alt_tree(s.boxes[i].text())?)) } }
+    e
+}
+
+fn alt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } { kicad_sexpr.tree(s) catch { _ => fail broken("") } }
+
+fn AltWire.text(w: AltWire) -> str {
+    let head = match w.kind { 0 => "wire", 1 => "bus", _ => "polyline" }
+    "($head (pts (xy ${alt_spot(w.a)})(xy ${alt_spot(w.b)}))${w.line.text()})"
+}
+
+fn alt_entry(e: (kicad_plot.P, kicad_plot.P)) -> str { "(bus_entry (at ${alt_spot(e.0)})(size ${alt_spot(e.1)})(stroke (width 0)(type default)))" }
+
+fn AltLabel.text_of(l: AltLabel) -> str {
+    let f = AltFont.new()
+    if !l.shape.is_empty() { return "(hierarchical_label ${kicad_sexpr.quote(l.text)} (shape ${l.shape})(at ${alt_spot(l.at)} ${l.way})${alt_effects(f, AltLie { across: if l.way == 180 || l.way == 270 { 1 } else { -1 } })})" }
+    "(label ${kicad_sexpr.quote(l.text)} (at ${alt_spot(l.at)} ${l.way})${alt_effects(f, AltLie { across: l.across, down: l.down })})"
+}
+
+fn AltSheetBox.text(b: AltSheetBox) -> str {
+    let out = "(sheet (at ${alt_spot(b.at)})(size ${alt_spot(b.size)})(exclude_from_sim no)(in_bom yes)(on_board yes)(dnp no)(fields_autoplaced yes)(stroke (width 0)(type solid)(color ${b.color}))"
+    out.push("(fill (color ${if b.fill.is_empty() { "0 0 0 0" } else { b.fill }}))(uuid ${kicad_sexpr.quote(b.word)})")
+    out.push(b.name.text_of())
+    out.push(b.file.text_of())
+    if !b.suffix.is_empty() { out.push(AltField { name: "Reference Suffix", text: b.suffix.clone(), at: pt(0, 0) }.text_of()) }
+    for p in b.pins { out.push("(pin ${kicad_sexpr.quote(p.text)} ${p.shape} (at ${alt_spot(p.at)} ${p.way})${alt_effects(AltFont.new(), AltLie { across: if p.way == 0 || p.way == 90 { 1 } else { -1 } })})") }
+    out.push("(page ${kicad_sexpr.quote(b.page)}))")
+    out
+}
+
+fn AltPage.items(s: AltPage, word: str, looks: [AltLook]) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let out: Vec<kicad_sexpr.Tree> = [alt_tree(s.paper)?, kicad_sexpr.strings("uuid", [word.clone()])]
+    let title = ""
+    for q in [("title", s.title.clone()), ("date", s.date.clone()), ("rev", s.issue.clone()), ("company", s.company.clone())] { if !q.1.is_empty() { title.push("(${q.0} ${kicad_sexpr.quote(q.1)})") } }
+    if !title.is_empty() { out.push(alt_tree("(title_block $title)")?) }
+    for x in s.parts { out.push(alt_tree(x.text(looks[x.look]))?) }
+    for x in s.lines { out.push(alt_tree(x.text())?) }
+    for x in s.entries { out.push(alt_tree(alt_entry(x))?) }
+    for x in s.joints { out.push(alt_tree("(junction (at ${alt_spot(x)})(diameter 0)(color 0 0 0 0))")?) }
+    for x in s.crosses { out.push(alt_tree("(no_connect (at ${alt_spot(x)}))")?) }
+    for x in s.texts { out.push(alt_tree(x.text_of(false))?) }
+    for x in s.shapes { out.push(alt_tree(x.text(false))?) }
+    for x in s.labels { out.push(alt_tree(x.text_of())?) }
+    for x in s.boxes { if !x.gone { out.push(alt_tree(x.text())?) } }
+    for x in s.images {
+        let data: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("data")]
+        let at: u64 = 0
+        while at < x.data.len() { let end = std.num.min(at + 76, x.data.len()); data.push(kicad_sexpr.quoted(x.data[at..end])); at = end }
+        let all = alt_tree("(image (at ${alt_spot(x.at)})(scale ${x.scale}))")?.items()
+        all.push(.List(move data))
+        out.push(.List(move all))
+    }
+    out
+}
+
+/// As C++ prints a number in six digits.
+fn alt_g(v: f64) -> str {
+    if !(v > 0.0) { return "0" }
+    let places: u64 = 5
+    let w = v
+    while w < 1.0 && places < 12 { w = w * 10.0; places += 1 }
+    while w >= 10.0 && places > 0 { w = w / 10.0; places -= 1 }
+    let n = v
+    for _ in 0..places { n = n * 10.0 }
+    kicad_sexpr.unfixed(kicad_plot.near(n), places)
+}
+
+/// The paper of a sheet and its height in KiCad's units.
+fn alt_paper(p: Props) -> (str, i64) {
+    let tall = p.choice("WORKSPACEORIENTATION", 1, 0) == 1
+    if p.yes("USECUSTOMSHEET", false) {
+        let w = std.num.max(p.length("CUSTOMX"), 10 * MIL)
+        let h = std.num.max(p.length("CUSTOMY"), 10 * MIL)
+        if tall { let t = w; w = h; h = t }
+        return ("(paper \"User\" ${alt_mm(w)} ${alt_mm(h)})", h)
+    }
+    // The name, and the size in 0.1 um.
+    let (name, w, h): (str, i64, i64) = match p.choice("SHEETSTYLE", 17, 0) {
+        1 | 12 => ("A3", 4200000, 2970000), 2 => ("A2", 5940000, 4200000), 3 => ("A1", 8410000, 5940000), 4 => ("A0", 11890000, 8410000),
+        5 | 13 => ("A", 2794000, 2159000), 6 | 14 => ("B", 4318000, 2794000), 7 | 15 => ("C", 5588000, 4318000), 8 | 16 => ("D", 8636000, 5588000), 9 | 17 => ("E", 11176000, 8636000),
+        10 => ("USLetter", 2794000, 2159000), 11 => ("USLegal", 3556000, 2159000), _ => ("A4", 2970000, 2100000),
+    }
+    if tall { ("(paper \"$name\" portrait)", w) } else { ("(paper \"$name\")", h) }
+}
+
+test "papers and scales" {
+    assert alt_g(0.189893) == "0.189893" && alt_g(1.0) == "1" && alt_g(12.3456789) == "12.3457" && alt_g(0.00123456789) == "0.00123457"
+    let p = read_props(std.bytes.of_str("|SHEETSTYLE=5|WORKSPACEORIENTATION=1").view_of())
+    assert alt_paper(p).0 == "(paper \"A\" portrait)" && alt_paper(p).1 == 2794000
+}

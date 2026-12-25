@@ -1,0 +1,987 @@
+namespace kicad_import
+
+// Altium's `.SchDoc`, binary and as text, with the sheets below it, as KiCad 10.99's own importer reads them.
+
+/// A symbol of the file being read, under the number of its record.
+struct AltComp { part: u64, look: u64, styles: i64, current: i64 }
+
+/// Where a record's drawing goes.
+enum AltPlace { Sheet, Part(AltComp), Nowhere }
+
+struct AltState {
+    stem: str, folder: str
+    pages: Vec<AltPage> = [], looks: Vec<AltLook> = [], page: str = "#"
+    /// 1 a warning, 2 an error. KiCad says every text once.
+    notes: Map<str, i64>, note_order: Vec<str> = []
+    stored: Vec<AltPacked> = [], fonts: Vec<AltFont> = [], offset: kicad_plot.P
+    powers: Map<str, u64>, known: Set<str>
+    // Of the file being read.
+    comps: Map<i64, AltComp>, models: Map<i64, i64>, templates: Set<i64>, boxes: Map<i64, u64>, box_order: Vec<i64> = [], ports: Vec<AltPort> = [], first_look: u64 = 0
+    // These stay from file to file.
+    harnesses: Vec<AltHarness> = [], parent: i64 = 0, before: i64 = 0, late: Vec<AltPort> = []
+    /// The way down: a sheet, and the box in it.
+    way: Vec<(u64, u64)> = [], now: u64 = 0
+    open: Vec<str> = [], taken: Set<str>, loaded: Map<str, u64>, missing: Map<str, u64>, ruler: SchMeasure
+    /// The file asked for.
+    source: str = ""
+    /// Parameters of the sheets read so far, and whether the first has its title.
+    told: Map<str, str>, titled: bool = false
+}
+
+fn AltState.tell(mut a: AltState, text: str, weight: i64) {
+    if a.notes.contains(text) { return }
+    a.notes.insert(text.clone(), weight)
+    a.note_order.push(text.clone())
+}
+
+/// The design in a `.SchDoc`: `d` is the file at `path`, and `stem` the name of the schematic to be made.
+/// A failure without words leaves the file to KiCad.
+pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let a = AltState {
+        stem: stem.clone(), folder: "", offset: pt(0, 0), notes: Map.new(), powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(),
+        boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(),
+    }
+    a.taken.insert(lower(stem))
+    a.source = path.clone()
+    a.pages.push(AltPage { file: "$stem.kicad_sch" })
+    a.read_file(alt_path("/", path), d)?
+    a.number_channels()?
+    a.drop_unknown_values()
+    let orders: Vec<Vec<u64>> = []
+    let boxes: Vec<Vec<u64>> = []
+    a.name_words()
+    // By now all that nothing is known about says nothing.
+    for n in a.known.items() { if !a.ruler.words.contains(n) { a.ruler.words.insert(n.clone(), "") } }
+    for i in 0..a.pages.len() {
+        let (first, then, under) = a.pages[i].symbol_order(a.looks, mut a.ruler)?
+        let had = a.pages[i].parts.clone()
+        a.pages[i].parts = []
+        let place: Map<u64, u64> = Map.new()
+        for k in first { place.insert(k, a.pages[i].parts.len()); a.pages[i].parts.push(had[k].clone()) }
+        let order: Vec<u64> = []
+        for k in then { order.push(place.lookup(k) ?? 0) }
+        orders.push(order)
+        boxes.push(under)
+    }
+    let out = SchDesign.new()
+    out.shared = true
+    out.numbered_once = true
+    a.visit(0, boxes, mut out.sheet_order)
+    for i in 0..a.looks.len() { out.looks.insert("look/$i", alt_tree(a.looks[i].text())?) }
+    for i in 0..a.pages.len() { out.sheets.push(SchSheet { file: a.pages[i].file.clone(), page: if i == 0 { a.page.clone() } else { "" }, items: a.pages[i].items("page-$i", a.looks)?, library_order: orders[i].clone() }) }
+    for n in alt_hashed(a.note_order) { if a.notes.lookup(n) == .Some(1) { out.warnings.push(n.clone()) } else { out.errors.push(n.clone()) } }
+    out
+}
+
+/// `path` below `folder`, without `.` and `..`.
+fn alt_path(folder: str, path: str) -> str {
+    let whole = if path.starts_with("/") { path.clone() } else { "$folder/$path" }
+    let out: Vec<str> = []
+    for w in whole.split("/") { if w == ".." { out = out[0..std.num.max(out.len(), 1) - 1].to_vec() } else if !w.is_empty() && w != "." { out.push(w.clone()) } }
+    let text = ""
+    for w in out { text.push("/$w") }
+    text
+}
+
+fn alt_folder(path: str) -> str { let k = path.len(); while k > 0 && path.byte(k - 1) != '/' { k -= 1 }; path[0..k].clone() }
+fn alt_leaf(path: str) -> str { let k = path.len(); while k > 0 && path.byte(k - 1) != '/' { k -= 1 }; path[k..path.len()].clone() }
+
+/// A file's name before its last dot, and what comes after that.
+fn alt_name_parts(leaf: str) -> (str, str) {
+    let k = leaf.len()
+    while k > 1 { k -= 1; if leaf.byte(k) == '.' { return (leaf[0..k].clone(), leaf[k + 1..leaf.len()].clone()) } }
+    (leaf.clone(), "")
+}
+
+fn AltState.read_file(mut a: AltState, path: str, d: Vec<u8>) needs { std.sys.Fs } fails { Broken } {
+    a.open.push(path.clone())
+    a.boxes = Map.new()
+    a.box_order = []
+    a.first_look = a.looks.len()
+    // Every file has a title block of its own, and a sheet of several keeps the last.
+    a.pages[a.now].title = ""
+    a.pages[a.now].date = ""
+    a.pages[a.now].issue = ""
+    a.pages[a.now].company = ""
+    if is_compound(d) {
+        let c = open_compound(d.clone())?
+        a.read_binary(c) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "Error parsing Altium schematic: $what" }) }
+    } else { a.read_text(path, d)? }
+    a.note()?
+    a.titled = true
+    a.read_below(alt_folder(path))?
+    a.open = a.open[0..a.open.len() - 1].to_vec()
+}
+
+fn AltState.read_binary(mut a: AltState, c: Compound) needs { std.sys.Fs } fails { Broken } {
+    if c.stream("Storage") is .Some(d) {
+        let r = Reader { d }
+        let n = r.props().int("WEIGHT", 0)
+        if n < 0 { fail broken("Storage weight is negative!") }
+        for _ in 0..n {
+            r.skip(5)
+            let name = r.text()
+            let size = r.uint(4)
+            if r.bad || r.left() < size { fail broken("Storage stream was not parsed correctly") }
+            a.stored.push(AltPacked { name, data: r.d[r.pos..r.pos + size].to_vec() })
+            r.pos += size
+        }
+        if r.bad { fail broken("stream was not parsed correctly!") }
+        if r.left() > 0 { a.tell("Storage file not fully parsed (${r.left()} bytes remaining).", 2) }
+    }
+    let .Some(d) = c.stream("FileHeader") else { fail broken("FileHeader not found") }
+    let r = Reader { d }
+    if r.left() == 0 { fail broken("FileHeader does not contain any data") }
+    if !same_word(r.props().text("HEADER", ""), ALT_BINARY) { fail broken("Expected Altium Schematic file version 5.0") }
+    a.records(mut r, "FileHeader")?
+    a.finish_parts()
+    let ports = a.ports.clone()
+    for p in ports { a.add_port(p)? }
+    a.name_boxes()
+    a.end_file()
+    let .Some(d) = c.stream("Additional") else { return }
+    let r = Reader { d }
+    if r.left() == 0 { fail broken("Additional section does not contain any data") }
+    if r.props().int("RECORD", 0) != 0 { fail broken("Header expected") }
+    a.records(mut r, "Additional")?
+    a.join_late()?
+    a.join_harnesses()?
+    a.pages[a.now].name_buses()
+    a.harnesses = []
+    a.late = []
+}
+
+fn AltState.records(mut a: AltState, mut r: Reader, section: str) needs { std.sys.Fs } fails { Broken } {
+    let i: i64 = 0
+    while r.left() > 0 { let p = r.props(); if r.bad { break }; a.record(i, p, section)?; a.note()?; i += 1 }
+    if r.bad { fail broken("stream was not parsed correctly!") }
+}
+
+fn AltState.read_text(mut a: AltState, path: str, d: Vec<u8>) needs { std.sys.Fs } fails { Broken } {
+    let l = AltLines { d: d.clone() }
+    while l.more() { let p = l.props(); if p.has("BINARY") { a.stored.push(alt_packed(p)?) } }
+    let l = AltLines { d: d.clone() }
+    if !l.more() { fail broken("FileHeader does not contain any data") }
+    if !same_word(l.props().text("HEADER", ""), ALT_ASCII) { fail broken("Expected Altium Schematic file version 5.0") }
+    let i: i64 = 0
+    while l.more() {
+        let p = l.props()
+        if p.has("HEADER") { i = 0; continue }
+        if p.has("RECORD") { a.record(i, p, path)?; a.note()? }
+        i += 1
+    }
+    if l.bad { fail broken("stream was not parsed correctly!") }
+    a.finish_parts()
+    a.join_late()?
+    let ports = a.ports.clone()
+    for p in ports { a.add_port(p)? }
+    a.join_harnesses()?
+    a.pages[a.now].name_buses()
+    a.name_boxes()
+    a.harnesses = []
+    a.end_file()
+}
+
+fn AltState.finish_parts(mut a: AltState) {
+    for i in a.first_look..a.looks.len() { if !a.looks[i].power { a.looks[i].settle() } }
+}
+
+fn AltState.end_file(mut a: AltState) {
+    a.ports = []
+    a.comps = Map.new()
+    a.templates = Set.new()
+    a.models = Map.new()
+}
+
+fn AltState.place(a: AltState, p: Props) -> AltPlace {
+    let owner = p.int("OWNERINDEX", -1)
+    if owner == -1 || a.templates.contains(owner) { return .Sheet }
+    if a.comps.lookup(owner) is .Some(c) { .Part(c) } else { .Nowhere }
+}
+
+fn alt_unit(p: Props) -> i64 { std.num.max(0, p.int("OWNERPARTID", -1)) }
+fn alt_style(p: Props, c: AltComp) -> i64 { if c.styles > 1 { p.int("OWNERPARTDISPLAYMODE", 0) + 1 } else { 0 } }
+
+/// Puts a shape in the symbol; its points are as the file has them.
+fn AltState.shape_in(mut a: AltState, p: Props, c: AltComp, s: AltShape) {
+    let pose = a.pages[a.now].parts[c.part].pose
+    let out = s.clone()
+    for i in 0..out.at.len() { out.at[i] = pose.in_symbol(plus(out.at[i], a.offset)) }
+    if out.form == AltForm.Circle { out.at[1] = plus(out.at[0], minus(s.at[1], s.at[0])) }
+    out.unit = alt_unit(p)
+    out.style = alt_style(p, c)
+    a.looks[c.look].shapes.push(out)
+}
+
+fn AltState.shape_on(mut a: AltState, s: AltShape) {
+    let out = s.clone()
+    for i in 0..out.at.len() { out.at[i] = plus(out.at[i], a.offset) }
+    a.pages[a.now].shapes.push(out)
+}
+
+fn AltState.draw_line(mut a: AltState, u: kicad_plot.P, v: kicad_plot.P, line: AltLine) {
+    a.pages[a.now].lines.push(AltWire { a: plus(u, a.offset), b: plus(v, a.offset), kind: 2, line: line.clone() })
+}
+
+/// A shape with a line and maybe a filling. `usual` and `ground` are the colours KiCad leaves out in a symbol.
+fn AltState.shape(mut a: AltState, p: Props, s: AltShape, usual: i64, ground: i64) {
+    match a.place(p) {
+        .Sheet => { let t = s.clone(); t.line = alt_sheet_line(p); t.fill_on_sheet(p); a.shape_on(t) }
+        .Part(c) => { let t = s.clone(); t.line = alt_part_line(p, usual); t.fill_in_part(p, ground); a.shape_in(p, c, t) }
+        .Nowhere => {}
+    }
+}
+
+const ALT_GROUND: i64 = 12632256
+
+fn AltState.record(mut a: AltState, index: i64, p: Props, section: str) needs { std.sys.Fs } fails { Broken } {
+    let kind = p.int("RECORD", -1)
+    let c = p.spot("LOCATION")
+    let corner = p.spot("CORNER")
+    let now = a.now
+    match kind {
+        0 => fail broken("Header already parsed"),
+        1 => a.component(index, p)?,
+        2 => a.pin(p),
+        3 | 44 | 45 | 46 | 47 | 48 | 226 => {},
+        4 => a.label(p),
+        5 => a.bezier(p)?,
+        6 => {
+            let at = p.corners()
+            if at.len() >= 2 {
+                match a.place(p) {
+                    .Sheet => { let line = AltLine { width: p.border(), style: p.dashes(), color: .Some(alt_color(p.int("COLOR", 0))) }; for i in 1..at.len() { a.draw_line(at[i - 1], at[i], line) } }
+                    .Part(q) => { let line = alt_part_line(p, 0); line.style = p.dashes(); a.shape_in(p, q, AltShape { form: AltForm.Poly, at, line }) }
+                    .Nowhere => {}
+                }
+            }
+        }
+        7 => {
+            let at = p.corners()
+            if at.is_empty() { fail broken("") }
+            at.push(at[0])
+            // One that is filled with the colour of its line has none.
+            let one = AltShape { form: AltForm.Poly, at }
+            let had: Option<u64> = if a.place(p) is .Part(q) { .Some(q.look) } else { .None }
+            a.shape(p, one, ALT_BLUE, ALT_GROUND)
+            if had is .Some(k) && p.yes("ISSOLID", false) {
+                let i = a.looks[k].shapes.len() - 1
+                let s = a.looks[k].shapes[i]
+                if p.int("AREACOLOR", 0) == p.int("COLOR", 0) { a.looks[k].shapes[i].line.width = -1 }
+            }
+        }
+        8 => a.ellipse(p),
+        9 => a.pie(p),
+        10 => {
+            let (w, h) = (size_of(corner.x - c.x), size_of(corner.y - c.y))
+            let round = size_of(p.length("CORNERXRADIUS")) >= w / 2 && size_of(p.length("CORNERYRADIUS")) >= h / 2
+            let (low, high) = (pt(std.num.min(c.x, corner.x), std.num.min(c.y, corner.y)), pt(std.num.max(c.x, corner.x), std.num.max(c.y, corner.y)))
+            match a.place(p) {
+                .Sheet => a.shape(p, AltShape { form: AltForm.Box, at: [corner, c] }, ALT_BLUE, ALT_GROUND),
+                .Part(q) => {
+                    if round {
+                        let mid = pt((c.x + corner.x) / 2, (c.y + corner.y) / 2)
+                        a.shape(p, AltShape { form: AltForm.Circle, at: [mid, plus(mid, pt(std.num.min(w / 2, h / 2), 0))] }, ALT_BLUE, ALT_GROUND)
+                    } else {
+                        a.shape(p, AltShape { form: AltForm.Box, at: [low, high] }, ALT_BLUE, ALT_GROUND)
+                        let i = a.looks[q.look].shapes.len() - 1
+                        let (u, v) = (a.looks[q.look].shapes[i].at[0], a.looks[q.look].shapes[i].at[1])
+                        a.looks[q.look].shapes[i].at = [pt(std.num.min(u.x, v.x), std.num.min(u.y, v.y)), pt(std.num.max(u.x, v.x), std.num.max(u.y, v.y))]
+                    }
+                }
+                .Nowhere => {}
+            }
+        }
+        11 | 12 => a.arc(p),
+        13 => {
+            match a.place(p) {
+                .Sheet => a.draw_line(c, corner, AltLine { width: p.border(), style: p.dashes(), color: .Some(alt_color(p.int("COLOR", 0))) }),
+                .Part(q) => { let line = alt_part_line(p, ALT_BLUE); line.style = p.dashes(); a.shape_in(p, q, AltShape { form: AltForm.Poly, at: [c, corner], line }) }
+                .Nowhere => {}
+            }
+        }
+        14 => a.shape(p, AltShape { form: AltForm.Box, at: [corner, c] }, -1, 11599871),
+        15 => a.sheet_box(index, p),
+        16 => a.sheet_pin(p),
+        17 => a.power(p),
+        18 => a.ports.push(alt_port(p)),
+        22 => if p.yes("ISACTIVE", true) && p.yes("SUPPRESSALL", true) { a.pages[now].crosses.push(plus(c, a.offset)) },
+        25 => {
+            let l = alt_lie(p)
+            let way: i64 = (if l.upright { 90 } else { 0 }) + (if l.across > 0 { 180 } else { 0 })
+            a.pages[now].labels.push(AltLabel { text: alt_text(p.text("TEXT", "")), at: plus(c, a.offset), way, across: l.across, down: l.down })
+        }
+        26 | 27 => {
+            let at = p.corners()
+            let line = AltLine { width: if kind == 26 { p.length("LINEWIDTH") } else { 0 } }
+            if at.len() > 1 { for i in 1..at.len() { a.pages[now].lines.push(AltWire { a: plus(at[i - 1], a.offset), b: plus(at[i], a.offset), kind: if kind == 26 { 1 } else { 0 }, line: line.clone() }) } }
+        }
+        28 => a.frame(p, false),
+        29 => a.pages[now].joints.push(plus(c, a.offset)),
+        30 => a.image(p)?,
+        31 => {
+            a.fonts = []
+            let n = p.int("FONTIDCOUNT", 0)
+            let i: i64 = 1
+            while i <= n && i < 100000 { a.fonts.push(AltFont { size: p.length("SIZE$i") / 2, bold: p.yes("BOLD$i", false), italic: p.yes("ITALIC$i", false) }); i += 1 }
+            let (paper, high) = alt_paper(p)
+            a.pages[now].paper = paper
+            a.offset = pt(0, high / 12700 * 12700)
+        }
+        32 | 33 => {
+            let .Some(b) = a.boxes.lookup(p.int("OWNERINDEX", -1)) else { a.before = index; return }
+            let f = AltField { name: if kind == 32 { "Sheetname" } else { "Sheetfile" }, at: plus(c, a.offset), lie: alt_lie_of(0, p.choice("ORIENTATION", 3, 0)), shown: !p.yes("ISHIDDEN", false) }
+            if kind == 32 {
+                let names: Set<str> = Set.new()
+                for x in a.pages[now].boxes { names.insert(x.name.text.clone()) }
+                f.text = alt_free_name(alt_text(p.text("TEXT", "")).replace("/", "_"), names)
+                a.pages[now].boxes[b].name = f
+            } else {
+                f.text = p.text("TEXT", "")
+                a.pages[now].boxes[b].file = f
+            }
+        }
+        34 => {
+            if a.comps.lookup(p.int("OWNERINDEX", -1)) is .Some(q) {
+                let text = alt_plain(p.text("TEXT", ""))
+                let pose = a.pages[now].parts[q.part].pose
+                a.pages[now].parts[q.part].fields[1].shown = !text.is_empty()
+                a.pages[now].parts[q.part].fields[0] = AltField { name: "Reference", text: if text.is_empty() { "#GRAPHIC" } else { text.clone() }, at: plus(c, a.offset), lie: alt_lie(p).of_field(pose), shown: !text.is_empty() }
+            }
+        }
+        37 => a.pages[now].entries.push((plus(c, a.offset), minus(corner, c))),
+        39 => { a.templates.insert(index) }
+        41 => a.parameter(p),
+        43 => a.tell("Parameter Set not currently supported.", 2),
+        // The numbers of KiCad's list for the models of a symbol.
+        209 => a.frame(p, true),
+        211 => a.tell("Compile mask not currently supported.", 2),
+        215 => a.harness(index, p),
+        216 => a.harness_entry(p),
+        217 => { for i in 0..a.harnesses.len() { if a.harnesses[i].key == a.parent { a.harnesses[i].name = alt_text(p.text("TEXT", "")) } } }
+        218 => {
+            if a.place(p) is .Sheet {
+                let at = p.corners()
+                let line = AltLine { width: p.length("LINEWIDTH"), style: "solid", color: .Some(alt_color(p.int("COLOR", 0))) }
+                if at.is_empty() { fail broken("") }
+                for i in 1..at.len() { a.pages[now].lines.push(AltWire { a: plus(at[i - 1], a.offset), b: plus(at[i], a.offset), kind: 1, line: line.clone() }) }
+            }
+        }
+        225 => a.tell("Blanket not currently supported.", 2),
+        _ => a.tell("Unknown or unexpected record id $kind found in $section.", 2),
+    }
+    if kind == 44 { let owner = p.int("OWNERINDEX", -1); if !a.models.contains(index) { a.models.insert(index, owner) } }
+    if kind == 45 { a.model(p) }
+    a.before = index
+}
+
+/// `name`, or with the first number that makes it a new one.
+fn alt_free_name(name: str, had: Set<str>) -> str {
+    let out = name.clone()
+    let i: i64 = 1
+    while had.contains(out) { out = "${name}_$i"; i += 1 }
+    out
+}
+
+fn AltState.name_boxes(mut a: AltState) {
+    let had: Set<str> = Set.new()
+    for b in a.pages[a.now].boxes { if !trimmed_end(b.name.text).is_empty() { had.insert(b.name.text.clone()) } }
+    a.box_order.sort()
+    for k in a.box_order {
+        let .Some(i) = a.boxes.lookup(k) else { continue }
+        if !trimmed_end(a.pages[a.now].boxes[i].name.text).is_empty() { continue }
+        let name = alt_sheet_name(a.pages[a.now].boxes[i].file.text, had)
+        had.insert(name.clone())
+        a.pages[a.now].boxes[i].name.text = name
+    }
+}
+
+fn alt_sheet_name(file: str, had: Set<str>) -> str {
+    let base = trimmed_end(alt_name_parts(alt_leaf(file)).0)
+    alt_free_name(if base.is_empty() { "Sheet" } else { base }, had)
+}
+
+/// The name of the sheet being read, `root` for the first.
+fn AltState.sheet_name(a: AltState) -> str {
+    if a.way.is_empty() { return "root" }
+    let (s, b) = a.way[a.way.len() - 1]
+    let name = a.pages[s].boxes[b].name.text.clone()
+    if name.is_empty() { "root" } else { name }
+}
+
+fn AltState.component(mut a: AltState, index: i64, p: Props) fails { Broken } {
+    // KiCad mixes up the parts of files that use a number twice.
+    if a.comps.contains(index) { fail broken("") }
+    let (from, name) = (p.text("SOURCELIBRARYNAME", ""), p.text("LIBREFERENCE", ""))
+    let turn = p.int("ORIENTATION", 0)
+    let mirrored = p.yes("ISMIRRORED", false)
+    let id = if !from.is_empty() && !name.is_empty() { alt_id(alt_stem(from), name) } else { alt_id("${a.stem}-altium-import", "${a.sheet_name()}_$turn${if mirrored { "_mirrored" } else { "" }}_${name}_$from") }
+    let about = p.text("COMPONENTDESCRIPTION", "")
+    let units = std.num.max(1, p.int("PARTCOUNT", 0) - 1)
+    let styles = p.int("DISPLAYMODECOUNT", 0)
+    if units > 10000 || styles > 1000 { fail broken("") }
+    let look = a.looks.len()
+    a.looks.push(AltLook { id: id.clone(), about: about.clone(), units, styles: std.num.max(1, styles), value_at: pt(0, 0) })
+    let part = alt_part(plus(p.spot("LOCATION"), a.offset), id, look)
+    part.pose.turn = if turn >= 0 && turn <= 3 { turn } else { 0 }
+    part.pose.mirrored = mirrored
+    if units > 1 { part.unit = std.num.max(1, p.int("CURRENTPARTID", -1)) }
+    if styles > 1 { part.style = p.int("DISPLAYMODE", 0) + 1 }
+    part.fields[4].text = about
+    a.comps.insert(index, AltComp { part: a.pages[a.now].parts.len(), look, styles, current: p.int("CURRENTPARTID", -1) })
+    a.pages[a.now].parts.push(part)
+}
+
+fn AltState.pin(mut a: AltState, p: Props) {
+    let .Some(c) = a.comps.lookup(p.int("OWNERINDEX", -1)) else { return }
+    let pose = a.pages[a.now].parts[c.part].pose
+    let bits = p.int("PINCONGLOMERATE", 0)
+    let (x, xf, y, yf) = (p.int("LOCATION.X", 0), p.int("LOCATION.X_FRAC", 0), p.int("LOCATION.Y", 0), p.int("LOCATION.Y_FRAC", 0))
+    let (n, nf) = (p.int("PINLENGTH", 0), p.int("PINLENGTH_FRAC", 0))
+    let (dx, dy): (i64, i64) = match bits & 3 { 1 => (0, 1), 2 => (-1, 0), 3 => (0, -1), _ => (1, 0) }
+    let at = pose.in_symbol(plus(pt(alt_length(x + dx * n, xf + dx * nf), -alt_length(y + dy * n, yf + dy * nf)), a.offset))
+    let root = pose.in_symbol(plus(pt(alt_length(x, xf), -alt_length(y, yf)), a.offset))
+    let d = minus(root, at)
+    let way: i64 = if size_of(d.x) >= size_of(d.y) { if d.x > 0 { 0 } else { 180 } } else if d.y > 0 { 270 } else { 90 }
+    let (outer, inner) = (p.int("SYMBOL_OUTEREDGE", 0), p.int("SYMBOL_INNEREDGE", 0))
+    if !alt_pin_mark(outer) { a.tell("Pin has unexpected outer edge type.", 1) }
+    if !alt_pin_mark(inner) { a.tell("Pin has unexpected inner edge type.", 1) }
+    let shape = match outer {
+        1 => if inner == 3 { "inverted_clock" } else { "inverted" },
+        4 => if inner == 3 { "clock_low" } else { "input_low" },
+        17 => "output_low",
+        _ => if inner == 3 { "clock" } else { "line" },
+    }
+    a.looks[c.look].pins.push(AltPin {
+        name: alt_pin_name(p.text("NAME", "")), number: alt_pin_number(p.text("DESIGNATOR", "")), at, way, long: alt_length(n, nf),
+        kind: ALT_PIN_KINDS[p.choice("ELECTRICAL", 7, 0).to_u64()].clone(), shape, hidden: bits & 4 != 0,
+        name_size: if bits & 8 != 0 { 50 * MIL } else { 0 }, number_size: if bits & 16 != 0 { 50 * MIL } else { 0 }, unit: alt_unit(p), style: alt_style(p, c),
+    })
+}
+
+fn AltState.font(a: AltState, p: Props) -> AltFont {
+    let i = p.int("FONTID", 0)
+    if i > 0 && i <= a.fonts.len().to_i64() { a.fonts[(i - 1).to_u64()].clone() } else { AltFont.new() }
+}
+
+fn AltState.label(mut a: AltState, p: Props) {
+    let unknown: Vec<str> = []
+    let t = AltText { text: alt_words(p.text("TEXT", ""), ALT_LABEL_WORDS, mut unknown), at: plus(p.spot("LOCATION"), a.offset), lie: alt_lie(p), font: a.font(p) }
+    match a.place(p) {
+        .Sheet => {
+            a.pages[a.now].texts.push(t)
+            for u in unknown { if !ALT_LABEL_WORDS.any({ w => w.1 == u }) { a.known.insert(u.clone()) } }
+        }
+        .Part(c) => {
+            let pose = a.pages[a.now].parts[c.part].pose
+            t.at = pose.in_symbol(t.at)
+            t.lie = t.lie.of_drawing(pose)
+            t.unit = alt_unit(p)
+            t.style = alt_style(p, c)
+            a.looks[c.look].texts.push(t)
+        }
+        .Nowhere => {}
+    }
+}
+
+fn AltState.frame(mut a: AltState, p: Props, note: bool) {
+    let (from, to) = (plus(p.spot("CORNER"), a.offset), plus(p.spot("LOCATION"), a.offset))
+    let border = p.yes("SHOWBORDER", false)
+    let color = alt_color(p.int("COLOR", 0))
+    let t = AltText {
+        text: alt_plain(p.text("TEXT", "").replace("~1", "\n")), at: from, lie: AltLie { across: match p.choice("ALIGNMENT", 3, 1, 1) { 2 => 0, 3 => 1, _ => -1 }, down: -1 }, font: a.font(p),
+        room: .Some(minus(to, from)), line: AltLine { width: if border { 0 } else { -1 }, color: .Some(color) },
+    }
+    if p.yes("ISSOLID", false) { t.fill = "color"; t.paint = alt_color(p.int("AREACOLOR", 0)) }
+    let where = if note { AltPlace.Sheet } else { a.place(p) }
+    match where {
+        .Sheet => a.pages[a.now].texts.push(t),
+        .Part(c) => {
+            let pose = a.pages[a.now].parts[c.part].pose
+            t.at = pose.in_symbol(from)
+            t.room = .Some(minus(pose.in_symbol(to), t.at))
+            t.font = AltFont.new()
+            if !border { t.line.color = .None }
+            t.unit = alt_unit(p)
+            t.style = alt_style(p, c)
+            a.looks[c.look].texts.push(t)
+        }
+        .Nowhere => {}
+    }
+}
+
+fn AltState.bezier(mut a: AltState, p: Props) fails { Broken } {
+    let q = p.corners()
+    let n = q.len()
+    if n < 2 { a.tell("Bezier has $n control points. At least 2 are expected.", 1); return }
+    let line = AltLine { width: p.border(), style: "solid" }
+    let i: u64 = 0
+    while i + 1 < n {
+        match a.place(p) {
+            .Sheet => {
+                if i + 2 == n { a.draw_line(q[i], q[i + 1], line) }
+                else {
+                    let last: Option<kicad_plot.P> = .None
+                    let points = if i + 3 == n { kicad_plot.bow_points(q[i], q[i + 1], q[i + 2], 10.0) } else { kicad_plot.curve_points(q[i], q[i + 1], q[i + 2], q[i + 3], 10) }
+                    for s in points {
+                        let at = pt(kicad_plot.near(s.x), kicad_plot.near(s.y))
+                        if last is .Some(b) { a.draw_line(b, at, line) }
+                        last = .Some(at)
+                    }
+                }
+            }
+            .Part(c) => {
+                if i + 3 >= n { a.shape_in(p, c, AltShape { form: AltForm.Poly, at: [q[i], q[i + 1]], line: line.clone() }) }
+                else { a.shape_in(p, c, AltShape { form: AltForm.Curve, at: [q[i], q[i + 1], q[i + 2], q[i + 3]], line: line.clone() }) }
+            }
+            .Nowhere => {}
+        }
+        i += 3
+    }
+}
+
+/// The ends of an arc, as KiCad turns them round.
+fn alt_arc_ends(p: Props) -> (kicad_plot.P, kicad_plot.P) {
+    let (c, r) = (p.spot("LOCATION"), p.length("RADIUS").to_f64())
+    let (s, e) = (p.real("ENDANGLE", 0.0) * 3.141592653589793 / 180.0, p.real("STARTANGLE", 0.0) * 3.141592653589793 / 180.0)
+    (plus(c, pt(kicad_plot.near(r * std.f64.cos(s)), kicad_plot.near(-(r * std.f64.sin(s))))), plus(c, pt(kicad_plot.near(r * std.f64.cos(e)), kicad_plot.near(-(r * std.f64.sin(e))))))
+}
+
+fn AltState.arc(mut a: AltState, p: Props) {
+    let c = p.spot("LOCATION")
+    let end = p.real("ENDANGLE", 0.0)
+    if p.real("STARTANGLE", 0.0) == 0.0 && (end == 0.0 || end == 360.0) { a.shape(p, AltShape { form: AltForm.Circle, at: [c, plus(c, pt(p.length("RADIUS"), 0))] }, ALT_BLUE, ALT_GROUND); return }
+    let (u, v) = alt_arc_ends(p)
+    a.shape(p, AltShape { form: AltForm.Arc, at: [c, u, v] }, ALT_BLUE, ALT_GROUND)
+}
+
+fn AltState.pie(mut a: AltState, p: Props) {
+    a.arc(p)
+    let c = p.spot("LOCATION")
+    let (u, v) = alt_arc_ends(p)
+    match a.place(p) {
+        .Sheet => { let line = AltLine { width: p.border(), style: "solid" }; a.draw_line(c, u, line); a.draw_line(c, v, line) }
+        .Part(q) => a.shape_in(p, q, AltShape { form: AltForm.Poly, at: [u, c, v], line: alt_part_line(p, ALT_BLUE) }),
+        .Nowhere => {}
+    }
+}
+
+fn AltState.ellipse(mut a: AltState, p: Props) {
+    let c = p.spot("LOCATION")
+    let (wide, high) = (p.length("RADIUS"), p.length("SECONDARYRADIUS"))
+    if wide == high {
+        let s = AltShape { form: AltForm.Circle, at: [c, plus(c, pt(wide, 0))] }
+        if a.place(p) is .Sheet { s.line = AltLine { width: 1, style: "solid" }; s.fill_on_sheet(p); a.shape_on(s) } else { a.shape(p, s, ALT_BLUE, ALT_GROUND) }
+        return
+    }
+    let solid = p.yes("ISSOLID", false)
+    let spots: Vec<kicad_plot.P> = []
+    match a.place(p) {
+        .Sheet => {
+            let paint = alt_color(p.int("AREACOLOR", 0), if p.yes("TRANSPARENT", false) { "0.5" } else { "1" })
+            let fill = if solid { "color" } else { "none" }
+            for q in alt_ellipse(plus(c, a.offset), wide, high) {
+                spots.push(q[0])
+                a.pages[a.now].shapes.push(AltShape { form: AltForm.Curve, at: q.clone(), line: AltLine { width: p.border(), style: "solid" }, fill: fill.clone(), paint: paint.clone() })
+            }
+            if solid { spots.push(spots[0]); a.pages[a.now].shapes.push(AltShape { form: AltForm.Poly, at: spots, line: AltLine { width: -1 }, fill, paint }) }
+        }
+        .Part(k) => {
+            for q in alt_ellipse(c, wide, high) { spots.push(q[0]); a.shape(p, AltShape { form: AltForm.Curve, at: q.clone() }, ALT_BLUE, ALT_GROUND) }
+            if solid {
+                spots.push(spots[0])
+                let s = AltShape { form: AltForm.Poly, at: spots, line: AltLine { width: -1 } }
+                s.fill_in_part(p, ALT_GROUND)
+                a.shape_in(p, k, s)
+            }
+        }
+        .Nowhere => {}
+    }
+}
+
+fn AltState.sheet_box(mut a: AltState, index: i64, p: Props) {
+    let at = plus(p.spot("LOCATION"), a.offset)
+    let size = pt(p.length("XSIZE"), p.length("YSIZE"))
+    // Until the file says better, the name is above and the file's name below.
+    let b = AltSheetBox {
+        at, size, color: alt_color(p.int("COLOR", 0)), fill: if p.yes("ISSOLID", false) { alt_color(p.int("AREACOLOR", 0)) } else { "" }, word: "box-${a.now}-${a.pages[a.now].boxes.len()}",
+        name: AltField { name: "Sheetname", at: pt(at.x, at.y - 7116), lie: AltLie { across: -1, down: 1 }, shown: true },
+        file: AltField { name: "Sheetfile", at: pt(at.x, at.y + size.y + 5846), lie: AltLie { across: -1, down: -1 }, shown: true },
+    }
+    if !a.boxes.contains(index) { a.boxes.insert(index, a.pages[a.now].boxes.len()); a.box_order.push(index) }
+    a.pages[a.now].boxes.push(b)
+}
+
+fn AltState.sheet_pin(mut a: AltState, p: Props) {
+    let .Some(i) = a.boxes.lookup(p.int("OWNERINDEX", -1)) else { return }
+    let (at, size) = (a.pages[a.now].boxes[i].at, a.pages[a.now].boxes[i].size)
+    let d = p.reach("DISTANCEFROMTOP")
+    let (dx, dy): (i64, i64) = (std.num.max(0, std.num.min(d, size.x)), std.num.max(0, std.num.min(d, size.y)))
+    let (spot, way): (kicad_plot.P, i64) = match p.choice("SIDE", 3, 0) { 1 => (pt(at.x + size.x, at.y + dy), 0), 2 => (pt(at.x + dx, at.y), 90), 3 => (pt(at.x + dx, at.y + size.y), 270), _ => (pt(at.x, at.y + dy), 180) }
+    let harness = p.text("HARNESSTYPE", "")
+    let text = p.text("NAME", "")
+    if !harness.is_empty() { text = "$text{$harness}" }
+    // Pins of one name all have the shape that was given last.
+    let shape = alt_port_shape(p)
+    for k in 0..a.pages[a.now].boxes[i].pins.len() { if a.pages[a.now].boxes[i].pins[k].text == text { a.pages[a.now].boxes[i].pins[k].shape = shape.clone() } }
+    a.pages[a.now].boxes[i].pins.push(AltSheetPin { text, at: spot, way, shape })
+}
+
+fn AltState.power(mut a: AltState, p: Props) {
+    let raw = p.text("TEXT", "")
+    let text = alt_text(raw)
+    let style = p.choice("STYLE", 10, 0)
+    let name = "${text}_${ALT_POWER_NAMES[style.to_u64()]}"
+    let id = alt_id("${a.stem}-altium-import", name)
+    let look: u64 = 0
+    if a.powers.lookup(name) is .Some(k) { look = k } else {
+        let (shapes, value) = alt_power_shapes(style)
+        look = a.looks.len()
+        let k = AltLook { id: id.clone(), about: "Power symbol creates a global label with name '$raw'", power: true, value: text.clone(), value_at: pt(0, value * MIL), words: "power-flag", shapes }
+        k.pins.push(AltPin { name: text.clone(), number: "", at: pt(0, 0), way: 0, long: 0, kind: "power_in", shape: "line", hidden: true, name_size: 50 * MIL, number_size: 50 * MIL, unit: 0, style: 0 })
+        a.looks.push(k)
+        a.powers.insert(name, look)
+    }
+    let part = alt_part(plus(p.spot("LOCATION"), a.offset), id, look)
+    let way = p.choice("ORIENTATION", 3, 0)
+    part.pose.turn = match way { 1 => 2, 2 => 3, 3 => 0, _ => 1 }
+    for i in 1..part.fields.len() { part.fields[i].shown = true }
+    part.fields[0].text = "#PWR?"
+    part.fields[1].text = text
+    part.fields[1].shown = p.yes("SHOWNETNAME", true)
+    part.fields[1].at = part.pose.on_sheet(a.looks[look].value_at)
+    if way == 0 || way == 2 { part.fields[1].lie = AltLie { across: 1, upright: true } }
+    a.pages[a.now].parts.push(part)
+}
+
+fn AltState.add_port(mut a: AltState, p: AltPort) fails { Broken } {
+    if !p.harness.is_empty() { a.late.push(p.clone()); return }
+    a.label_port(p)?
+}
+
+fn AltState.label_port(mut a: AltState, p: AltPort) fails { Broken } {
+    if !a.pages[a.now].add_port(p, a.offset, a.harnesses, a.looks)? { a.tell("Port ${p.name} has no connections.", 1) }
+}
+
+fn AltState.join_late(mut a: AltState) fails { Broken } {
+    let late = a.late.clone()
+    for p in late { a.label_port(p)? }
+}
+
+fn AltState.harness(mut a: AltState, index: i64, p: Props) {
+    if a.place(p) is .Sheet {} else { return }
+    a.parent = index + a.before
+    let (at, size) = (plus(p.spot("LOCATION"), a.offset), pt(p.length("XSIZE"), p.length("YSIZE")))
+    let i: u64 = 0
+    while i < a.harnesses.len() && a.harnesses[i].key < a.parent { i += 1 }
+    if i < a.harnesses.len() && a.harnesses[i].key == a.parent { a.harnesses[i].at = at; a.harnesses[i].size = size; return }
+    let all = a.harnesses[0..i].to_vec()
+    all.push(AltHarness { key: a.parent, at, size })
+    for k in i..a.harnesses.len() { all.push(a.harnesses[k].clone()) }
+    a.harnesses = all
+}
+
+fn AltState.harness_entry(mut a: AltState, p: Props) {
+    for i in 0..a.harnesses.len() {
+        if a.harnesses[i].key != a.parent { continue }
+        let (at, size, d) = (a.harnesses[i].at, a.harnesses[i].size, p.reach("DISTANCEFROMTOP"))
+        let side = p.choice("SIDE", 3, 0)
+        let spot = match side { 1 => pt(at.x + size.x, at.y + d), 2 => pt(at.x + d, at.y), 3 => pt(at.x + d, at.y + size.y), _ => pt(at.x, at.y + d) }
+        let step = match side { 1 => pt(-25400, -25400), 3 => pt(25400, 25400), _ => pt(25400, -25400) }
+        a.pages[a.now].entries.push((spot, step))
+        a.harnesses[i].ports.push(AltHarnessPort { at: spot, entry: plus(spot, step) })
+    }
+}
+
+fn AltState.parameter(mut a: AltState, p: Props) {
+    let none: Vec<str> = []
+    let text = alt_words(p.text("TEXT", ""), ALT_FIELD_WORDS, mut none)
+    let name = upper(p.text("NAME", ""))
+    let owner = p.int("OWNERINDEX", -1)
+    if owner <= 0 {
+        let own = name == "SHEETNUMBER" || name == "TITLE" || name == "REVISION" || name == "DATE" || name == "COMPANYNAME"
+        if !own { a.known.insert(name.clone()); if text != "*" { a.told.insert(name, text) }; return }
+        if text == "*" { return }
+        match name {
+            "SHEETNUMBER" => if a.way.is_empty() { a.page = text } else { let (s, b) = a.way[a.way.len() - 1]; a.pages[s].boxes[b].page = text },
+            "TITLE" => { a.pages[a.now].title = text }
+            "REVISION" => { a.pages[a.now].issue = text }
+            "DATE" => { a.pages[a.now].date = text }
+            _ => { a.pages[a.now].company = text }
+        }
+        return
+    }
+    let .Some(c) = a.comps.lookup(owner) else { return }
+    let part = a.pages[a.now].parts[c.part].clone()
+    let f = AltField { name: "Value", text, at: plus(p.spot("LOCATION"), a.offset), lie: alt_lie(p).of_field(part.pose), shown: !p.yes("ISHIDDEN", false), named: p.yes("SHOWNAME", false) }
+    if name == "COMMENT" { a.pages[a.now].parts[c.part].fields[1] = f; return }
+    if name.is_empty() {
+        let i: i64 = 1
+        while part.fields.any({ x => x.name == "ALTIUM_UNNAMED_$i" }) { i += 1 }
+        name = "ALTIUM_UNNAMED_$i"
+    } else if name == "VALUE" { name = "ALTIUM_VALUE" }
+    f.name = name
+    a.pages[a.now].parts[c.part].fields.push(f)
+}
+
+fn AltState.model(mut a: AltState, p: Props) {
+    if p.text("MODELTYPE", "") != "PCBLIB" || !p.yes("ISCURRENT", false) { return }
+    let .Some(owner) = a.models.lookup(p.int("OWNERINDEX", -1)) else { return }
+    let .Some(c) = a.comps.lookup(owner) else { return }
+    let name = p.text("MODELNAME", "")
+    a.looks[c.look].filters = "*$name*"
+    a.pages[a.now].parts[c.part].fields[2].text = alt_id(alt_stem(p.text("MODELDATAFILE0", "")), name)
+}
+
+fn AltState.image(mut a: AltState, p: Props) needs { std.sys.Fs } fails { Broken } {
+    if a.comps.lookup(p.int("OWNERINDEX", -1)) is .Some(c) && c.current != p.int("OWNERPARTID", -1) { return }
+    let (u, v) = (p.spot("LOCATION"), p.spot("CORNER"))
+    let name = p.text("FILENAME", "")
+    let data: Vec<u8> = []
+    if p.yes("EMBEDIMAGE", false) {
+        let found = NO_ENTRY
+        for i in 0..a.stored.len() {
+            if a.stored[i].name == name { found = i; break }
+            if a.stored[i].name.ends_with(name) { found = i }
+        }
+        if found == NO_ENTRY { a.tell("Embedded file '$name' not found in storage.", 2); return }
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(a.stored[found].data.view_of(), std.compress.deflate.Options { max_out: 1 << 30 }, mut data) catch { _ => fail broken("") }
+    } else {
+        let there = !name.is_empty() && (try std.sys.Fs.stat(name)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
+        if !there { a.tell("Could not find image file '$name'. The file path may be specific to a different operating system.", 2); return }
+        data = std.sys.Fs.read(name) catch { _ => fail broken("") }
+    }
+    // What this can't measure is KiCad's to judge.
+    let .Some((w, h, dots)) = alt_picture(data) else { fail broken("") }
+    if w <= 0 || h <= 0 || dots <= 0 { fail broken("") }
+    let (iw, ih) = (kicad_plot.near(w.to_f64() * 254000.0 / dots.to_f64()), kicad_plot.near(h.to_f64() * 254000.0 / dots.to_f64()))
+    let scale = std.num.min(size_of(u.x - v.x).to_f64() / iw.to_f64(), size_of(u.y - v.y).to_f64() / ih.to_f64())
+    let size = pt(kicad_plot.near(iw.to_f64() * scale), kicad_plot.near(ih.to_f64() * scale))
+    a.pages[a.now].images.push(AltImage { at: plus(pt((u.x + v.x) / 2, (u.y + v.y) / 2), a.offset), size, scale: alt_g(scale), data: alt_base64(data) })
+}
+
+fn alt_base64(d: [u8]) -> str {
+    let signs = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let left = d.len() - i
+        let v = d[i].to_u64() << 16 | (if left > 1 { d[i + 1].to_u64() << 8 } else { 0 }) | (if left > 2 { d[i + 2].to_u64() } else { 0 })
+        out.push_byte(signs.byte(v >> 18))
+        out.push_byte(signs.byte(v >> 12 & 63))
+        out.push_byte(if left > 1 { signs.byte(v >> 6 & 63) } else { '=' })
+        out.push_byte(if left > 2 { signs.byte(v & 63) } else { '=' })
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+/// A name for a sheet's file that no other has.
+fn AltState.claim(mut a: AltState, stem: str) -> str {
+    let name = stem.clone()
+    let i: i64 = 1
+    while a.taken.contains(lower(name)) { name = "${stem}_$i"; i += 1 }
+    a.taken.insert(lower(name))
+    "$name.kicad_sch"
+}
+
+fn alt_is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir }
+
+/// The file a sheet symbol names, however its letters are written.
+fn alt_find(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = alt_path(folder, name.replace("\\", "/"))
+    if alt_is_file(path) { return .Some(path) }
+    let leaf = alt_leaf(path)
+    let bare = alt_name_parts(leaf).1.is_empty()
+    if bare && alt_is_file("$path.SchDoc") { return .Some("$path.SchDoc") }
+    let dir = alt_folder(path)
+    let entries = std.sys.Fs.list(dir) catch { _ => return .None }
+    for e in entries {
+        let (stem, ending) = alt_name_parts(e.name)
+        if !same_word(e.name, leaf) && !(bare && same_word(stem, leaf) && same_word(ending, "SchDoc")) { continue }
+        if alt_is_file("$dir${e.name}") { return .Some("$dir${e.name}") }
+    }
+    .None
+}
+
+fn AltState.read_below(mut a: AltState, folder: str) needs { std.sys.Fs } fails { Broken } {
+    let here = a.now
+    let pruned: Vec<u64> = []
+    for i in a.pages[here].in_order(ALT_BOXES) {
+        if a.pages[here].boxes[i].to != NO_ENTRY || a.pages[here].boxes[i].gone { continue }
+        let files: Vec<str> = []
+        let first = ""
+        let round = false
+        let list = a.pages[here].boxes[i].file.text.clone()
+        for word in list.split(";") {
+            let word = trimmed(word)
+            if word.is_empty() { continue }
+            if first.is_empty() { first = word.clone() }
+            let .Some(path) = alt_find(folder, word) else { continue }
+            if a.open.contains(path) { round = true; continue }
+            if !files.contains(path) { files.push(path) }
+        }
+        if files.is_empty() {
+            if round { pruned.push(i); continue }
+            if !first.is_empty() { a.tell("The file $first of sheet ${a.pages[here].boxes[i].name.text} was not found; the sheet is empty.", 1) }
+            a.empty_sheet(here, i, first)
+            continue
+        }
+        let key = ""
+        for f in files { key.push("$f\n") }
+        if a.loaded.lookup(key) is .Some(to) { a.pages[here].boxes[i].to = to; a.pages[here].boxes[i].file.text = a.pages[to].file.clone(); continue }
+        if trimmed_end(a.pages[here].boxes[i].name.text).is_empty() {
+            let had: Set<str> = Set.new()
+            for b in a.pages[here].boxes { had.insert(b.name.text.clone()) }
+            a.pages[here].boxes[i].name.text = alt_sheet_name(files[0], had)
+        }
+        let to = a.pages.len()
+        a.pages.push(AltPage { file: "" })
+        a.pages[here].boxes[i].to = to
+        let depth = a.open.len()
+        for f in files { a.open.push(f.clone()) }
+        a.way.push((here, i))
+        a.now = to
+        let below: Option<i64> = .None
+        for f in files {
+            let had = a.pages[to].counts()
+            let d = std.sys.Fs.read(f) catch { _ => fail broken("") }
+            a.read_file(f, d)?
+            if files.len() == 1 { break }
+            // Every page of a sheet of several goes below the one before.
+            let e = a.pages[to].room(had, a.looks, mut a.ruler)?
+            if !e.set { continue }
+            let by: i64 = if below is .Some(y) { y - e.y0 } else { 0 }
+            if below.is_some() { a.lower_page(to, had, by)? }
+            below = .Some(e.y1 + by + 500 * MIL)
+        }
+        a.now = here
+        a.way = a.way[0..a.way.len() - 1].to_vec()
+        while a.open.len() > depth { a.open = a.open[0..a.open.len() - 1].to_vec() }
+        let name = a.claim(alt_name_parts(alt_leaf(files[0])).0)
+        a.pages[to].file = name.clone()
+        a.pages[here].boxes[i].file.text = name
+        a.loaded.insert(key, to)
+    }
+    // A sheet that leads back to itself leaves its pins as labels.
+    for i in pruned {
+        for q in a.pages[here].boxes[i].pins { a.pages[here].labels.push(AltLabel { text: q.text.clone(), at: q.at, way: (q.way + 180) % 360, shape: q.shape.clone() }) }
+        a.pages[here].boxes[i].gone = true
+        a.note()?
+        a.pages[here].steps.push(AltStep { sort: ALT_BOXES, what: i, gone: true })
+    }
+}
+
+fn AltState.empty_sheet(mut a: AltState, here: u64, i: u64, file: str) {
+    let raw = if file.is_empty() { a.pages[here].boxes[i].name.text.clone() } else { alt_name_parts(alt_leaf(file.replace("\\", "/"))).0 }
+    let stem = ""
+    let bytes = std.bytes.Bytes.new()
+    for k in 0..raw.len() {
+        let c = raw.byte(k)
+        bytes.push_byte(if c < ' ' || c == '\\' || c == '/' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' { '_' } else { c })
+    }
+    stem = bytes.into_str_lossy()
+    if stem.is_empty() { stem = "sheet-$here-$i" }
+    let to = a.missing.lookup(stem) ?? a.pages.len()
+    if to == a.pages.len() {
+        let name = a.claim(stem)
+        a.pages.push(AltPage { file: name })
+        a.missing.insert(stem, to)
+    }
+    a.pages[here].boxes[i].to = to
+    a.pages[here].boxes[i].file.text = a.pages[to].file.clone()
+}
+
+fn AltState.walk(a: AltState, s: u64, depth: u64, mut ways: Vec<u64>) fails { Broken } {
+    if depth > 64 { fail broken("") }
+    ways[s] += 1
+    for b in a.pages[s].boxes { if !b.gone && b.to != NO_ENTRY { a.walk(b.to, depth + 1, mut ways)? } }
+}
+
+fn alt_number(s: str) -> i64 {
+    let t = trimmed(s)
+    if t.is_empty() { return 0 }
+    for k in 0..t.len() { if t.byte(k) < '0' || t.byte(k) > '9' { return 0 } }
+    whole_number(t)
+}
+
+/// Suffixes that hold only for some of a sheet's places switch KiCad's suffixes off; that is left to KiCad.
+/// NormalizeRepeatedSheetInstances: one sheet drawn several times gets numbers in a row, and a suffix for its parts.
+fn AltState.number_channels(mut a: AltState) fails { Broken } {
+    let ways: Vec<u64> = []
+    for _ in a.pages { ways.push(0) }
+    a.walk(0, 0, mut ways)?
+    let used: Set<str> = Set.new()
+    let shared: Set<u64> = Set.new()
+    for s in 0..a.pages.len() {
+        let done: Set<str> = Set.new()
+        for i in 0..a.pages[s].boxes.len() {
+            let file = lower(a.pages[s].boxes[i].file.text)
+            if a.pages[s].boxes[i].gone || file.is_empty() || done.contains(file) { continue }
+            done.insert(file.clone())
+            let row: Vec<(i64, i64, u64)> = []
+            for k in 0..a.pages[s].boxes.len() { let b = a.pages[s].boxes[k]; if !b.gone && lower(b.file.text) == file { row.push((b.at.y, b.at.x, k)) } }
+            if row.len() < 2 { continue }
+            // Every way to this sheet has numbers of its own, which only KiCad tells apart.
+            if ways[s] > 1 { fail broken("") }
+            row.sort()
+            let base: i64 = 0
+            for r in row { let n = alt_number(a.pages[s].boxes[r.2].page); if n > 0 && (base == 0 || n < base) { base = n } }
+            if base == 0 {
+                let taken: Set<i64> = Set.new()
+                taken.insert(alt_number(a.page))
+                for q in a.pages { for b in q.boxes { if !b.gone { taken.insert(alt_number(b.page)) } } }
+                base = 1
+                while taken.contains(base) { base += 1 }
+            }
+            for r in row {
+                let b = r.2
+                a.pages[s].boxes[b].page = "$base"
+                base += 1
+                let word = "_${a.pages[s].boxes[b].name.text}".replace(" ", "_").replace("?", "_").replace(",", "_")
+                let one = word.clone()
+                let n: i64 = 2
+                while used.contains("$file\n$one") { one = "${word}_$n"; n += 1 }
+                used.insert("$file\n$one")
+                a.pages[s].boxes[b].suffix = one
+            }
+            // The file has every reference with its suffix.
+            let to = a.pages[s].boxes[row[0].2].to
+            shared.insert(to)
+            if s != 0 || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
+            for k in 0..a.pages[to].parts.len() {
+                let p = a.pages[to].parts[k]
+                let name = p.fields[0].text.clone()
+                let text = "(instances (project ${kicad_sexpr.quote(a.stem)}"
+                for r in row {
+                    let b = a.pages[s].boxes[r.2]
+                    text.push("(path \"/page-0/${b.word}\" (reference ${kicad_sexpr.quote(if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" })})(unit ${p.unit}))")
+                }
+                a.pages[to].parts[k].ways = "$text))"
+            }
+        }
+    }
+    if !shared.is_empty() { for i in 0..ways.len() { if ways[i] > 1 && !shared.contains(i) { fail broken("") } } }
+}
+
+const ALT_KNOWN: [str; 48] = [
+    "SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME", "FOOTPRINT_LIBRARY", "FOOTPRINT_NAME", "UNIT", "SHORT_REFERENCE", "SYMBOL_LIBRARY", "SYMBOL_NAME",
+    "SYMBOL_DESCRIPTION", "SYMBOL_KEYWORDS", "SYMBOL_IS_POWER", "SYMBOL_IS_LOCAL_POWER", "EXCLUDE_FROM_BOM", "EXCLUDE_FROM_BOARD", "EXCLUDE_FROM_SIM", "DNP", "#", "##", "SHEETPATH", "SHEETNAME",
+    "FILENAME", "FILEPATH", "PROJECTNAME", "VARIANTNAME", "VARIANT", "VARIANT_DESC", "ISSUE_DATE", "CURRENT_DATE", "CURRENT_TIME_HH_MM_SS", "CURRENT_TIME_LOCALE", "REVISION", "TITLE", "COMPANY",
+    "COMMENT1", "COMMENT2", "COMMENT3", "COMMENT4", "COMMENT5", "COMMENT6", "COMMENT7", "COMMENT8", "COMMENT9", "SHEETFILE", "OP",
+]
+
+/// A value that is but one variable, and one that stands for nothing, is empty.
+fn AltState.drop_unknown_values(mut a: AltState) {
+    let all: Set<str> = Set.new()
+    for k in ALT_KNOWN { all.insert(k.clone()) }
+    for s in 0..a.pages.len() {
+        for i in 0..a.pages[s].parts.len() {
+            let text = a.pages[s].parts[i].fields[1].text.clone()
+            if !text.starts_with(r"${") || find_from(text, '}', 2) != text.len() - 1 || text[2..text.len()].contains(r"${") { continue }
+            let name = text[2..text.len() - 1].clone()
+            if all.contains(name) || a.known.contains(name) || a.pages[s].parts[i].fields.any({ f => same_word(f.name, name) }) { continue }
+            a.pages[s].parts[i].fields[1].text = ""
+        }
+    }
+}
