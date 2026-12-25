@@ -64,6 +64,41 @@ fn classes_are_kicads() {
     assert!(others.is_empty(), "{others:#?}");
 }
 
+/// The class labels on all sheets of a project together put every net in the classes that KiCad's netlist has.
+#[test]
+#[ignore = "requires KICAD_TEST_NETLIST, KICAD_TEST_PROJECT and the real Blood library"]
+fn class_labels_reach_kicads_nets() {
+    use crate::engine::Session;
+    use std::collections::{BTreeMap, BTreeSet};
+    let path = |key: &str| PathBuf::from(std::env::var_os(key).unwrap());
+    let project = path("KICAD_TEST_PROJECT");
+    let netlist = parse(&std::fs::read_to_string(path("KICAD_TEST_NETLIST")).unwrap()).unwrap();
+    let name = project.file_stem().unwrap().to_str().unwrap();
+    let root = parse(&std::fs::read_to_string(project.with_extension("kicad_sch")).unwrap()).unwrap().get("uuid").unwrap().arg(0);
+    let mut ours = BTreeMap::<String, BTreeSet<String>>::new();
+    for sheet in netlist.get("design").unwrap().all("sheet") {
+        let file = project.with_file_name(sheet.at(&["title_block", "source"]).unwrap().arg(0));
+        let mut doc = super::super::open_doc(&file).unwrap();
+        let here = format!("/{root}{}", sheet.get("tstamps").unwrap().arg(0));
+        doc.show_copy(name, here.trim_end_matches('/')).unwrap();
+        for (net, class) in doc.sheet_nets().unwrap().flags.clone() {
+            ours.entry(net).or_default().insert(class);
+        }
+    }
+    let mut theirs = BTreeMap::<String, BTreeSet<String>>::new();
+    for net in netlist.get("nets").unwrap().all("net") {
+        let [net, classes] = ["name", "class"].map(|k| net.get(k).unwrap().arg(0));
+        let classes: BTreeSet<_> = classes.split(',').filter(|c| *c != "Default").map(str::to_owned).collect();
+        theirs.insert(net, classes);
+    }
+    let classed = theirs.values().filter(|c| !c.is_empty()).count();
+    let missed: Vec<_> = theirs.iter().filter(|(net, c)| !c.is_empty() && ours.get(*net) != Some(c)).map(|(n, c)| format!("{n}: {c:?}, ours {:?}", ours.get(n))).collect();
+    // A bus may name nets that nothing is on, which KiCad does not list.
+    let extra: Vec<_> = ours.iter().filter(|(net, _)| theirs.get(*net).is_some_and(|c| c.is_empty())).collect();
+    println!("note: {} of {classed} nets", classed - missed.len());
+    assert!(missed.is_empty() && extra.is_empty(), "missed {missed:#?}\nextra {extra:#?}");
+}
+
 /// What a real sheet looks like, and how long that takes.
 #[test]
 #[ignore = "requires KICAD_TEST_SHEET and the real Blood library"]

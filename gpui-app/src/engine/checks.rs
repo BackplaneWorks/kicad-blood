@@ -19,47 +19,89 @@ impl Drop for Scratch {
 // instance path and verify that a dependency actually uses this live sheet.
 pub(crate) fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
-    root_from_tree(path, &tree)
+    root_from_tree(path, &tree, None)
 }
 
-pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr) -> Result<PathBuf, String> {
-    let Some(project) = tree
-        .items()
-        .iter()
-        .find_map(|n| n.at(&["instances", "project"]))
-    else {
-        return Ok(path.to_owned());
-    };
-    let name = project.arg(0);
+/// A part keeps its place in every project that its sheet was ever in, so the first of them may be
+/// one that is no more. The root that has the sheet in it counts before one that only bears the name.
+/// `shown` is the project and place of the copy that is open: two projects may share a sheet.
+pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, shown: Option<(String, String)>) -> Result<PathBuf, String> {
     let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
-    let owner = project.get("path").map(|p| p.arg(0)).unwrap_or_default();
-    let Some(root_id) = owner
-        .split('/')
-        .nth(1)
-        .filter(|s| !s.is_empty() && *s != id)
-    else {
-        return Ok(path.to_owned());
-    };
-    if !name.is_empty() && !name.contains(['/', '\\']) {
+    let mut next_best = None;
+    let mut roots: HashMap<PathBuf, Option<(String, HashSet<String>)>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut any = false;
+    let projects = tree.items().iter().filter_map(|n| n.get("instances")).flat_map(|i| i.all("project"));
+    let places = projects.flat_map(|p| p.all("path").map(move |at| (p.arg(0), at.arg(0))));
+    for (project, place) in shown.into_iter().chain(places) {
+        any = true;
+        let mut steps = place.split('/').skip(1).map(str::to_owned);
+        let (root_id, inside) = (steps.next().unwrap_or_default(), steps.next().unwrap_or_default());
+        if !seen.insert((project.clone(), root_id.clone(), inside.clone())) {
+            continue;
+        }
+        if root_id.is_empty() || root_id == id {
+            // It was opened on its own at least once. With a project beside it, it is one.
+            if path.with_extension("kicad_pro").is_file() {
+                return Ok(path.to_owned());
+            }
+            next_best.get_or_insert_with(|| path.to_owned());
+            continue;
+        }
+        if project.is_empty() || project.contains(['/', '\\']) {
+            continue;
+        }
         for base in path.ancestors().skip(1).take(12) {
-            let root = base.join(format!("{name}.kicad_sch"));
-            if root.is_file() && root != path {
+            let root = base.join(format!("{project}.kicad_sch"));
+            if root == path || !root.is_file() {
+                continue;
+            }
+            if !roots.contains_key(&root) {
                 let raw = fs::read_to_string(&root).map_err(|e| e.to_string())?;
-                if parse(&raw)
-                    .ok()
-                    .and_then(|n| n.get("uuid").map(|v| v.arg(0)))
-                    .as_deref()
-                    == Some(root_id)
-                {
+                let word = |n: &crate::editors::sexpr::Sexpr| n.get("uuid").map(|u| u.arg(0));
+                roots.insert(root.clone(), parse(&raw).ok().and_then(|n| Some((word(&n)?, n.all("sheet").filter_map(word).collect()))));
+            }
+            if let Some((_, sheets)) = roots[&root].as_ref().filter(|r| r.0 == root_id) {
+                if sheets.contains(&inside) {
                     return Ok(root);
                 }
+                next_best.get_or_insert(root);
+                break;
             }
         }
     }
-    Err(format!(
-        "Cannot locate root schematic for {}",
-        path.display()
-    ))
+    if !any {
+        return Ok(path.to_owned());
+    }
+    next_best.ok_or_else(|| format!("Cannot locate root schematic for {}", path.display()))
+}
+
+#[test]
+fn a_sheet_is_in_the_project_that_has_it() {
+    let dir = std::env::temp_dir().join(format!("kb-roots-{}", std::process::id()));
+    let _gone = Scratch(dir.clone());
+    fs::create_dir_all(&dir).unwrap();
+    let sheet = dir.join("sub.kicad_sch");
+    let used = |all: &[(&str, &str)]| {
+        let all: String = all.iter().map(|(name, at)| format!(r#"(project "{name}" (path "{at}" (reference "R1") (unit 1)))"#)).collect();
+        root_sheet(&sheet, &format!(r#"(kicad_sch (uuid "s") (symbol (uuid "p") (instances {all})))"#))
+    };
+    fs::write(dir.join("main.kicad_sch"), r#"(kicad_sch (uuid "m") (sheet (uuid "in")))"#).unwrap();
+    let main = Ok(dir.join("main.kicad_sch"));
+    // What is left from other projects comes first.
+    assert_eq!(used(&[("sub", "/s"), ("gone", "/g/x"), ("", "/"), ("main", "/m/in")]), main);
+    // Of two projects that share it, the one it is shown in.
+    fs::write(dir.join("other.kicad_sch"), r#"(kicad_sch (uuid "o") (sheet (uuid "in2")))"#).unwrap();
+    let both = parse(r#"(kicad_sch (uuid "s") (symbol (instances (project "main" (path "/m/in")) (project "other" (path "/o/in2")))))"#).unwrap();
+    assert_eq!(root_from_tree(&sheet, &both, None), main);
+    assert_eq!(root_from_tree(&sheet, &both, Some(("other".into(), "/o/in2".into()))), Ok(dir.join("other.kicad_sch")));
+    // Nothing better is known.
+    assert_eq!(used(&[("main", "/m/old")]), main);
+    assert_eq!(used(&[("sub", "/s"), ("main", "/m/old")]), Ok(sheet.clone()));
+    assert_eq!(used(&[]), Ok(sheet.clone()));
+    assert!(used(&[("gone", "/g/x")]).is_err());
+    fs::write(dir.join("sub.kicad_pro"), "{}").unwrap();
+    assert_eq!(used(&[("sub", "/s"), ("main", "/m/in")]), Ok(sheet.clone()));
 }
 
 fn sheets(
