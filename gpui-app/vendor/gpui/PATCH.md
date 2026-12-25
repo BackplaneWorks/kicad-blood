@@ -79,13 +79,13 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - `src/platform/linux/headless/{client.rs,window.rs}`, `src/platform/linux/headless.rs`, `src/platform/linux.rs`, `src/platform.rs`: `gpui::enable_headless_windows()` (Linux; off unless called) lets the headless platform open windows that draw nowhere: real layout, prepaint and paint with the real text system at any size, no display and no GPU (sprites get a place in an atlas of sizes only). Without the call a headless `open_window` fails as upstream's does. For the client's size matrix in the merge gate (`src/screens/size_matrix.rs`).
 - `src/audit.rs`, `src/elements/div.rs`: a painted text's record has `sx` when it is inside a box that scrolls sideways (its part past the edge is reached by scrolling, not cut). `text` and `sideways` are public, for text the client paints itself (the composer).
 - KiCad Blood in src/window.rs adds paint_path_zoomed using the existing scale_moved copy to transform cached triangles during zoom while keeping clipping in window coordinates.
-- On Linux, `src/scene.rs` shares logical path vertices across projections with copy-on-write storage. `src/platform/blade/blade_renderer.rs` applies the offset and scale during vertex packing. Path bounds and clipping stay in physical screen coordinates. Other backends keep their existing vertex layout.
+- On Linux, macOS and Windows, `src/scene.rs` shares logical path vertices across projections with copy-on-write storage. `src/platform/blade/blade_renderer.rs` applies the offset and scale during vertex packing. Path bounds and clipping stay in physical screen coordinates. Other backends keep their existing vertex layout.
 - Linux paths submitted consecutively under the same clip share a bounds-tree entry after the first path. Stable sorting retains source order. Blade resolves the union once even for equal orders, since these paths can overlap. Explicit non-overlapping paint layers keep their original order.
 
 - `src/platform/blade/kept_vertices.rs` (Linux only): vertices of a path that its painter holds on to stay on the GPU, in pages of 16 MB,
   up to 512 MB; what does not fit is sent each frame as before. Each path is one draw whose instance is its index, and the vertex shader
   places it (`PathRasterizationPath::offset`, `scale`), where the CPU moved and sent every vertex of the plot again each frame. An entry is
-  named by its `Arc` and holds a `Weak`, so vertices go once the client drops them. The DirectX renderer still sends all of them.
+  named by its `Arc` and holds a `Weak`, so vertices go once the client drops them.
   With `KB_PROFILE_GPU` set, each frame that sends some says how many. `Window::send_path_ahead` sends the vertices of a path that a
   later frame paints (`Scene::ahead`), and `Window::KEPT_VERTICES` is the limit, 0 on the platforms that keep none.
 - `src/scene.rs`: `Path::append`, `vertex_count` and `bounds`, so a painter can put many filled shapes of one colour into one path, and
@@ -96,3 +96,9 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - `src/platform/mac/metal_renderer.rs`: `InstanceBufferPool` keeps three spare buffers at most, where it kept every one it had made.
 - `src/platform/blade/blade_context.rs`: `on_gpu_init_failure(fn())` (Linux), called when no GPU could be opened and before that is reported.
   The KiCad app leaves out Vulkan drivers of cards that are not there (`gpui-app/src/gpus.rs`) and starts anew with all of them from there.
+- `src/platform/windows/kept_vertices.rs`, `directx_renderer.rs`, `shaders.hlsl`: the same for Direct3D 11. Upstream sent 104 bytes a path
+  vertex every frame in one buffer, whose size Direct3D 11 promises only up to 128 MB. Vertices now come through an input layout; a second
+  buffer of numbers, read per instance, names the path, since `SV_InstanceID` leaves out a draw's first instance. What is not kept goes
+  through one 16 MB buffer, each path behind the last, in parts of whole triangles. The path fragment shader had the test for a straight edge the wrong way round
+  (`length(..)` without `< 0.001`, which the other two have), so curves were filled to their corners. After a change of `shaders.hlsl` a
+  release build needs new bytes from `scripts/windows-shaders.sh`.

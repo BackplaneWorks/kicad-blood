@@ -226,7 +226,7 @@ impl Doc {
                 }
                 let asks = |(n, k): (&Sexpr, &(u64, u64))| n.key() == "symbol" && n.get("lib_id").is_some() && !slid.contains_key(k);
                 let whole = if put.iter().zip(keys).any(asks) {
-                    let text = read(1 << 16, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+                    let text = self.written_out()?;
                     Some(sexpr::parse(&decode_snapshot(text)?).map_err(|e| format!("The sheet's symbols: {e}"))?)
                 } else {
                     None

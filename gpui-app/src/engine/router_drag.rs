@@ -38,23 +38,24 @@ impl Doc {
     /// The vias and tracks of generated via stacks, which are made and replaced together. The
     /// engine does not list what is generated, so this reads the board's text.
     pub(super) fn stacked(&self) -> R<HashSet<(u64, u64)>> {
-        let text = read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+        let text = self.written_out()?;
         Ok(stack_members(&String::from_utf8_lossy(&text)))
     }
     /// All that belongs to something generated, as a length-tuning pattern.
     pub(super) fn generated(&self) -> R<HashSet<(u64, u64)>> {
-        let text = read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+        let text = self.written_out()?;
         Ok(made_members(&String::from_utf8_lossy(&text), |_| true))
     }
     /// Whether this via only moves with others: one of a generated stack, or one right above another.
-    pub(super) fn in_stack(&self, via: Raw) -> R<bool> {
+    /// KiCad generates stacks of micro vias only. The board's text is not read for any other.
+    pub(super) fn in_stack(&self, via: Raw, micro: bool) -> R<bool> {
         let net = self.text_at(via.net_off, via.net_len)?;
         for t in self.items.iter().filter(|t| t.kind == KB_ITEM_VIA && (t.at_x, t.at_y) == (via.at_x, via.at_y)) {
             if (t.uuid_hi, t.uuid_lo) != (via.uuid_hi, via.uuid_lo) && self.text_at(t.net_off, t.net_len)? == net {
                 return Ok(true);
             }
         }
-        Ok(self.stacked()?.contains(&(via.uuid_hi, via.uuid_lo)))
+        Ok(micro && self.stacked()?.contains(&(via.uuid_hi, via.uuid_lo)))
     }
     fn drag_question(&self, held: &Held, to: XY, shove: bool) -> R<Value> {
         let (project, dru) = self.rules.texts();

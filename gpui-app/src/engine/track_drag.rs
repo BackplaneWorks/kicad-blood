@@ -708,7 +708,7 @@ impl Doc {
                 let ends = n.get("layers").map(|l| [l.arg(0), l.arg(1)]).ok_or("A via without layers")?;
                 let through = !["blind", "buried", "micro"].iter().any(|w| n.flag(w));
                 let span = Span { ends, size, drill, micro: n.flag("micro") };
-                let stack = self.in_stack(t)?;
+                let stack = self.in_stack(t, span.micro)?;
                 // The router finds the tracks of a stack itself.
                 let layers: Vec<String> = self.layers.iter().filter(|l| l.copper && !stack).map(|l| l.name.clone()).collect();
                 let mut runs = vec![];

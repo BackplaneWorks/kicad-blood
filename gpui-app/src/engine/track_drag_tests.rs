@@ -216,7 +216,7 @@ fn drags_on_a_real_board() {
         }).collect::<Vec<_>>()
     };
     let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
-    let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
+    let (mut count, mut slow, mut first, mut holds) = (BTreeMap::<String, usize>::new(), vec![], vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
     // Every so many are undone too. That compares the whole text, slow on a large board.
     let undone: usize = std::env::var("KICAD_TEST_UNDO").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
@@ -232,6 +232,7 @@ fn drags_on_a_real_board() {
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
         };
         let taken = began.elapsed();
+        holds.push(taken.as_secs_f64() * 1e3);
         let d = if kind == "arc" { d.map(|v| v * 0.3) } else { d };
         let to = [at[0] + d[0], at[1] + d[1]];
         let lead = doc.drag_lead(&held, to, way).unwrap();
@@ -303,8 +304,9 @@ fn drags_on_a_real_board() {
     }
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
+    holds.sort_by(f64::total_cmp);
     if first.is_empty() { println!("note: nothing dragged, {count:?}"); return; }
-    println!("note: {count:?}; taking hold {:.0} ms at most, then per move {:.0} middle, {:.0} most", first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
+    println!("note: {count:?}; taking hold {:.1} ms middle, with the first move {:.0}, {:.0} at most, then per move {:.0} middle, {:.0} most", holds[holds.len() / 2], first[first.len() / 2], first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(out, doc.text().unwrap()).unwrap();
     }
