@@ -756,7 +756,10 @@ pub struct SpiceRunResult {
 pub struct SpiceSimState {
     pub is_open: bool,
     pub analysis: SpiceAnalysis,
+    /// Root schematic file that `deck` was exported from (`None` until loaded).
+    pub source_schematic: Option<PathBuf>,
     pub deck: String,
+    pub running: bool,
     pub result: Option<SpiceRunResult>,
     pub error: Option<String>,
     probe: SpiceProbe,
@@ -770,15 +773,28 @@ enum SpiceProbe {
     Unavailable,
 }
 
-fn ngspice_command() -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new("ngspice");
+fn no_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn ngspice_command() -> Command {
+    let mut cmd = Command::new("ngspice");
+    no_console(&mut cmd);
     cmd
+}
+
+fn spice_temp_base() -> PathBuf {
+    let dir = std::env::var_os("BP_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 impl Default for SpiceSimState {
@@ -786,7 +802,9 @@ impl Default for SpiceSimState {
         Self {
             is_open: false,
             analysis: SpiceAnalysis::Transient,
-            deck: default_rc_demo_deck(),
+            source_schematic: None,
+            deck: String::new(),
+            running: false,
             result: None,
             error: None,
             probe: SpiceProbe::Idle,
@@ -808,32 +826,464 @@ C1 out 0 100n
 
 const TRACE_PALETTE: &[u32] = &[0x76e0c3, 0x60a5fa, 0xfbbf24, 0xf87171, 0xc084fc, 0x4ade80];
 
-/// Rewrite a SPICE deck's analysis and `.print` directives for the selected `SpiceAnalysis` mode.
-pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
-    let mut lines: Vec<&str> = deck
-        .lines()
-        .filter(|line| {
-            let l = line.trim().to_ascii_lowercase();
-            !(l.starts_with(".op")
-                || l.starts_with(".tran")
-                || l.starts_with(".ac")
-                || l.starts_with(".dc")
-                || l.starts_with(".print")
-                || l.starts_with(".end"))
-        })
-        .collect();
+fn first_spice_token(line: &str) -> Option<String> {
+    line.split_whitespace().next().map(|t| t.to_ascii_lowercase())
+}
 
-    let directives: &[&str] = match analysis {
-        SpiceAnalysis::OperatingPoint => &[".op", ".print op v(in) v(out)"],
-        SpiceAnalysis::Transient => &[".tran 10u 1m", ".print tran v(in) v(out)"],
-        SpiceAnalysis::AcSweep => &[".ac dec 20 10 1Meg", ".print ac v(out)"],
-        SpiceAnalysis::DcSweep => &[".dc V1 0 3.3 0.1", ".print dc v(in) v(out)"],
+fn is_analysis_or_end_token(tok: &str) -> bool {
+    matches!(tok, ".op" | ".tran" | ".ac" | ".dc" | ".print" | ".end")
+}
+
+/// Detect the primary analysis mode already declared at top level in a SPICE deck.
+pub fn detect_deck_analysis(deck: &str) -> Option<SpiceAnalysis> {
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    for line in deck.lines() {
+        let Some(tok) = first_spice_token(line) else {
+            continue;
+        };
+        if tok == ".subckt" {
+            subckt_depth += 1;
+            continue;
+        }
+        if tok == ".ends" {
+            subckt_depth = subckt_depth.saturating_sub(1);
+            continue;
+        }
+        if tok == ".control" {
+            control_depth += 1;
+            continue;
+        }
+        if tok == ".endc" {
+            control_depth = control_depth.saturating_sub(1);
+            continue;
+        }
+        if subckt_depth > 0 || control_depth > 0 {
+            continue;
+        }
+        match tok.as_str() {
+            ".op" => return Some(SpiceAnalysis::OperatingPoint),
+            ".tran" => return Some(SpiceAnalysis::Transient),
+            ".ac" => return Some(SpiceAnalysis::AcSweep),
+            ".dc" => return Some(SpiceAnalysis::DcSweep),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract top-level non-ground node names and voltage source names from a SPICE deck,
+/// skipping `.subckt ... .ends` and `.control ... .endc` blocks.
+pub fn extract_spice_signals_and_sources(deck: &str) -> (Vec<String>, Vec<String>) {
+    let mut nodes: Vec<String> = Vec::new();
+    let mut seen_nodes: Vec<String> = Vec::new();
+    let mut v_sources: Vec<String> = Vec::new();
+    let mut seen_sources: Vec<String> = Vec::new();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+
+    let push_node = |raw: &str, nodes: &mut Vec<String>, seen: &mut Vec<String>| {
+        let lower = raw.to_ascii_lowercase();
+        if lower.is_empty() || lower == "0" || lower == "gnd" || raw.contains('=') {
+            return;
+        }
+        if !seen.iter().any(|s| s == &lower) {
+            seen.push(lower);
+            nodes.push(raw.to_string());
+        }
     };
-    lines.extend_from_slice(directives);
-    lines.push(".end");
+
+    for raw_line in deck.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('*') || line.starts_with(';') || line.starts_with('+') {
+            continue;
+        }
+        if line.starts_with('.') {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if subckt_depth > 0 || control_depth > 0 {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let refdes = tokens[0];
+        let kind = refdes.chars().next().unwrap_or_default().to_ascii_lowercase();
+        if kind == 'v' {
+            let lower = refdes.to_ascii_lowercase();
+            if !seen_sources.iter().any(|s| s == &lower) {
+                seen_sources.push(lower);
+                v_sources.push(refdes.to_string());
+            }
+        }
+        match kind {
+            'x' => {
+                // Subcircuit call: Xref n1 n2 ... model [param=val ...]
+                let end = tokens
+                    .iter()
+                    .position(|t| t.contains('='))
+                    .unwrap_or(tokens.len())
+                    .saturating_sub(1);
+                for &n in tokens.get(1..end).unwrap_or(&[]) {
+                    push_node(n, &mut nodes, &mut seen_nodes);
+                }
+            }
+            'q' | 'j' => {
+                for &n in tokens.get(1..4.min(tokens.len())).unwrap_or(&[]) {
+                    push_node(n, &mut nodes, &mut seen_nodes);
+                }
+            }
+            'm' | 'e' | 'f' | 'g' | 'h' | 's' | 'w' => {
+                for &n in tokens.get(1..5.min(tokens.len())).unwrap_or(&[]) {
+                    push_node(n, &mut nodes, &mut seen_nodes);
+                }
+            }
+            _ => {
+                for &n in tokens.get(1..3.min(tokens.len())).unwrap_or(&[]) {
+                    push_node(n, &mut nodes, &mut seen_nodes);
+                }
+            }
+        }
+    }
+    (nodes, v_sources)
+}
+
+fn voltage_source_positive_nodes(deck: &str) -> Vec<String> {
+    let mut driven = Vec::new();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+    for raw_line in deck.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('.') {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if subckt_depth > 0 || control_depth > 0 {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[0].starts_with(['v', 'V']) {
+            driven.push(tokens[1].to_ascii_lowercase());
+        }
+    }
+    driven
+}
+
+/// Rewrite a SPICE deck's top-level analysis and `.print` directives for the selected
+/// `SpiceAnalysis` mode, preserving `.options`, `.subckt`/`.ends`, `.control`/`.endc`,
+/// `.model`, and `.include` lines and using real node and voltage-source names from the deck.
+pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
+    if deck.trim().is_empty() {
+        return String::new();
+    }
+
+    let (nodes, v_sources) = extract_spice_signals_and_sources(deck);
+    let mut lines: Vec<String> = Vec::new();
+    let mut subckt_depth = 0usize;
+    let mut control_depth = 0usize;
+
+    for raw_line in deck.lines() {
+        if let Some(tok) = first_spice_token(raw_line) {
+            if tok == ".subckt" {
+                subckt_depth += 1;
+                lines.push(raw_line.to_string());
+                continue;
+            }
+            if tok == ".ends" {
+                subckt_depth = subckt_depth.saturating_sub(1);
+                lines.push(raw_line.to_string());
+                continue;
+            }
+            if tok == ".control" {
+                control_depth += 1;
+                lines.push(raw_line.to_string());
+                continue;
+            }
+            if tok == ".endc" {
+                control_depth = control_depth.saturating_sub(1);
+                lines.push(raw_line.to_string());
+                continue;
+            }
+            if subckt_depth == 0 && control_depth == 0 && is_analysis_or_end_token(&tok) {
+                continue;
+            }
+        }
+        lines.push(raw_line.to_string());
+    }
+
+    let print_nodes: Vec<&str> = match analysis {
+        SpiceAnalysis::AcSweep => {
+            let driven = voltage_source_positive_nodes(deck);
+            let non_driven: Vec<&str> = nodes
+                .iter()
+                .filter(|n| !driven.iter().any(|d| d == &n.to_ascii_lowercase()))
+                .take(6)
+                .map(String::as_str)
+                .collect();
+            if !non_driven.is_empty() {
+                non_driven
+            } else {
+                nodes.iter().take(6).map(String::as_str).collect()
+            }
+        }
+        _ => nodes.iter().take(6).map(String::as_str).collect(),
+    };
+
+    let print_exprs = print_nodes
+        .iter()
+        .map(|n| format!("v({n})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    match analysis {
+        SpiceAnalysis::OperatingPoint => {
+            lines.push(".op".to_string());
+            if !print_exprs.is_empty() {
+                lines.push(format!(".print op {print_exprs}"));
+            }
+        }
+        SpiceAnalysis::Transient => {
+            lines.push(".tran 10u 1m".to_string());
+            if !print_exprs.is_empty() {
+                lines.push(format!(".print tran {print_exprs}"));
+            }
+        }
+        SpiceAnalysis::AcSweep => {
+            lines.push(".ac dec 20 10 1Meg".to_string());
+            if !print_exprs.is_empty() {
+                lines.push(format!(".print ac {print_exprs}"));
+            }
+        }
+        SpiceAnalysis::DcSweep => {
+            if let Some(src) = v_sources.first() {
+                lines.push(format!(".dc {src} 0 3.3 0.1"));
+                if !print_exprs.is_empty() {
+                    lines.push(format!(".print dc {print_exprs}"));
+                }
+            } else {
+                lines.push("* No voltage source found for DC sweep".to_string());
+            }
+        }
+    }
+
+    lines.push(".end".to_string());
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Discover `blood-kicad-cli` (or `kicad-cli`) for SPICE netlist export.
+pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!("Configured KiCad CLI not found: {}", p.display()));
+    }
+    if let Some(p) = std::env::var_os("KICAD_BLOOD_CLI").map(PathBuf::from) {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("KICAD_BLOOD_CLI not found: {}", p.display()));
+    }
+    let exe_name = format!("blood-kicad-cli{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name(&exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(root) = std::env::var_os("BACKPLANE_KICAD_BLOOD").map(PathBuf::from) {
+        for cand in [
+            root.join(&exe_name),
+            root.join("bin").join(&exe_name),
+            root.join("target/release").join(&exe_name),
+            root.join("target/debug").join(&exe_name),
+        ] {
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("blood-kicad-cli not found; set KICAD_BLOOD_CLI or place it beside the app.".into())
+}
+
+fn copy_schematic_support_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Cannot create staging directory {}: {e}", dst_dir.display()))?;
+    let entries = std::fs::read_dir(src_dir)
+        .map_err(|e| format!("Cannot read schematic directory {}: {e}", src_dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "kicad_sch" | "kicad_pro" | "kicad_sym" | "lib" | "cir" | "sp" | "mod" | "sub" | "txt"
+        ) {
+            let dst = dst_dir.join(entry.file_name());
+            let _ = std::fs::copy(&path, &dst);
+        }
+    }
+    Ok(())
+}
+
+/// Export a runnable SPICE netlist from a real schematic using `blood-kicad-cli sch export netlist
+/// --format spice`. When `unsaved_sheets` is non-empty, stages a temporary copy of the schematic
+/// folder with unsaved buffers overlaid so disk files are never modified.
+pub fn export_schematic_spice_deck(
+    root_sch: &Path,
+    unsaved_sheets: &[(PathBuf, String)],
+    cli_override: Option<&Path>,
+) -> Result<String, String> {
+    let cli = find_spice_cli(cli_override)?;
+    let tmp = tempfile::Builder::new()
+        .prefix("kicad-spice-export-")
+        .tempdir_in(spice_temp_base())
+        .map_err(|e| format!("Cannot create SPICE export temp dir: {e}"))?;
+
+    let input_sch = if unsaved_sheets.is_empty() {
+        root_sch.to_path_buf()
+    } else {
+        let root_dir = root_sch
+            .parent()
+            .ok_or_else(|| format!("Schematic path has no parent: {}", root_sch.display()))?;
+        let root_name = root_sch
+            .file_name()
+            .ok_or_else(|| format!("Invalid schematic filename: {}", root_sch.display()))?;
+        let work_dir = tmp.path().join("work");
+        copy_schematic_support_dir(root_dir, &work_dir)?;
+
+        let canonical_root_dir = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        for (sheet_path, text) in unsaved_sheets {
+            let rel = sheet_path
+                .strip_prefix(root_dir)
+                .ok()
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::fs::canonicalize(sheet_path)
+                        .ok()
+                        .and_then(|c| c.strip_prefix(&canonical_root_dir).ok().map(PathBuf::from))
+                });
+            let Some(rel) = rel else { continue };
+            let target = work_dir.join(&rel);
+            if let Some(parent) = target.parent() {
+                if let Some(src_parent) = sheet_path.parent() {
+                    if src_parent != root_dir {
+                        let _ = copy_schematic_support_dir(src_parent, parent);
+                    }
+                }
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create staged subdir {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&target, text)
+                .map_err(|e| format!("Cannot stage unsaved sheet {}: {e}", target.display()))?;
+        }
+        work_dir.join(root_name)
+    };
+
+    let out_cir = tmp.path().join("schematic.cir");
+    let staged_root = if unsaved_sheets.is_empty() {
+        None
+    } else {
+        Some((
+            tmp.path().join("work"),
+            root_sch.parent().map(Path::to_path_buf),
+        ))
+    };
+
+    let mut cmd = Command::new(&cli);
+    no_console(&mut cmd);
+    cmd.args(["sch", "export", "netlist", "--format", "spice", "-o"])
+        .arg(&out_cir)
+        .arg(&input_sch)
+        .env("BLOOD_KICAD_NO_BRIDGE", "1");
+    if let Some(root_dir) = root_sch.parent() {
+        cmd.env("KIPRJMOD", root_dir);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run {}: {e}", cli.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("SPICE netlist export failed ({}): {detail}", out.status));
+    }
+    let mut deck = std::fs::read_to_string(&out_cir)
+        .map_err(|e| format!("Cannot read exported SPICE netlist {}: {e}", out_cir.display()))?;
+    if deck.trim().is_empty() {
+        return Err("Exported SPICE netlist is empty.".into());
+    }
+    // Rewrite any `.include`/`.lib` paths that resolved into the temporary staging folder
+    // back to the real project directory so model files remain valid after `tmp` is dropped.
+    if let Some((work_dir, Some(real_dir))) = staged_root {
+        let real_str = real_dir.to_string_lossy();
+        let mut prefixes = vec![work_dir.to_string_lossy().into_owned()];
+        if let Ok(canon) = std::fs::canonicalize(&work_dir) {
+            let cs = canon.to_string_lossy().into_owned();
+            if !prefixes.contains(&cs) {
+                prefixes.push(cs);
+            }
+        }
+        deck = deck
+            .lines()
+            .map(|line| {
+                let is_inc = matches!(
+                    first_spice_token(line).as_deref(),
+                    Some(".include" | ".lib")
+                );
+                if is_inc {
+                    let mut rewritten = line.to_string();
+                    for pref in &prefixes {
+                        if rewritten.contains(pref.as_str()) {
+                            rewritten = rewritten.replace(pref.as_str(), real_str.as_ref());
+                        }
+                    }
+                    rewritten
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        deck.push('\n');
+    }
+    Ok(deck)
 }
 
 impl SpiceSimState {
@@ -855,9 +1305,52 @@ impl SpiceSimState {
         self.probe = if ready { SpiceProbe::Ready } else { SpiceProbe::Unavailable };
     }
 
+    /// Load a freshly exported SPICE netlist for `root`, preserving explicit simulation
+    /// directives already present in the schematic or applying the selected analysis mode.
+    pub fn load_schematic_deck(&mut self, root: PathBuf, raw_deck: String) {
+        self.source_schematic = Some(root);
+        self.result = None;
+        self.error = None;
+        if let Some(detected) = detect_deck_analysis(&raw_deck) {
+            self.analysis = detected;
+            let has_print = raw_deck.lines().any(|l| first_spice_token(l).as_deref() == Some(".print"));
+            self.deck = if has_print {
+                raw_deck
+            } else {
+                apply_analysis_to_deck(&raw_deck, detected)
+            };
+        } else {
+            self.deck = apply_analysis_to_deck(&raw_deck, self.analysis);
+        }
+    }
+
+    pub fn set_run_result(&mut self, res: Result<SpiceRunResult, String>) {
+        self.running = false;
+        match res {
+            Ok(ok) => {
+                self.result = Some(ok);
+                self.error = None;
+            }
+            Err(err) => {
+                self.result = None;
+                self.error = Some(err);
+            }
+        }
+    }
+
+    pub fn set_load_error(&mut self, root: Option<PathBuf>, err: String) {
+        self.source_schematic = root;
+        self.deck.clear();
+        self.result = None;
+        self.running = false;
+        self.error = Some(err);
+    }
+
     pub fn set_analysis(&mut self, analysis: SpiceAnalysis) {
         self.analysis = analysis;
-        self.deck = apply_analysis_to_deck(&self.deck, analysis);
+        if !self.deck.trim().is_empty() {
+            self.deck = apply_analysis_to_deck(&self.deck, analysis);
+        }
     }
 }
 
@@ -1014,22 +1507,41 @@ pub fn parse_ngspice_output(stdout: &str) -> SpiceRunResult {
     }
 }
 
-/// Execute `ngspice -b` on a SPICE netlist deck and parse the resulting waveforms.
+/// Execute `ngspice -b` on a SPICE netlist deck in an isolated temporary directory and parse
+/// the resulting waveforms.
 pub fn run_ngspice(deck: &str) -> Result<SpiceRunResult, String> {
-    let dir = std::env::var_os("BP_TMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let deck_path = dir.join(format!("kicad_blood_sim_{}.cir", std::process::id()));
+    run_ngspice_in(deck, None)
+}
+
+/// Execute `ngspice -b` on a SPICE netlist deck using `project_dir` as the working directory
+/// when provided so relative `.include` / `.lib` model files resolve against the real project.
+pub fn run_ngspice_in(deck: &str, project_dir: Option<&Path>) -> Result<SpiceRunResult, String> {
+    if deck.trim().is_empty() {
+        return Err("No SPICE netlist loaded for this schematic.".into());
+    }
+    if deck
+        .lines()
+        .any(|l| l.trim() == "* No voltage source found for DC sweep")
+    {
+        return Err("No voltage source (V...) found in schematic for DC sweep.".into());
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("kicad-spice-")
+        .tempdir_in(spice_temp_base())
+        .map_err(|e| format!("Cannot create SPICE temp dir: {e}"))?;
+    let deck_path = tmp.path().join("circuit.cir");
     std::fs::write(&deck_path, deck)
         .map_err(|e| format!("Cannot write SPICE deck {}: {e}", deck_path.display()))?;
 
-    let out = ngspice_command()
+    let mut cmd = ngspice_command();
+    if let Some(dir) = project_dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd
         .arg("-b")
         .arg(&deck_path)
         .output()
         .map_err(|e| format!("Failed to launch ngspice: {e}"))?;
-    let _ = std::fs::remove_file(&deck_path);
 
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1203,6 +1715,17 @@ pub fn render_spice_sim_dialog(
         .as_ref()
         .map(|r| r.op_values.clone())
         .unwrap_or_default();
+    let title = match state
+        .source_schematic
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some(name) => format!("SPICE Simulator — {name}"),
+        None => "SPICE Simulator (ngspice)".to_string(),
+    };
+    let running = state.running;
+    let empty_hint = state.deck.trim().is_empty() && state.error.is_none() && !running;
 
     div()
         .absolute()
@@ -1251,7 +1774,7 @@ pub fn render_spice_sim_dialog(
                                                 .size(px(15.0))
                                                 .text_color(theme.accent()),
                                         )
-                                        .child("SPICE Simulator (ngspice)"),
+                                        .child(SharedString::from(title)),
                                 )
                                 .child(analysis_bar),
                         )
@@ -1310,6 +1833,14 @@ pub fn render_spice_sim_dialog(
                             }
                             el.child(strip)
                         })
+                        .when(empty_hint, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.dim())
+                                    .child("Click Run Simulation to export and simulate the active schematic."),
+                            )
+                        })
                         .when_some(state.error.clone(), |el, err| {
                             el.child(
                                 div()
@@ -1362,10 +1893,12 @@ pub fn render_spice_sim_dialog(
                                 .text_size(px(11.0))
                                 .text_color(theme.on_accent())
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cb_run(SpiceSimAction::RunSimulation, window, cx);
+                                    if !running {
+                                        cb_run(SpiceSimAction::RunSimulation, window, cx);
+                                    }
                                 })
                                 .child(icon(Icon::Play).size(px(13.0)).text_color(theme.on_accent()))
-                                .child("Run Simulation"),
+                                .child(if running { "Running…" } else { "Run Simulation" }),
                         ),
                 ),
         )
@@ -1430,5 +1963,119 @@ mod tests {
 
         let op = run_ngspice(&apply_analysis_to_deck(dc_base, SpiceAnalysis::OperatingPoint)).unwrap();
         assert!(op.op_values.iter().any(|(k, v)| k.contains("out") && (*v - 1.65).abs() < 0.05));
+    }
+
+    #[test]
+    fn spice_state_default_does_not_seed_demo_deck() {
+        let mut sim = SpiceSimState::default();
+        assert!(sim.deck.is_empty());
+        assert!(sim.source_schematic.is_none());
+        assert!(!sim.running);
+        sim.set_analysis(SpiceAnalysis::DcSweep);
+        assert!(sim.deck.is_empty());
+        assert!(run_ngspice(&sim.deck).is_err());
+    }
+
+    #[test]
+    fn apply_analysis_preserves_subckt_ends_options_and_uses_real_nodes_and_source() {
+        let deck = "\
+* Real amplifier schematic
+.options reltol=1e-4
+.subckt opamp_stage inp inn outp
+Rint inp outp 10k
+.ends opamp_stage
+Vbias vdd 0 DC 5
+Vin sig_in 0 AC 1 SIN(0 1 1k)
+X1 sig_in 0 sig_out opamp_stage
+Rload sig_out 0 1k
+.end
+";
+        let dc = apply_analysis_to_deck(deck, SpiceAnalysis::DcSweep);
+        assert!(dc.contains(".options reltol=1e-4"), "must keep .options:\n{dc}");
+        assert!(dc.contains(".subckt opamp_stage inp inn outp"), "must keep .subckt:\n{dc}");
+        assert!(dc.contains(".ends opamp_stage"), "must keep .ends:\n{dc}");
+        assert!(dc.contains(".dc Vbias 0 3.3 0.1"), "must sweep real source Vbias:\n{dc}");
+        assert!(!dc.contains("V1"), "must not invent V1:\n{dc}");
+        assert!(dc.contains("v(vdd)"), "must print real node vdd:\n{dc}");
+        assert!(dc.contains("v(sig_in)"), "must print real node sig_in:\n{dc}");
+        assert!(dc.contains("v(sig_out)"), "must print real node sig_out:\n{dc}");
+        assert!(!dc.contains("v(inp)"), "must not leak subckt internal nodes:\n{dc}");
+        assert!(!dc.contains("v(in)"), "must not hardcode demo node in:\n{dc}");
+
+        // AC sweep prefers non-source-driven output node sig_out
+        let ac = apply_analysis_to_deck(deck, SpiceAnalysis::AcSweep);
+        assert!(ac.contains(".print ac v(sig_out)"), "AC should probe non-driven sig_out:\n{ac}");
+
+        // Passive-only circuit must not invent V1 for DC sweep
+        let passive = "* Passive\nR1 n_a n_b 1k\nR2 n_b 0 1k\n.end\n";
+        let passive_dc = apply_analysis_to_deck(passive, SpiceAnalysis::DcSweep);
+        assert!(!passive_dc.contains(".dc V1"), "must not fabricate V1:\n{passive_dc}");
+        assert!(run_ngspice(&passive_dc).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_schematic_spice_deck_overlays_unsaved_sheets_without_touching_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("kicad-spice-test-")
+            .tempdir_in(spice_temp_base())
+            .unwrap();
+        let root_sch = dir.path().join("amp.kicad_sch");
+        let saved_body = "(kicad_sch (version 20231120) (text \"SAVED_VALUE\"))\n";
+        let unsaved_body = "(kicad_sch (version 20231120) (text \"UNSAVED_LIVE_VALUE\"))\n";
+        std::fs::write(&root_sch, saved_body).unwrap();
+
+        // Stand-in CLI that checks --format spice and echoes the input schematic marker into -o
+        let cli = dir.path().join("fake-blood-kicad-cli.sh");
+        let script = r#"#!/bin/sh
+out=""
+fmt=""
+in_file=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --format) fmt="$2"; shift 2 ;;
+    *) in_file="$1"; shift ;;
+  esac
+done
+if [ "$fmt" != "spice" ]; then
+  echo "unexpected format: $fmt" >&2
+  exit 2
+fi
+if grep -q "UNSAVED_LIVE_VALUE" "$in_file"; then
+  in_dir="$(dirname "$in_file")"
+  printf '* Exported live\n.include "%s/models/amp.lib"\nVsrc a 0 3.3\nR1 a b 1k\nR2 b 0 1k\n.end\n' "$in_dir" > "$out"
+else
+  printf '* Exported saved\nVsrc a 0 1.0\nR1 a b 1k\nR2 b 0 1k\n.end\n' > "$out"
+fi
+"#;
+        std::fs::write(&cli, script).unwrap();
+        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).unwrap();
+
+        let live_deck = export_schematic_spice_deck(
+            &root_sch,
+            &[(root_sch.clone(), unsaved_body.to_string())],
+            Some(&cli),
+        )
+        .unwrap();
+        assert!(live_deck.contains("Exported live"), "expected staged unsaved text: {live_deck}");
+        let expected_inc = format!("{}/models/amp.lib", dir.path().display());
+        assert!(
+            live_deck.contains(&expected_inc),
+            "staged .include must resolve back to real project dir {expected_inc}:\n{live_deck}"
+        );
+        assert!(
+            !live_deck.contains("kicad-spice-export-"),
+            "must not leave temp staging path in .include:\n{live_deck}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&root_sch).unwrap(),
+            saved_body,
+            "staging must never modify the schematic on disk"
+        );
     }
 }
