@@ -20,7 +20,7 @@ priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, b
     let wanted = ""
     for f in every(requested, 1) { wanted.push("/${text(requested[f.from..f.to], 1)}") }
     let human = norm_human(text(requested, 2))
-    let entries = list_hierarchy_sheets(s.docs[root]) catch { Failed { why } => return refuse(BAD, why) }
+    let entries = hierarchy_entries(s.docs[root], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
     let human_path = ""
     for e in entries {
         if e.file_path != path { continue }
@@ -31,33 +31,16 @@ priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, b
         }
     }
     if sheet.is_empty() { return refuse(BAD, "unknown placement sheet") }
-    let texts: Map<str,str> = Map.new()
-    for doc in s.docs {
-        if doc.kind != DOC_SCH { continue }
-        let source = kicad_doc.render(doc.src) catch { _ => return refuse(INTERNAL, "cannot render live schematic") }
-        texts.insert(normalize_path(doc.path), move source)
-    }
-    let missing = "symbol '$nick:$name' not found"
-    let found = match library_among(libraries_of(home, kicad_cli.paths.parent(s.docs[root].path), LIB_SYMBOLS), LIB_SYMBOLS, nick) {
-        .Ok(x) => x, .Err(why) => return refuse(BAD, "$missing: $why")
-    }
+    let ctx = placement_context(s, root, home) catch { Failed { why } => return refuse(INTERNAL, why) }
     let id = fresh_id()
-    let result = eeschema.workflow.place(eeschema.workflow.PlaceRequest {
-        path: s.docs[root].path.clone(), texts: move texts, global_table: found.table.clone(), env: home.vars.clone(), lib_id: "$nick:$name",
-        x: int(pos, 1), y: int(pos, 2), angle, unit, sheet: sheet.clone(), id: id.clone(), reference: text(body, 6)
-    })
-    if result.error == missing { return refuse(BAD, "$missing: the library '$nick' at '${found.path}' has no such symbol") }
-    if !result.error.is_empty() { return refuse(BAD, result.error) }
-    if result.files.len() != 1 || normalize_path(result.files[0].path) != path {
-        return refuse(INTERNAL, "symbol placement changed an unexpected sheet")
+    let placed = match resolve_placement(ctx, path, sheet, id, nick, name, int(pos, 1), int(pos, 2), angle, unit, text(body, 6)) {
+        .Err(why) => return refuse(BAD, why),
+        .Ok(v) => v,
     }
-    let updated = kicad_doc.open(result.files[0].text) catch { _ => return refuse(INTERNAL, "invalid placed schematic") }
-    let .Some(item) = kicad_doc.item(updated.doc, id) else { return refuse(INTERNAL, "missing placed symbol") }
-    let symbol = item.fields.lookup("sexpr") ?? ""
-    let .Some((kind, pb)) = sch_to_proto(symbol, id, "$sheet|$human_path") else { return refuse(INTERNAL, "cannot encode placed symbol") }
+    let symbol = placed.symbol
     let key = kicad_doc.definition_id(drawn_definition(symbol))
-    let .Some(part_item) = kicad_doc.item(updated.doc, key) else { return refuse(INTERNAL, "missing symbol definition") }
-    let value = part_item.fields.lookup("sexpr") ?? ""
+    let value = placed.definition
+    let .Some((kind, pb)) = sch_to_proto(symbol, id, "$sheet|$human_path") else { return refuse(INTERNAL, "cannot encode placed symbol") }
     put_part(mut pb, 6, definition_body(value))
     let edits: Vec<kicad_doc.Edit> = []
     if seen_by(s.docs[target], c.actor, key) != .Some(value.clone()) {
@@ -69,4 +52,75 @@ priv fn place_schematic_symbol(mut s: Server, root: u64, target: u64, c: Call, b
     put_part(mut reply, 1, part(body, 1))
     put_any(mut reply, 2, kind, pb.view_of())
     good("kiapi.common.commands.PlaceFromLibraryResponse", move reply)
+}
+
+priv struct PlacementContext { root: str, texts: Map<str, str>, home: eeschema.erc.LibraryHome }
+priv struct PlacedPart { symbol: str, definition: str, screen: str }
+
+priv fn placement_context(s: Server, root: u64, home: eeschema.erc.LibraryHome) -> PlacementContext fails { Failed } {
+    let texts: Map<str,str> = Map.new()
+    for doc in s.docs {
+        if doc.kind != DOC_SCH { continue }
+        let source = kicad_doc.render(doc.src) catch { _ => fail Failed { why: "cannot render live schematic" } }
+        texts.insert(normalize_path(doc.path), move source)
+    }
+    PlacementContext { root: s.docs[root].path.clone(), texts: move texts, home: home.clone() }
+}
+
+priv fn resolve_placement(ctx: PlacementContext, path: str, sheet: str, id: str, nick: str, name: str, x: i64, y: i64, angle: i64, unit: i64, reference: str) -> Result<PlacedPart, str> needs { std.sys.Fs } {
+    if nick.is_empty() || name.is_empty() || nick.contains(":") { return .Err("expected library nickname and symbol name") }
+    let missing = "symbol '$nick:$name' not found"
+    let found = match library_among(libraries_of(ctx.home, kicad_cli.paths.parent(ctx.root), LIB_SYMBOLS), LIB_SYMBOLS, nick) {
+        .Ok(x) => x, .Err(why) => return .Err("$missing: $why")
+    }
+    let result = eeschema.workflow.place(eeschema.workflow.PlaceRequest {
+        path: ctx.root.clone(), texts: ctx.texts.clone(), global_table: found.table.clone(), env: ctx.home.vars.clone(), lib_id: "$nick:$name",
+        x: x, y: y, angle, unit, sheet: sheet.clone(), id: id.clone(), reference: reference.clone()
+    })
+    if result.error == missing { return .Err("$missing: the library '$nick' at '${found.path}' has no such symbol") }
+    if !result.error.is_empty() { return .Err(result.error) }
+    if result.files.len() != 1 || normalize_path(result.files[0].path) != path {
+        return .Err("symbol placement changed an unexpected sheet")
+    }
+    let updated = kicad_doc.open(result.files[0].text) catch { _ => return .Err("invalid placed schematic") }
+    let .Some(item) = kicad_doc.item(updated.doc, id) else { return .Err("missing placed symbol") }
+    let symbol = item.fields.lookup("sexpr") ?? ""
+    let key = kicad_doc.definition_id(drawn_definition(symbol))
+    let .Some(part_item) = kicad_doc.item(updated.doc, key) else { return .Err("missing symbol definition") }
+    let value = part_item.fields.lookup("sexpr") ?? ""
+    .Ok(PlacedPart { symbol, definition: value, screen: result.files[0].text.clone() })
+}
+
+// A hub may send just definition.id, lib_id, or the complete template from
+// a dropped placement. The last case still needs a definition in the file.
+priv fn create_from_library(d: Open, actor: str, sent: [u8], id: str, sheet: str, project: str, mut ctx: PlacementContext, mut known: Map<str, Vec<u8>>, mut edits: Vec<kicad_doc.Edit>) -> Result<str, str> needs { std.sys.Fs } {
+    let def = part(sent, 6)
+    let lib = if has(def, 1) { part(def, 1) } else { part(sent, 22) }
+    let nick = text(lib, 1)
+    let name = text(lib, 2)
+    if has(sent, 22) && (text(part(sent, 22), 1) != nick || text(part(sent, 22), 2) != name) {
+        return .Err("definition.id and lib_id disagree")
+    }
+    let pos = part(sent, 3)
+    let orient = uint(part(sent, 4), 1)
+    if orient > 4 { return .Err("invalid symbol orientation") }
+    let unit = if has(sent, 13) { int(part(sent, 13), 1) } else { 1 }
+    let path = normalize_path(d.path)
+    let placed = resolve_placement(ctx, path, use_path(sheet), id, nick, name, int(pos, 1), int(pos, 2), sso_to_angle(orient), unit, field_text_value(part(sent, 7)))?
+    // The workflow already resolved the reference suffix and unit on each use.
+    let overrides = std.bytes.Bytes.new()
+    for n in [8u64, 9, 10, 11, 12, 19] {
+        for f in every(sent, n) { put_part(mut overrides, n, sent[f.from..f.to]) }
+    }
+    let item = sch_apply_proto(placed.symbol, sch_type_name(KOT_SCH_SYMBOL), overrides.view_of(), sheet, project)?
+    let drawn = drawn_definition(item)
+    let key = kicad_doc.definition_id(drawn)
+    let shape = definition_body(placed.definition)
+    if shape.is_empty() { return .Err("cannot encode definition for $nick:$name") }
+    if !known.contains(drawn) && seen_by(d, actor, key) != .Some(placed.definition.clone()) {
+        edits.push(edit(d, key, .Some(placed.definition.clone())))
+    }
+    known.insert(drawn, move shape)
+    ctx.texts.insert(path, placed.screen.clone())
+    .Ok(move item)
 }

@@ -248,9 +248,11 @@ struct Views(Vec<gpui::WeakEntity<MultiBoardView>>);
 impl gpui::Global for Views {}
 
 /// Whether both name one file, also when it is not there yet.
-fn same_place(a: &Path, b: &Path) -> bool {
+pub(super) fn same_place(a: &Path, b: &Path) -> bool {
     let dir = |p: &Path| p.parent().map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
-    a == b || (a.file_name() == b.file_name() && dir(a) == dir(b))
+    a == b
+        || (a.file_name() == b.file_name() && dir(a) == dir(b))
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 impl EventEmitter<MultiBoardEvent> for MultiBoardView {}

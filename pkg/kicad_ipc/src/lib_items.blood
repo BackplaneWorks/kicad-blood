@@ -64,12 +64,55 @@ priv fn lib_get_items_from_in(home: eeschema.erc.LibraryHome, dir: str, body: [u
                 }
             }
         } else if typ == 1 {
-            let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-            let .Some(raw) = raw_opt else { continue }
-            for entry in entries {
-                if pack_symbol_from_lib(raw, nick, entry) is .Some(pb) {
-                    put_any(mut out, 3, "kiapi.schematic.types.SchematicSymbol", pb.view_of())
-                    found += 1
+            if !lib_is_symdir(path) {
+                let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+                let .Some(raw) = raw_opt else { continue }
+                for entry in entries {
+                    if pack_symbol_from_lib(raw, nick, entry) is .Some(pb) {
+                        put_any(mut out, 3, "kiapi.schematic.types.SchematicSymbol", pb.view_of())
+                        found += 1
+                    }
+                }
+            } else {
+                let combined_opt: Option<str> = .None
+                for entry in entries {
+                    let packed: Option<std.bytes.Bytes> = .None
+                    let direct = kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(entry)}.kicad_sym")
+                    let raw_opt: Option<str> = try std.sys.Fs.read_text(direct)
+                    if raw_opt is .Some(raw) {
+                        let t_opt: Option<kicad_sexpr.Tree> = try kicad_sexpr.tree(raw)
+                        if t_opt is .Some(lib_tree) && find_symbol_tree(lib_tree, entry) is .Some(sym) {
+                            let ext = sym.value("extends", 0)
+                            if ext.is_empty() {
+                                packed = .Some(library_symbol(sym, sym.clone(), nick, entry, ""))
+                            } else if find_symbol_tree(lib_tree, ext) is .Some(base) {
+                                packed = .Some(library_symbol(sym, base, nick, entry, ext))
+                            } else {
+                                let base_file = kicad_cli.paths.join(path, "${kicad_sexpr.item_file_name(ext)}.kicad_sym")
+                                let braw_opt: Option<str> = try std.sys.Fs.read_text(base_file)
+                                if braw_opt is .Some(braw) {
+                                    let bt_opt: Option<kicad_sexpr.Tree> = try kicad_sexpr.tree(braw)
+                                    if bt_opt is .Some(bt) && find_symbol_tree(bt, ext) is .Some(base) {
+                                        packed = .Some(library_symbol(sym, base, nick, entry, ext))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if packed.is_none() {
+                        if combined_opt.is_none() {
+                            if (try eeschema.library.load_symbols(path)).ok() is .Some(all_syms) {
+                                combined_opt = .Some(eeschema.symbol_format.write(all_syms))
+                            }
+                        }
+                        if combined_opt is .Some(comb) {
+                            packed = pack_symbol_from_lib(comb, nick, entry)
+                        }
+                    }
+                    if packed is .Some(pb) {
+                        put_any(mut out, 3, "kiapi.schematic.types.SchematicSymbol", pb.view_of())
+                        found += 1
+                    }
                 }
             }
         }
@@ -133,5 +176,101 @@ test "GetItemsFromLibrary loads footprints and symbols and matches KiCad 17.4 er
         let sym_pb = part(sym_any, 2)
         assert text(part(sym_pb, 1), 1) == "MySYM" && text(part(sym_pb, 1), 2) == "R_Sym"
         assert uint(sym_pb, 10) == 1
+    }
+}
+
+test "kicad_symdir folder libraries work across list, search, get, import, save, delete and stock write guard" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let home = eeschema.erc.LibraryHome.new("/cfg", "/stock")
+        std.sys.Fs.make_dir_all("/cfg") ?? ()
+        std.sys.Fs.make_dir_all("/stock/symbols/Device.kicad_symdir") ?? ()
+        std.sys.Fs.make_dir_all("/stock/template") ?? ()
+        std.sys.Fs.make_dir_all("/prj/local.kicad_symdir") ?? ()
+        std.sys.write_text("/stock/template/sym-lib-table", r#"(sym_lib_table (version 7) (lib (name "Device")(type "KiCad")(uri "${KICAD10_SYMBOL_DIR}/Device.kicad_symdir")(options "")(descr "")))"#) ?? ()
+        std.sys.write_text("/stock/symbols/Device.kicad_symdir/R.kicad_sym", r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")
+  (symbol "R" (in_bom yes) (on_board yes)
+    (property "Reference" "R" (at 0 1.27 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "R" (at 0 -1.27 0) (effects (font (size 1.27 1.27))))
+    (symbol "R_1_1"
+      (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+    )
+  )
+)"#) ?? ()
+        std.sys.write_text("/stock/symbols/Device.kicad_symdir/R_Small.kicad_sym", r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")
+  (symbol "R_Small" (extends "R")
+    (property "Reference" "R" (at 0 1.27 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "R_Small" (at 0 -1.27 0) (effects (font (size 1.27 1.27))))
+  )
+)"#) ?? ()
+        std.sys.write_text("/prj/sym-lib-table", r#"(sym_lib_table (version 7) (lib (name "LocalDir")(type "KiCad")(uri "${KIPRJMOD}/local.kicad_symdir")(options "")(descr "")) (lib (name "LocalFile")(type "KiCad")(uri "${KIPRJMOD}/local.kicad_sym")(options "")(descr "")))"#) ?? ()
+        std.sys.write_text("/prj/local.kicad_sym", "(kicad_symbol_lib (version 20241209) (generator \"kicad_symbol_editor\"))\n") ?? ()
+        std.sys.write_text("/prj/demo.kicad_sch", "(kicad_sch (version 20231120) (generator \"eeschema\") (uuid \"00000000-0000-4000-8000-000000000001\"))\n") ?? ()
+        // 1. GetLibraryItems on stock Device.kicad_symdir returns both R and R_Small.
+        let list_req = std.bytes.Bytes.new()
+        put_uint(mut list_req, 1, 1)
+        put_text(mut list_req, 2, "Device")
+        let r_list = lib_get_items_in(home, "/prj", list_req.view_of())
+        assert r_list.code == OK && every(r_list.body.view_of(), 1).len() == 2
+        // 2. SearchLibraries matches R* in Device.kicad_symdir.
+        let search_req = std.bytes.Bytes.new()
+        put_uint(mut search_req, 1, 1)
+        put_text(mut search_req, 2, "R*")
+        let r_search = lib_search_in(home, "/prj", search_req.view_of())
+        assert r_search.code == OK && every(r_search.body.view_of(), 1).len() == 2
+        // 3. GetItemsFromLibrary fetches Device:R and cross-file extends Device:R_Small with pins intact.
+        let get_req = std.bytes.Bytes.new()
+        put_uint(mut get_req, 1, 1)
+        put_lib_id(mut get_req, 3, "Device", "R")
+        put_lib_id(mut get_req, 3, "Device", "R_Small")
+        let r_get = lib_get_items_from_in(home, "/prj", get_req.view_of())
+        assert r_get.code == OK && every(r_get.body.view_of(), 3).len() == 2
+        let second_any = r_get.body.view_of()[every(r_get.body.view_of(), 3)[1].from..every(r_get.body.view_of(), 3)[1].to]
+        let second_sym = part(second_any, 2)
+        assert text(part(second_sym, 1), 2) == "R_Small" && text(part(second_sym, 22), 2) == "R"
+        assert every(second_sym, 9).len() == 2
+        // 4. ImportLibraryItems from Device.kicad_symdir into LocalFile (.kicad_sym) and LocalDir (.kicad_symdir).
+        let s = server("")
+        s.libraries = .Some(home)
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_SCH)
+        put_text(mut open_req, 2, "/prj/demo.kicad_sch")
+        assert open_document(mut s, open_req.view_of()).code == OK
+        let imp_file = std.bytes.Bytes.new()
+        put_uint(mut imp_file, 1, 1)
+        put_text(mut imp_file, 4, "Device")
+        put_text(mut imp_file, 6, "R")
+        put_text(mut imp_file, 7, "LocalFile")
+        assert handle_import_library_items(s, imp_file.view_of()).code == OK
+        assert (std.sys.Fs.read_text("/prj/local.kicad_sym") ?? "").contains("(symbol \"R\"")
+        let imp_dir = std.bytes.Bytes.new()
+        put_uint(mut imp_dir, 1, 1)
+        put_text(mut imp_dir, 4, "Device")
+        put_text(mut imp_dir, 6, "R")
+        put_text(mut imp_dir, 7, "LocalDir")
+        assert handle_import_library_items(s, imp_dir.view_of()).code == OK
+        assert (std.sys.Fs.read_text("/prj/local.kicad_symdir/R.kicad_sym") ?? "").contains("(symbol \"R\"")
+        // 5. Stock write guard still refuses import into Device.kicad_symdir.
+        let imp_stock = std.bytes.Bytes.new()
+        put_uint(mut imp_stock, 1, 1)
+        put_text(mut imp_stock, 4, "LocalDir")
+        put_text(mut imp_stock, 6, "R")
+        put_text(mut imp_stock, 7, "Device")
+        assert handle_import_library_items(s, imp_stock.view_of()).code == BAD
+        // 6. SaveLibraryItems and DeleteLibraryItems on LocalDir (.kicad_symdir).
+        let save_req = std.bytes.Bytes.new()
+        put_uint(mut save_req, 1, 1)
+        put_text(mut save_req, 2, "LocalDir")
+        let sym_val = std.bytes.Bytes.new()
+        put_text(mut sym_val, 1, "CustomSym")
+        put_any(mut save_req, 3, "kiapi.schematic.types.SchematicSymbol", sym_val.view_of())
+        assert handle_save_library_items(s, save_req.view_of()).code == OK
+        assert (std.sys.Fs.read_text("/prj/local.kicad_symdir/CustomSym.kicad_sym") ?? "").contains("CustomSym")
+        let del_req = std.bytes.Bytes.new()
+        put_uint(mut del_req, 1, 1)
+        put_text(mut del_req, 2, "LocalDir")
+        put_text(mut del_req, 3, "CustomSym")
+        assert handle_delete_library_items(s, del_req.view_of()).code == OK
+        assert !(std.sys.Fs.exists("/prj/local.kicad_symdir/CustomSym.kicad_sym") ?? false)
     }
 }

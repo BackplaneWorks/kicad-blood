@@ -3,7 +3,7 @@
 use super::assembly_view::{AssemblyEvent, AssemblyView};
 use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
-use super::multiboard_view::{MultiBoardEvent, MultiBoardView};
+use super::multiboard_view::{MultiBoardEvent, MultiBoardView, same_place};
 use super::pane::KicadBloodPane;
 use crate::theme::Theme;
 use crate::ui::icons::{self, Icon};
@@ -265,10 +265,11 @@ impl Group {
     }
     /// Puts a pane beside or below another, or at the far side of all.
     pub fn put(&self, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
-        // Two guests on one file would not see each other's changes.
+        // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
+        // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
             let path = new.path(cx);
-            if let Some(old) = self.guests().iter().find(|g| g.path(cx) == path) {
+            if let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path)) {
                 self.active.set(old.id());
                 return cx.notify(self.main.entity_id());
             }

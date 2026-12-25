@@ -41,7 +41,7 @@ def check_locks(server, board):
     assert not (caps & unavailable), sorted(caps & unavailable)
     # Symbol creation from a library ID needs a separate placement check.
     ref_caps = set(reference["capabilities"])
-    required = ref_caps - unavailable - {"symbol-from-libid"}
+    required = ref_caps - unavailable
     assert required <= caps, sorted(required - caps)
     print(f"All {len(required)} required reference capabilities advertised")
     owner = b'{"username":"Alex","hostname":"workstation","token":"private"}'
