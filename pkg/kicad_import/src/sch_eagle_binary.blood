@@ -1,0 +1,197 @@
+namespace kicad_import
+
+// Binary schematics of Eagle 3 to 5, as the document its XML files have. The blocks number libraries, symbols, gates and parts,
+// and follow each other sheet after sheet.
+
+const LENGTH_WORDS: [str; 4] = ["point", "short", "middle", "long"]
+const DIRECTION_WORDS: [str; 9] = ["nc", "in", "out", "io", "oc", "pwr", "pas", "hiz", "sup"]
+const VISIBLE_WORDS: [str; 4] = ["off", "pad", "pin", "both"]
+const FUNCTION_WORDS: [str; 4] = ["none", "dot", "clk", "dotclk"]
+
+/// A binary schematic as Eagle's document. A failure without words is something only KiCad reads.
+pub fn read_binary_eagle_sheets(move data: Vec<u8>) -> Tag fails { Broken } {
+    if data.len() < 24 { fail broken("File is too small to be an Eagle binary board.") }
+    let b = Blocks { data, at: 0, rows: block_rows(), version: 0 }
+    b.version = b.whole(8, 1)?
+    let left: i64 = -1
+    let doc = Tag { name: "eagle", attrs: [], text: "", kids: [] }
+    let _ = b.read(mut left, mut doc.kids)?
+    if doc.kids.is_empty() { fail broken("") }
+    let k = doc.kids[0].find("schema") ?? fail broken("")
+    let rest = Rest { texts: b.read_texts()?, at: 0 }
+    let places = doc.places()
+    if places > 0 && places == rest.texts.len() { let at: u64 = 0; doc.place_texts(rest.texts, mut at) }
+    doc.join_texts()
+    doc.fill_texts(mut rest)
+    doc.sheet_words()
+    doc.finish()
+    let schematic = sheets_apart(doc.kids[0].kids[k])
+    let layers: Vec<Tag> = []
+    for t in doc.kids[0].kids { if t.name == "layer" { layers.push(t.clone()) } }
+    doc.kids[0].kids = [Tag { name: "layers", attrs: [], text: "", kids: move layers }, move schematic]
+    doc
+}
+
+fn Tag.set_word(mut t: Tag, name: str, words: [str]) {
+    if t.get(name).is_none() { return }
+    let i = t.figure(name)
+    if i >= 0 && i < words.len().to_i64() { t.set(name, words[i.to_u64()]) }
+}
+
+/// Numbers that XML has words for, and what only schematics have.
+fn Tag.sheet_words(mut t: Tag) {
+    match t.name.clone() {
+        "attribute" => if t.get("name").is_none() { t.set("name", t.word("textfield")) },
+        "frame" => t.set("columns", t.word("cols")),
+        "pin" => { t.set_word("length", LENGTH_WORDS); t.set_word("direction", DIRECTION_WORDS); t.set_word("visible", VISIBLE_WORDS); t.set_word("function", FUNCTION_WORDS) }
+        "packagevariant" => if t.word("name") == "''" { t.set("name", "") },
+        _ => {}
+    }
+    if t.name is "name" | "value" | "netbuslabel" | "attribute" | "smashedxref" { t.double("size", "size") }
+    for i in 0..t.kids.len() { t.kids[i].sheet_words() }
+}
+
+fn Tag.all(t: Tag, name: str) -> Vec<Tag> { let out: Vec<Tag> = []; for k in t.kids { if k.name == name { out.push(k.clone()) } }; out }
+
+/// The name of the `n`th of these, counted from one.
+fn nth_name(all: [Tag], n: i64) -> str { if n >= 1 && n <= all.len().to_i64() { all[n.to_u64() - 1].word("name") } else { "" } }
+
+fn Tag.under(t: Tag, box_name: str, name: str) -> Vec<Tag> { if t.kid(box_name) is .Some(k) { k.all(name) } else { [] } }
+
+fn group(name: str, move kids: Vec<Tag>) -> Tag { Tag { name: name.clone(), attrs: [], text: "", kids } }
+
+/// Which pad goes to which pin of which gate. Every pad has a number: that of the gate, then that of the pin.
+fn connected(set: Tag, variant: Tag, package: Tag, symbols: [Tag]) -> Option<Tag> {
+    let (names, pins): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    let most: u64 = 0
+    for g in set.under("gates", "gate") {
+        names.push(g.word("name"))
+        let n = g.figure("symno")
+        let own: Vec<str> = []
+        if n >= 1 && n <= symbols.len().to_i64() { for p in symbols[n.to_u64() - 1].all("pin") { own.push(p.word("name")) } }
+        most = std.num.max(most, own.len())
+        pins.push(move own)
+    }
+    let bytes: Vec<u64> = []
+    for c in variant.all("variantconnections") {
+        let hex = c.word("pads")
+        for i in 0..hex.len() / 2 { bytes.push((hex_worth(hex.byte(2 * i)) << 4) | hex_worth(hex.byte(2 * i + 1))) }
+    }
+    let pads: Vec<str> = []
+    for p in package.kids { if p.name is "pad" | "smd" { pads.push(p.word("name")) } }
+    let wide = set.figure("pin_bits")
+    let one = set.figure("con_byte") != 0
+    if bytes.is_empty() || most == 0 || wide <= 0 || bytes.len() < pads.len() * (if one { 1u64 } else { 2 }) { return .None }
+    let found: Vec<Vec<str>> = []
+    for p in pins { let row: Vec<str> = []; for _ in 0..p.len() { row.push("") }; found.push(move row) }
+    for i in 0..pads.len() {
+        let v = if one { bytes[i] } else { bytes[2 * i] | (bytes[2 * i + 1] << 8) }
+        if v == 0 { continue }
+        let (g, p) = (v >> wide.to_u64(), v & ((1u64 << wide.to_u64()) - 1))
+        if g < 1 || g > pins.len() || p < 1 || p > pins[g - 1].len() { return .None }
+        let was = found[g - 1][p - 1].clone()
+        found[g - 1][p - 1] = if was.is_empty() { pads[i].clone() } else { "$was ${pads[i]}" }
+    }
+    let out: Vec<Tag> = []
+    for g in 0..pins.len() { for p in 0..pins[g].len() {
+        if found[g][p].is_empty() { continue }
+        out.push(Tag { name: "connect", attrs: [("gate", names[g].clone()), ("pin", pins[g][p].clone()), ("pad", found[g][p].clone())], text: "", kids: [] })
+    } }
+    .Some(group("connects", move out))
+}
+
+fn hex_worth(c: u8) -> u64 { if c >= 'a' { (c - 'a').to_u64() + 10 } else { (c - '0').to_u64() } }
+
+/// A library with names for numbers, without its packages.
+fn named_library(t: Tag, number: u64) -> Tag {
+    let name = ""
+    for k in ["devices", "symbols", "packages"] { if name.is_empty() { if t.kid(k) is .Some(x) { name = x.word("library") } } }
+    let symbols = t.under("symbols", "symbol")
+    let packages = t.under("packages", "package")
+    let seen: Map<str, i64> = Map.new()
+    let sets: Vec<Tag> = []
+    for d in t.under("devices", "device") {
+        let own = d.word("name")
+        if own.is_empty() { own = "dset${sets.len() + 1}" }
+        let gates: Vec<Tag> = []
+        for g in d.under("gates", "gate") { let q = g.clone(); q.set("symbol", nth_name(symbols, g.figure("symno"))); gates.push(move q) }
+        let devices: Vec<Tag> = []
+        for v in d.under("variants", "packagevariant") {
+            let q = Tag { name: "device", attrs: [("name", v.word("name"))], text: "", kids: [] }
+            let n = v.figure("package")
+            if n >= 1 && n <= packages.len().to_i64() {
+                let p = packages[n.to_u64() - 1].clone()
+                q.set("package", p.word("name"))
+                if connected(d, v, p, symbols) is .Some(c) { q.kids.push(c) }
+            }
+            devices.push(move q)
+        }
+        sets.push(Tag { name: "deviceset", attrs: [("name", named_apart(own, mut seen)), ("prefix", d.word("prefix"))], text: "", kids: [group("gates", move gates), group("devices", move devices)] })
+    }
+    Tag { name: "library", attrs: [("name", if name.is_empty() { "lib$number" } else { name })], text: "", kids: [group("symbols", move symbols), group("devicesets", move sets)] }
+}
+
+/// The schematic with its parts and nets in the sheets they belong to.
+fn sheets_apart(t: Tag) -> Tag {
+    let libraries: Vec<Tag> = []
+    for l in t.all("library") { libraries.push(named_library(l, libraries.len() + 1)) }
+    let (sheets, parts): (Vec<Tag>, Vec<Tag>) = ([], [])
+    let known: Set<str> = Set.new()
+    for x in t.kids {
+        if x.name == "library" { continue }
+        if x.name == "schemasheet" { sheets.push(group("sheet", [group("plain", x.kids.clone()), group("instances", []), group("nets", [])])); continue }
+        if x.name == "part" {
+            let p = x.clone()
+            let n = x.figure("lib")
+            let set: Option<Tag> = .None
+            p.set("library", nth_name(libraries, n))
+            if n >= 1 && n <= libraries.len().to_i64() {
+                let sets = libraries[n.to_u64() - 1].under("devicesets", "deviceset")
+                let d = x.figure("device")
+                if d >= 1 && d <= sets.len().to_i64() { set = .Some(sets[d.to_u64() - 1].clone()) }
+            }
+            let s = set ?? group("", [])
+            p.set("deviceset", s.word("name"))
+            p.set("device", nth_name(s.under("devices", "device"), x.figure("variant")))
+            p.set("technology", "")
+            let gates = s.under("gates", "gate")
+            p.kids = []
+            for k in x.kids {
+                if k.name != "instance" || sheets.is_empty() { p.kids.push(k.clone()); continue }
+                let q = k.clone()
+                q.set("part", x.word("name"))
+                q.set("gate", nth_name(gates, k.figure("gateno")))
+                let last = sheets.len() - 1
+                sheets[last].kids[1].kids.push(move q)
+            }
+            if !known.contains(x.word("name")) { known.insert(x.word("name")); parts.push(move p) }
+            continue
+        }
+        if sheets.is_empty() { continue }
+        let last = sheets.len() - 1
+        if x.name == "schemanet" {
+            let net = Tag { name: "net", attrs: x.attrs.clone(), text: "", kids: [] }
+            for s in x.kids {
+                let q = s.clone()
+                if q.name == "path" { q.name = "segment" }
+                for i in 0..q.kids.len() { if q.kids[i].name == "netbuslabel" { q.kids[i].name = "label" } }
+                net.kids.push(move q)
+            }
+            sheets[last].kids[2].kids.push(move net)
+        } else if !x.name.is_empty() { sheets[last].kids[0].kids.push(x.clone()) }
+    }
+    group("schematic", [group("libraries", move libraries), group("sheets", move sheets), group("parts", move parts)])
+}
+
+test "pads of a binary device go to the pins of its gates" {
+    let pin = Tag { name: "pin", attrs: [("name", "A")], text: "", kids: [] }
+    let other = Tag { name: "pin", attrs: [("name", "B")], text: "", kids: [] }
+    let symbol = group("symbol", [pin, other])
+    let gate = Tag { name: "gate", attrs: [("name", "G"), ("symno", "1")], text: "", kids: [] }
+    let set = Tag { name: "device", attrs: [("pin_bits", "2"), ("con_byte", "128")], text: "", kids: [group("gates", [gate])] }
+    let variant = group("packagevariant", [Tag { name: "variantconnections", attrs: [("pads", "060506")], text: "", kids: [] }])
+    let pads: Vec<Tag> = []
+    for n in ["1", "2", "3"] { pads.push(Tag { name: "pad", attrs: [("name", n.clone())], text: "", kids: [] }) }
+    let c = connected(set, variant, group("package", move pads), [symbol]) ?? group("", [])
+    assert c.kids.len() == 2 && c.kids[0].word("pin") == "A" && c.kids[0].word("pad") == "2" && c.kids[1].word("pad") == "1 3"
+}

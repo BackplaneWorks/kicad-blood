@@ -16,8 +16,18 @@ fn read_design(kind: str, move s: Source) -> kicad_import.SchDesign needs { std.
     match kind {
         "EasyEDA (JLCEDA) Std" => kicad_import.read_sch_easyeda(s.path, s.data, s.stem)?,
         "P-CAD" => kicad_import.read_pcad_sch(s.data, s.path, kicad_cli.import_job.stem_of(s.path))?,
+        "EAGLE" => eagle_sheets(s)?,
         _ => fail kicad_import.Broken { what: "" },
     }
+}
+
+fn eagle_sheets(move s: Source) -> kicad_import.SchDesign fails { kicad_import.Broken } {
+    let source = kicad_cli.import_job.stem_of(s.path)
+    if kicad_import.is_binary_eagle(s.data) { return kicad_import.read_eagle_sheets(kicad_import.read_binary_eagle_sheets(s.data.clone())?, s.stem, source, s.path)? }
+    let text = std.text.from_utf8_slice(s.data[0..s.data.len()]) ?? fail kicad_import.Broken { what: "" }
+    // What is no XML is left to KiCad.
+    let doc = kicad_import.read_markup(text) catch { _ => fail kicad_import.Broken { what: "" } }
+    kicad_import.read_eagle_sheets(doc, s.stem, source, s.path)?
 }
 
 /// What `auto` finds: a format, none, or that only KiCad can tell.
@@ -227,12 +237,27 @@ fn tidied(text: str) -> str {
     kicad_sexpr.Tree.List(move out).pretty()
 }
 
-/// The texts of all sheet files, and how many symbols are on them.
+/// How often sheet `s` is in the design. A file can be the sheet of more than one symbol.
+fn times_in(d: kicad_import.SchDesign, s: u64, deep: u64) -> u64 {
+    if s == 0 || d.sheets[s].top || deep > 20 { return 1 }
+    let out: u64 = 0
+    for up in 0..d.sheets.len() {
+        let here: u64 = 0
+        for x in d.sheets[up].items { if x.is("sheet") { for p in x.parts() { if p.is("property") && p.arg(0) == "Sheetfile" && p.arg(1) == d.sheets[s].file { here += 1 } } } }
+        if here > 0 && up != s { out += here * times_in(d, up, deep + 1) }
+    }
+    std.num.max(out, 1)
+}
+
+fn sheet_count(d: kicad_import.SchDesign) -> u64 { let n: u64 = 0; for s in 0..d.sheets.len() { n += times_in(d, s, 0) }; n }
+
+/// The texts of all sheet files, and how many symbols are in the design.
 fn written(d: kicad_import.SchDesign, stem: str, seed: str) -> (Vec<str>, u64) fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<str> = []
     let symbols: u64 = 0
     for s in 0..d.sheets.len() {
-        for x in d.sheets[s].items { if x.is("symbol") { symbols += 1 } }
+        let times = times_in(d, s, 0)
+        for x in d.sheets[s].items { if x.is("symbol") { symbols += times } }
         let text = tidied(kicad_cli.upgrade.fresh_sheet(d.sheets[s].items, stem, "$seed\n$s/")?)
         if s == 0 {
             let end = text.len()
@@ -319,7 +344,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         } }
     }
     kicad_cli.import_job.say("Successfully saved imported schematic to '$out'\n")
-    if tops > 1 { kicad_cli.import_job.say("${texts.len()} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
+    if tops > 1 { kicad_cli.import_job.say("${sheet_count(d)} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
     if a.report == "none" {
         for w in d.warnings { kicad_cli.import_job.say("${kicad_cli.import_job.trimmed(w)}\n") }
         for e in d.errors { std.sys.Stdio.eprintln(kicad_cli.import_job.trimmed(e)) }
@@ -329,7 +354,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let errors: Vec<str> = []
     for w in d.warnings { warnings.push(kicad_cli.import_job.trimmed(w)) }
     for e in d.errors { errors.push(kicad_cli.import_job.trimmed(e)) }
-    let report = sch_report(a.report == "json", kicad_cli.paths.leaf(path), kind, kicad_cli.paths.leaf(out), [symbols, texts.len(), d.renamed], warnings, errors)
+    let report = sch_report(a.report == "json", kicad_cli.paths.leaf(path), kind, kicad_cli.paths.leaf(out), [symbols, sheet_count(d), d.renamed], warnings, errors)
     if a.report_file.is_empty() { kicad_cli.import_job.say("$report\n"); return 0 }
     kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
         std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")

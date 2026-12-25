@@ -1,0 +1,412 @@
+namespace kicad_import
+
+// Reads an Eagle schematic. Its sheets become sheets that stand by themselves, its modules sheets below them.
+
+pub struct EagleSheets {
+    pub out: SchDesign
+    stem: str, source: str, file: str, top: Tag, libraries: Map<str, Tag>, layers: Set<i64>, counts: Map<str, i64>, parts: Map<str, EaPart>, whole: Map<str, EaPart>, user: Map<str, bool>,
+    shelves: Map<str, EaShelf>, modules: Vec<Tag> = [], within: Vec<str> = [], index: i64 = 1, boxes: u64 = 0, files: Map<str, u64>, ports: Map<str, str>, ruler: SchMeasure,
+}
+
+/// `stem` is the name of the schematic to be made, `file` the full path of the one read and `source` its name. A failure without words is something only KiCad reads.
+pub fn read_eagle_sheets(doc: Tag, stem: str, source: str, file: str) -> SchDesign fails { Broken } {
+    let none = Tag { name: "", attrs: [], text: "", kids: [] }
+    let drawing = doc.kid("drawing") ?? none.clone()
+    let e = EagleSheets { out: SchDesign.new(), stem: stem.clone(), source: source.clone(), file: file.clone(), top: drawing.kid("schematic") ?? none, libraries: Map.new(), layers: Set.new(), counts: Map.new(), parts: Map.new(), whole: Map.new(),
+        user: Map.new(), shelves: Map.new(), files: Map.new(), ports: Map.new(), ruler: SchMeasure.new() }
+    e.ruler.words.insert("PROJECTNAME", stem.clone())
+    e.out.shelf = "${link_free(stem)}-eagle-import"
+    e.read(drawing) catch { b => fail if b.what.starts_with(MISREAD) { broken("") } else { broken(b.what) } }
+    e.out.clone()
+}
+
+/// A library's name without what KiCad does not have in one.
+fn link_free(s: str) -> str { let out = std.bytes.Bytes.new(); for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c < ' ' || c == ':' { '_' } else { c }) }; out.into_str_lossy() }
+
+fn EagleSheets.read(mut e: EagleSheets, drawing: Tag) fails { Broken } {
+    if drawing.kid("layers") is .Some(t) { for l in t.kids { if l.name == "layer" { e.layers.insert(l.number("number")?) } } }
+    let names: Vec<str> = []
+    for g in e.top.kids {
+        if g.name != "libraries" { continue }
+        for l in g.kids { if l.name == "library" { let n = shelf_name(l, "urn"); if !e.libraries.contains(n) { names.push(n.clone()) }; e.libraries.insert(n, l.clone()) } }
+    }
+    let sheets = e.top.sheets_in()
+    if sheets.is_empty() { e.out.sheets.push(SchSheet { file: "${e.stem}.kicad_sch", top: true, page: "1", items: [kicad_sexpr.strings("uuid", ["page-1"]), kicad_sexpr.strings("paper", ["A4"])] }); return }
+    names.sort()
+    for n in names { if e.libraries.lookup(n) is .Some(l) { e.library(l, n)? } }
+    e.count_nets(sheets)?
+    for m in e.top.named("modules", "module")? { e.count_nets(m.sheets_in())? }
+    for s in sheets {
+        let page = "page-${e.index}"
+        let slot = e.out.sheets.len()
+        let name = file_words("${e.source}_${e.index}")
+        e.out.sheets.push(SchSheet { file: "$name.kicad_sch", top: true, page: "${e.index}", items: [] })
+        let w = fresh_page("/$page", "")
+        e.sheet(s, mut w)?
+        e.finish(w, slot, page)
+        e.index += 1
+    }
+    // What KiCad says when it links them.
+    for s in e.out.sheets { for x in s.items { if x.is("symbol") {
+        // Once for each place that a module is in.
+        for p in (x.find("instances") ?? kicad_sexpr.Tree.List([])).parts() { for q in p.parts() { if q.is("path") {
+            e.out.said.push("Setting schematic symbol '${q.value("reference", 0)} ${property_of(x, "Value")}' library identifier to '${eeschema.erc.unescape(x.value("lib_id", 0))}'.")
+        } } }
+    } } }
+}
+
+fn property_of(t: kicad_sexpr.Tree, name: str) -> str { for x in t.parts() { if x.is("property") && x.arg(0) == name { return x.arg(1) } }; "" }
+
+fn Tag.sheets_in(t: Tag) -> Vec<Tag> { let out: Vec<Tag> = []; for g in t.kids { if g.name == "sheets" { for s in g.kids { if s.name == "sheet" { out.push(s.clone()) } } } }; out }
+
+fn EagleSheets.count_nets(mut e: EagleSheets, sheets: [Tag]) fails { Broken } {
+    for s in sheets { for g in s.kids { if g.name == "nets" { for n in g.kids { if n.name == "net" { let name = n.need("name")?; let c = e.counts.lookup(name) ?? 0; e.counts.insert(name, c + 1) } } } } }
+}
+
+/// The name of a sheet's file.
+fn file_words(s: str) -> str {
+    let out = s.clone()
+    let pairs: [(str, str); 10] = [("\\", "%5c"), ("/", "%2f"), (":", "%3a"), ("\"", "%22"), ("<", "%3c"), (">", "%3e"), ("|", "%7c"), ("*", "%2a"), ("?", "%3f"), (" ", "_")]
+    for p in pairs { if out.contains(p.0) { out = out.replace(p.0, p.1) } }
+    out
+}
+
+fn fresh_page(path: str, prefix: str) -> EaSheet { EaSheet { path: path.clone(), prefix: prefix.clone(), crossings: Set.new(), touching: Map.new(), detour: Detour.new(), nets: Map.new() } }
+
+fn EagleSheets.layer_kind(e: EagleSheets, layer: i64) -> str { if !e.layers.contains(layer) { return "notes" }; match layer { 91 => "wire", 92 => "bus", _ => "notes" } }
+
+/// Adds the finished sheet file to the design.
+fn EagleSheets.finish(mut e: EagleSheets, w: EaSheet, slot: u64, id: str) {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("uuid", [id.clone()])]
+    if w.width == 11693 && w.height == 8268 { out.push(kicad_sexpr.strings("paper", ["A4"])) } else {
+        let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User"), kicad_sexpr.atom(sch_mm(w.width * 254)), kicad_sexpr.atom(sch_mm(w.height * 254))]
+        out.push(.List(move p))
+    }
+    for x in w.items { out.push(x.clone()) }
+    for l in w.lines { out.push(l.tree()) }
+    for l in w.labels {
+        let t = l.tree()
+        if l.kind == "global_label" { let all = e.ruler.autoplace_label(t).items(); all.push(kicad_sexpr.atoms("fields_autoplaced", ["yes"])); t = .List(move all) }
+        out.push(t)
+    }
+    e.out.sheets[slot].items = move out
+}
+
+/// A wire that only draws. KiCad saves a straight one as a line, which has no filling.
+fn EagleSheets.wire_tree(e: EagleSheets, t: Tag) -> kicad_sexpr.Tree fails { Broken } {
+    let s = t.seg()?
+    let width = t.units_of("width")?
+    let kind = e.layer_kind(t.number("layer")?)
+    if t.real("curve")? is .Some(c) && kind == "notes" { return bow_tree(s.a, arc_middle(s.a, s.b, c)?, c, width, false, false) }
+    .List(line_tree([s.a, s.b], width, false, false).items()[0..3].to_vec())
+}
+
+fn EagleSheets.sheet(mut e: EagleSheets, t: Tag, mut w: EaSheet) fails { Broken } {
+    for m in t.named("moduleinsts", "moduleinst")? { e.module(m, mut w)? }
+    if t.kid("plain") is .Some(plain) {
+        for x in plain.kids {
+            match x.name.clone() {
+                "polygon" => { let all = x.sheet_corners()?; if !all.is_empty() { w.items.push(line_tree(all, x.units_of("width")?, true, false)) } }
+                "wire" => {
+                    let kind = e.layer_kind(x.number("layer")?)
+                    if kind == "notes" { w.items.push(e.wire_tree(x)?) } else { w.lines.push(EaLine { seg: x.seg()?, bus: kind == "bus", width: x.units_of("width")?, id: "" }) }
+                }
+                "text" => { let text = eagle_lines(x.text); w.items.push(x.lettering("", if text.is_empty() { "\" \"" } else { net_text(text) })?.words(false)) }
+                "circle" => w.items.push(ring_tree(x.unit_at()?, x.units_of("radius")?, x.units_of("width")?, false, false)),
+                "rectangle" => { let (a, b) = x.sheet_box()?; w.items.push(box_tree(a, b, 0, false)) }
+                "frame" => { for i in x.frame_items(false)? { w.items.push(i.clone()) } }
+                _ => {}
+            }
+        }
+    }
+    let n = e.modules.len()
+    let parts: Map<str, Tag> = Map.new()
+    for p in (if n > 0 { e.modules[n - 1].clone() } else { e.top.clone() }).named("parts", "part")? { parts.insert(p.word("name"), p.clone()) }
+    for g in t.kids { if g.name == "instances" { for x in g.kids { if x.name == "instance" { e.instance(x, parts, mut w)? } } } }
+    e.survey(t, mut w)?
+    for g in t.kids { if g.name == "busses" { for x in g.kids { if x.name == "bus" { e.segments(x, bus_text(x.need("name")?), true, mut w)? } } } }
+    for g in t.kids { if g.name == "nets" { for x in g.kids { if x.name == "net" { e.segments(x, x.need("name")?, false, mut w)? } } } }
+    w.settle_labels()
+    w.enter_buses()
+
+    // A page with room for all, and all in its middle.
+    let b = SchBox {}
+    for x in w.items {
+        let key = if x.is("symbol") { x.value("lib_id", 0) } else { "" }
+        b.merge(e.ruler.item(x, if key.is_empty() { .List([]) } else { e.out.looks.lookup(key) ?? .List([]) }, key))
+    }
+    for l in w.lines { b.merge(e.ruler.item(l.tree())) }
+    for l in w.labels { b.merge(e.ruler.item(l.tree())) }
+    let (wide, tall) = (b.wide() + 381000, b.tall() + 381000)
+    if w.width * 254 < wide { w.width = nearest(wide.to_f64() / 254.0) }
+    if w.height * 254 < tall { w.height = nearest(tall.to_f64() / 254.0) }
+    let c = b.middle()
+    let by = pt(w.width * 254 / 2 - c.x, w.height * 254 / 2 - c.y)
+    by = pt(by.x - by.x % 25400, by.y - by.y % 25400)
+    e.power_labels(mut w)
+    w.touching = Map.new()
+    for i in 0..w.items.len() { w.items[i] = shifted(w.items[i], by) }
+    for i in 0..w.lines.len() { let s = w.lines[i].seg; w.lines[i].seg = Seg { a: plus(s.a, by), b: plus(s.b, by) } }
+    for i in 0..w.labels.len() { w.labels[i].at = plus(w.labels[i].at, by) }
+    for i in 0..w.placed.len() { w.placed[i].pose.at = plus(w.placed[i].pose.at, by) }
+}
+
+/// An item with all its places moved.
+fn shifted(t: kicad_sexpr.Tree, by: kicad_plot.P) -> kicad_sexpr.Tree {
+    if t is .Atom(_) || t.is("instances") { return t.clone() }
+    let all = t.items()
+    if t.head() is "at" | "xy" | "start" | "mid" | "end" | "center" {
+        all[1] = kicad_sexpr.atom(sch_mm(sch_units(t.arg(0)) + by.x))
+        all[2] = kicad_sexpr.atom(sch_mm(sch_units(t.arg(1)) + by.y))
+        return .List(move all)
+    }
+    for i in 1..all.len() { if all[i] is .List(_) { all[i] = shifted(all[i], by) } }
+    .List(move all)
+}
+
+fn EagleSheets.prefix(e: EagleSheets) -> str { let out = ""; for n in e.within { out.push("$n:") }; out }
+
+/// A module: a sheet symbol here, and its own file the first time.
+fn EagleSheets.module(mut e: EagleSheets, t: Tag, mut w: EaSheet) fails { Broken } {
+    e.index += 1
+    let page = e.index
+    let (name, which) = (t.need("name")?, t.need("module")?)
+    let found: Option<Tag> = .None
+    for m in e.top.named("modules", "module")? { if m.word("name") == which { found = .Some(m.clone()) } }
+    let m = found ?? fail broken("No module instance '$name' found in schematic file:\n${e.file}")
+    let size = pt(m.units_of("dx")?, m.units_of("dy")?)
+    let half = pt(nearest(size.x.to_f64() / 2.0), nearest(size.y.to_f64() / 2.0))
+    let pos = minus(t.unit_at()?, half)
+    let file = "$which.kicad_sch"
+    e.boxes += 1
+    let id = "sheet-${e.boxes}"
+    let base: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("sheet"), place_tree("at", pos, false), place_tree("size", size, false), kicad_sexpr.atoms("fields_autoplaced", ["yes"]), stroke_of(0), kicad_sexpr.tree("(fill (color 0 0 0 0))") catch { _ => .List([]) },
+        kicad_sexpr.strings("uuid", [id.clone()]), kicad_sexpr.strings("page", ["$page"]), EaField { name: "Sheetname", text: name.clone(), at: pos }.property(false), EaField { name: "Sheetfile", text: file.clone(), at: pos }.property(false)]
+    let box_item = sheet_autoplaced(.List(move base))
+    let pins = box_item.items()
+    for p in m.named("ports", "port")? {
+        let off = p.units_of("coord")?
+        let long: i64 = 50800
+        let (at, end, angle, across): (kicad_plot.P, kicad_plot.P, i64, i64) = match p.need("side")? {
+            "right" => { let a = pt(pos.x + size.x, pos.y + half.y - off); (a, pt(a.x + long, a.y), 0, 1) }
+            "top" => { let a = pt(pos.x + half.x + off, pos.y); (a, pt(a.x, a.y - long), 90, 1) }
+            "bottom" => { let a = pt(pos.x + half.x + off, pos.y + size.y); (a, pt(a.x, a.y + long), 270, -1) }
+            _ => { let a = pt(pos.x, pos.y + half.y - off); (a, pt(a.x - long, a.y), 180, -1) }
+        }
+        w.lines.push(EaLine { seg: Seg { a: at, b: end }, kind: "default", id: "" })
+        pins.push(.List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(p.word("name")), kicad_sexpr.atom(port_shape(p.word("direction"))), kicad_sexpr.atoms("at", [sch_mm(at.x), sch_mm(at.y), "$angle"]), EaField { name: "", across }.effects()]))
+    }
+    box_item = .List(move pins)
+    let path = "${w.path}/$id"
+    let there = e.files.lookup(file)
+    if there.is_none() { box_item = sheet_autoplaced(box_item) }
+    w.items.push(box_item)
+    e.modules.push(m.clone())
+    e.within.push(name)
+    if there is .Some(slot) {
+        for i in 0..e.out.sheets[slot].items.len() { if e.out.sheets[slot].items[i].is("symbol") { e.out.sheets[slot].items[i] = also_at(e.out.sheets[slot].items[i], path, e.prefix()) } }
+    } else {
+        let slot = e.out.sheets.len()
+        e.out.sheets.push(SchSheet { file: file.clone(), items: [] })
+        e.files.insert(file.clone(), slot)
+        let below = fresh_page(path, e.prefix())
+        for s in m.sheets_in() { e.sheet(s, mut below)? }
+        e.finish(below, slot, "module-$slot")
+    }
+    let _ = e.modules.pop() catch { _ => m.clone() }
+    let _ = e.within.pop() catch { _ => "" }
+}
+
+/// A symbol of a module that is on one more sheet. It shows the designator it has there, as in KiCad's file; KiCad's file has
+/// lost the designators of the sheets before, which stay in this one.
+fn also_at(t: kicad_sexpr.Tree, path: str, prefix: str) -> kicad_sexpr.Tree {
+    let all = t.items()
+    let shown = ""
+    for i in 1..all.len() {
+        if !all[i].is("instances") { continue }
+        let project = all[i].items()[1].items()
+        let old = project[2]
+        let bits = old.value("reference", 0).split(":")
+        shown = "$prefix${bits[bits.len() - 1]}"
+        project.push(.List([kicad_sexpr.atom("path"), kicad_sexpr.quoted(path), kicad_sexpr.strings("reference", [shown.clone()]), kicad_sexpr.atoms("unit", [old.value("unit", 0)])]))
+        all[i] = .List([kicad_sexpr.atom("instances"), .List(move project)])
+    }
+    for i in 1..all.len() { if all[i].is("property") && all[i].arg(0) == "Reference" && !shown.is_empty() { let p = all[i].items(); p[2] = kicad_sexpr.quoted(shown); all[i] = .List(move p) } }
+    .List(move all)
+}
+
+
+/// The designator KiCad gives a part.
+fn eagle_reference(part: str, packaged: bool) -> str {
+    let out = if packaged { part.clone() } else { "#$part" }
+    if !out.is_empty() && !is_digit(out.byte(out.len() - 1)) { out = "${out}0" }
+    if out.is_empty() || is_digit(out.byte(0)) { out = "UNK$out" }
+    if part.is_empty() || part.byte(0) == '#' { out = "UNK$out" }
+    out
+}
+
+fn EagleSheets.instance(mut e: EagleSheets, t: Tag, parts: Map<str, Tag>, mut w: EaSheet) fails { Broken } {
+    let (name, gate) = (t.need("part")?, t.need("gate")?)
+    let part = parts.lookup(name) ?? {
+        e.out.errors.push("Error parsing Eagle file. Could not find '$name' instance but it is referenced in the schematic.")
+        return
+    }
+    let shelf = shelf_name(part, "library_urn")
+    let (set, device) = (part.need("deviceset")?, part.need("device")?)
+    let bare = "$set$device".replace("*", "")
+    let key = link_text("$set$device${part.word("technology")}".replace("*", ""))
+    let known = e.shelves.lookup(shelf) ?? {
+        e.out.warnings.push("Eagle library '$shelf' not found while looking up symbol for deviceset '$set', device '$device', and gate '$gate.")
+        return
+    }
+    let unit = known.gates.lookup("${set}_${device}_$gate") ?? {
+        e.out.warnings.push("Symbol not found for deviceset '$set', device '$device', and gate '$gate in library '$shelf'.")
+        return
+    }
+    let package = known.packages.lookup(key) ?? (known.packages.lookup(bare) ?? "")
+    let link = link_text("${shelf}_$set$device${part.word("technology")}".replace("*", ""))
+    if !e.parts.contains(link) { link = key.clone() }
+    let look = e.parts.lookup(link) ?? {
+        e.out.errors.push("Could not find '${eeschema.erc.unescape(key)}' in the imported library.")
+        return
+    }
+    let whole = e.whole.lookup(link) ?? look.clone()
+    let turn = t.turn()
+    let pose = SchPose { at: t.unit_at()? }
+    if turn is .Some(r) {
+        pose.angle = match r.angle.to_i64() { 90 => 90, 180 => 180, 270 => 270, _ => 0 }
+        // KiCad says the same with the other axis when it can.
+        if r.mirror { if pose.angle == 0 { pose.flip_x = true } else { pose.flip_y = true; pose.angle = (pose.angle + 180) % 360 } }
+    }
+
+    let fields = first_fields()
+    if !package.is_empty() { fields[2].text = "${e.stem}:$package" }
+    let next = plus(look.last_field(), pose.at)
+    for i in 0..look.fields.len() {
+        let f = look.fields[i]
+        let to: Option<u64> = .None
+        for k in 0..fields.len() { if fields[k].name == f.name { to = .Some(k); break } }
+        if to is .Some(k) { fields[k].look_like(f); fields[k].hide = f.hide; fields[k].at = pose.put(f.at); continue }
+        next.y += 12700 + 2540
+        fields.push(EaField { name: f.name.clone(), text: f.text.clone(), at: next, hide: true })
+    }
+    let reference = eagle_reference(name, !package.is_empty())
+    fields[0].hide = name.is_empty()
+    fields[0].text = reference.clone()
+    if whole.units > 1 {
+        fields[0] = e.symbol_text(t, ">NAME", fields[0])?
+        fields[1] = e.symbol_text(t, ">VALUE", fields[1])?
+    }
+    if !part.word("value").is_empty() { fields[1].text = part.word("value") } else {
+        fields[1].text = key.clone()
+        if e.user.lookup(link) ?? false { fields[1].hide = true }
+    }
+    for a in part.attributes()? {
+        let last = fields[fields.len() - 1].at
+        fields.push(EaField { name: a.word("name"), text: a.word("value"), at: pose.put(minus(last, pose.at)), hide: a.word("display") == "off" })
+    }
+    let (named, valued) = (false, false)
+    for a in t.attributes()? {
+        let word = a.word("name")
+        let to: Option<u64> = .None
+        if lower_text(word) == "name" { to = .Some(0); named = true } else if lower_text(word) == "value" { to = .Some(1); valued = true } else {
+            for k in 0..fields.len() { if fields[k].name == word { to = .Some(k); break } }
+        }
+        let k = to ?? continue
+        fields[k].hide = a.word("display") is "off" | "name"
+        fields[k].at = pt((a.maybe_length("x")? ?? 0) / 100, -((a.maybe_length("y")? ?? 0) / 100))
+        // KiCad does not read the font of an attribute.
+        if a.maybe_length("size")? is .Some(s) { let (wide, tall) = letter_size("", s / 100); fields[k].w = wide; fields[k].h = tall }
+        let own = a.turn() ?? FLAT_TURN
+        let mirror = own.mirror
+        if turn is .Some(r) && r.mirror { mirror = !mirror }
+        let sheet_angle = nearest(own.angle)
+        let angle = (sheet_angle - nearest((turn ?? FLAT_TURN).angle) + 360) % 360
+        let (across, down, upright) = text_ways(a.word("align"), angle, mirror, sheet_angle)
+        fields[k].across = across
+        fields[k].down = down
+        if upright == 90 { fields[k].angle = 90 }
+    }
+    if t.yes("smashed")? == .Some(true) { fields[1].hide = !valued; fields[0].hide = !named }
+
+    let full = "${w.prefix}$reference"
+    if whole.power { e.ports.insert(reference.clone(), fields[1].text.clone()) }
+    fields[0].text = full.clone()
+    let place: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("path"), kicad_sexpr.quoted(w.path), kicad_sexpr.strings("reference", [full]), kicad_sexpr.atoms("unit", ["$unit"])]
+    for v in part.attributes("variant")? { if e.variant(part, v)? is .Some(x) { place.push(x) } }
+
+    let index = w.placed.len()
+    for i in 0..whole.pins.len() { if whole.pins[i].unit == unit { w.touch(pose.put(whole.pins[i].at), "p$index.$i") } }
+    w.placed.push(EaPlaced { item: w.items.len(), pose, name: link.clone(), unit })
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.strings("lib_id", ["${e.out.shelf}:$link"]), kicad_sexpr.atoms("at", [sch_mm(pose.at.x), sch_mm(pose.at.y), "${pose.angle}"])]
+    if pose.flip_x || pose.flip_y { out.push(kicad_sexpr.atoms("mirror", [if pose.flip_x { "y" } else { "x" }])) }
+    out.push(kicad_sexpr.atoms("unit", ["$unit"]))
+    for f in fields { out.push(f.property(false)) }
+    out.push(.List([kicad_sexpr.atom("instances"), .List([kicad_sexpr.atom("project"), kicad_sexpr.quoted(e.stem), .List(move place)])]))
+    w.items.push(.List(move out))
+}
+
+/// Where the symbol of a part with more units has a text for this field.
+fn EagleSheets.symbol_text(e: EagleSheets, t: Tag, text: str, f: EaField) -> EaField fails { Broken } {
+    let out = f.clone()
+    let part: Option<Tag> = .None
+    for p in e.top.named("parts", "part")? { if p.word("name") == t.word("part") { part = .Some(p.clone()) } }
+    let p = part ?? return out
+    let library = e.libraries.lookup(p.word("library")) ?? return out
+    let which = ""
+    for s in library.named("devicesets", "deviceset")? { if s.word("name") == p.word("deviceset") { for g in s.named("gates", "gate")? { if g.word("name") == t.word("gate") { which = g.word("symbol") } } } }
+    for s in library.named("symbols", "symbol")? {
+        if s.word("name") != which { continue }
+        for x in s.kids {
+            if x.name != "text" || x.text != text { continue }
+            let mirror = (x.turn() ?? FLAT_TURN).mirror != (t.turn() ?? FLAT_TURN).mirror
+            let (a, b) = (t.unit_at()?, x.unit_at()?)
+            out.hide = false
+            out.at = pt(a.x + b.x, if mirror { a.y - b.y } else { a.y + b.y })
+        }
+    }
+    out
+}
+
+/// What an assembly variant changes about a part.
+fn EagleSheets.variant(mut e: EagleSheets, part: Tag, v: Tag) -> Option<kicad_sexpr.Tree> fails { Broken } {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("variant"), kicad_sexpr.strings("name", [v.word("name")])]
+    if v.yes("populate")? == .Some(false) { out.push(kicad_sexpr.atoms("dnp", ["yes"])) }
+    let words: Map<str, str> = Map.new()
+    if !v.word("value").is_empty() { words.insert("Value", v.word("value")) }
+    let which = v.word("technology")
+    if !which.is_empty() {
+        let (lib, set, dev) = (part.word("library"), part.word("deviceset"), part.word("device"))
+        let library = e.libraries.lookup(lib) ?? { e.out.warnings.push("Library '$lib' not found in schematic."); return .None }
+        let s = one_named(library.named("devicesets", "deviceset")?, set) ?? { e.out.warnings.push("Device set '$set' not found in library '$lib'."); return .None }
+        let d = one_named(s.named("devices", "device")?, dev) ?? { e.out.warnings.push("Device '$dev' not found in device set '$set' in library '$lib'."); return .None }
+        let k = one_named(d.named("technologies", "technology")?, which) ?? { e.out.warnings.push("Technology '$which' not found in device '$dev'  in device set '$set' in library '$lib'."); return .None }
+        for a in k.kids { if a.name == "attribute" { words.insert(a.need("name")?, a.word("value")) } }
+    }
+    let names: Vec<str> = []
+    for n in words.keys() { names.push(n.clone()) }
+    names.sort()
+    for n in names { out.push(.List([kicad_sexpr.atom("field"), kicad_sexpr.strings("name", [n.clone()]), kicad_sexpr.strings("value", [words.lookup(n) ?? ""])])) }
+    .Some(.List(move out))
+}
+
+fn one_named(all: [Tag], name: str) -> Option<Tag> { for t in all { if t.word("name") == name { return .Some(t.clone()) } }; .None }
+
+test "designators, buses and files of Eagle sheets" {
+    assert eagle_reference("R1", true) == "R1" && eagle_reference("R", false) == "#R0" && eagle_reference("7", true) == "UNK7" && eagle_reference("#A1", true) == "UNK#A1"
+    assert bus_text("D[0..7]") == "D[0..7]" && bus_text("A,!B,C") == "{A !B! C}"
+    assert is_own_name("GND") && !is_own_name("N$$12") && is_own_name("N$$")
+    assert file_words("a b/c") == "a_b%2fc" && shelf_name(Tag { name: "library", attrs: [("name", "rcl"), ("urn", "urn:adsk.eagle:library:334")], text: "", kids: [] }, "urn") == "rcl_334"
+}
+
+test "an Eagle sheet with a part, a wire and a module" {
+    let text = """<eagle version="9"><drawing><layers><layer number="91"/><layer number="94"/></layers><schematic><libraries><library name="a"><symbols><symbol name="S"><wire x1="0" y1="0" x2="2.54" y2="0" width="0.2" layer="94"/><pin name="P" x="5.08" y="0" length="short" direction="pas" rot="R180"/></symbol></symbols><devicesets><deviceset name="D" prefix="R"><gates><gate name="G" symbol="S" x="0" y="0"/></gates><devices><device name=""/></devices></deviceset></devicesets></library></libraries><modules><module name="M" dx="20.32" dy="20.32"><ports><port name="IN" side="left" coord="0" direction="in"/></ports><parts><part name="R9" library="a" deviceset="D" device=""/></parts><sheets><sheet><instances><instance part="R9" gate="G" x="0" y="0"/></instances></sheet></sheets></module></modules><parts><part name="R1" library="a" deviceset="D" device="" value="1k"/></parts><sheets><sheet><moduleinsts><moduleinst name="M1" module="M" x="0" y="0"/><moduleinst name="M2" module="M" x="50.8" y="0"/></moduleinsts><instances><instance part="R1" gate="G" x="0" y="30.48" rot="MR0"/></instances><nets><net name="N"><segment><wire x1="-5.08" y1="30.48" x2="-10.16" y2="30.48" width="0.15" layer="91"/><label x="-7.62" y="30.48" size="1.778" layer="95"/></segment></net></nets></sheet></sheets></schematic></drawing></eagle>"""
+    let d = read_eagle_sheets(read_markup(text)?, "out", "in", "in.sch")?
+    assert d.sheets.len() == 2 && d.sheets[1].file == "M.kicad_sch" && d.errors.is_empty() && d.warnings.is_empty()
+    let kinds = ""
+    for x in d.sheets[0].items { kinds.push("${x.head()} ") }
+    assert kinds == "uuid paper sheet sheet symbol wire wire wire global_label "
+    let own = ""
+    for x in d.sheets[1].items { if x.is("symbol") { own = property_of(x, "Reference") } }
+    assert own == "M2:#R9" && d.said.len() == 3 && d.said[0].contains("'#R1 1k'")
+}

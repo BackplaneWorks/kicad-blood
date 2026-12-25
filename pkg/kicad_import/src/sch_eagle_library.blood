@@ -1,0 +1,425 @@
+namespace kicad_import
+
+// The device sets of an Eagle file as one library of KiCad symbols: one for each device, and one that derives from it for
+// each technology with a name. All lengths are in KiCad's 100 nm units, y goes down.
+
+/// What a field of a symbol looks like and where it is.
+struct EaField {
+    name: str, text: str = "", at: kicad_plot.P = kicad_plot.P { x: 0, y: 0 }, angle: i64 = 0, across: i64 = 0, down: i64 = 0,
+    w: i64 = 12700, h: i64 = 12700, bold: bool = false, hide: bool = false,
+}
+
+struct EaPin { at: kicad_plot.P, unit: i64, kind: str, angle: i64, name: str }
+
+/// A symbol of the library. One that derives from another has the pins and drawings of that.
+struct EaPart {
+    name: str, base: str = "", fields: Vec<EaField>, pins: Vec<EaPin> = [], units: i64 = 1, power: bool = false,
+    drawn: Vec<(i64, kicad_sexpr.Tree)> = [],
+}
+
+/// What a library of the file knows: the package and the units of its devices.
+struct EaShelf { packages: Map<str, str>, gates: Map<str, i64> }
+
+const FIRST_FIELDS: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+
+fn Tag.unit_at(t: Tag, x: str = "x", y: str = "y") -> kicad_plot.P fails { Broken } { pt(t.length(x)? / 100, -(t.length(y)? / 100)) }
+fn Tag.units_of(t: Tag, name: str) -> i64 fails { Broken } { t.length(name)? / 100 }
+
+/// The elements `name` in the last element `list` of this one, by their names in order. Of two by one name the last counts.
+fn Tag.named(t: Tag, list: str, name: str) -> Vec<Tag> fails { Broken } {
+    let all: Map<str, Tag> = Map.new()
+    for k in t.kids { if k.name == list { for x in k.kids { if x.name == name { all.insert(x.need("name")?, x.clone()) } } } }
+    let names: Vec<str> = []
+    for k in all.keys() { names.push(k.clone()) }
+    names.sort()
+    let out: Vec<Tag> = []
+    for n in names { if all.lookup(n) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// Its attributes by name in order.
+fn Tag.attributes(t: Tag, kind: str = "attribute") -> Vec<Tag> fails { Broken } { Tag { name: "", attrs: [], text: "", kids: [Tag { name: "all", attrs: [], text: "", kids: t.kids.clone() }] }.named("all", kind)? }
+
+/// The name of a library, with the number of the managed one it is a copy of.
+fn shelf_name(t: Tag, urn: str) -> str {
+    let name = t.word(if urn == "urn" { "name" } else { "library" })
+    let s = t.word(urn)
+    if s.is_empty() { return name }
+    let bits: Vec<str> = []
+    for w in s.split(":") { if !w.is_empty() { bits.push(w.clone()) } }
+    let id = if bits.len() > 3 { bits[3].split("/")[0].clone() } else { "" }
+    "${name}_$id"
+}
+
+/// A name as links to libraries hold it.
+fn link_text(s: str) -> str {
+    let out = s.clone()
+    let pairs: [(str, str); 7] = [("\\", "{backslash}"), ("<", "{lt}"), (">", "{gt}"), (":", "{colon}"), ("\"", "{dblquote}"), ("\n", ""), ("\r", "")]
+    for p in pairs { if out.contains(p.0) { out = out.replace(p.0, p.1) } }
+    out
+}
+
+fn trimmed_ends(s: str) -> str {
+    let (a, b): (u64, u64) = (0, s.len())
+    while a < b && is_blank(s.byte(a)) { a += 1 }
+    while b > a && is_blank(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+/// The lines of a text without blanks around them, with KiCad's variables.
+fn eagle_lines(s: str) -> str {
+    let out = ""
+    let first = true
+    for l in s.replace("\r", "\n").split("\n") {
+        if l.is_empty() { continue }
+        if !first { out.push("\n") }
+        out.push(eagle_words(trimmed_ends(l)))
+        first = false
+    }
+    out
+}
+
+/// How wide and high letters are.
+fn letter_size(font: str, size: i64) -> (i64, i64) {
+    match font { "" => ((size.to_f64() * 0.85).to_i64(), size), "fixed" => (size, (size.to_f64() * 0.8).to_i64()), _ => (size, size) }
+}
+
+/// Alignment and angle of a text that is turned by `angle` against its owner, whose own turn on the sheet is `sheet_angle`.
+fn text_ways(align: str, angle: i64, mirror: bool, sheet_angle: i64) -> (i64, i64, i64) {
+    let (across, down) = aligned(align)
+    if angle is 180 | 270 { across = -across; down = -down }
+    if mirror {
+        if sheet_angle is 90 | 270 { if across != 0 { down = -down } } else if sheet_angle is 0 | 180 { across = -across }
+    }
+    (across, down, if angle is 90 | 270 { 90i64 } else { 0 })
+}
+
+/// How the letters of a `<text>` look and where it is.
+fn Tag.lettering(t: Tag, name: str, text: str) -> EaField fails { Broken } {
+    let (w, h) = letter_size(t.word("font"), t.units_of("size")?)
+    let turn = t.turn() ?? FLAT_TURN
+    let (across, down, angle) = text_ways(t.word("align"), nearest(turn.angle), turn.mirror, 0)
+    EaField { name: name.clone(), text: text.clone(), at: t.unit_at()?, angle, across, down, w, h, bold: (t.real("ratio")? ?? 8.0) > 12.0 }
+}
+
+fn EaField.effects(f: EaField) -> kicad_sexpr.Tree {
+    let font: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [sch_mm(f.h), sch_mm(f.w)])]
+    if f.bold { font.push(kicad_sexpr.atoms("bold", ["yes"])) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font)]
+    let words: Vec<str> = []
+    if f.across < 0 { words.push("left") } else if f.across > 0 { words.push("right") }
+    if f.down < 0 { words.push("top") } else if f.down > 0 { words.push("bottom") }
+    if !words.is_empty() { out.push(kicad_sexpr.atoms("justify", words)) }
+    .List(move out)
+}
+
+/// The field as `(property ...)`; in a library y goes up: `up`.
+fn EaField.property(f: EaField, up: bool) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(f.name), kicad_sexpr.quoted(f.text), kicad_sexpr.atoms("at", [sch_mm(f.at.x), sch_mm(if up { -f.at.y } else { f.at.y }), "${f.angle}"])]
+    if f.hide { out.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    out.push(f.effects())
+    .List(move out)
+}
+
+fn EaField.words(f: EaField, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("text"), kicad_sexpr.quoted(f.text), kicad_sexpr.atoms("at", [sch_mm(f.at.x), sch_mm(if up { -f.at.y } else { f.at.y }), if up { "${f.angle * 10}" } else { "${f.angle}" }]), f.effects()]) }
+
+/// Takes over how another field looks and where it is, not whether it shows.
+fn EaField.look_like(mut f: EaField, g: EaField) { f.at = g.at; f.angle = g.angle; f.across = g.across; f.down = g.down; f.w = g.w; f.h = g.h; f.bold = g.bold }
+
+fn stroke_of(width: i64, kind: str = "solid") -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", [sch_mm(width)]), kicad_sexpr.atoms("type", [kind.clone()])]) }
+fn fill_of(full: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", [if full { "outline" } else { "none" }])]) }
+fn place_tree(name: str, p: kicad_plot.P, up: bool) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [sch_mm(p.x), sch_mm(if up { -p.y } else { p.y })]) }
+
+fn line_tree(points: [kicad_plot.P], width: i64, full: bool, up: bool, kind: str = "solid") -> kicad_sexpr.Tree {
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for p in points { pts.push(place_tree("xy", p, up)) }
+    .List([kicad_sexpr.atom("polyline"), .List(move pts), stroke_of(width, kind), fill_of(full)])
+}
+
+/// An arc `curve` degrees around, as KiCad keeps it. `begin` is where it starts.
+fn bow_tree(begin: kicad_plot.P, center: kicad_plot.P, curve: f64, width: i64, full: bool, up: bool) -> kicad_sexpr.Tree {
+    let (a, b) = (begin, kicad_plot.spin_about(begin, center, curve))
+    if curve > 0.0 { let c = a; a = b; b = c }
+    let mid = kicad_plot.spin_about(a, center, -sweep_of(a, b, center) / 2.0)
+    .List([kicad_sexpr.atom("arc"), place_tree("start", a, up), place_tree("mid", mid, up), place_tree("end", b, up), stroke_of(width), fill_of(full)])
+}
+
+/// The corners of a `<polygon>`, empty when it has less than three.
+fn Tag.sheet_corners(t: Tag) -> Vec<kicad_plot.P> fails { Broken } {
+    let all: Vec<(kicad_plot.P, Option<f64>)> = []
+    for v in t.kids { if v.name == "vertex" { all.push((v.unit_at()?, v.real("curve")?)) } }
+    let out: Vec<kicad_plot.P> = []
+    if all.len() < 3 { return out }
+    for i in 0..all.len() {
+        let p = all[i].0
+        let curve: Option<f64> = if i > 0 { all[i - 1].1 } else { .None }
+        if curve is .Some(c) {
+            let from = all[i - 1].0
+            let mid = kicad_plot.spin_about(from, arc_middle(from, p, c)?, c / 2.0)
+            kicad_plot.arc_points(mut out, from, mid, p, 100.0)
+        } else { out.push(p) }
+    }
+    out
+}
+
+/// Two corners of a `<rectangle>`, turned as it says.
+fn Tag.sheet_box(t: Tag) -> (kicad_plot.P, kicad_plot.P) fails { Broken } {
+    let (a, b) = (t.unit_at("x1", "y1")?, t.unit_at("x2", "y2")?)
+    if t.turn() is .Some(r) {
+        let c = pt(nearest((a.x + b.x).to_f64() / 2.0), nearest((a.y + b.y).to_f64() / 2.0))
+        return (kicad_plot.spin_about(a, c, r.angle), kicad_plot.spin_about(b, c, r.angle))
+    }
+    (a, b)
+}
+
+fn box_tree(a: kicad_plot.P, b: kicad_plot.P, width: i64, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("rectangle"), place_tree("start", a, up), place_tree("end", b, up), stroke_of(width, "default"), fill_of(true)]) }
+
+fn ring_tree(at: kicad_plot.P, radius: i64, width: i64, full: bool, up: bool) -> kicad_sexpr.Tree { .List([kicad_sexpr.atom("circle"), place_tree("center", at, up), kicad_sexpr.atoms("radius", [sch_mm(radius)]), stroke_of(width), fill_of(full)]) }
+
+const FRAME_EDGE: i64 = 38100
+
+/// The lines, letters and numbers of a `<frame>`.
+fn Tag.frame_items(t: Tag, up: bool) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let (a, b) = (t.unit_at("x1", "y1")?, t.unit_at("x2", "y2")?)
+    let (x0, x1, y0, y1) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x), std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+    let (columns, rows) = (t.number("columns")?, t.number("rows")?)
+    let out: Vec<kicad_sexpr.Tree> = [line_tree([pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1), pt(x0, y0)], 0, false, up, "default")]
+    let e = FRAME_EDGE
+    for side in ["left", "right", "top", "bottom"] {
+        if t.yes("border-$side")? == .Some(false) { continue }
+        let level = side is "top" | "bottom"
+        let (count, long, from) = if level { (columns, x1 - x0, x0) } else { (rows, y1 - y0, y0) }
+        // The strip along this side.
+        let (near, far) = match side { "left" => (x0, x0 + e), "right" => (x1 - e, x1), "top" => (y0, y0 + e), _ => (y1 - e, y1) }
+        let inner = if side is "left" | "top" { far } else { near }
+        out.push(if level { line_tree([pt(x1 - e, inner), pt(x0 + e, inner)], 0, false, up, "default") } else { line_tree([pt(inner, y0 + e), pt(inner, y1 - e)], 0, false, up, "default") })
+        let step = long.to_f64() / count.to_f64()
+        for i in 1..count {
+            let v = nearest(from.to_f64() + step * i.to_f64())
+            out.push(if level { line_tree([pt(v, near), pt(v, far)], 0, false, up, "default") } else { line_tree([pt(near, v), pt(far, v)], 0, false, up, "default") })
+        }
+        let at = from.to_f64() + step / 2.0
+        for i in 0..count {
+            let word = if level { "${i + 1}" } else { let c = std.bytes.Bytes.new(); c.push_byte((65 + i).to_u8()); c.into_str_lossy() }
+            let mid = near + e / 2
+            out.push(EaField { name: "", text: word, at: if level { pt(nearest(at), mid) } else { pt(mid, nearest(at)) }, w: 22860, h: 25400 }.words(up))
+            at += step
+        }
+    }
+    out
+}
+
+/// The body of `<symbol>` in one unit. Whether it is a power port.
+fn EaPart.draw(mut p: EaPart, t: Tag, device: Tag, unit: i64, gate: str) -> bool fails { Broken } {
+    let own: i64 = if p.units > 1 { unit } else { 0 }
+    let count: i64 = 0
+    let power = false
+    let (show_name, show_value) = (false, false)
+    let connects: Vec<Tag> = []
+    for k in device.kids { if k.name == "connects" { for c in k.kids { if c.name == "connect" { connects.push(c.clone()) } } } }
+    for c in t.kids {
+        match c.name.clone() {
+            "circle" => {
+                let width = c.units_of("width")?
+                p.drawn.push((own, ring_tree(c.unit_at()?, c.units_of("radius")?, if width == 0 { -1i64 } else { width }, width == 0, true)))
+            }
+            "pin" => {
+                count += 1
+                if lower_text(c.word("direction")) == "sup" { power = true }
+                p.pins_of(c, connects, unit, gate, count)?
+            }
+            "polygon" => {
+                let all = c.sheet_corners()?
+                if !all.is_empty() { all.push(all[0]); p.drawn.push((own, line_tree(all, c.units_of("width")?, true, true))) }
+            }
+            "rectangle" => { let (a, b) = c.sheet_box()?; p.drawn.push((own, box_tree(a, b, -1, true))) }
+            "text" => {
+                let text = eagle_lines(c.text)
+                let f = c.lettering("", if text.is_empty() { "~" } else { text })?
+                if f.text == "$${REFERENCE}" { p.fields[0].look_like(f); show_name = c.text == ">NAME" }
+                else if f.text == "$${VALUE}" { p.fields[1].look_like(f); show_value = c.text == ">VALUE" }
+                else if c.text.starts_with(">") {
+                    if c.text.len() > 1 { let g = EaField { name: c.text[1..c.text.len()].clone(), hide: true }; g.look_like(f); p.fields.push(move g) }
+                } else { p.drawn.push((own, f.words(true))) }
+            }
+            "wire" => {
+                let (a, b, width) = (c.unit_at("x1", "y1")?, c.unit_at("x2", "y2")?, c.units_of("width")?)
+                if alike(a, b) { continue }
+                let curve = c.real("curve")? ?? {
+                    p.drawn.push((own, line_tree([a, b], width, false, true)))
+                    continue
+                }
+                let center = arc_middle(a, b, curve)?
+                let radius = apart(center, a)
+                // A thick arc with flat ends is a filled one.
+                let full = c.word("cap") == "flat" && width.to_f64() >= 2.0 * radius
+                if full {
+                    let by = width.to_f64() / radius
+                    a = plus(center, pt(nearest((a.x - center.x).to_f64() * by), nearest((a.y - center.y).to_f64() * by)))
+                    width = 1
+                }
+                p.drawn.push((own, bow_tree(a, center, curve, width, full, true)))
+            }
+            "frame" => { for x in c.frame_items(true)? { p.drawn.push((unit, x.clone())) } }
+            _ => {}
+        }
+    }
+    p.fields[0].hide = !show_name
+    p.fields[1].hide = !show_value
+    count == 1 && power
+}
+
+fn lower_text(s: str) -> str { let out = std.bytes.Bytes.new(); for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }; out.into_str_lossy() }
+
+/// A pin, once for every pad it goes to.
+fn EaPart.pins_of(mut p: EaPart, t: Tag, connects: [Tag], unit: i64, gate: str, count: i64) fails { Broken } {
+    let raw = t.need("name")?
+    let name = raw.split("@")[0].clone()
+    let kind = match lower_text(t.word("direction")) { "sup" | "pwr" => "power_in", "pas" => "passive", "out" => "output", "in" => "input", "nc" => "no_connect", "oc" => "open_collector", "hiz" => "tri_state", _ => "bidirectional" }
+    let shape = match t.word("function") { "dot" => "inverted", "clk" => "clock", "dotclk" => "inverted_clock", _ => "line" }
+    let long: i64 = match t.word("length") { "point" => 0, "short" => 25400, "middle" => 50800, _ => 76200 }
+    let visible = t.word("visible")
+    let name_size: i64 = if visible is "off" | "pad" { 0 } else { 15240 }
+    let number_size: i64 = if visible is "off" | "pin" { 0 } else { 15240 }
+    let angle = nearest((t.turn() ?? FLAT_TURN).angle)
+    let at = t.unit_at()?
+    let numbers: Vec<str> = ["$count"]
+    if !connects.is_empty() {
+        numbers = []
+        for c in connects {
+            if c.need("gate")? != gate || c.need("pin")? != raw { continue }
+            numbers = c.need("pad")?.split(" ")
+            name = net_text(name)
+            if numbers.len() > 1 { number_size = 0 }
+            break
+        }
+    }
+    let label = pin_label("name", name, name_size)
+    for n in numbers {
+        p.drawn.push((unit, .List([kicad_sexpr.atom("pin"), kicad_sexpr.atom(kind), kicad_sexpr.atom(shape), kicad_sexpr.atoms("at", [sch_mm(at.x), sch_mm(-at.y), "$angle"]),
+            kicad_sexpr.atoms("length", [sch_mm(long)]), label.clone(), pin_label("number", n, number_size)])))
+        p.pins.push(EaPin { at, unit, kind: kind.clone(), angle, name: name.clone() })
+    }
+}
+
+fn pin_label(head: str, text: str, size: i64) -> kicad_sexpr.Tree {
+    let font: kicad_sexpr.Tree = .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", [sch_mm(size), sch_mm(size)])])
+    .List([kicad_sexpr.atom(head), kicad_sexpr.quoted(text), .List([kicad_sexpr.atom("effects"), move font])])
+}
+
+/// The library symbol as KiCad saves it.
+fn EaPart.tree(p: EaPart) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(p.name)]
+    if p.power { out.push(kicad_sexpr.atoms("power", ["global"])) }
+    if !p.base.is_empty() { out.push(kicad_sexpr.strings("extends", [p.base.clone()])) }
+    for f in p.fields { out.push(f.property(true)) }
+    if p.base.is_empty() {
+        out.push(EaField { name: "ki_locked" }.property(true))
+        for u in 0..p.units + 1 {
+            for style in 0..2 {
+                let part: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${p.name}_${u}_$style")]
+                if style == 0 { for d in p.drawn { if d.0 == u { part.push(d.1.clone()) } } }
+                if part.len() > 2 || (u > 0 && style == 1) { out.push(.List(move part)) }
+            }
+        }
+    }
+    .List(move out)
+}
+
+/// The symbol with all it has from the one it derives from.
+fn EaPart.whole(p: EaPart, base: EaPart) -> EaPart {
+    let out = EaPart { name: p.name.clone(), fields: base.fields.clone(), pins: base.pins.clone(), units: base.units, power: base.power, drawn: base.drawn.clone() }
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        if i < FIRST_FIELDS.len() { if !f.text.is_empty() { out.fields[i] = f.clone() }; continue }
+        let known = false
+        for k in FIRST_FIELDS.len()..out.fields.len() { if out.fields[k].name == f.name { out.fields[k] = f.clone(); known = true; break } }
+        if !known { out.fields.push(f.clone()) }
+    }
+    out
+}
+
+/// The place furthest right and down that a field has.
+fn EaPart.last_field(p: EaPart) -> kicad_plot.P {
+    let at = p.fields[0].at
+    for f in p.fields { at.x = std.num.max(at.x, f.at.x); at.y = std.num.max(at.y, f.at.y) }
+    at
+}
+
+fn first_fields() -> Vec<EaField> { let out: Vec<EaField> = []; for n in FIRST_FIELDS { out.push(EaField { name: n.clone(), hide: !(n is "Reference" | "Value") }) }; out }
+
+fn EagleSheets.library(mut e: EagleSheets, t: Tag, shelf: str) fails { Broken } {
+    let known = EaShelf { packages: Map.new(), gates: Map.new() }
+    let symbols: Map<str, Tag> = Map.new()
+    for s in t.named("symbols", "symbol")? { symbols.insert(s.word("name"), s.clone()) }
+    for set in t.named("devicesets", "deviceset")? {
+        let gates = set.named("gates", "gate")?
+        let prefix = set.word("prefix")
+        let words = if set.kid("description") is .Some(d) { description_text(unescaped(d.text)) } else { "" }
+        let user = (set.yes("uservalue")? ?? false)
+        for device in set.named("devices", "device")? {
+            let name = link_text("${set.word("name")}${device.word("name")}".replace("*", ""))
+            let package = file_name(device.word("package"))
+            if !package.is_empty() { known.packages.insert(name.clone(), package.clone()) }
+            let p = EaPart { name: name.clone(), fields: first_fields(), units: std.num.max(gates.len().to_i64(), 1) }
+            if prefix.is_empty() { p.fields[0].hide = true } else { p.fields[0].text = if package.is_empty() { "#$prefix" } else { prefix.clone() } }
+            let unit: i64 = 1
+            let power = false
+            for g in gates {
+                let s = symbols.lookup(g.need("symbol")?) ?? {
+                    e.out.warnings.push("Eagle symbol '${g.word("symbol")}' not found in library '$shelf'.")
+                    continue
+                }
+                known.gates.insert("${set.word("name")}_${device.word("name")}_${g.word("name")}", unit)
+                power = p.draw(s, device, unit, g.word("name"))?
+                unit += 1
+            }
+            let derived: Vec<EaPart> = []
+            for tech in device.named("technologies", "technology")? {
+                let at = p.last_field()
+                let own = !tech.word("name").is_empty()
+                let q = EaPart { name: "$name${tech.word("name")}", base: name.clone(), fields: first_fields() }
+                for i in 0..q.fields.len() { q.fields[i].look_like(p.fields[i]) }
+                for a in tech.kids {
+                    if a.name != "attribute" || a.word("value").is_empty() { continue }
+                    let word = a.need("name")?
+                    let found: Option<u64> = .None
+                    let fields = if own { q.fields.clone() } else { p.fields.clone() }
+                    for i in 0..fields.len() { if upper(fields[i].name) == upper(word) { found = .Some(i); break } }
+                    if found is .Some(i) { if own { q.fields[i].text = a.word("value") } else { p.fields[i].text = a.word("value") }; continue }
+                    let f = EaField { name: word.clone(), text: a.word("value"), hide: true }
+                    if own { for g in p.fields { if upper(g.name) == upper(word) { f.look_like(g); break } } }
+                    at.y += f.h + 2540
+                    f.at = at
+                    if own { q.fields.push(move f) } else { p.fields.push(move f) }
+                }
+                if own { derived.push(move q) }
+            }
+            p.power = gates.len() == 1 && power
+            if !package.is_empty() { p.fields[2].text = "${e.stem}:$package" }
+            p.fields[4].text = words.clone()
+            if e.parts.contains(p.name) { p.name = link_text("${shelf}_${p.name}") }
+            let kept = p.name.clone()
+            if !e.user.contains(kept) { e.user.insert(kept.clone(), user) }
+            e.keep(move p)
+            for i in 0..derived.len() {
+                let q = derived[i].clone()
+                q.base = kept.clone()
+                if e.parts.contains(q.name) { q.name = link_text("${shelf}_${q.name}") }
+                if !e.user.contains(q.name) { e.user.insert(q.name.clone(), user) }
+                e.keep(move q)
+            }
+        }
+    }
+    e.shelves.insert(shelf.clone(), known)
+}
+
+/// Puts a symbol into the library.
+fn EagleSheets.keep(mut e: EagleSheets, move p: EaPart) {
+    let full = if p.base.is_empty() { p.clone() } else { p.whole(e.parts.lookup(p.base) ?? p.clone()) }
+    for i in 0..e.out.parts.len() { if e.out.parts[i].name == p.name { let _ = (try e.out.parts.remove(i)).ok(); break } }
+    e.out.parts.push(SchPart { library: e.out.shelf.clone(), name: p.name.clone(), tree: p.tree() })
+    e.out.looks.insert("${e.out.shelf}:${p.name}", full.tree())
+    e.whole.insert(p.name.clone(), full)
+    e.parts.insert(p.name.clone(), p)
+}

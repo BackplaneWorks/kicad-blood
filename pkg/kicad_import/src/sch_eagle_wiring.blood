@@ -1,0 +1,290 @@
+namespace kicad_import
+
+// Wires, buses and labels of an Eagle sheet: labels come to lie on their wires, wires keep off what is another net's, and
+// buses get KiCad's entries.
+
+struct EaLine { seg: Seg, bus: bool = false, width: i64 = 0, kind: str = "solid", id: str }
+
+/// `way` is where the label points: 0 right, 90 up, 180 left, 270 down. `bare`: it was never told.
+struct EaLabel { kind: str, text: str, at: kicad_plot.P, way: i64 = 0, bare: bool = false, size: i64, shape: str = "bidirectional" }
+
+/// A connected part of a net: its wires and its labels, as numbers in the sheet.
+struct EaPiece { segs: Vec<Seg>, labels: Vec<u64> }
+
+struct EaPlaced { item: u64, pose: SchPose, name: str, unit: i64 }
+
+/// A sheet file while it is read.
+struct EaSheet {
+    path: str, prefix: str = "", items: Vec<kicad_sexpr.Tree> = [], lines: Vec<EaLine> = [], labels: Vec<EaLabel> = [], placed: Vec<EaPlaced> = [],
+    pieces: Vec<EaPiece> = [], crossings: Set<str>, touching: Map<str, Vec<str>>, detour: Detour, nets: Map<str, i64>, width: i64 = 11693, height: i64 = 8268,
+}
+
+fn spot_key(p: kicad_plot.P) -> str { "${p.x} ${p.y}" }
+
+fn EaSheet.touch(mut w: EaSheet, at: kicad_plot.P, id: str) {
+    let key = spot_key(at)
+    let all = w.touching.lookup(key) ?? []
+    for x in all { if x == id { return } }
+    all.push(id.clone())
+    w.touching.insert(key, move all)
+}
+
+fn EaLabel.tree(l: EaLabel) -> kicad_sexpr.Tree {
+    let flat = l.kind == "label"
+    let f = EaField { name: "", text: l.text.clone(), at: l.at, angle: l.way, across: if l.bare { 0i64 } else if l.way is 180 | 270 { 1i64 } else { -1 }, down: if flat && !l.bare { 1 } else { 0 }, w: l.size, h: l.size }
+    let out = f.words(false).items()
+    out[0] = kicad_sexpr.atom(l.kind)
+    if !flat { out.push(kicad_sexpr.atoms("shape", [l.shape.clone()])) }
+    if l.kind == "global_label" { out.push(EaField { name: "Intersheetrefs", text: "$${INTERSHEET_REFS}", at: l.at, hide: true }.property(false)) }
+    .List(move out)
+}
+
+fn EaLine.tree(l: EaLine) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom(if l.bus { "bus" } else { "wire" }), .List([kicad_sexpr.atom("pts"), place_tree("xy", l.seg.a, false), place_tree("xy", l.seg.b, false)]), stroke_of(l.width, l.kind)])
+}
+
+/// The names of a bus as KiCad writes them.
+fn bus_text(name: str) -> str {
+    if !name.contains("{") && eeschema.connectivity.expand_bus_members(name, []).0 { return name.clone() }
+    let out = "{"
+    for w in name.split(",") {
+        if w.is_empty() { continue }
+        let bars: u64 = 0
+        for i in 0..w.len() { if w.byte(i) == '!' { bars += 1 } }
+        if out.len() > 1 { out.push(" ") }
+        out.push(w)
+        if bars % 2 > 0 { out.push("!") }
+    }
+    "${trimmed_ends(out)}}"
+}
+
+fn is_own_name(net: str) -> bool {
+    if !net.starts_with("N$$") || net.len() == 2 { return true }
+    for i in 2..net.len() { if net.byte(i) < '0' || net.byte(i) > '9' { return true } }
+    false
+}
+
+fn Tag.seg(t: Tag) -> Seg fails { Broken } { Seg { a: t.unit_at("x1", "y1")?, b: t.unit_at("x2", "y2")? } }
+
+/// Everything on the sheet that a wire of another net must not touch.
+fn EagleSheets.survey(e: EagleSheets, sheet: Tag, mut w: EaSheet) fails { Broken } {
+    w.detour = Detour.new()
+    w.nets = Map.new()
+    let net_at: Map<str, i64> = Map.new()
+    for group in sheet.kids {
+        if group.name != "nets" { continue }
+        for net in group.kids {
+            if net.name != "net" { continue }
+            let name = net.need("name")?
+            let id = w.nets.lookup(name) ?? w.nets.len().to_i64() + 1
+            w.nets.insert(name, id)
+            for piece in net.kids {
+                let wires: Vec<Seg> = []
+                for x in piece.kids {
+                    if x.name != "wire" || e.layer_kind(x.number("layer")?) != "wire" { continue }
+                    let s = x.seg()?
+                    w.detour.wire(s, id)
+                    wires.push(s)
+                    for p in [s.a, s.b] { if !net_at.contains(spot_key(p)) { net_at.insert(spot_key(p), id) } }
+                }
+                for x in piece.kids {
+                    if x.name != "junction" { continue }
+                    let p = x.unit_at()?
+                    w.detour.contact(p, id)
+                    if !net_at.contains(spot_key(p)) { net_at.insert(spot_key(p), id) }
+                }
+                // A label that is on no wire is moved to one later.
+                for x in piece.kids {
+                    if x.name != "label" { continue }
+                    let p = x.unit_at()?
+                    for s in wires { if s.holds(p) { w.detour.contact(p, id); break } }
+                }
+            }
+        }
+    }
+    for s in w.placed {
+        let part = e.whole.lookup(s.name) ?? continue
+        for q in part.pins {
+            if q.unit != s.unit { continue }
+            let p = s.pose.put(q.at)
+            let id = net_at.lookup(spot_key(p)) ?? w.detour.no_net()
+            w.detour.contact(p, id)
+        }
+    }
+}
+
+/// The segments of a bus or a net.
+fn EagleSheets.segments(mut e: EagleSheets, t: Tag, name: str, bus: bool, mut w: EaSheet) fails { Broken } {
+    let count: u64 = 0
+    for k in t.kids { if k.name == "segment" || !bus { count += 1 } }
+    for piece in t.kids {
+        if piece.name != "segment" && bus { continue }
+        let labelled = false
+        let first: Option<Seg> = .None
+        w.pieces.push(EaPiece { segs: [], labels: [] })
+        let mine = w.pieces.len() - 1
+        for x in piece.kids {
+            if x.name != "wire" { continue }
+            let s = x.seg()?
+            let kind = e.layer_kind(x.number("layer")?)
+            let width = x.units_of("width")?
+            let all: Vec<Seg> = [s]
+            if !bus && kind == "wire" {
+                let way = w.detour.route(s, w.nets.lookup(name) ?? 0)
+                all = way.pieces.clone()
+                if way.failed { e.out.warnings.push("A wire of net $name passes over a pin or wire of another net and could not be rerouted. The nets may be joined and require manual fixing.") }
+            }
+            if kind == "notes" { w.items.push(e.wire_tree(x)?) }
+            for q in all {
+                let id = "l${w.lines.len()}.${w.items.len()}"
+                w.touch(q.a, id)
+                w.touch(q.b, id)
+                if first.is_none() { first = .Some(q) }
+                for d in w.pieces {
+                    if !d.labels.is_empty() && w.labels[d.labels[0]].text == name { continue }
+                    for g in d.segs { if q.meets(g, true) is .Some(p) { w.crossings.insert(spot_key(p)) } }
+                }
+                w.pieces[mine].segs.push(q)
+                if kind != "notes" { w.lines.push(EaLine { seg: q, bus: kind == "bus", width, id }) }
+            }
+        }
+        for x in piece.kids { if x.name == "junction" { w.items.push(.List([kicad_sexpr.atom("junction"), place_tree("at", x.unit_at()?, false)])) } }
+        for x in piece.kids {
+            if x.name != "label" { continue }
+            w.pieces[mine].labels.push(w.labels.len())
+            w.labels.push(e.label(x, name, bus)?)
+            labelled = true
+        }
+        for x in piece.kids {
+            if x.name != "pinref" { continue }
+            if e.ports.lookup("#${x.need("part")?}") is .Some(v) && v == eeschema.erc.escape_net(x.need("pin")?) { labelled = true }
+        }
+        if labelled { continue }
+        // A small label keeps the name of a part that has none.
+        let s = first ?? continue
+        let joined = count > 1 || (e.counts.lookup(name) ?? 0) > 1
+        let local = bus || !e.modules.is_empty()
+        if !joined && (local || !is_own_name(name)) { continue }
+        let l = EaLabel { kind: if local { "label" } else { "global_label" }, text: net_text(name), at: s.a, size: 10160 }
+        if s.a.y == s.b.y { l.way = if s.b.x > s.a.x { 180 } else { 0 } } else if s.a.x == s.b.x { l.way = if s.b.y > s.a.y { 270 } else { 90 } } else { l.bare = true }
+        w.pieces[mine].labels.push(w.labels.len())
+        w.labels.push(l)
+    }
+}
+
+fn EagleSheets.label(e: EagleSheets, t: Tag, net: str, bus: bool) -> EaLabel fails { Broken } {
+    let l = EaLabel { kind: "global_label", text: net_text(net), at: t.unit_at()?, size: nearest(t.units_of("size")?.to_f64() * 0.7) }
+    let n = e.modules.len()
+    let port: Option<Tag> = .None
+    if n > 0 { for p in e.modules[n - 1].named("ports", "port")? { if p.word("name") == net { port = .Some(p.clone()) } } }
+    if port is .Some(p) { l.kind = "hierarchical_label"; l.shape = port_shape(p.word("direction")) } else if bus || n > 0 { l.kind = "label" }
+    if t.turn() is .Some(r) {
+        let angle: i64 = match nearest(r.angle) { 90 => 90, 180 => 180, 270 => 270, _ => 0 }
+        l.way = if r.mirror { (angle + 180) % 360 } else { angle }
+    }
+    l
+}
+
+fn port_shape(direction: str) -> str { match direction { "in" => "input", "out" => "output", "io" => "bidirectional", "hiz" => "tri_state", _ => "passive" } }
+
+/// Puts labels on their wires, and not where another wire crosses.
+fn EaSheet.settle_labels(mut w: EaSheet) {
+    for d in w.pieces {
+        for i in d.labels {
+            let at = w.labels[i].at
+            let on: Option<Seg> = .None
+            for s in d.segs { if s.holds(at) { on = .Some(s); break } }
+            if on.is_some() && !w.crossings.contains(spot_key(at)) { continue }
+            if on.is_none() {
+                let best: f64 = 1e300
+                let from = at
+                for s in d.segs { let p = s.nearest(from); let far = apart(from, p); if far < best { best = far; at = p; on = .Some(s) } }
+            }
+            let s = on ?? continue
+            let v = minus(s.b, s.a)
+            if v.x == 0 && v.y == 0 { continue }
+            v = stretched(v, 12700)
+            let from = at
+            let (ahead_ok, back_ok, moved, trial): (bool, bool, bool, i64) = (true, true, false, 0)
+            while (!moved || w.crossings.contains(spot_key(at))) && (ahead_ok || back_ok) {
+                let step = pt(nearest((v.x * trial).to_f64() / 2.0), nearest((v.y * trial).to_f64() / 2.0))
+                if trial % 2 == 1 { at = plus(from, step); ahead_ok = s.holds(at); moved = ahead_ok } else { at = minus(from, step); back_ok = s.holds(at); moved = back_ok }
+                trial += 1
+            }
+            if !moved { continue }
+            w.labels[i].at = at
+            if v.x == 0 { w.labels[i].way = if v.y < 0 { 90 } else { 270 }; w.labels[i].bare = false } else if v.y == 0 { w.labels[i].way = if v.x < 0 { 180 } else { 0 }; w.labels[i].bare = false }
+        }
+    }
+    w.pieces = []
+    w.crossings = Set.new()
+}
+
+/// TestSegmentHit without room.
+fn Seg.hit(s: Seg, p: kicad_plot.P) -> bool {
+    if p.x < std.num.min(s.a.x, s.b.x) || p.x > std.num.max(s.a.x, s.b.x) || p.y < std.num.min(s.a.y, s.b.y) || p.y > std.num.max(s.a.y, s.b.y) { return false }
+    alike(s.nearest(p), p)
+}
+
+/// Where a wire ends on a bus it gets an entry and ends beside it.
+fn EaSheet.enter_buses(mut w: EaSheet) {
+    let buses: Vec<Seg> = []
+    for l in w.lines { if l.bus { buses.push(l.seg) } }
+    for i in 0..w.lines.len() {
+        if w.lines[i].bus { continue }
+        let s = w.lines[i].seg
+        for bus in buses {
+            let at_start = bus.hit(s.a)
+            if !at_start && !bus.hit(s.b) { continue }
+            let (at, other) = if at_start { (s.a, s.b) } else { (s.b, s.a) }
+            let one = 25400i64
+            let (dx, dy): (i64, i64) = (0, 0)
+            if s.a.y == s.b.y && bus.a.x == bus.b.x {
+                // The entry goes to the bus above the wire when there is room, or else below.
+                dx = if other.x < bus.a.x { -1 } else { 1 }
+                // KiCad looks above twice where a wire from the left ends here.
+                let below = if !at_start && dx < 0 { -one } else { one }
+                if bus.hit(pt(at.x, at.y - one)) { dy = 1 } else if bus.hit(pt(at.x, at.y + below)) { dy = -1 } else { break }
+                let p = pt(at.x + dx * one, at.y)
+                w.entry(i, at_start, p, pt(-dx * one, -dy * one))
+            } else if s.a.x == s.b.x && bus.a.y == bus.b.y {
+                dy = if other.y < bus.a.y { -1 } else { 1 }
+                if bus.hit(pt(at.x - one, at.y)) { dx = 1 } else if bus.hit(pt(at.x + one, at.y)) { dx = -1 } else { break }
+                let p = pt(at.x, at.y + dy * one)
+                w.entry(i, at_start, p, pt(-dx * one, -dy * one))
+            } else {
+                let v = minus(s.a, s.b)
+                dx = if (v.x > 0) == at_start { -1 } else { 1 }
+                dy = if (v.y > 0) == at_start { -1 } else { 1 }
+                w.entry(i, at_start, pt(at.x + dx * one, at.y + dy * one), pt(-dx * one, -dy * one))
+            }
+            break
+        }
+    }
+}
+
+fn EaSheet.entry(mut w: EaSheet, line: u64, start: bool, p: kicad_plot.P, size: kicad_plot.P) {
+    w.items.push(.List([kicad_sexpr.atom("bus_entry"), place_tree("at", p, false), place_tree("size", size, false), stroke_of(0, "default")]))
+    let s = w.lines[line].seg
+    for k in 0..w.labels.len() { if s.hit(w.labels[k].at) { w.labels[k].at = p } }
+    if start { s.a = p } else { s.b = p }
+    w.lines[line].seg = s
+}
+
+/// Pins that give power by their names get a label where nothing else is at them.
+fn EagleSheets.power_labels(e: EagleSheets, mut w: EaSheet) {
+    for k in 0..w.placed.len() {
+        let s = w.placed[k].clone()
+        let part = e.whole.lookup(s.name) ?? continue
+        if part.power { continue }
+        for i in 0..part.pins.len() {
+            let q = part.pins[i].clone()
+            if q.kind != "power_in" || q.unit != s.unit { continue }
+            let at = s.pose.put(q.at)
+            let all = w.touching.lookup(spot_key(at)) ?? []
+            let id = "p$k.$i"
+            if all.len() > 1 && all.any({ x => x == id }) { continue }
+            w.labels.push(EaLabel { kind: "global_label", text: q.name.split("@")[0].clone(), at, way: match q.angle { 90 => 270, 180 => 0, 270 => 90, _ => 180 }, size: 10160 })
+        }
+    }
+}
