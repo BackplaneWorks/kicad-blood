@@ -1,0 +1,384 @@
+namespace kicad_import
+
+// The sheets of a PADS Logic file: parts, wires, labels, power symbols and drawings.
+
+const PL_PAGES: [(str, i64); 16] = [
+    ("A5", 5827), ("A4", 8268), ("A3", 11693), ("A2", 16535), ("A1", 23386), ("A0", 33110), ("A", 8500), ("B", 11000), ("C", 17000), ("D", 22000), ("E", 34000),
+    ("GERBER", 32000), ("User", 11000), ("USLetter", 8500), ("USLegal", 8500), ("USLedger", 11000),
+]
+
+/// Reads the schematic `source`, a name without its ending, for the design `stem`; `path` is the file's full path. A failure without words is something only KiCad reads.
+pub fn read_sch_pads(data: [u8], path: str, source: str, stem: str) -> SchDesign fails { Broken } {
+    if data.len() >= 2 && data[0] == 0 && data[1] == 0xfe { fail broken("") }
+    let f = read_pl_file(data) ?? fail broken("Failed to parse PADS file: $path")
+    let (page, high) = ("A", 8500i64)
+    if !f.size.is_empty() {
+        page = "A3"
+        high = 11693
+        for p in PL_PAGES { if lower_text(p.0) == lower_text(f.size) { page = p.0.clone(); high = p.1 } }
+    }
+    let label_high: i64 = match f.size.clone() { "B" => 11000, "C" => 17000, "D" => 22000, "E" => 34000, "A0" => 33110, "A1" => 23386, "A2" => 16535, "A3" => 11693, "A4" => 8268, _ => 8500 }
+    let d = PlDesign { f, stem: stem.clone(), source: source.clone(), out: SchDesign.new(), looks: Map.new(), decals: Map.new(), last: Map.new(), height: high * PL_MIL, label_height: label_high * PL_MIL,
+        plugs: Map.new(), plugged: Set.new(), powered: Set.new(), linked: Set.new() }
+    d.out.from_libraries = true
+    for i in 0..d.f.decals.len() { let n = d.f.decals[i].name.clone(); if !d.decals.contains(n) { d.decals.insert(n.clone(), i) }; d.last.insert(n, i) }
+    let paper = if page == "User" { kicad_sexpr.tree("(paper \"User\" 431.8 279.4)") catch { _ => .List([]) } } else { kicad_sexpr.strings("paper", [page]) }
+    let sheets = d.sheet_numbers()
+    d.gather_plugs(sheets)
+    let root: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("uuid", ["root"]), kicad_sexpr.strings("paper", ["A4"])]
+    let single = sheets.len() == 1
+    let all: Vec<Vec<kicad_sexpr.Tree>> = []
+    for s in sheets {
+        let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.strings("uuid", [if single { "root" } else { "page-$s" }]), paper.clone()]
+        for p in d.f.parts { if p.sheet == s { d.place(p, if single { "/root" } else { "/root/sheet-$s" }, mut items) } }
+        all.push(move items)
+        if !single { root.push(d.sheet_box(s, sheets.len())) }
+    }
+    d.sort_ports()
+    for i in 0..sheets.len() { d.wiring(sheets[i], mut all[i]) }
+    for t in d.f.texts { all[pl_slot(sheets, t.sheet)].push(d.lettering(t, 0, 0)) }
+    for g in d.f.drawings {
+        if g.name == d.f.border { continue }
+        let slot = pl_slot(sheets, g.sheet)
+        for s in g.shapes { d.drawing(s, g, mut all[slot]) }
+        for t in g.texts { all[slot].push(d.lettering(t, g.x, g.y)) }
+    }
+    let title = d.title()
+    if single { root = all[0].clone() }
+    if title is .Some(t) { root.push(t) }
+    d.out.sheets.push(SchSheet { file: "$stem.kicad_sch", top: true, items: move root })
+    if !single { for i in 0..sheets.len() { d.out.sheets.push(SchSheet { file: "${source}_sheet${sheets[i]}.kicad_sch", items: all[i].clone() }) } }
+    d.said.sort()
+    d.said.dedup()
+    for w in d.said { d.out.warnings.push(w.clone()) }
+    for s in 0..d.out.sheets.len() { d.out.sheets[s].items = d.out.sheets[s].items.filter({ t => !t.items().is_empty() }) }
+    d.out.clone()
+}
+
+/// Which sheet `number` is; what has none is on the first.
+fn pl_slot(sheets: [i64], number: i64) -> u64 { for i in 0..sheets.len() { if sheets[i] == number { return i } }; 0 }
+
+fn PlDesign.sheet_numbers(d: PlDesign) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for s in d.f.sheets { out.push(s.number) }
+    for p in d.f.parts { out.push(p.sheet) }
+    for g in d.f.signals { for w in g.wires { out.push(w.sheet) } }
+    if out.is_empty() { out.push(1) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+fn PlDesign.sheet_box(d: PlDesign, number: i64, count: u64) -> kicad_sexpr.Tree {
+    let columns = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_i64()
+    let (row, column) = ((number - 1) / columns, (number - 1) % columns)
+    let at = pt((500 + column * 2500) * PL_MIL, (500 + row * 2000) * PL_MIL)
+    let name = "Sheet $number"
+    for s in d.f.sheets { if s.number == number && !s.name.is_empty() { name = pl_plain(s.name); break } }
+    let size = pt(2000 * PL_MIL, 1500 * PL_MIL)
+    let base: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("sheet"), place_tree("at", at, false), place_tree("size", size, false), kicad_sexpr.atoms("fields_autoplaced", ["yes"]), stroke_of(0), kicad_sexpr.tree("(fill (color 0 0 0 0))") catch { _ => .List([]) },
+        kicad_sexpr.strings("uuid", ["sheet-$number"]), kicad_sexpr.strings("page", ["$number"]), EaField { name: "Sheetname", text: name, at }.property(false), EaField { name: "Sheetfile", text: "${d.source}_sheet$number.kicad_sch", at }.property(false)]
+    sheet_autoplaced(.List(move base))
+}
+
+/// A text of the sheet, `x` and `y` mils from its own place.
+fn PlDesign.lettering(d: PlDesign, t: PlText, x: i64, y: i64) -> kicad_sexpr.Tree {
+    if t.text.is_empty() { return .List([]) }
+    let (across, down) = pl_justify(t.just)
+    let f = EaField { name: "", text: pl_plain(t.text), at: pt((x + t.x) * PL_MIL, d.height - (y + t.y) * PL_MIL), angle: t.turn * 90, across, down }
+    if t.height > 0 { f.w = pl_wide(t.height); f.h = pl_tall(t.height) }
+    if t.pen > 0 { f.pen = t.pen * PL_MIL }
+    f.words(false)
+}
+
+fn PlDesign.drawing(d: PlDesign, g: PlShape, o: PlDrawing, mut items: Vec<kicad_sexpr.Tree>) {
+    let width = if g.width > 0.0 { pl_near(g.width) } else { 0 }
+    let kind = pl_style(g.style)
+    let (x, y) = (o.x.to_f64(), o.y.to_f64())
+    if g.kind == "ring" {
+        items.push(.List([kicad_sexpr.atom("circle"), place_tree("center", d.at(x + g.x, y + g.y), false), kicad_sexpr.atoms("radius", [sch_mm(pl_near(g.radius))]), stroke_of(width, kind), fill_of(g.full)]))
+        return
+    }
+    let at: Vec<kicad_plot.P> = []
+    for p in g.points { at.push(d.at(x + p.x, y + p.y)) }
+    if g.kind == "box" && at.len() == 2 {
+        items.push(.List([kicad_sexpr.atom("rectangle"), place_tree("start", at[0], false), place_tree("end", at[1], false), stroke_of(width, kind), fill_of(g.full)]))
+        return
+    }
+    for i in 1..at.len() {
+        if alike(at[i - 1], at[i]) { continue }
+        let p = g.points[i - 1]
+        if p.bow { items.push(pl_bow(at[i - 1], at[i], d.at(x + p.cx, y + p.cy), p.sweep < 0.0, width, kind, g.full, false)) }
+        // A line, which has no filling.
+        else { items.push(.List(line_tree([at[i - 1], at[i]], width, false, false, kind).items()[0..3].to_vec())) }
+    }
+}
+
+fn PlDesign.title(d: PlDesign) -> Option<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("title_block")]
+    let rows: [(str, [str]); 8] = [("title", ["Title", "TITLE1"]), ("date", ["DATE", "Release Date", "Drawn Date"]), ("rev", ["Revision", "VER"]), ("company", ["Company Name"]),
+        ("1", ["DN", "Drawing Number"]), ("2", ["DESIGNER"]), ("3", ["DRAWNBY", "Drawn By"]), ("4", ["BUILTFOR"])]
+    for (key, names) in rows {
+        let text = ""
+        for n in names { if text.is_empty() { text = d.f.fields.lookup(n) ?? "" } }
+        if key == "title" && text.is_empty() { text = d.f.job.clone() }
+        text = pl_plain(text)
+        if text.is_empty() { continue }
+        if key.len() == 1 { out.push(.List([kicad_sexpr.atom("comment"), kicad_sexpr.atom(key), kicad_sexpr.quoted(text)])) } else { out.push(kicad_sexpr.strings(key, [text])) }
+    }
+    if out.len() > 1 { .Some(.List(move out)) } else { .None }
+}
+
+/// Which nets are power symbols wherever they leave a sheet, and which marks become labels.
+fn PlDesign.sort_ports(mut d: PlDesign) {
+    for p in d.f.ports { if !p.name.is_empty() && !d.f.port_power(p).is_empty() { d.powered.insert(p.name.clone()) } }
+    for p in d.f.ports { if !p.name.is_empty() && !d.powered.contains(p.name) { d.linked.insert("@@@O${p.id}") } }
+}
+
+/// The way a label looks when its wire goes on to `next`.
+fn pl_label_way(at: kicad_plot.P, next: kicad_plot.P) -> i64 {
+    let v = minus(next, at)
+    if size_of(v.x) >= size_of(v.y) { if v.x > 0 { 180 } else { 0 } } else if v.y > 0 { 90 } else { 270 }
+}
+
+fn PlDesign.wiring(mut d: PlDesign, sheet: i64, mut items: Vec<kicad_sexpr.Tree>) {
+    let here: Vec<PlSignal> = []
+    for g in d.f.signals {
+        let one = PlSignal { name: g.name.clone(), wires: [] }
+        for w in g.wires { if w.sheet == sheet && w.points.len() >= 2 { one.wires.push(w.clone()) } }
+        if !one.wires.is_empty() { here.push(one) }
+    }
+    for g in here { for w in g.wires { for i in 1..w.points.len() {
+        let (a, b) = (d.at(w.points[i - 1].x, w.points[i - 1].y), d.at(w.points[i].x, w.points[i].y))
+        if !alike(a, b) { items.push(EaLine { seg: Seg { a, b }, kind: "default", id: "" }.tree()) }
+    } } }
+    for g in here { for w in g.wires { for first in [true, false] {
+        let end = if first { w.a.clone() } else { w.b.clone() }
+        if end.contains("@@@") { continue }
+        let dot = pl_find(end, '.', 0) ?? continue
+        if !d.plugged.contains(end[0..dot]) { continue }
+        let (at, next) = d.wire_end(w, first)
+        items.push(EaLabel { kind: "label", text: pl_plain(end), at, way: pl_label_way(at, next), size: PL_TEXT }.tree())
+    } } }
+    for t in d.f.dots { if t.sheet == sheet { items.push(.List([kicad_sexpr.atom("junction"), place_tree("at", d.at(t.x.to_f64(), t.y.to_f64()), false)])) } }
+    for g in here {
+        if g.name.starts_with("$$") || d.powered.contains(g.name) { continue }
+        for w in g.wires { for first in [true, false] {
+            let end = if first { w.a.clone() } else { w.b.clone() }
+            if !d.linked.contains(end) { continue }
+            let n = w.points.len()
+            let (p, q) = if first { (w.points[0], w.points[1]) } else { (w.points[n - 1], w.points[n - 2]) }
+            let (at, next) = (pt(pl_cut(p.x), d.label_height - pl_cut(p.y)), pt(pl_cut(q.x), d.label_height - pl_cut(q.y)))
+            let way = pl_label_way(at, next)
+            if d.f.turns.lookup(end) is .Some((x, y)) { way = if size_of(x) >= size_of(y) { if x >= 0 { 0 } else { 180 } } else if y >= 0 { 90 } else { 270 } }
+            items.push(EaLabel { kind: "global_label", text: pl_net(g.name), at, way, size: PL_TEXT }.tree())
+        } }
+    }
+    for p in d.f.ports {
+        if p.sheet != sheet || p.name.is_empty() { continue }
+        let style = d.f.port_power(p)
+        if style.is_empty() { continue }
+        let at = d.at(p.x.to_f64(), p.y.to_f64())
+        let angle: i64 = 0
+        let mark = "@@@O${p.id}"
+        for g in here {
+            let found = false
+            for w in g.wires {
+                if w.a != mark && w.b != mark { continue }
+                let next = d.wire_end(w, w.a == mark).1
+                let way = pl_label_way(at, next)
+                // The mark's body lies away from the wire.
+                angle = match way { 180 => 270, 0 => 90, 90 => 180, _ => 0 }
+                if style is "VCC" | "PWR_TRIANGLE" { angle = (angle + 180) % 360 }
+                found = true
+                break
+            }
+            if found { break }
+        }
+        d.marks += 1
+        let digits = "${d.marks}"
+        while digits.len() < 4 { digits = "0$digits" }
+        let id = pl_power_id(p.name)
+        if id.is_empty() { id = style.clone() }
+        let look = d.keep_power(style)
+        let fields = first_fields()
+        for i in 0..fields.len() { fields[i].at = at; fields[i].hide = i == 0 }
+        fields[0].text = "#PWR$digits"
+        fields[1].text = if p.name.contains(PL_ODD) { "" } else { pl_net(p.name) }
+        items.push(pl_symbol("power:$id", look, at, angle, 0, 1, fields, .List([])))
+    }
+}
+
+/// The end of a wire and the corner next to it.
+fn PlDesign.wire_end(d: PlDesign, w: PlWire, first: bool) -> (kicad_plot.P, kicad_plot.P) {
+    let n = w.points.len()
+    let (p, q) = if first { (w.points[0], w.points[1]) } else { (w.points[n - 1], w.points[n - 2]) }
+    (d.at(p.x, p.y), d.at(q.x, q.y))
+}
+
+/// Puts a look with the design under the name it returns.
+fn PlDesign.keep(mut d: PlDesign, key: str, k: PlLook) -> str { if !d.out.looks.contains(key) { d.out.looks.insert(key.clone(), k.tree()) }; key.clone() }
+fn PlDesign.keep_power(mut d: PlDesign, style: str) -> str { d.keep("power/$style", pl_power_look(style)) }
+
+/// A placed symbol. `mirror`: 1 left and right, 2 above and below, 3 both.
+fn pl_symbol(id: str, look: str, at: kicad_plot.P, angle: i64, mirror: i64, unit: i64, fields: [EaField], instances: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    // The first way to say it that KiCad finds.
+    let (turn, over): (i64, str) = match mirror { 1 => match angle { 0 => (0i64, "y"), 180 => (0, "x"), _ => (360 - angle, "x") }, 2 => if angle == 180 { (0, "y") } else { (angle, "x") }, 3 => ((angle + 180) % 360, ""), _ => (angle, "") }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.strings("lib_name", [look.clone()]), kicad_sexpr.strings("lib_id", [id.clone()]), kicad_sexpr.atoms("at", [sch_mm(at.x), sch_mm(at.y), "$turn"])]
+    if !over.is_empty() { out.push(kicad_sexpr.atoms("mirror", [over])) }
+    out.push(kicad_sexpr.atoms("unit", ["$unit"]))
+    for f in fields { out.push(f.property(false)) }
+    if !instances.items().is_empty() { out.push(instances.clone()) }
+    .List(move out)
+}
+
+fn pl_field_name(name: str) -> str {
+    match lower_text(name) {
+        "ref.des." | "ref des" | "ref-des" | "refdes" | "reference" => "Reference", "part type" | "part-type" | "parttype" | "value" | "part_type" => "Value",
+        "pcb decal" | "pcb_decal" | "decal" | "footprint" | "pattern" => "Footprint", "datasheet" | "data sheet" | "spec" | "specification" => "Datasheet",
+        "part number" | "part_number" | "partnumber" | "pn" | "mpn" | "mfr part number" | "mfr_part_number" => "MPN", "manufacturer" | "mfr" | "mfg" | "vendor" => "Manufacturer",
+        _ => name.clone(),
+    }
+}
+
+fn pl_put_field(mut fields: Vec<EaField>, move f: EaField) {
+    for i in 0..fields.len() { if fields[i].name == f.name { fields[i].text = f.text.clone(); fields[i].hide = true; return } }
+    fields.push(f)
+}
+
+/// Reference, value and the rest of a placed part.
+fn pl_fields(p: PlPart, at: kicad_plot.P) -> Vec<EaField> {
+    let fields = first_fields()
+    for i in 0..fields.len() { fields[i].at = at; fields[i].hide = false }
+    fields[1].text = pl_plain(p.kind)
+    for a in p.attributes { if a.name is "PCB DECAL" | "PCB_DECAL" | "FOOTPRINT" { fields[2].text = pl_plain(a.value); break } }
+    let flip = p.mirror % 2 != 0
+    for a in p.attributes {
+        let k = match pl_field_name(a.name) { "Reference" => 0u64, "Value" => 1, "Footprint" => 2, _ => continue }
+        fields[k].hide = k == 2 || (k == 1 && !a.shown)
+        let x = pl_cut(a.x)
+        fields[k].at = plus(at, pt(if flip { -x } else { x }, -pl_cut(a.y)))
+        if a.turn != 0.0 { fields[k].angle = nearest(a.turn) }
+        fields[k].h = if a.height > 0 { nearest((a.height * PL_MIL).to_f64() * 0.5) } else { PL_TEXT }
+        fields[k].w = if a.height > 0 { nearest((a.height * PL_MIL).to_f64() * 0.46) } else { PL_TEXT }
+        if a.pen > 0 { fields[k].pen = a.pen * PL_MIL }
+        let (across, down) = pl_justify(a.just)
+        fields[k].across = if flip { -across } else { across }
+        fields[k].down = down
+    }
+    let done: Set<str> = Set.new()
+    for a in p.attributes {
+        let name = pl_field_name(a.name)
+        if name is "Reference" | "Value" | "Footprint" || a.value.is_empty() { continue }
+        done.insert(a.name.clone())
+        let size = if a.size > 0.0 { pl_cut(a.size) } else { PL_TEXT }
+        pl_put_field(mut fields, EaField { name: pl_plain(name), text: pl_plain(a.value), at: plus(at, pt(pl_cut(a.x), -pl_cut(a.y))), angle: nearest(a.turn), w: size, h: size, hide: true })
+    }
+    let names = p.given.keys()
+    names.sort()
+    for n in names {
+        let name = pl_field_name(n)
+        let text = p.given.lookup(n) ?? ""
+        if text.is_empty() || done.contains(n) || name is "Reference" | "Value" | "Footprint" { continue }
+        pl_put_field(mut fields, EaField { name: pl_plain(name), text: pl_plain(text), at, hide: true })
+    }
+    fields
+}
+
+fn PlDesign.place(mut d: PlDesign, p: PlPart, path: str, mut items: Vec<kicad_sexpr.Tree>) {
+    let kind = d.f.types.lookup(p.kind)
+    let (key, name, several) = d.look_for(p, kind) ?? {
+        d.said.push("PADS Import: symbol '${pl_plain(p.kind)}' not found, part '${pl_plain(p.name)}' skipped")
+        return
+    }
+    let power = pl_is_power(p.kind)
+    let style = ""
+    if kind is .Some(t) {
+        for h in t.hidden {
+            let k = d.looks.lookup(key) ?? break
+            let number = pl_plain(h.number)
+            if k.pins.any({ q => q.1 == number }) { continue }
+            k.pin(0, PlPin { name: h.net.clone(), number: h.number.clone(), kind: "power_in" }, pt(0, 0), 0, 0, true)
+            d.looks.insert(key.clone(), k)
+        }
+        if !(t.keyword is "" | "OFF") { power = true }
+        if power && !t.variants.is_empty() { style = t.variant(p.gate).power() }
+    }
+    let net = if p.net.is_empty() { p.kind.clone() } else { p.net.clone() }
+    let id = if power { pl_power_id(net) } else { "" }
+    if power && style.is_empty() { style = id.clone() }
+    if id.is_empty() { id = style.clone() }
+
+    let at = d.at(p.x, p.y)
+    let angle: i64 = if p.turn == 90.0 { 90 } else if p.turn == 180.0 { 180 } else if p.turn == 270.0 { 270 } else { 0 }
+    let mirror = ((p.mirror % 4) + 4) % 4
+    let plug = if several == 2 { pl_plug_of(p.name) } else { Option<(str, str)>.None }
+    let unit: i64 = 1
+    if plug is .Some(b) { unit = (d.plugs.lookup(b.0) ?? PlPlug { units: Map.new() }).units.lookup(b.1) ?? 1 } else if several == 1 { unit = p.gate + 1 }
+    let full = if plug is .Some(b) { b.0.clone() } else if several == 1 { pl_ungated(p.name) } else { p.name.clone() }
+
+    let fields = pl_fields(p, at)
+    fields[0].text = pl_plain(full)
+    if kind is .Some(t) && t.category is "CAP" | "RES" | "IND" {
+        let value = p.given.lookup("VALUE") ?? p.given.lookup("VALUE1") ?? ""
+        if !value.is_empty() {
+            fields[1].text = pl_plain(value)
+            for a in p.attributes {
+                if !(a.name is "VALUE" | "VALUE1" | "Value1") { continue }
+                let flip = p.mirror % 2 != 0
+                let x = pl_cut(a.x)
+                fields[1].at = plus(at, pt(if flip { -x } else { x }, -pl_cut(a.y)))
+                fields[1].w = PL_TEXT
+                fields[1].h = PL_TEXT
+                let (across, down) = pl_justify(a.just)
+                fields[1].across = if flip { -across } else { across }
+                fields[1].down = down
+                break
+            }
+        }
+    }
+    if power {
+        fields[0].hide = true
+        fields[1].text = if net.contains(PL_ODD) { "" } else { pl_net(net) }
+        fields[1].hide = false
+    }
+    // KiCad notes the part once more under a design without a name.
+    let places: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("instances")]
+    for (project, way, reference) in [(d.stem.clone(), path.clone(), full), ("", "/elsewhere", pl_ungated(p.name))] {
+        places.push(.List([kicad_sexpr.atom("project"), kicad_sexpr.quoted(project), .List([kicad_sexpr.atom("path"), kicad_sexpr.quoted(way), kicad_sexpr.strings("reference", [pl_plain(reference)]), kicad_sexpr.atoms("unit", ["$unit"])])]))
+    }
+    let look = ""
+    if !style.is_empty() { look = d.keep_power(style) } else {
+        let k = d.looks.lookup(key) ?? return
+        k.power = power
+        look = d.keep("$key/${k.pins.len()}${if power { "/power" } else { "" }}", k)
+        if plug is .Some(b) {
+            let pin = at
+            let pose = sch_pose(pl_symbol("", "", at, angle, mirror, 1, [], .List([])))
+            for q in k.pins { if q.0 == unit || q.0 == 0 { pin = pose.put(q.2); break } }
+            items.push(EaLabel { kind: "label", text: pl_plain("${b.0}.${b.1}"), at: pin, size: PL_TEXT }.tree())
+        }
+    }
+    items.push(pl_symbol(if style.is_empty() { "pads_import:${pl_plain(name)}" } else { "power:$id" }, look, at, angle, mirror, unit, fields, .List(move places)))
+}
+
+fn flat_text(t: kicad_sexpr.Tree) -> str {
+    if t is .Atom(_) { return t.raw() }
+    let out = "("
+    for x in t.items() { if out.len() > 1 { out.push(" ") }; out.push(flat_text(x)) }
+    "$out)"
+}
+
+test "a small PADS design" {
+    let text = "*PADS-LOGIC-V9.0* x\r\n*SCH*\r\nSHEET SIZE A\r\nJOBNAME \"T\"\r\n*SHT* 1 One 0 Root\r\n*CAEDECAL*\r\nR 0 0 0 0 0 0 0 1 0 2 0 0\r\nTIMESTAMP 1\r\n\"F\"\r\n\"F\"\r\nCLOSED 5 10 255\r\n0 0\r\n100 0\r\n100 50\r\n0 50\r\n0 0\r\nT-100 0 0 0 0 0 0 0 0 0 0 0 PINSHORT\r\nP0 0 0 0 0 0 0 0 0\r\nT200 0 0 1 0 0 0 0 0 0 0 0 PINSHORT\r\nP0 0 0 0 0 0 0 0 0\r\n\r\n*PARTTYPE*\r\nRES RES 1 0 0 0\r\nGATE 1 2 0\r\nR\r\n1 0 L IN\r\n2 0 S OUT\r\n\r\n$$GND_SYMS UND 1 0 2 0 0\r\nG:GND 0 1\r\n1.0.G\r\n\r\n*PART*\r\nR1 RES 1000 2000 1 1 100 10 100 10 1 1 2 0 0 0\r\n\"F\"\r\n\"F\"\r\n10 20 0 0 100 10 0 \"F\"\r\nREF-DES\r\n\"VALUE\" 1k\r\n\r\n*OFFPAGE REFS*\r\n@@@O1 GND $$GND_SYMS 1500 2000 0 0 0\r\n@@@O2 /RST $$OSR 1000 3000 0 0 0\r\n*TIEDOTS*\r\n@@@D0 1000 2500\r\n*CONNECTION*\r\n*SIGNAL* GND 0 0\r\nR1.1 @@@O1 2 0\r\n1100 2000\r\n1500 2000\r\n*SIGNAL* /RST 0 0\r\nR1.2 @@@O2 2 0\r\n1000 2100\r\n1000 3000\r\n*END*\r\n"
+    let d = read_sch_pads(std.bytes.of_str(text), "/x/a.txt", "a", "out") catch { _ => { assert false; SchDesign.new() } }
+    assert d.sheets.len() == 1 && d.warnings.is_empty()
+    let out = ""
+    for x in d.sheets[0].items { out.push("${flat_text(x)}\n") }
+    assert out.contains("(lib_id \"pads_import:R\") (at 25.4 165.1 270) (mirror x) (unit 1)")
+    assert out.contains("(property \"Value\" \"1k\"") && out.contains("(global_label \"~{RST}\"") && out.contains("(lib_id \"power:GND\") (at 38.1 165.1 90)")
+    assert out.contains("(property \"Reference\" \"R1\" (at 25.146 164.592 0)") && out.contains("(title_block (title \"T\"))")
+    let named = false
+    for k in d.looks.keys() { if d.looks.lookup(k) is .Some(t) && k.starts_with("RES:R") { named = flat_text(t).contains("(pin input line (at -2.54 0 0) (length 2.54) (name \"IN\"") } }
+    assert named
+}

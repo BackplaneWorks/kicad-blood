@@ -1,0 +1,312 @@
+namespace kicad_import
+
+// Turns the records of a PADS Logic file into KiCad's sheets and symbols, as PADS_SCH_SYMBOL_BUILDER and SCH_IO_PADS do.
+// The file counts in mils; y goes up from the lower edge of the page.
+
+const PL_MIL: i64 = 254
+const PL_TEXT: i64 = 12700
+
+/// Symbols drop what is less than a mil, sheets round it.
+fn pl_cut(v: f64) -> i64 { v.to_i64() * PL_MIL }
+fn pl_near(v: f64) -> i64 { nearest(v) * PL_MIL }
+
+fn pl_style(v: i64) -> str { match v & 255 { 0 | 254 => "dash", 253 => "dot", 252 => "dash_dot", 251 => "dash_dot_dot", _ => "solid" } }
+
+/// Left or right, and top or bottom.
+fn pl_justify(v: i64) -> (i64, i64) {
+    let (code, down): (i64, i64) = if v >= 8 { (v - 8, 0) } else if v >= 2 { (v - 2, -1) } else { (v, 1) }
+    (match code { 1 => 1, 4 => 0, _ => -1 }, down)
+}
+
+fn pl_upper(s: str) -> str { let out = std.bytes.Bytes.new(); for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }; out.into_str_lossy() }
+
+/// An arc on a sheet or, with `up`, in a library, running the way KiCad keeps arcs.
+fn pl_bow(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, far: bool, width: i64, kind: str, full: bool, up: bool) -> kicad_sexpr.Tree {
+    let (s, e) = (minus(a, c), minus(b, c))
+    let r = length(s)
+    let m = plus(s, e)
+    let long = length(m)
+    let mid = if long > 0.001 { pt(c.x + (r * m.x.to_f64() / long).to_i64(), c.y + (r * m.y.to_f64() / long).to_i64()) }
+        else { pt(c.x + (-s.y.to_f64() * r / std.num.max(r, 1.0)).to_i64(), c.y + (s.x.to_f64() * r / std.num.max(r, 1.0)).to_i64()) }
+    if far { mid = pt(2 * c.x - mid.x, 2 * c.y - mid.y) }
+    let (p, q) = (minus(mid, a), minus(b, mid))
+    let (from, to) = if p.x * q.y - p.y * q.x < 0 { (b, a) } else { (a, b) }
+    .List([kicad_sexpr.atom("arc"), place_tree("start", from, up), place_tree("mid", mid, up), place_tree("end", to, up), stroke_of(width, kind), fill_of(full)])
+}
+
+/// A symbol as it is built. Its hidden power pins come in with the parts that have them.
+struct PlLook { numbers: bool, names: bool, power: bool = false, units: i64 = 1, several: bool = false, items: Vec<(i64, kicad_sexpr.Tree)> = [], pins: Vec<(i64, str, kicad_plot.P)> = [], extra: str = "" }
+
+fn PlLook.tree(k: PlLook) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("X")]
+    let hide: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atoms("hide", ["yes"])]
+    if k.power { out.push(kicad_sexpr.atoms("power", ["global"])) }
+    if !k.numbers { out.push(.List([kicad_sexpr.atom("pin_numbers"), hide[0].clone()])) }
+    if !k.names { out.push(.List([kicad_sexpr.atom("pin_names"), hide[0].clone()])) }
+    for f in first_fields() { let g = f.clone(); if k.extra == "power" && g.name == "Reference" { g.text = "#PWR"; g.hide = true }; out.push(g.property(true)) }
+    if k.several { out.push(EaField { name: "ki_locked" }.property(true)) }
+    for u in 0..k.units + 1 {
+        let part: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("X_${u}_0")]
+        for i in k.items { if i.0 == u { part.push(i.1.clone()) } }
+        if part.len() > 2 { out.push(.List(move part)) }
+        if u > 0 { out.push(.List([kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("X_${u}_1")])) }
+    }
+    .List(move out)
+}
+
+fn PlLook.pin(mut k: PlLook, unit: i64, p: PlPin, at: kicad_plot.P, long: i64, angle: i64, hide: bool = false) {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pin"), kicad_sexpr.atom(p.kind), kicad_sexpr.atom(p.look), kicad_sexpr.atoms("at", [sch_mm(at.x), sch_mm(-at.y), "$angle"]), kicad_sexpr.atoms("length", [sch_mm(long)])]
+    if hide { out.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    out.push(pin_label("name", pl_plain(p.name), PL_TEXT))
+    out.push(pin_label("number", pl_plain(p.number), PL_TEXT))
+    k.items.push((unit, .List(move out)))
+    k.pins.push((unit, pl_plain(p.number), at))
+}
+
+/// Draws `d` as unit `unit`, with `pins` in place of its own. `pen` is the width of what says none.
+fn PlLook.draw(mut k: PlLook, d: PlDecal, pins: [PlPin], unit: i64, pen: f64) {
+    for g in d.shapes {
+        let width = pl_cut(g.width)
+        if width == 0 { width = pl_cut(pen) }
+        let kind = pl_style(g.style)
+        let at: Vec<kicad_plot.P> = []
+        for p in g.points { at.push(pt(pl_cut(p.x), -pl_cut(p.y))) }
+        if g.kind == "ring" {
+            let r = pl_cut(g.radius)
+            k.items.push((unit, .List([kicad_sexpr.atom("circle"), place_tree("center", pt(pl_cut(g.x), -pl_cut(g.y)), true), kicad_sexpr.atoms("radius", [sch_mm(r)]), stroke_of(width, kind), fill_of(g.full)])))
+        } else if g.kind == "box" {
+            let (a, b) = if at.len() >= 2 { (at[0], at[1]) } else { (pt(0, 0), pt(0, 0)) }
+            k.items.push((unit, .List([kicad_sexpr.atom("rectangle"), place_tree("start", a, true), place_tree("end", b, true), stroke_of(width, kind), fill_of(g.full)])))
+        } else if !g.points.any({ p => p.bow }) {
+            k.items.push((unit, line_tree(at, width, g.full, true, kind)))
+        } else {
+            for i in 1..at.len() {
+                let p = g.points[i - 1]
+                if p.bow { k.items.push((unit, pl_bow(at[i - 1], at[i], pt(pl_cut(p.cx), -pl_cut(p.cy)), std.f64.abs(p.sweep) > 1800.0, width, kind, g.full, true))) }
+                else if !alike(at[i - 1], at[i]) { k.items.push((unit, line_tree([at[i - 1], at[i]], width, g.full, true, kind))) }
+            }
+        }
+    }
+    // Diodes with the pins A and K are KiCad's with 2 and 1.
+    let diode = pins.len() == 2 && pins.any({ p => p.number == "A" }) && pins.any({ p => p.number == "K" }) && !pins.any({ p => !p.name.is_empty() })
+    for p in pins {
+        let q = p.clone()
+        if diode { q.name = p.number.clone(); q.number = if p.number == "A" { "2" } else { "1" } }
+        let turn = p.turn.to_i64() % 360
+        let odd = p.side % 2 != 0
+        let angle = if p.decal.contains("VRT") { if p.side == 2 { 90i64 } else { 270i64 } }
+            else if turn >= 45 && turn < 135 { if p.side >= 2 { 270 } else { 90 } }
+            else if turn >= 225 && turn < 315 { if p.side >= 2 { 90 } else { 270 } }
+            else if turn >= 135 && turn < 225 { if odd { 0 } else { 180 } }
+            else if odd { 180 } else { 0 }
+        k.pin(unit, q, pt(pl_cut(p.x), -pl_cut(p.y)), pl_cut(p.long), angle)
+    }
+    for t in d.texts {
+        if t.text.is_empty() { continue }
+        let f = EaField { name: "", text: pl_plain(t.text), at: pt(t.x * PL_MIL, -t.y * PL_MIL), angle: t.turn }
+        if t.height > 0 { f.w = pl_wide(t.height); f.h = pl_tall(t.height) }
+        k.items.push((unit, f.words(true)))
+    }
+}
+
+/// Letters are half as high as PADS says, and a little narrower than high.
+fn pl_tall(height: i64) -> i64 { (( height * PL_MIL).to_f64() * 0.5).to_i64() }
+fn pl_wide(height: i64) -> i64 { ((height * PL_MIL).to_f64() * 0.46).to_i64() }
+
+fn pl_gate_kind(c: str) -> str { match pl_upper(c) { "L" => "input", "S" => "output", "B" => "bidirectional", "P" | "G" => "power_in", _ => "unspecified" } }
+
+/// The pins of a decal with the numbers and names of a gate.
+fn pl_gate_pins(pins: [PlPin], g: PlGate) -> Vec<PlPin> {
+    let out: Vec<PlPin> = []
+    for i in 0..pins.len() {
+        let p = pins[i].clone()
+        if i < g.pins.len() {
+            p.name = g.pins[i].name.clone()
+            p.number = g.pins[i].id.clone()
+            if !g.pins[i].kind.is_empty() { p.kind = pl_gate_kind(g.pins[i].kind) }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// The names KiCad has power symbols for; what others start with decides.
+fn pl_power_id(name: str) -> str {
+    let up = pl_upper(name)
+    match up.clone() {
+        "GND" | "AGND" | "0V" => "GND", "DGND" => "GNDD", "PGND" => "GNDPWR", "EARTH" => "Earth", "CHASSIS" => "Chassis", "V+" => "VCC", "V-" => "VEE", "+3.3V" => "+3V3",
+        "VSS" | "VCC" | "VDD" | "VEE" | "VPP" | "VBAT" | "VBUS" | "+5V" | "-5V" | "+3V3" | "+12V" | "-12V" | "+15V" | "-15V" | "+1V8" | "+2V5" | "+9V" | "+24V" => up,
+        _ => if up.len() < 2 { "" } else if up.starts_with("+") { "VCC" } else if up.starts_with("-") { "VEE" } else { "" }
+    }
+}
+
+fn pl_is_power(name: str) -> bool {
+    let up = pl_upper(name)
+    up is "GND" | "AGND" | "DGND" | "PGND" | "EARTH" | "CHASSIS" | "VSS" | "0V" | "VCC" | "VDD" | "VEE" | "VPP" | "VBAT" | "VBUS" | "V+" | "V-" || (up.len() >= 2 && (up.starts_with("+") || up.starts_with("-")))
+}
+
+/// The power symbol that looks like a variant of `$PWR_SYMS` or `$GND_SYMS`.
+fn PlVariant.power(v: PlVariant) -> str {
+    let up = pl_upper(v.decal)
+    let plus_one = up.starts_with("+")
+    if up.contains("RAIL") { return if plus_one { "PWR_BAR" } else { "GNDD" } }
+    if up.contains("ARROW") { return if plus_one { "PWR_TRIANGLE" } else { "VEE" } }
+    if up.contains("BUBBLE") { return if plus_one { "VCC" } else { "VEE" } }
+    if v.kind == "G" { return if up.contains("CH") { "Chassis" } else { "GND" } }
+    if plus_one { "VCC" } else { "VEE" }
+}
+
+fn PlType.variant(t: PlType, at: i64) -> PlVariant { let last = t.variants.len().to_i64() - 1; t.variants[std.num.min(std.num.max(at, 0), last).to_u64()].clone() }
+
+/// The style of the power symbol that this kind of off-page mark is; empty when it is a label.
+fn PlFile.port_power(f: PlFile, p: PlPort) -> str {
+    let t = f.types.lookup(p.kind) ?? return ""
+    if t.keyword is "" | "OFF" || t.variants.is_empty() { return "" }
+    t.variant(p.which).power()
+}
+
+/// A power symbol of this style as KiCad draws it when its library has none of the name.
+fn pl_power_look(style: str) -> PlLook {
+    let k = PlLook { numbers: false, names: false, power: true, extra: "power" }
+    let lines: Vec<Vec<kicad_plot.P>> = []
+    let up = false
+    match pl_upper(style) {
+        "GND" | "GNDA" | "GNDPWR" | "EARTH" | "CHASSIS" => { lines = [[pt(-12700, -12700), pt(12700, -12700)], [pt(-7620, -17780), pt(7620, -17780)], [pt(-2540, -22860), pt(2540, -22860)], [pt(0, 0), pt(0, -12700)]] }
+        "GNDD" | "PWR_BAR" => {
+            k.items.push((0, .List([kicad_sexpr.atom("rectangle"), place_tree("start", pt(-12700, -15240), true), place_tree("end", pt(12700, -20320), true), stroke_of(2540), fill_of(true)])))
+            lines = [[pt(0, 0), pt(0, -15240)]]
+        }
+        "PWR_TRIANGLE" => {
+            k.items.push((0, line_tree([pt(7620, 12700), pt(-7620, 12700), pt(0, 25400), pt(7620, 12700)], 0, true, true)))
+            lines = [[pt(0, 0), pt(0, 12700)]]
+            up = true
+        }
+        "VEE" | "VSS" => { lines = [[pt(-7620, -12700), pt(0, -25400)], [pt(0, -25400), pt(7620, -12700)], [pt(0, 0), pt(0, -25400)]] }
+        _ => {
+            k.items.push((0, ring_tree(pt(0, 20320), 6350, 0, false, true)))
+            lines = [[pt(0, 0), pt(0, 13970)]]
+            up = true
+        }
+    }
+    for l in lines { k.items.push((0, line_tree(l, 0, false, true))) }
+    k.pin(0, PlPin { name: style.clone(), number: "1", kind: "power_in" }, pt(0, 0), 0, if up { 90 } else { 270 }, true)
+    k
+}
+
+struct PlPlug { numbers: Vec<str> = [], units: Map<str, i64> }
+
+/// The design while it is made.
+pub struct PlDesign {
+    f: PlFile, stem: str, source: str, out: SchDesign, looks: Map<str, PlLook>, decals: Map<str, u64>, last: Map<str, u64>,
+    height: i64, label_height: i64, plugs: Map<str, PlPlug>, plugged: Set<str>, powered: Set<str>, linked: Set<str>, marks: u64 = 0, said: Vec<str> = [],
+}
+
+/// `U1-3` as `U1` and `3`, when what stands there is a number.
+fn pl_plug_of(name: str) -> Option<(str, str)> { let i = pl_suffix(name)?; if pl_digit(name, i + 1) { .Some((name[0..i].clone(), name[i + 1..name.len()].clone())) } else { .None } }
+/// `U1-A` as `U1`.
+fn pl_ungated(name: str) -> str { if pl_suffix(name) is .Some(i) && pl_alpha(name, i + 1) { name[0..i].clone() } else { name.clone() } }
+
+fn PlDesign.decal(d: PlDesign, name: str) -> Option<PlDecal> { let i = d.decals.lookup(name)?; .Some(d.f.decals[i].clone()) }
+
+/// Every pin of a connector that is placed by itself is a unit of it.
+fn PlDesign.gather_plugs(mut d: PlDesign, sheets: [i64]) {
+    for s in sheets {
+        for p in d.f.parts {
+            if p.sheet != s { continue }
+            let t = d.f.types.lookup(p.kind) ?? continue
+            if !t.connector { continue }
+            let (base, pin) = pl_plug_of(p.name) ?? continue
+            let plug = d.plugs.lookup(base) ?? PlPlug { units: Map.new() }
+            plug.numbers.push(pin)
+            d.plugs.insert(base, plug)
+        }
+    }
+    for base in d.plugs.keys() {
+        let plug = d.plugs.lookup(base) ?? continue
+        plug.numbers.sort_by() { a, b => int_or(a, 0).cmp(int_or(b, 0)) }
+        for i in 0..plug.numbers.len() { plug.units.insert(plug.numbers[i].clone(), i.to_i64() + 1) }
+        d.plugs.insert(base.clone(), plug)
+    }
+}
+
+/// The look for a part: its key in `looks`, its name in the library, and how it has units: 0 not, 1 gates, 2 pins of a connector.
+fn PlDesign.look_for(mut d: PlDesign, p: PlPart, kind: Option<PlType>) -> Option<(str, str, i64)> {
+    if kind is .Some(t) {
+        if t.gates.len() > 1 {
+            let key = "parttype:${t.name}"
+            if !d.looks.contains(key) {
+                let k = PlLook { numbers: true, names: true, units: t.gates.len().to_i64(), several: true }
+                for g in 0..t.gates.len() {
+                    let i = d.last.lookup(if t.gates[g].decals.is_empty() { "" } else { t.gates[g].decals[0].clone() }) ?? continue
+                    k.draw(d.f.decals[i], pl_gate_pins(d.f.decals[i].pins, t.gates[g]), g.to_i64() + 1, d.f.pen)
+                }
+                d.looks.insert(key.clone(), k)
+            }
+            return .Some((key, t.name.clone(), 1))
+        }
+        if t.gates.len() == 1 {
+            let g = t.gates[0]
+            let at = std.num.max(p.gate, 0).to_u64()
+            let name = if at < g.decals.len() { g.decals[at].clone() } else if !g.decals.is_empty() { g.decals[0].clone() } else { "" }
+            if d.decal(name) is .Some(decal) {
+                if t.connector && pl_plug_of(p.name) is .Some(b) {
+                    let key = "${t.name}:conn:${b.0}"
+                    if !d.looks.contains(key) {
+                        let plug = d.plugs.lookup(b.0) ?? PlPlug { units: Map.new() }
+                        let k = PlLook { numbers: true, names: false, units: plug.numbers.len().to_i64(), several: true }
+                        for u in 0..plug.numbers.len() {
+                            let one: Vec<PlPin> = []
+                            if !decal.pins.is_empty() {
+                                let q = decal.pins[0].clone()
+                                q.number = plug.numbers[u].clone()
+                                for x in g.pins { if x.id == q.number { if !x.kind.is_empty() { q.kind = pl_gate_kind(x.kind) }; if !x.name.is_empty() { q.name = x.name.clone() } } }
+                                one.push(q)
+                            }
+                            k.draw(decal, one, u.to_i64() + 1, d.f.pen)
+                        }
+                        d.looks.insert(key.clone(), k)
+                    }
+                    d.plugged.insert(b.0.clone())
+                    return .Some((key, "${t.name}_${b.0}", 2))
+                }
+                let key = "${t.name}:$name"
+                if !d.looks.contains(key) {
+                    let named = g.pins.any({ x => !x.name.is_empty() })
+                    let k = PlLook { numbers: named || t.connector, names: named }
+                    k.draw(decal, pl_gate_pins(decal.pins, g), 0, d.f.pen)
+                    d.looks.insert(key.clone(), k)
+                }
+                return .Some((key, name, 0))
+            }
+        } else if !t.variants.is_empty() {
+            let name = t.variant(p.gate).decal
+            if d.plain_look(name) { return .Some((name.clone(), name, 0)) }
+        }
+    }
+    if d.plain_look(p.kind) { return .Some((p.kind.clone(), p.kind.clone(), 0)) }
+    .None
+}
+
+/// The look of a decal by itself; false when the file has none of the name.
+fn PlDesign.plain_look(mut d: PlDesign, name: str) -> bool {
+    if d.looks.contains(name) { return true }
+    let decal = d.decal(name) ?? return false
+    let k = PlLook { numbers: false, names: false }
+    k.draw(decal, decal.pins, 0, d.f.pen)
+    d.looks.insert(name.clone(), k)
+    true
+}
+
+/// A place of the sheet.
+fn PlDesign.at(d: PlDesign, x: f64, y: f64) -> kicad_plot.P { pt(pl_near(x), d.height - pl_near(y)) }
+
+test "words, styles and power symbols of PADS" {
+    assert pl_header("*PADS-LOGIC-V9.0* x") && pl_header("*PADS-POWERLOGIC-V5.2-CP1250*") && !pl_header("*PADS-LOGIC-V9*") && !pl_header("*PADS-LOGIC-V9.0-*") && !pl_header("PADS-LOGIC-V9.0*")
+    assert pl_mark("*") is .None && pl_mark("**x") is .None && pl_section("*OFFPAGE REFS* a*") == "OFFPAGE REFS"
+    assert pl_style(255) == "solid" && pl_style(0) == "dash" && pl_style(-3) == "dot"
+    assert pl_justify(0) == (-1, 1) && pl_justify(3) == (1, -1) && pl_justify(12) == (0, 0) && pl_justify(6) == (0, -1)
+    assert pl_power_id("agnd") == "GND" && pl_power_id("+13V") == "VCC" && pl_power_id("-X") == "VEE" && pl_power_id("NET") == ""
+    assert PlVariant { decal: "+RAIL" }.power() == "PWR_BAR" && PlVariant { decal: "CHASSIS", kind: "G" }.power() == "Chassis" && PlVariant { decal: "+5V" }.power() == "VCC"
+    assert pl_ungated("U1-A") == "U1" && pl_ungated("J1-3") == "J1-3" && pl_plug_of("J1.3") is .Some(p) && p.0 == "J1" && p.1 == "3"
+    assert pl_net("/RESET") == "~{RESET}" && pl_net("${PL_ODD}\u{e9}") == "\u{e9}" && pl_plain("a$PL_ODD") == ""
+}

@@ -1,0 +1,641 @@
+namespace kicad_import
+
+// A PADS Logic schematic in ASCII, read into records as KiCad's PADS_SCH_PARSER does. Empty lines count, and so does the space at a line's ends.
+
+struct PlPoint { x: f64, y: f64, bow: bool = false, sweep: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0 }
+/// `kind`: `line`, `box`, `ring`.
+struct PlShape { kind: str = "line", width: f64 = 0.0, style: i64 = 255, full: bool = false, points: Vec<PlPoint> = [], x: f64 = 0.0, y: f64 = 0.0, radius: f64 = 0.0 }
+struct PlText { sheet: i64 = 0, x: i64, y: i64, turn: i64, just: i64 = 0, height: i64 = 0, pen: i64 = 0, text: str = "" }
+struct PlPin { name: str = "", number: str = "", x: f64 = 0.0, y: f64 = 0.0, kind: str = "unspecified", long: f64 = 200.0, turn: f64 = 0.0, side: i64 = 0, decal: str = "", look: str = "line" }
+struct PlDecal { name: str, only_pin: bool = false, shapes: Vec<PlShape> = [], texts: Vec<PlText> = [], pins: Vec<PlPin> = [] }
+/// `kind` is one letter, or nothing.
+struct PlGatePin { id: str = "", kind: str = "", name: str = "" }
+struct PlGate { decals: Vec<str> = [], pins: Vec<PlGatePin> = [] }
+struct PlVariant { decal: str = "", kind: str = "" }
+struct PlHidden { number: str = "", net: str = "" }
+struct PlType { name: str, category: str = "", connector: bool = false, keyword: str = "", variants: Vec<PlVariant> = [], gates: Vec<PlGate> = [], hidden: Vec<PlHidden> = [] }
+struct PlAttribute { name: str = "", value: str = "", x: f64 = 0.0, y: f64 = 0.0, turn: f64 = 0.0, just: i64 = 0, height: i64 = 0, pen: i64 = 0, size: f64 = 0.0, shown: bool = true }
+struct PlPart { name: str = "", kind: str = "", net: str = "", sheet: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, turn: f64 = 0.0, mirror: i64 = 0, gate: i64 = 0, attributes: Vec<PlAttribute> = [], given: Map<str, str> }
+struct PlWire { a: str, b: str, sheet: i64 = 0, points: Vec<PlPoint> = [] }
+struct PlSignal { name: str = "", wires: Vec<PlWire> = [] }
+/// A place where a net leaves its sheet, or a power symbol.
+struct PlPort { id: i64 = 0, name: str = "", kind: str = "", x: i64 = 0, y: i64 = 0, which: i64 = 0, sheet: i64 = 0 }
+struct PlDrawing { name: str, x: i64, y: i64, sheet: i64, shapes: Vec<PlShape> = [], texts: Vec<PlText> = [] }
+struct PlSheet { number: i64, name: str = "" }
+struct PlDot { x: i64, y: i64, sheet: i64 }
+
+struct PlFile {
+    lines: Vec<str>, at: u64 = 1, sheet: i64 = 0,
+    size: str = "", pen: f64 = 1.0, border: str = "", job: str = "", fields: Map<str, str>,
+    decals: Vec<PlDecal> = [], types: Map<str, PlType>, parts: Vec<PlPart> = [], signals: Vec<PlSignal> = [], ports: Vec<PlPort> = [], dots: Vec<PlDot> = [],
+    sheets: Vec<PlSheet> = [], texts: Vec<PlText> = [], drawings: Vec<PlDrawing> = [], turns: Map<str, (i64, i64)>,
+}
+
+/// Stands before each letter of a line that is no UTF-8.
+const PL_ODD: str = "\u{f8ff}"
+
+fn pl_lines(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, n): (u64, u64) = (0, data.len())
+    while from < n {
+        let end = from
+        while end < n && data[end] != '\n' { end += 1 }
+        let to = if end > from && data[end - 1] == '\r' { end - 1 } else { end }
+        if (try std.text.from_utf8_slice(data[from..to])).ok() is .Some(t) { out.push(t.clone()) } else {
+            let row = ""
+            let i = from
+            while i < to {
+                let k = i
+                while k < to && data[k] < 0x80 { k += 1 }
+                if k > i { row.push(western(data[i..k])) }
+                if k < to { row.push(PL_ODD); row.push(western(data[k..k + 1])); k += 1 }
+                i = k
+            }
+            out.push(move row)
+        }
+        from = end + 1
+    }
+    out
+}
+
+/// A text as KiCad takes it: nothing when it is no UTF-8.
+fn pl_plain(s: str) -> str { if s.contains(PL_ODD) { "" } else { s.clone() } }
+/// The name of a net, with a line above when it starts with a slash.
+fn pl_net(s: str) -> str {
+    let t = if s.contains(PL_ODD) { s.replace(PL_ODD, "") } else { s.clone() }
+    if t.starts_with("/") { "~{${t[1..t.len()]}}" } else { t }
+}
+
+fn pl_alpha(s: str, i: u64) -> bool { if i >= s.len() { return false }; let c = s.byte(i); (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn pl_digit(s: str, i: u64) -> bool { i < s.len() && is_digit(s.byte(i)) }
+
+fn pl_find(s: str, c: u8, from: u64) -> Option<u64> { for i in from..s.len() { if s.byte(i) == c { return .Some(i) } }; .None }
+
+/// Where the name of a section ends in `*NAME*`; nothing for any other line.
+fn pl_mark(s: str) -> Option<u64> {
+    if s.len() < 3 || s.byte(0) != '*' { return .None }
+    let end = pl_find(s, '*', 1)?
+    if end > 1 { .Some(end) } else { .None }
+}
+
+fn pl_section(s: str) -> str { if pl_mark(s) is .Some(end) { s[1..end].clone() } else { "" } }
+
+fn pl_trim(s: str) -> str { let i: u64 = 0; while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }; s[i..s.len()].clone() }
+
+/// `"name" value` of a line that starts with a quote.
+fn pl_pair(s: str) -> Option<(str, str)> {
+    let end = pl_find(s, '"', 1)?
+    .Some((s[1..end].clone(), pl_trim(s[end + 1..s.len()])))
+}
+
+/// What follows the words read so far.
+fn Scan.rest(s: Scan) -> str { if s.bad { "" } else { s.text[s.at..s.text.len()].clone() } }
+
+fn PlFile.more(f: PlFile) -> bool { f.at < f.lines.len() }
+fn PlFile.line(f: PlFile) -> str { f.lines[f.at].clone() }
+/// Whether the line is a section's head.
+fn PlFile.marked(f: PlFile) -> bool { pl_mark(f.lines[f.at]).is_some() }
+fn PlFile.ended(f: PlFile) -> bool { !f.more() || f.lines[f.at].is_empty() || f.marked() }
+
+/// Whether the file is one KiCad reads: `*PADS-LOGIC-V9.0*`, also `POWERLOGIC` and with a code page behind.
+fn pl_header(s: str) -> bool {
+    if s.is_empty() || s.byte(0) != '*' { return false }
+    let end = pl_find(s, '*', 1) ?? return false
+    let tag = s[1..end].clone()
+    let rest = if tag.starts_with("PADS-LOGIC-V") { tag[12..tag.len()].clone() } else if tag.starts_with("PADS-POWERLOGIC-V") { tag[17..tag.len()].clone() } else { return false }
+    let i: u64 = 0
+    while pl_digit(rest, i) { i += 1 }
+    if i == 0 || i >= rest.len() || rest.byte(i) != '.' { return false }
+    let k = i + 1
+    while pl_digit(rest, k) { k += 1 }
+    if k == i + 1 { return false }
+    if k == rest.len() { return true }
+    if rest.byte(k) != '-' || k + 1 == rest.len() { return false }
+    for j in k + 1..rest.len() { if !pl_alpha(rest, j) && !pl_digit(rest, j) { return false } }
+    true
+}
+
+/// Nothing when the head is not that of such a file.
+fn read_pl_file(data: [u8]) -> Option<PlFile> {
+    let f = PlFile { lines: pl_lines(data), fields: Map.new(), types: Map.new(), turns: Map.new() }
+    if f.lines.is_empty() || !pl_header(f.lines[0]) { return .None }
+    while f.more() {
+        let s = f.line()
+        f.at += 1
+        let end = pl_mark(s) ?? continue
+        match pl_section(s) {
+            "REMARK" => {}
+            "SCH" => f.settings(),
+            "CAM" | "MISC" => f.skip_braces(),
+            "FIELDS" => f.read_fields(),
+            "SHT" => {
+                let w = scan(s[end + 1..s.len()].clone())
+                f.sheet = w.int()
+                f.sheets.push(PlSheet { number: f.sheet, name: w.word() })
+            }
+            "CAE" => while f.more() && !f.marked() { f.at += 1 }
+            "TEXT" => f.read_texts(),
+            "LINES" => f.read_drawings(),
+            "CAEDECAL" => while f.more() && !f.marked() { if f.line().is_empty() { f.at += 1 } else { f.read_decal() } }
+            "PARTTYPE" => while f.more() && !f.marked() { if f.line().is_empty() { f.at += 1 } else { f.read_type() } }
+            "PART" => while f.more() && !f.marked() { if pl_alpha(f.line(), 0) { f.read_part() } else { f.at += 1 } }
+            "OFFPAGE REFS" => f.read_ports(),
+            "TIEDOTS" => while f.more() && !f.marked() {
+                let t = f.line()
+                f.at += 1
+                if !t.starts_with("@@@D") { continue }
+                let w = scan(t)
+                let _ = w.word()
+                f.dots.push(PlDot { x: w.int(), y: w.int(), sheet: f.sheet })
+            }
+            "CONNECTION" => while f.more() {
+                if !f.marked() { f.at += 1; continue }
+                if pl_section(f.line()) != "SIGNAL" { break }
+                f.read_signal()
+            }
+            "NETNAMES" => while f.more() && !f.marked() {
+                let w = scan(f.line())
+                f.at += 1
+                let (_, anchor) = (w.word(), w.word())
+                if !anchor.is_empty() { f.turns.insert(anchor, (w.int(), w.int())) }
+            }
+            "END" => break,
+            _ => {}
+        }
+    }
+    f.pin_lengths()
+    for i in 0..f.parts.len() { for k in 0..f.parts[i].attributes.len() {
+        let a = f.parts[i].attributes[k].clone()
+        if !a.value.is_empty() { continue }
+        f.parts[i].attributes[k].value = if a.name == "Ref.Des." { f.parts[i].name.clone() } else { f.parts[i].given.lookup(a.name) ?? "" }
+    } }
+    .Some(f)
+}
+
+fn PlFile.settings(mut f: PlFile) {
+    while f.more() && !f.marked() {
+        let s = f.line()
+        f.at += 1
+        let w = scan(s)
+        match w.word() {
+            "SHEET" => {
+                let t = w.word()
+                if t.starts_with("SIZE") { f.size = if t == "SIZE" { w.word() } else { t[4..t.len()].clone() } }
+            }
+            "LINEWIDTH" => { f.pen = w.real(f.pen) }
+            "BORDER" => { let t = w.word(); f.border = if t == "NAME" { w.word() } else { t } }
+            "JOBNAME" => {
+                let t = pl_trim(w.rest())
+                if t.is_empty() { continue }
+                f.job = if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..t.len() - 1].clone() } else { t }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn PlFile.skip_braces(mut f: PlFile) {
+    let (depth, seen) = (0i64, false)
+    while f.more() {
+        let s = f.line()
+        for i in 0..s.len() { if s.byte(i) == '{' { depth += 1; seen = true } else if s.byte(i) == '}' { depth -= 1 } }
+        if !seen && f.marked() { return }
+        f.at += 1
+        if seen && depth <= 0 { return }
+    }
+}
+
+fn PlFile.read_fields(mut f: PlFile) {
+    while f.more() && !f.marked() {
+        let s = f.line()
+        f.at += 1
+        if s.starts_with("\"") && pl_pair(s) is .Some(p) { f.fields.insert(p.0, p.1) }
+    }
+}
+
+/// A text: the line with its place, already at hand as `s`, and the next one with its letters.
+fn PlFile.read_text(mut f: PlFile, s: str) -> PlText {
+    let w = scan(s)
+    let t = PlText { sheet: f.sheet, x: w.int(), y: w.int(), turn: w.int(), just: w.int(), height: w.int(), pen: w.int() }
+    f.at += 1
+    if f.more() { t.text = f.line(); f.at += 1 }
+    t
+}
+
+fn PlFile.read_texts(mut f: PlFile) {
+    while f.more() {
+        let s = f.line()
+        if s.is_empty() { f.at += 1; continue }
+        if f.marked() { return }
+        f.texts.push(f.read_text(s))
+    }
+}
+
+fn first_word(s: str) -> str { let w = scan(s); w.word() }
+
+fn pl_drawing_head(s: str) -> bool { if !s.contains("LINES") { return false }; let w = scan(s); let _ = w.word(); w.word() == "LINES" }
+
+fn PlFile.read_drawings(mut f: PlFile) {
+    while f.more() {
+        if !f.line().is_empty() && f.marked() { return }
+        if !pl_drawing_head(f.line()) { f.at += 1; continue }
+        let w = scan(f.line())
+        let (name, _) = (w.word(), w.word())
+        let d = PlDrawing { name, x: w.int(), y: w.int(), sheet: f.sheet }
+        f.at += 1
+        while f.more() {
+            let s = f.line()
+            if s.is_empty() { f.at += 1; continue }
+            if f.marked() || pl_drawing_head(s) { break }
+            let first = first_word(s)
+            if first is "OPEN" | "CLOSED" | "CIRCLE" | "COPCLS" { d.shapes.push(f.read_shape()); continue }
+            let number = !first.is_empty() && (pl_digit(first, 0) || first.starts_with("-") || first.starts_with("+"))
+            if number && s.contains("\"") { d.texts.push(f.read_text(s)); continue }
+            f.at += 1
+        }
+        f.drawings.push(d)
+    }
+}
+
+/// A line, box or ring with its points.
+fn PlFile.read_shape(mut f: PlFile) -> PlShape {
+    let w = scan(f.line())
+    f.at += 1
+    let kind = w.word()
+    let count = w.int()
+    let g = PlShape { width: w.int().to_f64(), style: w.int(255) }
+    match kind { "CLOSED" => { g.kind = "box" }, "CIRCLE" => { g.kind = "ring" }, "COPCLS" => { g.kind = "box"; g.full = true }, _ => {} }
+    let k: i64 = 0
+    while k < count && !f.ended() {
+        let p = scan(f.line())
+        f.at += 1
+        k += 1
+        let q = PlPoint { x: p.real(), y: p.real() }
+        let extra: Vec<str> = []
+        while p.more() { extra.push(p.word()) }
+        if extra.len() >= 6 {
+            let v: Vec<f64> = []
+            for e in extra { v.push(start_real(e, 0.0)) }
+            q.bow = true
+            q.sweep = v[1]
+            q.cx = (v[2] + v[4]) / 2.0
+            q.cy = (v[3] + v[5]) / 2.0
+        }
+        g.points.push(q)
+    }
+    if g.kind == "box" && g.points.len() >= 4 {
+        let (xs, ys): (Vec<f64>, Vec<f64>) = ([], [])
+        for p in g.points {
+            if !xs.any({ v => v == p.x }) { xs.push(p.x) }
+            if !ys.any({ v => v == p.y }) { ys.push(p.y) }
+        }
+        if xs.len() == 2 && ys.len() == 2 {
+            g.points = [PlPoint { x: std.num.min(xs[0], xs[1]), y: std.num.min(ys[0], ys[1]) }, PlPoint { x: std.num.max(xs[0], xs[1]), y: std.num.max(ys[0], ys[1]) }]
+        } else { g.kind = "line" }
+    }
+    if g.kind == "ring" && g.points.len() == 2 {
+        let (a, b) = (g.points[0], g.points[1])
+        g.x = (a.x + b.x) / 2.0
+        g.y = (a.y + b.y) / 2.0
+        g.radius = std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) / 2.0
+    }
+    g
+}
+
+fn pl_pin_kind(s: str) -> str {
+    match lower_text(s) {
+        "i" | "in" | "input" | "l" => "input", "o" | "out" | "output" | "s" => "output", "b" | "bi" | "bidir" | "bidirectional" => "bidirectional",
+        "t" | "tri" | "tristate" => "tri_state", "oc" | "opencollector" => "open_collector", "oe" | "openemitter" => "open_emitter",
+        "p" | "pwr" | "power" | "g" => "power_in", "pas" | "passive" => "passive", _ => "unspecified",
+    }
+}
+
+/// The name of a font, in quotes or not.
+fn PlFile.skip_font(mut f: PlFile) {
+    if !f.more() { return }
+    let s = f.line()
+    if s.is_empty() { return }
+    if s.len() >= 2 && s.byte(0) == '"' { f.at += 1; return }
+    let c = s.byte(0)
+    if is_digit(c) || c == '-' || c == '+' || c == '.' || c == '*' || c == '"' { return }
+    if s.split(" ")[0] is "OPEN" | "CLOSED" | "CIRCLE" | "COPCLS" { return }
+    if (c == 'T' || c == 'P') && s.len() > 1 && (pl_digit(s, 1) || s.byte(1) == '-') { return }
+    f.at += 1
+}
+
+fn PlFile.read_decal(mut f: PlFile) {
+    let w = scan(f.line())
+    f.at += 1
+    let d = PlDecal { name: w.word() }
+    if d.name.is_empty() { return }
+    let words: Vec<str> = []
+    while w.more() { words.push(w.word()) }
+    if words.len() < 12 {
+        if words.len() >= 3 { f.simple_decal(mut d, int_or(words[0], 0), int_or(words[1], 0)) }
+        f.decals.push(d)
+        return
+    }
+    let (notes, pieces, pins) = (int_or(words[6], 0), int_or(words[7], 0), int_or(words[9], 0))
+    d.only_pin = int_or(words[11], 0) != 0
+    if f.more() && f.line().starts_with("TIMESTAMP") { f.at += 1 }
+    f.skip_font()
+    f.skip_font()
+    let k: i64 = 0
+    while k < notes && f.at + 1 < f.lines.len() { f.at += 2; k += 1 }
+    k = 0
+    while k < pieces && f.more() {
+        if f.line().is_empty() { f.at += 1; continue }
+        let g = f.read_shape()
+        k += 1
+        if g.kind == "ring" || g.points.len() >= 2 { d.shapes.push(g) }
+    }
+    while !f.ended() {
+        let s = f.line()
+        if s.len() > 1 && s.byte(0) == 'T' && (pl_digit(s, 1) || s.byte(1) == '-') { break }
+        d.texts.push(f.read_text(s))
+    }
+    k = 0
+    while k < pins && f.more() {
+        let s = f.line()
+        if s.is_empty() { f.at += 1; continue }
+        if f.marked() { break }
+        k += 1
+        let p = PlPin { number: "$k" }
+        if s.len() > 1 && s.byte(0) == 'T' {
+            let t = scan(s[1..s.len()].clone())
+            p.x = t.int().to_f64()
+            p.y = t.int().to_f64()
+            p.turn = t.int().to_f64()
+            p.side = t.int()
+            for _ in 0..8 { let _ = t.int() }
+            p.decal = t.word()
+            if p.decal is "PCLK" | "PCLKB" | "PINCLK" | "PINCLKB" { p.look = "clock" }
+            if p.decal is "PINB" | "PINORB" | "PCLKB" | "PINIEB" | "PINCLKB" { p.look = "inverted" }
+            if p.decal.is_empty() { p.long = 0.0 } else if p.decal.contains("SHORT") { p.long = 100.0 } else if p.decal.contains("LONG") { p.long = 300.0 }
+        }
+        f.at += 1
+        if f.more() { let q = f.line(); if q.len() > 1 && q.byte(0) == 'P' { f.at += 1 } }
+        d.pins.push(p)
+    }
+    f.decals.push(d)
+}
+
+/// A decal in the short form that has its pins' numbers and names.
+fn PlFile.simple_decal(mut f: PlFile, mut d: PlDecal, pieces: i64, pins: i64) {
+    let k: i64 = 0
+    while k < pieces && !f.ended() {
+        let w = scan(f.line())
+        f.at += 1
+        k += 1
+        let g = PlShape {}
+        let kind = w.word()
+        if kind == "CIRCLE" { g.kind = "ring"; g.x = w.real(); g.y = w.real(); g.radius = w.real(); g.width = w.real() }
+        else if kind is "OPEN" | "LINE" | "CLOSED" | "RECT" {
+            if kind is "CLOSED" | "RECT" { g.kind = "box" }
+            let (a, b) = (PlPoint { x: w.real(), y: w.real() }, PlPoint { x: w.real(), y: w.real() })
+            g.points = [a, b]
+            g.width = w.real()
+        }
+        d.shapes.push(g)
+    }
+    k = 0
+    while k < pins && !f.ended() {
+        let w = scan(f.line())
+        f.at += 1
+        k += 1
+        let p = PlPin { x: w.real(), y: w.real(), turn: w.real(), long: w.real(200.0), number: w.word(), name: w.word() }
+        if w.more() { p.kind = pl_pin_kind(w.word()) }
+        d.pins.push(p)
+    }
+}
+
+/// Pins are as long as the first line of the decal they name.
+fn PlFile.pin_lengths(mut f: PlFile) {
+    let long: Map<str, f64> = Map.new()
+    for d in f.decals {
+        if !d.only_pin { continue }
+        for g in d.shapes {
+            if g.kind != "line" || g.points.len() < 2 { continue }
+            let (a, b) = (g.points[0], g.points[g.points.len() - 1])
+            long.insert(d.name.clone(), std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)))
+            break
+        }
+    }
+    for i in 0..f.decals.len() {
+        if f.decals[i].only_pin { continue }
+        for k in 0..f.decals[i].pins.len() {
+            let name = f.decals[i].pins[k].decal.clone()
+            if !name.is_empty() && long.lookup(name) is .Some(v) { f.decals[i].pins[k].long = v }
+        }
+    }
+}
+
+fn pl_letter(s: str) -> str { if s.is_empty() { "" } else { s[0..1].clone() } }
+
+fn PlFile.read_type(mut f: PlFile) {
+    let w = scan(f.line())
+    f.at += 1
+    let t = PlType { name: w.word(), category: w.word() }
+    if t.name.is_empty() { return }
+    t.connector = t.category is "CN" | "CON"
+    if f.more() && f.line().starts_with("TIMESTAMP") { f.at += 1 }
+    let special = t.name is "$$GND_SYMS" | "$$PWR_SYMS" | "$$OSR_SYMS"
+    let gated = f.more() && f.line().len() >= 3 && f.line().starts_with("G:")
+    if special && !gated {
+        if f.more() {
+            let s = scan(f.line())
+            f.at += 1
+            t.keyword = s.word()
+            let (n, k) = (s.int(), 0i64)
+            while k < n && f.more() { let v = scan(f.line()); f.at += 1; k += 1; t.variants.push(PlVariant { decal: v.word(), kind: v.word() }) }
+        }
+        f.types.insert(t.name.clone(), t)
+        return
+    }
+    if special && f.more() { t.keyword = t.name[1..4].clone() }
+    while !f.ended() {
+        let s = scan(f.line())
+        let word = s.word()
+        if word == "GATE" || word == "CONN" {
+            let plug = word == "CONN"
+            let (decals, pins) = (s.int(), s.int())
+            f.at += 1
+            if plug { t.connector = true }
+            let g = PlGate {}
+            let k: i64 = 0
+            while k < decals && !f.ended() { g.decals.push(if plug { first_word(f.line()) } else { f.line() }); f.at += 1; k += 1 }
+            k = 0
+            while k < pins && !f.ended() {
+                let p = scan(f.line())
+                f.at += 1
+                k += 1
+                let id = p.word()
+                let _ = p.int()
+                let kind = pl_letter(p.word())
+                g.pins.push(PlGatePin { id, kind, name: if plug { "" } else { p.word() } })
+            }
+            t.gates.push(g)
+        } else if word.len() >= 3 && word.starts_with("G:") {
+            let g = PlGate {}
+            let names = word[2..word.len()].clone()
+            for n in names.split(":") { if !n.is_empty() { g.decals.push(n.clone()) } }
+            let (_, pins) = (s.int(), s.int())
+            f.at += 1
+            while g.pins.len().to_i64() < pins && !f.ended() {
+                let line = f.line()
+                if line.starts_with("G:") || line.starts_with("SIGPIN") { break }
+                f.at += 1
+                let p = scan(line)
+                while p.more() && g.pins.len().to_i64() < pins {
+                    let one = p.word()
+                    let bits = one.split(".")
+                    g.pins.push(PlGatePin { id: bits[0].clone(), kind: if bits.len() > 2 { pl_letter(bits[2]) } else { "" }, name: if bits.len() > 3 { bits[3].clone() } else { "" } })
+                }
+            }
+            if special { t.variants.push(PlVariant { decal: if g.decals.is_empty() { "" } else { g.decals[0].clone() }, kind: if g.pins.is_empty() { "" } else { g.pins[0].kind.clone() } }) }
+            t.gates.push(g)
+        } else {
+            f.at += 1
+            if word != "SIGPIN" { continue }
+            let one = s.word()
+            if !one.contains(".") { t.hidden.push(PlHidden { number: one, net: s.word() }); continue }
+            let bits = one.split(".")
+            // A text that ends with the dot has nothing behind it.
+            let n = if bits[bits.len() - 1].is_empty() { bits.len() - 1 } else { bits.len() }
+            t.hidden.push(PlHidden { number: bits[0].clone(), net: if n >= 3 { bits[n - 1].clone() } else { "" } })
+        }
+    }
+    f.types.insert(t.name.clone(), t)
+}
+
+/// Where the letter or number of a gate or pin stands in `U1-A`.
+fn pl_suffix(name: str) -> Option<u64> {
+    let at = (try name.rfind("-")).ok()
+    if at is .None { at = (try name.rfind(".")).ok() }
+    let i = at?
+    if i + 1 < name.len() { .Some(i) } else { .None }
+}
+
+fn PlFile.read_part(mut f: PlFile) {
+    let head = f.line()
+    let w = scan(head)
+    f.at += 1
+    let p = PlPart { name: w.word(), kind: w.word(), given: Map.new(), sheet: f.sheet }
+    let x = w.int()
+    let turn: i64 = 0
+    if w.bad {
+        w.bad = false
+        p.net = p.kind.clone()
+        p.kind = w.word()
+        x = w.int()
+    }
+    p.x = x.to_f64()
+    p.y = w.int().to_f64()
+    turn = w.int()
+    p.mirror = w.int()
+    p.turn = match turn { 1 => 90.0, 2 => 180.0, 3 => 270.0, _ => turn.to_f64() }
+    let (notes, values): (i64, i64) = (0, 0)
+    if !p.net.is_empty() { let v = w.int(); if !w.bad { p.gate = v } }
+    else {
+        for _ in 0..4 { let _ = w.int() }
+        let (a, b, _, _, gate, _) = (w.int(), w.int(), w.int(), w.int(), w.int(), w.int())
+        if !w.bad { notes = a; values = b; p.gate = gate } else {
+            let v = scan(head)
+            let (_, _, _, _) = (v.word(), v.word(), v.int(), v.int())
+            p.turn = v.real()
+            if v.more() { if v.word() is "M" | "Y" | "1" { p.mirror = 1 } }
+        }
+    }
+    if pl_suffix(p.name) is .Some(i) && pl_alpha(p.name, i + 1) && p.gate == 0 {
+        let c = p.name.byte(i + 1)
+        p.gate = (if c >= 'a' { c - 'a' } else { c - 'A' }).to_i64()
+    }
+    if notes > 0 || values > 0 { f.part_notes(mut p, notes, values) } else { f.part_marks(mut p) }
+    if !p.name.is_empty() { f.parts.push(p) }
+}
+
+fn PlFile.part_notes(mut f: PlFile, mut p: PlPart, notes: i64, values: i64) {
+    for _ in 0..2 { if f.more() && f.line().len() >= 2 && f.line().starts_with("\"") { f.at += 1 } }
+    let k: i64 = 0
+    while k < notes && f.at + 1 < f.lines.len() {
+        let w = scan(f.line())
+        let a = PlAttribute { x: w.int().to_f64(), y: w.int().to_f64(), turn: w.int().to_f64(), just: w.int(), height: w.int(), pen: w.int() }
+        a.size = a.height.to_f64()
+        a.shown = (w.int() & 8) == 0
+        a.name = f.lines[f.at + 1].clone()
+        f.at += 2
+        k += 1
+        p.attributes.push(a)
+    }
+    k = 0
+    while k < values && f.more() {
+        if pl_digit(f.line(), 0) { f.at += 1 }
+        if !f.more() { break }
+        let s = f.line()
+        if s.len() > 2 && s.starts_with("\"") && pl_pair(s) is .Some(v) { p.given.insert(v.0, v.1) }
+        f.at += 1
+        k += 1
+    }
+    for i in 0..p.attributes.len() { if p.given.lookup(p.attributes[i].name) is .Some(v) { p.attributes[i].value = v } }
+    while !f.ended() && !pl_alpha(f.line(), 0) { f.at += 1 }
+}
+
+/// The attributes of the short form: `@NAME "value" x y turn size shown`.
+fn PlFile.part_marks(mut f: PlFile, mut p: PlPart) {
+    while !f.ended() {
+        let s = f.line()
+        if pl_alpha(s, 0) { return }
+        f.at += 1
+        if !s.starts_with("@") { continue }
+        let w = scan(s[1..s.len()].clone())
+        let a = PlAttribute { name: w.word() }
+        let rest = pl_trim(w.rest())
+        if !rest.is_empty() {
+            let v = scan(rest)
+            if rest.starts_with("\"") {
+                if pl_find(rest, '"', 1) is .Some(end) { a.value = rest[1..end].clone(); v = scan(rest[end + 1..rest.len()].clone()) }
+            } else { a.value = v.word() }
+            a.x = v.real()
+            a.y = v.real()
+            a.turn = v.real()
+            a.size = v.real()
+            if v.more() { a.shown = !(v.word() is "N" | "0" | "H") }
+        }
+        p.attributes.push(a)
+    }
+}
+
+fn PlFile.read_ports(mut f: PlFile) {
+    while f.more() && !f.marked() {
+        let s = f.line()
+        f.at += 1
+        if !s.starts_with("@@@O") { continue }
+        let w = scan(s)
+        let mark = w.word()
+        let p = PlPort { id: if mark.len() > 4 { int_or(mark[4..mark.len()], 0) } else { 0 }, name: w.word(), kind: w.word(), x: w.int(), y: w.int(), sheet: f.sheet }
+        let (_, _) = (w.int(), w.int())
+        p.which = w.int()
+        f.ports.push(p)
+    }
+}
+
+fn PlFile.read_signal(mut f: PlFile) {
+    let s = f.line()
+    f.at += 1
+    let w = scan(s[(pl_mark(s) ?? 0) + 1..s.len()].clone())
+    let g = PlSignal { name: w.word() }
+    let (_, more) = (w.int(), w.int())
+    if more == 1 && f.more() && (f.line().contains("\"FUNCTION\"") || f.line().starts_with("FUNCTION")) { f.at += 1 }
+    while f.more() {
+        if f.line().is_empty() { f.at += 1; continue }
+        if f.marked() { break }
+        let v = scan(f.line())
+        f.at += 1
+        let one = PlWire { a: v.word(), b: v.word(), sheet: f.sheet }
+        if one.a.is_empty() || one.b.is_empty() { continue }
+        let (n, k) = (v.int(), 0i64)
+        while k < n && !f.ended() { let q = scan(f.line()); f.at += 1; k += 1; one.points.push(PlPoint { x: q.real(), y: q.real() }) }
+        g.wires.push(one)
+    }
+    if !g.name.is_empty() { f.signals.push(g) }
+}
