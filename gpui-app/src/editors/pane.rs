@@ -1074,6 +1074,7 @@ pub struct KicadBloodPane {
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    spice_run_seq: u64,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
     placing: Option<origins::Origin>,
@@ -1349,6 +1350,7 @@ impl KicadBloodPane {
             bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
+            spice_run_seq: 0,
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
@@ -2923,6 +2925,8 @@ impl KicadBloodPane {
         if self.spice_sim.is_open {
             if k.key == "escape" {
                 self.spice_sim.is_open = false;
+                self.spice_sim.running = false;
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
             }
             return;
@@ -3434,6 +3438,15 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
+                        let root = self.schematic_root_path();
+                        if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
+                            self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                            self.spice_sim.source_schematic = root;
+                            self.spice_sim.deck.clear();
+                            self.spice_sim.result = None;
+                            self.spice_sim.error = None;
+                            self.spice_sim.running = false;
+                        }
                         if self.spice_sim.open() {
                             let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
                             cx.spawn(async move |this, cx| {
@@ -5516,6 +5529,18 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    fn collect_unsaved_schematic_sheets(&self) -> Vec<(PathBuf, String)> {
+        crate::engine::unsaved_files()
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"))
+            })
+            .filter_map(|p| crate::engine::text_of(&p).ok().map(|text| (p, text)))
+            .collect()
+    }
+
     fn handle_spice_action(
         &mut self,
         action: SpiceSimAction,
@@ -5525,10 +5550,16 @@ impl KicadBloodPane {
         match action {
             SpiceSimAction::Close => {
                 self.spice_sim.is_open = false;
+                self.spice_sim.running = false;
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
             }
             SpiceSimAction::SetAnalysis(a) => {
                 self.spice_sim.set_analysis(a);
+                if self.spice_sim.running {
+                    self.spice_sim.running = false;
+                    self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                }
             }
             SpiceSimAction::ToggleTrace(idx) => {
                 if let Some(res) = self.spice_sim.result.as_mut() {
@@ -5538,11 +5569,83 @@ impl KicadBloodPane {
                 }
             }
             SpiceSimAction::RunSimulation => {
+                let Some(root) = self.schematic_root_path() else {
+                    self.spice_sim.set_load_error(
+                        None,
+                        "Open a schematic first to run SPICE simulation.".into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                let unsaved = self.collect_unsaved_schematic_sheets();
+                let cli = find_blood_cli();
+                let analysis = self.spice_sim.analysis;
+                let first_load = self.spice_sim.deck.trim().is_empty()
+                    || self.spice_sim.source_schematic.as_deref() != Some(root.as_path());
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                let seq = self.spice_run_seq;
+                self.spice_sim.source_schematic = Some(root.clone());
+                self.spice_sim.running = true;
                 self.spice_sim.error = None;
-                match schematic_dialogs::run_ngspice(&self.spice_sim.deck) {
-                    Ok(res) => self.spice_sim.result = Some(res),
-                    Err(e) => self.spice_sim.error = Some(e),
-                }
+
+                let work = cx.background_executor().spawn(async move {
+                    let raw_deck = schematic_dialogs::export_schematic_spice_deck(
+                        &root,
+                        &unsaved,
+                        cli.as_deref(),
+                    )?;
+                    let (final_analysis, deck) = if first_load {
+                        if let Some(detected) = schematic_dialogs::detect_deck_analysis(&raw_deck) {
+                            let has_print = raw_deck.lines().any(|l| {
+                                l.split_whitespace()
+                                    .next()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(".print"))
+                            });
+                            let prepared = if has_print {
+                                raw_deck
+                            } else {
+                                schematic_dialogs::apply_analysis_to_deck(&raw_deck, detected)
+                            };
+                            (detected, prepared)
+                        } else {
+                            (
+                                analysis,
+                                schematic_dialogs::apply_analysis_to_deck(&raw_deck, analysis),
+                            )
+                        }
+                    } else {
+                        (
+                            analysis,
+                            schematic_dialogs::apply_analysis_to_deck(&raw_deck, analysis),
+                        )
+                    };
+                    let run_res = schematic_dialogs::run_ngspice_in(&deck, root.parent());
+                    Ok::<_, String>((root, final_analysis, deck, run_res))
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = work.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.spice_run_seq != seq {
+                            return;
+                        }
+                        match outcome {
+                            Ok((root, final_analysis, deck, run_res)) => {
+                                this.spice_sim.source_schematic = Some(root);
+                                this.spice_sim.analysis = final_analysis;
+                                this.spice_sim.deck = deck;
+                                this.spice_sim.set_run_result(run_res);
+                            }
+                            Err(err) => {
+                                this.spice_sim.set_load_error(
+                                    this.spice_sim.source_schematic.clone(),
+                                    err,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         cx.notify();
