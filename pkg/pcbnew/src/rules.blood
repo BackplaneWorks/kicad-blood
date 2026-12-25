@@ -466,53 +466,34 @@ pub fn mate_name(net: str) -> Option<str> {
 
 priv fn assignment_text(v: view std.json.Value, key: str) -> str {
     let .Some(q) = v.get_view(key) else { return "" }
-    (q.as_str() ?? "").trim()
+    q.as_str() ?? ""
 }
 
-// Build comparisons from literal operands. Only CUSTOM contains rule syntax.
-priv fn assignment_term(mut r: Rules, key: str, a: str, b: str) -> u64 {
-    if a.is_empty() { return NONE }
-    if key == "CUSTOM" {
-        let m = whole(mut r, a)
-        if !m.bad.is_empty() || !m.odd.is_empty() {
-            r.notes.push("invalid component class expression: $a")
-            return put(mut r, Node { op: .Num, num: 0.0, args: [] })
+// One condition in the words of a design rule, or nothing where it says nothing (GetAssignmentInDRCLanguage).
+priv fn assignment_term(key: str, given: str, second: str) -> str {
+    let kind = key.split("-")[0].clone()
+    if kind == "SIDE" { return if given == "Any" { "" } else { "( A.Layer == '${if given == "Front" { "F.Cu" } else { "B.Cu" }}' )" } }
+    let a = "${given.trim()}"
+    if a.is_empty() { return "" }
+    match kind {
+        "FOOTPRINT" => "( A.Library_Link == '$a' )"
+        "ROTATION" => {
+            let digits = if a.starts_with("+") { a[1..a.len()].clone() } else { a.clone() }
+            if (try std.num.parse_i64(digits)).ok() is .None { "" } else { "( A.Orientation == $a deg )" }
         }
-        return m.root
-    }
-    if key == "REFERENCE" {
-        let prop = put(mut r, Node { op: .Prop, text: "reference", args: [] })
-        let any = NONE
-        for part in a.split(",") {
-            let lit = put(mut r, Node { op: .Str, text: part.trim(), args: [] })
-            let term = two(mut r, .Eq, prop, lit)
-            any = if any == NONE { term } else { two(mut r, .Or, any, term) }
+        "FOOTPRINT_FIELD" => {
+            let b = "${second.trim()}"
+            if b.is_empty() { "" } else { "( A.getField('$a') == '$b' )" }
         }
-        return any
+        "CUSTOM" => "( $a )"
+        "SHEET_NAME" => "( A.memberOfSheet('$a') )"
+        // What KiCad does not know counts as a reference.
+        _ => {
+            let terms: Vec<str> = []
+            for part in a.split(",") { terms.push("A.Reference == '${part.trim()}'") }
+            "( ${std.text.join(terms, " || ")} )"
+        }
     }
-    if key == "FOOTPRINT_FIELD" || key == "SHEET_NAME" {
-        let lit = put(mut r, Node { op: .Str, text: a.clone(), args: [] })
-        if key == "SHEET_NAME" { return put(mut r, Node { op: .Call, text: "memberofsheet", args: [lit] }) }
-        if b.is_empty() { return NONE }
-        let prop = put(mut r, Node { op: .Call, text: "getfield", args: [lit] })
-        let target = put(mut r, Node { op: .Str, text: b.clone(), args: [] })
-        return two(mut r, .Eq, prop, target)
-    }
-    let prop = NONE
-    let lit = NONE
-    if key == "ROTATION" {
-        let parsed: Option<i64> = try std.num.parse_i64(a)
-        let .Some(angle) = parsed else { return NONE }
-        prop = put(mut r, Node { op: .Prop, text: "orientation", args: [] })
-        lit = put(mut r, Node { op: .Num, num: angle.to_f64(), args: [] })
-    } else if key == "SIDE" && a != "Any" {
-        prop = put(mut r, Node { op: .Prop, text: "layer", args: [] })
-        lit = put(mut r, Node { op: .Str, text: if a == "Front" { "F.Cu" } else { "B.Cu" }, args: [] })
-    } else if key == "FOOTPRINT" {
-        prop = put(mut r, Node { op: .Prop, text: "library link", args: [] })
-        lit = put(mut r, Node { op: .Str, text: a.clone(), args: [] })
-    } else { return NONE }
-    two(mut r, .Eq, prop, lit)
 }
 
 // Retain board-authored classes when the project changes. Dynamic
@@ -520,31 +501,50 @@ priv fn assignment_term(mut r: Rules, key: str, a: str, b: str) -> u64 {
 priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
     for fp in b.fps { r.component_classes.push(fp.classes.clone()) }
     let .Some(settings) = root.get_view("component_class_settings") else { return }
+    let wanted: Vec<(str, str)> = []
+    if settings.get_view("assignments") is .Some(rows) {
+        for j in 0..rows.len() {
+            let .Some(row) = rows.at_view(j) else { continue }
+            let terms: Vec<str> = []
+            if row.get_view("conditions") is .Some(q) {
+                if q is .Object { keys, values } {
+                    for k in 0..keys.len() {
+                        let term = assignment_term(keys[k], assignment_text(values[k], "primary"), assignment_text(values[k], "secondary"))
+                        if !term.is_empty() { terms.push(term) }
+                    }
+                }
+            }
+            let all = assignment_text(row, "conditions_operator") == "ALL"
+            wanted.push((assignment_text(row, "component_class"), std.text.join(terms, if all { " && " } else { " || " })))
+        }
+    }
     let sheets = false
     if settings.get_view("sheet_component_classes") is .Some(q) {
         if q.get_view("enabled") is .Some(e) { sheets = e.as_bool() ?? false }
     }
-    let terms: Vec<(str,u64)> = []
-    if settings.get_view("assignments") is .Some(rows) {
-        for j in 0..rows.len() {
-            let .Some(row) = rows.at_view(j) else { continue }
-            let name = assignment_text(row,"component_class")
-            if name.is_empty() { continue }
-            let op = if assignment_text(row,"conditions_operator") == "ALL" { Op.And } else { Op.Or }
-            let predicate = NONE
-            if row.get_view("conditions") is .Some(q) {
-                if q is .Object { keys, values } {
-                    for k in 0..keys.len() {
-                        let a = assignment_text(values[k],"primary")
-                        let v = assignment_text(values[k],"secondary")
-                        let node = assignment_term(mut r,keys[k],a,v)
-                        if node == NONE { continue }
-                        predicate = if predicate == NONE { node } else { two(mut r,op,predicate,node) }
-                    }
-                }
-            }
-            terms.push((name,predicate))
+    if sheets {
+        let seen: Set<str> = Set.new()
+        for fp in b.fps {
+            if fp.sheet.is_empty() || fp.sheet == "/" || !seen.insert(fp.sheet.clone()) { continue }
+            let name = fp.sheet.replace("\"", "").replace("'", "")
+            wanted.push((name.clone(), assignment_term("SHEET_NAME", name, "")))
         }
+    }
+    if wanted.is_empty() { return }
+    let terms: Vec<(str, u64)> = []
+    for x in wanted {
+        // One that KiCad cannot read takes all others with it, without a word.
+        let bad = x.0.is_empty()
+        for part in [x.0.clone(), x.1.clone()] { if part.contains("\"") || part.contains(r"${") { bad = true } }
+        let when = NONE
+        if !bad && !x.1.is_empty() {
+            let m = whole(mut r, x.1)
+            when = m.root
+            bad = !m.bad.is_empty() || !m.odd.is_empty()
+        }
+        // Not a note: nothing is left unread here, and the router refuses boards whose rules have notes.
+        if bad { return }
+        terms.push((x.0.clone(), when))
     }
     fill(mut r, b)
     fill_custom(mut r, b)
@@ -554,9 +554,8 @@ priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Va
         let names = fp.classes.clone()
         let c = Case { kind: .Assertion, a: fp.item, b: NONE, layer: if fp.back { 2 } else { 0 } }
         for t in terms {
-            if (t.1 == NONE || holds(r,b,t.1,c)) && !names.contains(t.0) { names.push(t.0.clone()) }
+            if (t.1 == NONE || holds(r, b, t.1, c)) && !names.contains(t.0) { names.push(t.0.clone()) }
         }
-        if sheets && !fp.sheet.is_empty() && fp.sheet != "/" && !names.contains(fp.sheet) { names.push(fp.sheet.clone()) }
         names.sort()
         r.component_classes[i] = move names
     }
@@ -660,6 +659,7 @@ pub fn outlines(mut b: pcbnew.board.Board) -> Outlines {
 /// Builds everything rule lookups need. `project` and `dru` may be empty.
 pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
     let r = blank_rules()
+    if b.drillings.is_none() && dru.contains("DRILL_") { pcbnew.board.recount_drillings(mut b) }
     let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
     assign(mut r, b, root)
     for i in 0..b.items.len() {
@@ -675,6 +675,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
     r.bad_courtyard = move bad_courtyard
     for i in 0..b.items.len() { r.ties.push(tie_nets(b, i)) }
     assign_components(mut r, b, root)
+    pcbnew.board.know_classes(mut b, r.component_classes)
     load(mut r, b, dru)
     r
 }

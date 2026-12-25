@@ -9,6 +9,7 @@ from pathlib import Path
 
 KICAD, OURS = sys.argv[1:3]
 BOARDS, SEED = [int(x) for x in sys.argv[3:5] + ["4", "1"][len(sys.argv) - 3:]]
+ACROSS = float(os.environ.get("ACROSS", ".3"))  # how many ask another footprint; with 1 none asks itself
 NAMES = """Layer|Orientation|Scale X|Scale Y|Reference|Library Link|Library Description|Keywords|Height|Component Class|Footprint Type
 Not in Schematic|Exclude From Position Files|Exclude From Bill of Materials|Exclude From Simulation|Do not Populate
 Exempt From Courtyard Requirement|Clearance Override|Solderpaste Margin Override|Solderpaste Margin Ratio Override|Zone Connection Style
@@ -23,10 +24,12 @@ def make(r, d):
         n += 1
         key = r.choice([name, name, name.lower(), name.upper()]).replace(" ", r.choice(["_", " "]))
         form = r.choice(["${PROPERTY.%s}", "${PROPERTY.%s}", "<${PROPERTY.%s}>", "${property.%s}", "${%s}"] if r.random() < .3 else ["${PROPERTY.%s}"]) % key
+        if r.random() < ACROSS:
+            form = "${%s:%s.%s}" % (r.choice(["R%d", "R%d", "R%d", "r%d"]) % r.randint(1, len(NAMES) * 3 + 2), r.choice(["PROPERTY", "PROPERTY", "PROPERTY", "property"]), key)
         some = lambda text, p=.5: text if r.random() < p else ""
         attr = " ".join(r.sample("dnp exclude_from_bom exclude_from_sim exclude_from_pos_files board_only allow_missing_courtyard".split(), r.randint(0, 4)))
         lib = r.choice(["Lib:Part", "Part", "Lib:A/B"])
-        note = r.choice(["plain", "${VALUE}", "${PROPERTY.Layer}", "a{slash}b", "", "${Datasheet}"])
+        note = r.choice(["plain", "${VALUE}", "${PROPERTY.Layer}" if ACROSS < 1 else "x", "a{slash}b", "", "${Datasheet}"])
         parts.append(f'''(footprint "{lib}" {some("(locked yes)")} (layer "{r.choice(["F.Cu", "B.Cu"])}") (uuid "{uuid.UUID(int=r.getrandbits(128))}")
   (at {num(-200, 200)} {num(-1, 200)} {r.choice(["0", "90", "180", "270", "-90", "45", num(-360, 360), "359.96", "0.04"])})
   {some('(descr "%s")' % r.choice(["some words", "${VALUE}", "a{slash}b"]))} {some('(tags "one two")')}

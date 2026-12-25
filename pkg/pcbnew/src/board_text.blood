@@ -67,6 +67,55 @@ pub fn name_file(mut b: Board, path: str) {
     }
 }
 
+/// Tells the board the time and what version control answered, and draws the texts that ask for either again.
+pub fn tell(mut b: Board, w: kicad_doc.text_math.World) {
+    b.world = w.clone()
+    if mentions(b, "CURRENT_") || mentions(b, "@{") { letter(mut b, true) }
+}
+
+/// Gives a variable a value that goes before the project's own.
+pub fn define(mut b: Board, name: str, value: str) {
+    b.sheet_vars.insert(name.clone(), value.clone())
+    if !title_field(name) { b.vars.insert(name.clone(), value.clone()) }
+    if b.drillings.is_none() && value.contains("DRILL_") { recount_drillings(mut b) }
+    letter(mut b, true)
+}
+
+// Whether the board or one of its variables has `what` in it.
+priv fn mentions(b: Board, what: str) -> bool {
+    if b.source.contains(what) { return true }
+    for v in b.vars.values_view() { if v.contains(what) { return true } }
+    false
+}
+
+/// What the texts of the board ask of version control and `Board.world` does not answer yet. An answer can lead to
+/// another question.
+pub fn questions(b: Board) -> Vec<kicad_doc.text_math.Asked> {
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    if !mentions(b, "vcs") { return asked }
+    for i in 0..b.items.len() {
+        if !(b.items[i].kind is .Text | .Field | .TextBox | .Dimension) { continue }
+        let t = b.texts[b.items[i].sub]
+        if t.literal || !t.text.contains("{") { continue }
+        let w = place_of(b, i)
+        let _ = kicad_doc.text_vars.drawn_in(t.text, 0, b.world, mut asked) { key, level => variable(b, w, key, level) }
+    }
+    let seen: Set<str> = Set.new()
+    asked.retain(|q| seen.insert(q.key()))
+    asked
+}
+
+/// Tells the board which component classes its footprints have, for the texts that read them.
+fn know_classes(mut b: Board, all: Vec<Vec<str>>) {
+    let news = false
+    for i in 0..b.fps.len() {
+        if (b.fps[i].all_classes ?? b.fps[i].classes.clone()) == all[i] { continue }
+        b.fps[i].all_classes = .Some(all[i].clone())
+        news = true
+    }
+    if news && (mentions(b, "PROPERTY.") || mentions(b, "property.")) { letter(mut b, true) }
+}
+
 // What the chosen variant makes of a field.
 priv fn overridden(f: Footprint, name: str) -> Option<str> {
     for o in f.overrides { if o.0 == name { return .Some(kicad_doc.text_vars.unescaped(o.1)) } }
@@ -82,16 +131,17 @@ pub fn field_shown(b: Board, fp: u64, name: str, text: str) -> str {
 priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str { expand_at(b, Place { fp, layers }, text, depth) }
 
 priv fn expand_at(b: Board, w: Place, text: str, depth: u64) -> str {
-    kicad_doc.text_vars.drawn(text, depth) { key, level => variable(b, w, key, level) }
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    kicad_doc.text_vars.drawn_in(text, depth, b.world, mut asked) { key, level => variable(b, w, key, level) }
 }
 
 // The same for a text inside another one, which must not open what was kept closed.
 priv fn inner(b: Board, w: Place, text: str, depth: u64) -> str {
-    kicad_doc.text_vars.inside(text, depth) { key, level => variable(b, w, key, level) }
+    kicad_doc.text_vars.inside_in(text, depth, b.world) { key, level => variable(b, w, key, level) }
 }
 
 priv fn round(b: Board, w: Place, s: str, level: u64) -> str {
-    kicad_doc.text_vars.once(s, level, 0) { key, deep => variable(b, w, key, deep) }
+    kicad_doc.text_vars.once_in(s, level, 0, b.world) { key, deep => variable(b, w, key, deep) }
 }
 
 /// `${Class:...}` in a rule selects footprints; it is no variable.
@@ -171,6 +221,8 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
     }
     if key == "VARIANT" { return .Some(b.variant.clone()) }
     if key == "VARIANT_DESC" { return .Some(b.variant_desc.clone()) }
+    if b.drillings.is_some() && drillings_named(b, key) is .Some(v) { return .Some(v) }
+    if b.world.clock_named(key) is .Some(v) { return .Some(v) }
     if b.vars.get_view(key) is .Some(v) {
         if !title_field(key) { return .Some(v.to_owned()) }
         let said = round(b, Place { fp: PROJECT, layers: 0 }, v.to_owned(), level)
@@ -178,12 +230,8 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
         let name = "$${${key}}"
         return .Some(if said == name { "$${${name}}" } else { said })
     }
-    // Title block fields that are not in the file are empty. The clock is not read here:
-    // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
-    if title_field(key) { return .Some("") }
-    if key == "CURRENT_DATE" { return .Some("2000-01-01") }
-    if key == "CURRENT_TIME_HH_MM_SS" || key == "CURRENT_TIME_LOCALE" { return .Some("00:00:00") }
-    .None
+    // Title block fields that are not in the file are empty.
+    if title_field(key) { .Some("") } else { .None }
 }
 
 /// The layer a field is drawn on, for its `${LAYER}`.
@@ -312,7 +360,7 @@ priv fn property_text(b: Board, fp: u64, name: str) -> Option<str> {
         "reference" => return .Some(f.reference.clone())
         "library link" => return .Some(f.lib_id.clone())
         "component class" => {
-            let all = f.classes.clone()
+            let all = f.all_classes ?? f.classes.clone()
             all.sort()
             return .Some(std.text.join(all, ","))
         }

@@ -1,0 +1,181 @@
+namespace pcbnew.board
+
+// What `${DRILL_OPERATIONS}`, `${DRILL_SITES}` and `${DRILL_GROUPS}` count: every hole and every second drilling of a
+// via (EnumerateDrillOperations and DRILL_CHART_MODEL).
+
+/// How many times a board is drilled, at how many places, and with how many kinds of hole.
+@derive(Copy, Eq)
+pub struct Drillings { pub times: u64, pub places: u64, pub kinds: u64 }
+
+// A copper layer's place, as if the board had every layer there can be.
+priv fn full_order(layer: u64) -> u64 { if layer == 0 { 0 } else if layer == 2 { 31 } else { (layer - 2) / 2 } }
+
+// `yes` or `no` for the front and back of a via, each with what holds where it says nothing.
+priv fn both_sides(d: Doc, i: u64, name: str, front: bool, back: bool) -> (bool, bool) {
+    let k = kid(d, i, name)
+    if k == NONE { return (front, back) }
+    let (a, z) = (string(d, k, "front"), string(d, k, "back"))
+    (if a == "yes" || a == "no" { a == "yes" } else { front }, if z == "yes" || z == "no" { z == "yes" } else { back })
+}
+
+priv fn machining(d: Doc, i: u64, name: str) -> str {
+    let k = kid(d, i, name)
+    if k == NONE { return "0:0:0:0" }
+    let turn = num_at(d, kid_arg(d, k, "angle"))
+    "${if word(d, k, 0) == "counterbore" { "2" } else { "3" }}:${length(d, k, "size")}:${length(d, k, "depth")}:${pcbnew.geom.round(turn * 10.0)}"
+}
+
+priv struct HoleKind {
+    across: i64
+    slot: str = "-"
+    plated: bool = true
+    top: u64 = 0
+    bottom: u64 = 2
+    turn: u64 = 0
+    role: u64 = 0
+    cover: str = "00000000"
+    bored: str = "0:0:0:0/0:0:0:0"
+}
+
+// Counts from the file's own words, where the items do not keep them.
+priv fn count_drillings(mut b: Board, d: Doc) {
+    let su = kid(d, 0, "setup")
+    let by: Set<str> = Set.new()
+    let profile = if su == NONE { NONE } else { kid(d, su, "drill_symbol_profile") }
+    if profile == NONE { for k in ["size", "slot", "plating", "span", "operation", "post_machining"] { let _ = by.insert(k.clone()) } } else {
+        let j = profile + 2
+        while j < d.n[profile].after {
+            if d.n[j].list && head(d, j) == "group_by" {
+                let k = j + 2
+                while k < d.n[j].after { let _ = by.insert(text_at(d, k)); k = d.n[k].after }
+            }
+            j = d.n[j].after
+        }
+    }
+    let covering = if su == NONE { (false, false) } else { both_sides(d, su, "covering", false, false) }
+    let plugging = if su == NONE { (false, false) } else { both_sides(d, su, "plugging", false, false) }
+    let capping = su != NONE && string(d, su, "capping") == "yes"
+    let sites: Set<(i64, i64)> = Set.new()
+    let kinds: Set<str> = Set.new()
+    let times: u64 = 0
+    for it in b.items {
+        if it.node == NONE || !(it.kind is .Via | .Pad) { continue }
+        let found: Vec<HoleKind> = []
+        if it.kind == .Pad {
+            let p = b.pads[it.sub]
+            if it.fp == NONE || p.drill.x == 0 { continue }
+            found.push(HoleKind {
+                across: std.num.min(p.drill.x, p.drill.y), plated: p.kind != .Unplated
+                slot: if p.oblong && p.drill.x != p.drill.y { "${p.drill.x}x${p.drill.y}" } else { "-" }
+                role: if p.kind == .Unplated { 7 } else if p.prop == "pad_prop_castellated" { 5 } else if p.prop == "pad_prop_pressfit" { 6 } else { 4 }
+            })
+        } else {
+            let v = b.vias[it.sub]
+            let h = HoleKind { across: v.drill }
+            if v.kind != .Through {
+                let ends = kid(d, it.node, "layers")
+                let (x, y) = (doc_layer_id(d, word(d, ends, 0)), doc_layer_id(d, word(d, ends, 1)))
+                if !is_copper(x) || !is_copper(y) {
+                    // Copper layers of old boards can have names of their own.
+                    x = 64
+                    for k in 0..b.copper { if has(it.layers, stack_layer(b, k)) { if x == 64 { x = stack_layer(b, k) }; y = stack_layer(b, k) } }
+                    if x == 64 { continue }
+                }
+                h.top = if full_order(x) <= full_order(y) { x } else { y }
+                h.bottom = if full_order(x) <= full_order(y) { y } else { x }
+            }
+            h.role = if h.top == 0 && h.bottom == 2 { 1 } else { 2 }
+            if by.contains("post_machining") { h.bored = "${machining(d, it.node, "front_post_machining")}/${machining(d, it.node, "back_post_machining")}" }
+            if by.contains("protection") {
+                let said = string(d, it.node, "capping")
+                let covered = both_sides(d, it.node, "covering", covering.0, covering.1)
+                let plugged = both_sides(d, it.node, "plugging", plugging.0, plugging.1)
+                let (front, back) = (h.top == 0, h.bottom == 2)
+                let marks = ""
+                for x in [
+                    v.filled, if said == "yes" || said == "no" { said == "yes" } else { capping }, front && covered.0, back && covered.1
+                    front && plugged.0, back && plugged.1, front && !has(v.open, F_MASK), back && !has(v.open, B_MASK)
+                ] { marks = "$marks${if x { "1" } else { "0" }}" }
+                h.cover = marks
+            }
+            found.push(h)
+            for name in ["backdrill", "tertiary_drill"] {
+                let k = kid(d, it.node, name)
+                let ends = kid(d, k, "layers")
+                if ends == NONE || length(d, k, "size") <= 0 { continue }
+                let (x, y) = (doc_layer_id(d, word(d, ends, 0)), doc_layer_id(d, word(d, ends, 1)))
+                if !is_copper(x) || !is_copper(y) { continue }
+                let over = full_order(x) <= full_order(y)
+                found.push(HoleKind {
+                    across: length(d, k, "size"), plated: false, turn: if name == "backdrill" { 1 } else { 2 }, role: 3
+                    top: if over { x } else { y }, bottom: if over { y } else { x }
+                })
+            }
+        }
+        let _ = sites.insert((it.at.x, it.at.y))
+        for h in found {
+            times += 1
+            let key = ""
+            if by.contains("size") { key = "$key|d${h.across}" }
+            if by.contains("slot") { key = "$key|s${h.slot}" }
+            if by.contains("plating") { key = "$key|p${h.plated}" }
+            if by.contains("span") { key = "$key|L${h.top}-${h.bottom}" }
+            if by.contains("operation") { key = "$key|k${h.turn}" }
+            if by.contains("hole_function") { key = "$key|a${h.role}" }
+            if by.contains("protection") { key = "$key|r${h.cover}" }
+            if by.contains("post_machining") { key = "$key|m${h.bored}" }
+            let _ = kinds.insert(key)
+        }
+    }
+    b.drillings = .Some(Drillings { times, places: sites.len(), kinds: kinds.len() })
+}
+
+/// Counts the holes again after the project has said how wide the vias are, or because it asks for their number.
+fn recount_drillings(mut b: Board) {
+    if b.source.is_empty() { return }
+    let nodes = kicad_sexpr.parse(b.source) catch { _ => return }
+    let d = Doc { src: b.source.clone(), n: move nodes, codes: Map.new() }
+    count_drillings(mut b, d)
+}
+
+priv fn drillings_named(b: Board, key: str) -> Option<str> {
+    let .Some(n) = b.drillings else { return .None }
+    match key {
+        "DRILL_OPERATIONS" => .Some("${n.times}")
+        "DRILL_SITES" => .Some("${n.places}")
+        "DRILL_GROUPS" => .Some("${n.kinds}")
+        _ => .None
+    }
+}
+
+test "drillings are counted by hole, place and kind" {
+    let src = r#"(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (footprint "a:b" (layer "F.Cu") (at 10 10)
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu"))
+            (pad "2" thru_hole oval (at 3 0) (size 3 2) (drill oval 2 1) (layers "*.Cu"))
+            (pad "" np_thru_hole circle (at 6 0) (size 1 1) (drill 1) (layers "*.Cu"))
+            (pad "3" smd rect (at 9 0) (size 1 1) (layers "F.Cu")))
+        (gr_text "${DRILL_OPERATIONS} ${DRILL_SITES} ${DRILL_GROUPS}" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+        (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A"))
+        (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A"))
+        (via blind (at 2 1) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "A"))
+        (via (at 3 1) (size 0.6) (drill 0.3) (backdrill (size 0.5) (layers "B.Cu" "In2.Cu")) (layers "F.Cu" "B.Cu") (net "A")))"#
+    let b = parse(src)?
+    let said = ""
+    for i in 0..b.items.len() { if b.items[i].kind == .Text { said = shown(b, i) } }
+    assert said == "8 6 6"
+}
+
+test "texts read the clock and version control once the board is told" {
+    let src = r#"(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (gr_text "@{vcsbranch()} ${CURRENT_DATE}" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))))"#
+    let b = parse(src)?
+    let asked = questions(b)
+    assert asked.len() == 1 && asked[0].name == "vcsbranch"
+    let w = kicad_doc.text_math.World { now: 1798167240, zone: [(0, 0)] }
+    w.answers.insert(asked[0].key(), "main")
+    tell(mut b, w)
+    let said = ""
+    for i in 0..b.items.len() { if b.items[i].kind == .Text { said = shown(b, i) } }
+    assert said == "main 2026-12-25" && questions(b).is_empty()
+}
