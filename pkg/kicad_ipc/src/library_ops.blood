@@ -186,6 +186,44 @@ priv fn libops_render_sym_lib(orig: str, syms: [(str, str)]) -> str {
     out.into_str_lossy()
 }
 
+/// Load `(name, raw_sexpr)` pairs from a `.kicad_sym` file or `.kicad_symdir` folder.
+priv fn libops_load_sym_source(path: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    if !lib_is_symdir(path) {
+        let raw = std.sys.Fs.read_text(path) catch { _ => return .Err("cannot read source '$path'") }
+        return .Ok(libops_parse_sym_lib(raw))
+    }
+    let entries = std.sys.Fs.list(path) catch { _ => return .Err("cannot read source library '$path'") }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".kicad_sym") { files.push(e.name.clone()) }
+    }
+    files.sort()
+    let out: Vec<(str, str)> = []
+    for f in files {
+        let p = "${trim_trailing_sep(path)}/$f"
+        let raw = std.sys.Fs.read_text(p) catch { _ => continue }
+        for sym in libops_parse_sym_lib(raw) { out.push((sym.0.clone(), sym.1.clone())) }
+    }
+    .Ok(move out)
+}
+
+/// Find whether a `.kicad_symdir` folder already defines symbol `nm`, returning its file path if present.
+priv fn libops_symdir_find(lib_path: str, nm: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(nm)}.kicad_sym"
+    if std.sys.Fs.exists(direct) ?? false {
+        let raw = std.sys.Fs.read_text(direct) catch { _ => "" }
+        for sym in libops_parse_sym_lib(raw) { if sym.0 == nm { return .Some(direct) } }
+    }
+    let entries = std.sys.Fs.list(lib_path) catch { _ => return .None }
+    for e in entries {
+        if !e.name.ends_with(".kicad_sym") { continue }
+        let p = "${trim_trailing_sep(lib_path)}/${e.name}"
+        let raw = std.sys.Fs.read_text(p) catch { _ => continue }
+        for sym in libops_parse_sym_lib(raw) { if sym.0 == nm { return .Some(p) } }
+    }
+    .None
+}
+
 priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
     let ltype = uint(body, 1)
     if ltype != 1 && ltype != 2 { return refuse(BAD, "type must be LT_SYMBOL or LT_FOOTPRINT") }
@@ -214,6 +252,26 @@ priv fn handle_delete_library_items(s: Server, body: [u8]) -> Reply needs { std.
                 }
             } else {
                 libops_put_item_result(mut o, lib_nick, nm, LIS_NOT_FOUND, "", false, "")
+            }
+        }
+    } else if lib_is_symdir(lib_path) {
+        for nm in names {
+            let .Some(fp) = libops_symdir_find(lib_path, nm) else {
+                libops_put_item_result(mut o, lib_nick, nm, LIS_NOT_FOUND, "", false, "")
+                continue
+            }
+            let raw = std.sys.Fs.read_text(fp) catch { _ => "" }
+            let syms = libops_parse_sym_lib(raw)
+            let keep: Vec<(str, str)> = []
+            for sym in syms { if sym.0 != nm { keep.push((sym.0.clone(), sym.1.clone())) } }
+            if keep.is_empty() {
+                let ok = (try { std.sys.Fs.remove(fp)?; true } catch { _ => false })
+                if ok { libops_put_item_result(mut o, lib_nick, nm, LIS_DELETED, "", false, "") }
+                else { libops_put_item_result(mut o, lib_nick, nm, LIS_FAILED, "", false, "failed to remove $fp") }
+            } else {
+                let rendered = libops_render_sym_lib(raw, keep)
+                kicad_cli.paths.save_bytes(fp, std.bytes.of_str(rendered)) catch { _ => return refuse(INTERNAL, "failed to write $fp") }
+                libops_put_item_result(mut o, lib_nick, nm, LIS_DELETED, "", false, "")
             }
         }
     } else {
@@ -307,8 +365,11 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
                 }
             }
         } else {
-            let raw = std.sys.Fs.read_text(resolved_src) catch { _ => return refuse(BAD, "cannot read source '$resolved_src'") }
-            for sym in libops_parse_sym_lib(raw) { sources.push((sym.0.clone(), sym.1.clone())) }
+            let loaded = match libops_load_sym_source(resolved_src) {
+                .Ok(v) => v,
+                .Err(why) => return refuse(BAD, why),
+            }
+            for sym in loaded { sources.push((sym.0.clone(), sym.1.clone())) }
         }
     }
     let o = std.bytes.Bytes.new()
@@ -331,6 +392,39 @@ priv fn handle_import_library_items(s: Server, body: [u8]) -> Reply needs { std.
             }
             let out_sexpr = if dst_nm != src_nm { libops_rename_sexpr(item.1, dst_nm) } else { item.1.clone() }
             kicad_cli.paths.save_bytes(dst_path, std.bytes.of_str(out_sexpr)) catch {
+                _ => {
+                    libops_put_item_result(mut o, target_nick, dst_nm, LIS_FAILED, src_tag, false, "failed to write $dst_path")
+                    continue
+                }
+            }
+            libops_put_item_result(mut o, target_nick, dst_nm, LIS_SAVED, src_tag, existed, "")
+        }
+    } else if lib_is_symdir(lib_path) {
+        if !dry_run { let _ = std.sys.Fs.make_dir_all(lib_path) catch { _ => {} } }
+        for item in sources {
+            let src_nm = item.0
+            if !want_names.is_empty() && !want_names.contains(src_nm) { continue }
+            let dst_nm = if renames.lookup(src_nm) is .Some(rn) { rn.clone() } else { src_nm.clone() }
+            let existing_file = libops_symdir_find(lib_path, dst_nm)
+            let existed = existing_file.is_some()
+            let src_tag = if dst_nm != src_nm { src_nm.clone() } else { "" }
+            if existed && !overwrite {
+                libops_put_item_result(mut o, target_nick, dst_nm, LIS_EXISTS, src_tag, false, "already in the library; set overwrite to replace it")
+                continue
+            }
+            if dry_run {
+                libops_put_item_result(mut o, target_nick, dst_nm, LIS_WOULD_SAVE, src_tag, existed, "")
+                continue
+            }
+            let out_sexpr = if dst_nm != src_nm { libops_rename_sexpr(item.1, dst_nm) } else { item.1.clone() }
+            let dst_path = existing_file ?? "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(dst_nm)}.kicad_sym"
+            let orig_file = if existed { std.sys.Fs.read_text(dst_path) catch { _ => "" } } else { "" }
+            let file_syms = libops_parse_sym_lib(orig_file)
+            let at_opt: Option<u64> = .None
+            for i in 0..file_syms.len() { if file_syms[i].0 == dst_nm { at_opt = .Some(i) } }
+            if at_opt is .Some(at) { file_syms[at] = (dst_nm.clone(), out_sexpr) } else { file_syms.push((dst_nm.clone(), out_sexpr)) }
+            let rendered = libops_render_sym_lib(orig_file, file_syms)
+            kicad_cli.paths.save_bytes(dst_path, std.bytes.of_str(rendered)) catch {
                 _ => {
                     libops_put_item_result(mut o, target_nick, dst_nm, LIS_FAILED, src_tag, false, "failed to write $dst_path")
                     continue
@@ -417,6 +511,29 @@ priv fn handle_save_library_items(s: Server, body: [u8]) -> Reply needs { std.sy
             kicad_cli.paths.save_bytes(dst, std.bytes.of_str(sexpr)) catch {
                 _ => {
                     libops_put_item_result(mut o, target_nick, nm, LIS_FAILED, "", false, "failed to write $dst")
+                    continue
+                }
+            }
+            libops_put_item_result(mut o, target_nick, nm, LIS_SAVED, "", existed, "")
+        } else if lib_is_symdir(lib_path) {
+            let _ = std.sys.Fs.make_dir_all(lib_path) catch { _ => {} }
+            let existing_file = libops_symdir_find(lib_path, nm)
+            let existed = existing_file.is_some()
+            if existed && !overwrite {
+                libops_put_item_result(mut o, target_nick, nm, LIS_EXISTS, "", false, "already in the library; set overwrite to replace it")
+                continue
+            }
+            let sexpr = "(symbol ${quoted(nm)}\n\t(in_bom yes)\n\t(on_board yes)\n)"
+            let dst_path = existing_file ?? "${trim_trailing_sep(lib_path)}/${kicad_sexpr.item_file_name(nm)}.kicad_sym"
+            let orig_file = if existed { std.sys.Fs.read_text(dst_path) catch { _ => "" } } else { "" }
+            let file_syms = libops_parse_sym_lib(orig_file)
+            let at_opt: Option<u64> = .None
+            for i in 0..file_syms.len() { if file_syms[i].0 == nm { at_opt = .Some(i) } }
+            if at_opt is .Some(at) { file_syms[at] = (nm.clone(), sexpr) } else { file_syms.push((nm.clone(), sexpr)) }
+            let rendered = libops_render_sym_lib(orig_file, file_syms)
+            kicad_cli.paths.save_bytes(dst_path, std.bytes.of_str(rendered)) catch {
+                _ => {
+                    libops_put_item_result(mut o, target_nick, nm, LIS_FAILED, "", false, "failed to write $dst_path")
                     continue
                 }
             }
