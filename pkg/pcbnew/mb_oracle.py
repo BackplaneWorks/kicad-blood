@@ -207,6 +207,8 @@ def spoiled(rng, x):
         x[k] = x[k][:i] + ("#" if x[k][i] != "#" else "%") + x[k][i + 1:]
     elif k == "pads":
         x[k].popitem()
+    elif k and isinstance(x[k][0], str):
+        x[k][0] += "#"
     elif k and isinstance(x[k][0], dict):
         for n, v in x[k][0].items():
             if isinstance(v, float):
@@ -433,7 +435,9 @@ def main():
     for w in wrong[:40]:
         print(w[:700])
     print(json.dumps(tally, sort_keys=True, indent=1))
-    print(f"{sum(tally.values())} answers, {len(wrong)} differ")
+    # What only counts rounds is no answer.
+    answers = sum(n for k, n in tally.items() if not k.startswith("board"))
+    print(f"{answers} answers, {len(wrong)} differ")
     return bool(wrong)
 
 
