@@ -1487,34 +1487,38 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut layers = Vec::new();
         let mut missing = Vec::new();
-        if let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) {
-            for (idx, entry) in files.iter().enumerate() {
-                let Some(rel) = entry
-                    .get("Path")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Err(format!(
-                        "Invalid .gbrjob in {}: FilesAttributes[{idx}] is missing a string Path",
-                        path.display()
-                    ));
-                };
-                let child = dir.join(rel);
-                if !child.is_file() {
-                    missing.push(rel.to_owned());
-                    continue;
-                }
-                let mut loaded = load_gerber_path(&child)?;
-                if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
-                    for l in &mut loaded {
-                        if l.function.is_empty() {
-                            l.function = func.to_owned();
-                            l.color_rgb = layer_color_rgb(func, &l.name);
-                        }
+        let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) else {
+            return Err(format!(
+                "Invalid .gbrjob in {}: missing FilesAttributes array",
+                path.display()
+            ));
+        };
+        for (idx, entry) in files.iter().enumerate() {
+            let Some(rel) = entry
+                .get("Path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "Invalid .gbrjob in {}: FilesAttributes[{idx}] is missing a string Path",
+                    path.display()
+                ));
+            };
+            let child = dir.join(rel);
+            if !child.is_file() {
+                missing.push(rel.to_owned());
+                continue;
+            }
+            let mut loaded = load_gerber_path(&child)?;
+            if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
+                for l in &mut loaded {
+                    if l.function.is_empty() {
+                        l.function = func.to_owned();
+                        l.color_rgb = layer_color_rgb(func, &l.name);
                     }
                 }
-                layers.extend(loaded);
             }
+            layers.extend(loaded);
         }
         if !missing.is_empty() {
             return Err(format!(
@@ -2631,6 +2635,14 @@ M02*
         .unwrap();
         let bad_err = load_gerber_path(&job).unwrap_err();
         assert!(bad_err.contains("FilesAttributes[1]"), "expected bad entry error, got: {bad_err}");
+
+        // Missing or null FilesAttributes is rejected, while an explicit empty array succeeds.
+        std::fs::write(&job, "{}").unwrap();
+        assert!(load_gerber_path(&job).unwrap_err().contains("FilesAttributes"));
+        std::fs::write(&job, r#"{"FilesAttributes":null}"#).unwrap();
+        assert!(load_gerber_path(&job).unwrap_err().contains("FilesAttributes"));
+        std::fs::write(&job, r#"{"FilesAttributes":[]}"#).unwrap();
+        assert!(load_gerber_path(&job).unwrap().is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
