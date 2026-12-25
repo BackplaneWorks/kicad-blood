@@ -17,6 +17,8 @@ pub(super) struct Batch {
     pub made: Vec<usize>,
     /// Sheets only: what is written may need junctions, or leave some without a purpose.
     pub join: bool,
+    /// Boards only: new pieces by their UUID, and the item that each was a part of. They go into its group.
+    pub born: Vec<(String, u64)>,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -785,7 +787,10 @@ impl Doc {
                     self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
-            Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,
+            Edit::Drag { ids, delta } => batch = match self.drag_block(ids, *delta)? {
+                Some(block) => block,
+                None => self.drag(ids, *delta)?,
+            },
             Edit::Zone { points, spec, .. } if self.kind == KB_DOC_SCHEMATIC && spec.keepout.is_some() => {
                 batch.put.push(sheet_rule_area::make(points)?);
             }
@@ -939,7 +944,10 @@ impl Doc {
     }
 
     /// Commit a batch as one undoable step. Gives the ids of what it wrote.
-    pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
+    pub(super) fn commit_batch(&mut self, actor: &str, label: &str, mut batch: Batch) -> R<Vec<u64>> {
+        if self.kind == KB_DOC_BOARD {
+            self.settle_groups(&mut batch)?;
+        }
         let mut keys = vec![];
         for n in &batch.put {
             let identity = identity(n);

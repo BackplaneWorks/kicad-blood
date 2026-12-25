@@ -374,6 +374,8 @@ impl Doc {
                 *part.get_mut("end").ok_or("A track without ends")? = place("end", run[1]);
                 if i > 0 {
                     super::placement::renew(&mut part);
+                    let from = self.stable.get(&(t.uuid_hi, t.uuid_lo)).copied();
+                    batch.born.extend(super::board_edits::identity(&part).map(|u| u.arg(0)).zip(from));
                 }
                 batch.put.push(part);
             }
@@ -466,7 +468,9 @@ impl Doc {
             for (key, value) in [("start", place("start", a)), ("end", place("end", b))] {
                 *track.get_mut(key).ok_or("A track without ends")? = value;
             }
+            let from = super::board_edits::identity(&track).and_then(|u| self.stable.get(&uuid_words(&u.arg(0))?)).copied();
             super::placement::renew(&mut track);
+            batch.born.extend(super::board_edits::identity(&track).map(|u| u.arg(0)).zip(from));
             put.push(track);
         }
         // Curves with another radius and the tracks at their ends stay what they are, elsewhere.

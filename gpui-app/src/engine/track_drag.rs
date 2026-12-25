@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 /// Reads the copper of a net the way dragging does.
 #[path = "loops.rs"]
 mod loops;
+#[path = "block_drag.rs"]
+mod block;
 
 type At = (i64, i64);
 fn key(p: XY) -> At {
@@ -208,6 +210,8 @@ enum Grip {
     Via { id: u64, at: XY, span: Span, through: bool },
     /// Where tracks meet without a pad or via: all that end within this width come along.
     Joint { at: XY, size: f64 },
+    /// Footprints, vias and tracks together.
+    Block(block::Block),
 }
 /// What a drag has hold of.
 #[derive(Clone, Debug, PartialEq)]
@@ -454,11 +458,27 @@ impl Held {
         }
         self.laid_later(to, &self.waits(to))
     }
+    /// A run whose last point goes to `end`.
+    fn led(&self, r: &Run, end: XY) -> Vec<XY> {
+        let last = r.points.len() - 1;
+        if let Some((_, ahead)) = r.curve {
+            let from = r.points[0];
+            if self.free || away(from, end) < 2e-6 {
+                return vec![from, end];
+            }
+            // Straight or slanted first, as goes on best from the curve.
+            let turn = |l: &[XY]| ((l[1][0] - l[0][0]) * ahead[0] + (l[1][1] - l[0][1]) * ahead[1]) / away(l[0], l[1]).max(1e-9);
+            let [a, b] = [true, false].map(|first| plain([from].into_iter().chain(elbow45(from, end, first))));
+            return if turn(&a) >= turn(&b) { a } else { b };
+        }
+        if self.free { drag_shapes::free(&r.points, last, end) } else { drag_shapes::corner(&r.points, last, end, 0.) }
+    }
     fn laid_later(&self, to: XY, waits: &[[f64; 2]]) -> Vec<Vec<XY>> {
         let lay = |(k, r): (usize, &Run)| match &self.grip {
             Grip::Ends => r.points.clone(),
             Grip::Many(at) => drag_shapes::segment_later(&r.points, at[k], self.target(k, to), 0., waits[k]),
             Grip::Free(i) => drag_shapes::free(&r.points, *i, to),
+            Grip::Block(b) => b.lay(k, r, to, |r, end| self.led(r, end)),
             Grip::Arc { bend, .. } => bend.line(bend.through(to)),
             Grip::Segment(i) => drag_shapes::segment(&r.points, *i, to, r.width / 2.),
             Grip::Corner(i) => drag_shapes::corner(&r.points, *i, to, r.width / 2.),
@@ -468,19 +488,7 @@ impl Held {
                 if !r.holds && (r.curve.is_none() || r.along().is_some()) && r.points.iter().all(|p| on_via(*p, *at, *size)) {
                     return r.points.iter().map(|p| along(*p)).collect();
                 }
-                let last = r.points.len() - 1;
-                let end = along(r.points[last]);
-                if let Some((_, ahead)) = r.curve {
-                    let from = r.points[0];
-                    if self.free || away(from, end) < 2e-6 {
-                        return vec![from, end];
-                    }
-                    // Straight or slanted first, as goes on best from the curve.
-                    let turn = |l: &[XY]| ((l[1][0] - l[0][0]) * ahead[0] + (l[1][1] - l[0][1]) * ahead[1]) / away(l[0], l[1]).max(1e-9);
-                    let [a, b] = [true, false].map(|first| plain([from].into_iter().chain(elbow45(from, end, first))));
-                    return if turn(&a) >= turn(&b) { a } else { b };
-                }
-                if self.free { drag_shapes::free(&r.points, last, end) } else { drag_shapes::corner(&r.points, last, end, 0.) }
+                self.led(r, along(r.points[r.points.len() - 1]))
             }
         };
         self.runs.iter().enumerate().map(lay).collect()
@@ -509,17 +517,20 @@ impl Doc {
     }
     /// All tracks, pads and vias of a net.
     fn copper_of(&self, net: &str) -> R<NetCopper> {
-        let mut out = NetCopper { name: net.into(), tracks: vec![], lands: vec![] };
         let all = self.on_net(net, &[KB_ITEM_TRACK, KB_ITEM_VIA, KB_ITEM_PAD])?;
         // Asking for each pad takes about 0.1 ms. Of many the whole last layer is read at once.
         let far = if all.iter().filter(|t| t.1.kind == KB_ITEM_PAD).count() > 100 { self.pads_on_last()? } else { None };
+        self.copper_among(net, all, &far)
+    }
+    fn copper_among(&self, net: &str, all: Vec<(u64, Raw)>, far: &Option<HashSet<(u64, u64)>>) -> R<NetCopper> {
+        let mut out = NetCopper { name: net.into(), tracks: vec![], lands: vec![] };
         for (id, t) in all {
             if t.kind != KB_ITEM_TRACK {
                 // The engine names only the first layer of a pad. One that is on the last too is on all.
                 let on = self.layers.iter().find(|l| t.kind == KB_ITEM_PAD && l.copper && l.id == t.layer);
                 let last = self.layers.iter().rfind(|l| l.copper).map(|l| [l.id]).filter(|l| l[0] != t.layer);
                 let through = on.is_some() && last.is_some_and(|ids| {
-                    if let Some(far) = &far {
+                    if let Some(far) = far {
                         return far.contains(&(t.uuid_hi, t.uuid_lo));
                     }
                     let hits = read(16, |p, n, want| unsafe { api().kb_hit_test(self.h, t.at_x, t.at_y, 1, ids.as_ptr(), 1, p, n, want) });
@@ -1006,6 +1017,9 @@ impl Doc {
         if held.stack {
             return self.router_lead(held, nm(to), way == Way::Shove);
         }
+        if let Grip::Block(block) = &held.grip {
+            return self.block_lead(held, block, nm(to), way);
+        }
         let mut lines = held.laid(nm(to));
         let via = if let Grip::Via { span, .. } = &held.grip { Some(span.size) } else { None };
         let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
@@ -1043,7 +1057,8 @@ impl Doc {
     }
 
     /// Write a curved track with another radius, and what it runs on into.
-    fn bend_track(&mut self, bend: &Bend, id: u64, on: &[Option<u64>; 2], bent: Bent, put: &mut Vec<Sexpr>, gone: &mut Vec<Raw>) -> R<()> {
+    fn bend_track(&mut self, bend: &Bend, id: u64, on: &[Option<u64>; 2], bent: Bent, batch: &mut Batch) -> R<()> {
+        let Batch { put, gone, born, .. } = batch;
         let raw = self.get(id)?;
         let arc = self.expression(raw)?;
         let ends = match bent {
@@ -1070,6 +1085,7 @@ impl Doc {
                     n.set(place("start", fixed));
                     n.set(place("end", ends[k]));
                     super::placement::renew(&mut n);
+                    born.extend(board_edits::identity(&n).map(|u| (u.arg(0), id)));
                     put.push(n);
                 }
                 None => {}
@@ -1088,20 +1104,9 @@ impl Doc {
         Ok(())
     }
 
-    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool) -> R<Vec<u64>> {
-        let held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
-        let lead = self.drag_lead(&held, to, way)?;
-        if !lead.clear {
-            return Err("There is no room for the track there".into());
-        }
-        if lead.routed {
-            self.router_drag(actor, &held, lead.to, way == Way::Shove)?;
-            return Ok(ids.to_vec());
-        }
-        let (mut put, mut gone) = (vec![], vec![]);
-        if let Grip::Arc { bend, id, on } = &held.grip {
-            self.bend_track(bend, *id, on, bend.through(lead.to), &mut put, &mut gone)?;
-        }
+    /// The tracks of what is held, as they lie then.
+    fn write_runs(&self, held: &Held, lead: &Dragged, ids: &[u64], batch: &mut Batch) -> R<()> {
+        let Batch { put, gone, born, .. } = batch;
         for (run, line) in held.runs.iter().zip(&lead.runs) {
             let Some(id) = run.along() else { continue };
             let mut n = self.expression(self.get(id)?)?;
@@ -1143,9 +1148,10 @@ impl Doc {
             });
             // Which of them the solder mask leaves open, a new piece has from the one that ran nearest.
             let finish: Vec<Sexpr> = old.iter().map(|o| o.1.clone()).collect();
-            let like = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
-                (Some(o), _) => o.1.clone(),
-                (None, Some(id)) => straight(self.expression(self.get(id)?)?),
+            let named: Vec<(String, u64)> = old.iter().filter_map(|o| Some((board_edits::identity(&o.1)?.arg(0), o.0))).collect();
+            let (like, source) = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
+                (Some(o), _) => (o.1.clone(), o.0),
+                (None, Some(id)) => (straight(self.expression(self.get(id)?)?), id),
                 (None, None) => continue,
             };
             // The piece under the cursor stays the track that the person has hold of.
@@ -1158,10 +1164,20 @@ impl Doc {
             wanted.sort_by(|a, b| if (far(a) - far(b)).abs() > 1e-5 { far(a).total_cmp(&far(b)) } else { unlike(a).total_cmp(&unlike(b)) });
             let mut old = old.into_iter();
             for [a, b] in wanted {
-                let mut n = old.next().map_or_else(|| { let mut n = like.clone(); super::placement::renew(&mut n); n }, |o| o.1);
+                let nearest = exposed::nearest([a, b], &finish);
+                let mut n = match old.next() {
+                    Some(o) => o.1,
+                    None => {
+                        let mut n = like.clone();
+                        super::placement::renew(&mut n);
+                        let near = nearest.and_then(board_edits::identity).map(|u| u.arg(0));
+                        born.extend(board_edits::identity(&n).map(|u| (u.arg(0), named.iter().find(|o| near.as_ref() == Some(&o.0)).map_or(source, |o| o.1))));
+                        n
+                    }
+                };
                 n.set(place("start", a));
                 n.set(place("end", b));
-                if let Some(was) = exposed::nearest([a, b], &finish) {
+                if let Some(was) = nearest {
                     exposed::wear(&mut n, was);
                 }
                 put.push(n);
@@ -1170,6 +1186,25 @@ impl Doc {
                 gone.push(self.get(o.0)?);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool) -> R<Vec<u64>> {
+        let held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
+        let lead = self.drag_lead(&held, to, way)?;
+        if !lead.clear {
+            return Err("There is no room for the track there".into());
+        }
+        if lead.routed {
+            self.router_drag(actor, &held, lead.to, way == Way::Shove)?;
+            return Ok(ids.to_vec());
+        }
+        let mut own_part = Batch::default();
+        if let Grip::Arc { bend, id, on } = &held.grip {
+            self.bend_track(bend, *id, on, bend.through(lead.to), &mut own_part)?;
+        }
+        self.write_runs(&held, &lead, ids, &mut own_part)?;
+        let Batch { mut put, gone, born, .. } = own_part;
         if let Grip::Via { id, .. } = &held.grip {
             let mut n = self.expression(self.get(*id)?)?;
             n.set(place("at", lead.to));
@@ -1189,6 +1224,7 @@ impl Doc {
         }
         batch.made = (0..batch.put.len()).filter(|k| board_edits::identity(&batch.put[*k]).is_some_and(|u| own.contains(&u.arg(0)))).collect();
         batch.gone.extend(gone);
+        batch.born.extend(born);
         // Where the one that was taken hold of lies as it did, it is still the one.
         let same = batch.made.is_empty();
         let made = self.commit_batch(actor, "Drag", batch)?;
