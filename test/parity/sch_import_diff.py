@@ -4,9 +4,9 @@
     sch_import_diff.py BIN FILE_OR_FOLDER... [--format WORD] [--show N]
 
 Ids are KiCad's own on every run, so they are left out: sheets are named by where they are, and items are
-compared as sets. A look that a sheet keeps under several names counts as one. BIN runs without a way to KiCad;
+compared as sets. So are the warnings about PADS files, which KiCad takes out of a hash table. A look that a sheet keeps under several names counts as one. BIN runs without a way to KiCad;
 what it leaves to KiCad is counted apart. BIN `kicad` compares KiCad with itself."""
-import concurrent.futures, os, re, subprocess, sys, tempfile
+import concurrent.futures, json, os, re, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -107,6 +107,16 @@ def run(cli, source, word, folder):
     return r.returncode, clean(r.stdout), clean(r.stderr)
 
 
+def told(path):
+    """A file next to the sheets, without an order that means nothing."""
+    raw = path.read_bytes()
+    if path.name == "report.json" and b'"source_format": "PADS Logic"' in raw:
+        report = json.loads(raw)
+        report["warnings"].sort()
+        return json.dumps(report)
+    return raw
+
+
 def one(source, bin, word):
     with tempfile.TemporaryDirectory() as t:
         a, b = Path(t, "a"), Path(t, "b")
@@ -120,7 +130,7 @@ def one(source, bin, word):
         left, right = {f.name for f in a.iterdir()}, {f.name for f in b.iterdir()}
         bad += [f"only KiCad writes {n}" for n in sorted(left - right)] + [f"KiCad does not write {n}" for n in sorted(right - left)]
         for n in sorted(left & right):
-            if not n.endswith(".kicad_sch") and (a / n).read_bytes() != (b / n).read_bytes():
+            if not n.endswith(".kicad_sch") and told(a / n) != told(b / n):
                 bad.append(f"{n} differs")
         x, y = sheets(a), sheets(b)
         for n in sorted(x.keys() & y.keys()):
