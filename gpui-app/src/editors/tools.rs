@@ -1304,6 +1304,11 @@ impl Tools {
     }
     /// What is in the hand changes places there, as in KiCad. False when it is not held so.
     pub fn swap_in_hand(&mut self, doc: &mut dyn Picker) -> bool {
+        // Wires that are dragged along go to the places, whatever takes them.
+        if let Phase::Carry { from, drag: true, copy: false, .. } = self.phase && self.keeps_wires {
+            self.twist.get_or_insert(Twist::new(from)).swaps += 1;
+            return true;
+        }
         let Hand::Holds(twist) = self.twisted(None, doc) else { return false };
         twist.swaps += 1;
         true
@@ -2460,12 +2465,10 @@ impl Tools {
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
                 let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
-                out.extend(self.held_shapes(
-                    items
-                        .iter()
-                        .filter(|i| self.selection.contains(&i.id) || along.contains(&i.id)),
-                    d,
-                ));
+                out.extend(self.held_shapes(items.iter().filter(|i| self.selection.contains(&i.id)), d));
+                // What comes along on the wires is not turned or swapped.
+                let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id));
+                out.extend(along.map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
                 out
             }
             Phase::Turning(turn) => {
@@ -3346,6 +3349,14 @@ mod tests {
         let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);
         assert!(matches!(&done[..], [Edit::Move { .. }, Edit::SwapPlaces { ids }, Edit::Rotate { .. }] if ids[..] == [2, 1]), "{done:?}");
         assert!(!t.swap_in_hand(&mut Fake), "nothing is in the hand");
+        // With their wires too, where `R` is a step of its own.
+        t.keeps_wires = true;
+        t.pick_up(true, false, &mut Fake);
+        t.moved([15., 14.], 0.1);
+        assert!(t.swap_in_hand(&mut Fake));
+        let done = t.down([15., 14.], [15., 14.], 1, none, &mut Fake);
+        assert!(matches!(&done[..], [Edit::Drag { .. }, Edit::SwapPlaces { ids }] if ids[..] == [2, 1]), "{done:?}");
+        t.keeps_wires = false;
         up(&mut t, false);
         assert!(t.swap_in_hand(&mut Fake));
         t.swap_back();
