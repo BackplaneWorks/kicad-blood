@@ -84,6 +84,30 @@ def replay(lib, board):
         assert rc == 1, rc
         return {hit['uuid'] for hit in json.loads(buf.raw[:n.value])}, elapsed
 
+    # Move the soon-to-be-removed track onto another net on its own layer.
+    # Reuse this UUID after commit and undo to exercise snapshot invalidation.
+    source = next(a for uid, a, _, _ in spans(original.decode()) if uid == remove)
+    obstacle = next(((uid, a) for uid, a, _, other in spans(original.decode())
+                     if other[1] == style[1] and other[2] != style[2]), None)
+
+    def moved(going=(), missing=False):
+        _, target = obstacle
+        dx, dy = (int((t - s) * 1_000_000) for t, s in zip(target, source))
+        raw = json.dumps(dict(uuids=[remove], dx=dx, dy=dy, going=going)).encode()
+        op = b'route.moved_hits'
+        args = handle, op, len(op), raw, len(raw)
+        size = u64()
+        rc = lib.kb_doc_engine_dispatch(*args, None, 0, c.byref(size))
+        if missing:
+            assert rc == -13, (board, rc)
+            return
+        assert rc == -5, (board, rc)
+        reply = c.create_string_buffer(size.value)
+        assert lib.kb_doc_engine_dispatch(*args, reply, len(reply), c.byref(size)) == 1
+        pairs = json.loads(reply.raw)
+        assert all(hit['item'] == remove for hit in pairs)
+        return {hit['uuid'] for hit in pairs}
+
     def begin(name):
         tx = u64()
         assert lib.kb_tx_begin(handle, name, len(name), b'route', 5, c.byref(tx)) == 1
@@ -113,6 +137,12 @@ def replay(lib, board):
             samples.append(cost)
         print(board.name, f'cold {cold/1e6:.3f} ms, warm median {median(samples)/1e6:.4f} ms, '
               f'p95 {sorted(samples)[94]/1e6:.4f} ms')
+        if obstacle:
+            target_id = obstacle[0]
+            collisions = moved()
+            assert target_id in collisions, (board, collisions)
+            assert moved([target_id]) == collisions - {target_id}
+            assert serialize() == original
         tx, other = begin(b'power'), begin(b'rf')
         preview = call(tx, b'route.optimize.preview')
         assert preview['actor_id'] == 'power'
@@ -131,6 +161,8 @@ def replay(lib, board):
         assert lib.kb_tx_rollback(handle, other) == 1
         merged, _ = hits()
         assert keep in merged and remove not in merged
+        if obstacle:
+            moved(missing=True)
         changed = serialize()
         assert remove.encode() not in changed
         assert preview['replacement'].encode() in changed
@@ -139,6 +171,10 @@ def replay(lib, board):
         assert lib.kb_undo(handle, b'power', 5) == 1
         assert serialize() == original
         assert hits()[0] == initial
+        if obstacle:
+            assert moved() == collisions
+            assert serialize() == original
+            print(board.name, 'moved hits, going, removal and undo passed')
     finally:
         assert lib.kb_doc_close(handle) == 1
     call(tx, expected=-1)
