@@ -798,6 +798,8 @@ impl Doc {
             } else { id }
         };
         match edit {
+            Edit::Flip { ids, .. } if self.are_sheet_pins(ids) => batch.put = self.staged_pieces(ids, edit)?,
+            Edit::Drag { ids, delta } if self.are_sheet_pins(ids) => batch = self.drag_on_sheet(ids, *delta)?,
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
                 let (pieces, whole) = self.split_pieces(ids)?;

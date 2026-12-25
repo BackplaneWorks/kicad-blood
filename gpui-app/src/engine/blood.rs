@@ -79,6 +79,8 @@ pub(crate) mod ellipses;
 pub mod pivots;
 #[path = "sheet_drag.rs"]
 pub mod sheet_drag;
+#[path = "sheet_pin_slide.rs"]
+pub mod sheet_pin_slide;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]

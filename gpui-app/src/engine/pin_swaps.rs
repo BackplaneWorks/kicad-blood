@@ -183,7 +183,7 @@ impl Doc {
         let sheet = self.whole_sheet()?;
         let vars = std::cell::OnceCell::new();
         let ids: HashMap<(u64, u64), u64> = self.items.iter().zip(&self.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|(t, p)| ((t.uuid_hi, t.uuid_lo), *p)).collect();
-        Ok(sheet.all("sheet").flat_map(|s| s.all("pin")).filter_map(|p| Some((*ids.get(&uuid_words(&word(p, "uuid"))?)?, on_pins::of_sheet(p, self.spelled(&p.arg(0), "", None, &vars))?))).collect())
+        Ok(sheet.all("sheet").flat_map(|s| s.all("pin").map(move |p| (s, p))).filter_map(|(s, p)| Some((*ids.get(&uuid_words(&word(p, "uuid"))?)?, on_pins::of_sheet(p, self.spelled(&p.arg(0), "", Some(&word(s, "uuid")), &vars))?))).collect())
     }
     /// The rows of labels that change places when these units exchange theirs.
     pub(super) fn unit_labels(&mut self, ids: &[u64]) -> R<Vec<Vec<u64>>> {

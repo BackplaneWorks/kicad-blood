@@ -124,6 +124,9 @@ impl Doc {
     }
     pub(super) fn pivot(&self, ids: &[u64], turn: bool) -> R<Pivot> {
         let board = self.kind == KB_DOC_BOARD;
+        if self.are_sheet_pins(ids) {
+            return Ok(Pivot::At(self.middle_of_sheet(ids[0])?));
+        }
         if let [id] = ids {
             let t = self.raw(*id)?;
             let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];

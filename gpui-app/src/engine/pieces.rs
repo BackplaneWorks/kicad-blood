@@ -40,7 +40,7 @@ fn is_text(n: &Sexpr) -> bool {
 }
 
 const REFUSED: &str = "This works on a whole footprint, not on one of its texts";
-const PIN: &str = "This works on a whole symbol or sheet, not on one of its pins";
+pub(super) const PIN: &str = "This works on a whole symbol or sheet, not on one of its pins";
 
 impl Doc {
     /// Which items can be picked beside what they belong to.
@@ -129,6 +129,8 @@ impl Doc {
         }
         let (pins, whole): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_piece(**id));
         match pins[..] {
+            // Those of a sheet can go by themselves.
+            _ if whole.is_empty() && self.are_sheet_pins(&pins) => Ok(pins),
             [one] if whole.is_empty() => Ok(vec![self.owner(one)?]),
             _ => Ok(whole),
         }
@@ -206,6 +208,7 @@ impl Doc {
     pub(super) fn staged_pieces(&self, pieces: &[u64], edit: &Edit) -> R<Vec<Sexpr>> {
         match edit {
             _ if pieces.is_empty() => Ok(vec![]),
+            _ if self.are_sheet_pins(pieces) => self.staged_pins(pieces, edit),
             Edit::Move { delta, .. } | Edit::Drag { delta, .. } => self.with_pieces(pieces, &mut |n| {
                 board_edits::shift(n, *delta);
                 Ok(())
@@ -219,6 +222,10 @@ impl Doc {
     pub(super) fn takes_pieces(&self, edit: &Edit) -> R<()> {
         let fine = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::Flip { .. } | Edit::SetProperty { .. } | Edit::SetProperties { .. } | Edit::Convert { .. });
         let board = self.kind == KB_DOC_BOARD;
+        let along = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Flip { .. });
+        if along && self.are_sheet_pins(&crate::editors::shared::touches(edit).0) {
+            return Ok(());
+        }
         if fine && board || !crate::editors::shared::touches(edit).0.into_iter().any(is_piece) { Ok(()) } else { Err(if board { REFUSED } else { PIN }.into()) }
     }
 }

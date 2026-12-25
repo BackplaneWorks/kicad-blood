@@ -1352,10 +1352,16 @@ impl Tools {
             }
             // On a sheet the wires that come along are looked up from what is in the file.
             Phase::Carry { drag: true, copy: false, .. } if self.keeps_wires => return Hand::Empty,
+            // Pins of a sheet turn within it, wherever they are held.
+            Phase::Carry { copy: false, .. } if self.holds_pins() => return Hand::Empty,
             Phase::Carry { from, .. } => center.filter(|_| self.selection.len() == 1).unwrap_or(*from),
             _ => return Hand::Empty,
         };
         Hand::Holds(self.twist.get_or_insert(Twist::new(about)))
+    }
+    /// Whether what is selected are pins of sheets, which go along the edges.
+    fn holds_pins(&self) -> bool {
+        self.keeps_wires && !self.selection.is_empty() && self.selection.iter().all(|id| crate::engine::is_piece(*id))
     }
     /// How the next part lies at `at`.
     fn lies(&self, at: XY) -> Twist {
@@ -1529,7 +1535,7 @@ impl Tools {
     }
     /// What is dragged on a sheet, until it is known what comes along.
     pub fn dragged(&self) -> Option<Vec<u64>> {
-        let on = self.keeps_wires && self.pulled.is_none() && matches!(self.phase, Phase::Carry { drag: true, .. });
+        let on = self.keeps_wires && self.pulled.is_none() && matches!(self.phase, Phase::Carry { drag, copy: false, .. } if drag || self.holds_pins());
         on.then(|| self.ids())
     }
     /// What the mouse or a key drags on a board and where, until it is looked up; and whether at any angle.
@@ -1925,7 +1931,7 @@ impl Tools {
                             // A pin is pulled with its symbol.
                             self.select(if with.contains(id) { with } else { pulls }, mods);
                         }
-                        if self.keeps_wires {
+                        if self.keeps_wires && !self.holds_pins() {
                             self.selection.retain(|id| !crate::engine::is_piece(*id));
                         }
                         Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
@@ -2641,7 +2647,16 @@ impl Tools {
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
                 let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
-                out.extend(self.held_shapes(chosen().into_iter(), d));
+                match self.pulled.as_ref().and_then(|p| p.pins.as_ref()) {
+                    Some(pins) => {
+                        for (pin, (at, side)) in pins.pins.iter().zip(pins.slid(d)) {
+                            let turn = side.angle() - pin.side.angle();
+                            let own = scene.pieces.iter().filter(|p| p.1 == pin.id).filter_map(|p| items.get(p.0 as usize));
+                            out.extend(own.map(|i| Item { id: 0, shape: shifted(&upright(&i.shape, pin.at, turn, pin.side.flat()), sub(at, pin.at)), color: (i.color & !0xff) | 0xb0, ..*i }));
+                        }
+                    }
+                    None => out.extend(self.held_shapes(chosen().into_iter(), d)),
+                }
                 // What comes along on the wires is not turned or swapped.
                 let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id));
                 out.extend(along.map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
@@ -2855,6 +2870,16 @@ fn said(d: &Dimension) -> Option<Shape> {
     (d.kind != Kind::Center && !d.flat()).then(|| Shape::Text(w.at, w.text.clone(), w.size[1], w.angle))
 }
 
+/// A shape turned about `pivot`, but with text that still reads to the right or upwards. `up`: it did the latter.
+fn upright(shape: &Shape, pivot: XY, degrees: f64, up: bool) -> Shape {
+    let turned = rotation::turned(shape, pivot, degrees);
+    let reads = (degrees + if up { 90. } else { 0. }).rem_euclid(360.);
+    if !shape.is_text() || reads < 179. {
+        return turned;
+    }
+    let [x, y, r, b] = Item { id: 0, layer: 0, color: 0, shape: turned.clone() }.bounds();
+    rotation::turned(&turned, [(x + r) / 2., (y + b) / 2.], 180.)
+}
 pub fn shifted(shape: &Shape, [dx, dy]: XY) -> Shape {
     let m = |p: &XY| [p[0] + dx, p[1] + dy];
     match shape {

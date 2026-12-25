@@ -3989,7 +3989,7 @@ impl KicadBloodPane {
             }
             SelectionGet => {
                 let sheet = sheet!();
-                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let ids = sheet.tools.in_order();
                 let children: Vec<_> = sheet.children.iter()
                     .map(|c| json!({ "uuid": c.uuid, "number": c.number, "parent": sheet.doc.uuid(c.parent).ok() })).collect();
                 Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids, "children": children }))

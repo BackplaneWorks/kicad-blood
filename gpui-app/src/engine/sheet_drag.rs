@@ -10,7 +10,7 @@ use std::collections::HashSet;
 mod sheet_paths;
 use sheet_paths::{Around, Laid};
 
-fn same(a: XY, b: XY) -> bool {
+pub(super) fn same(a: XY, b: XY) -> bool {
     (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5
 }
 fn on(p: XY, l: [XY; 2]) -> bool {
@@ -30,7 +30,7 @@ fn within(p: XY, [a, b]: [XY; 2], slack: f64) -> bool {
 fn between(p: XY, l: [XY; 2]) -> bool {
     on(p, l) && !l.iter().any(|q| same(p, *q))
 }
-fn plus(p: XY, d: XY) -> XY {
+pub(super) fn plus(p: XY, d: XY) -> XY {
     [p[0] + d[0], p[1] + d[1]]
 }
 /// The point of `path` that is closest to `p`.
@@ -47,7 +47,7 @@ fn nearest(path: &[XY], p: XY) -> XY {
 
 /// What one thing on the sheet can be joined by.
 #[derive(Clone, Debug)]
-enum Part {
+pub(super) enum Part {
     /// True for a sheet's, which can also have a bus on it.
     Pin(XY, bool),
     Line { ends: [XY; 2], bus: bool },
@@ -89,6 +89,8 @@ pub struct Pulled {
     /// What else there is, first what stays and then what moves.
     stay: Around,
     ride: Around,
+    /// Pins of sheets, which go along the edges of theirs and not as they are pulled.
+    pub pins: Option<Box<sheet_pin_slide::Sliders>>,
 }
 
 impl Pull {
@@ -128,14 +130,34 @@ impl Pulled {
     }
     /// The wires that are stretched or new, and whether each is a bus.
     pub fn wires(&self, delta: XY) -> Vec<(bool, Vec<XY>)> {
+        if let Some(pins) = &self.pins {
+            return pins.parts(delta).into_iter().flat_map(|(p, d)| p.wires(d)).collect();
+        }
         let Laid { lines, stubs, corners } = self.lay(delta);
         let stubs = self.stubs.iter().zip(&stubs).flat_map(|(s, path)| s.legs(path).into_iter().map(|l| (s.bus, l.to_vec())));
         self.lines.iter().map(|l| l.bus).zip(lines).chain(corners.into_iter().map(|c| (c.1, c.2.to_vec()))).chain(stubs).collect()
     }
 }
 
+impl Pulled {
+    pub(super) fn of_pins(ids: &[u64], pins: sheet_pin_slide::Sliders) -> Self {
+        Self { ids: ids.to_vec(), pins: Some(Box::new(pins)), ..Self::default() }
+    }
+    /// Everything that is changed when it is pulled, new wires aside.
+    fn touched(&self) -> impl Iterator<Item = u64> + '_ {
+        self.ids.iter().copied().chain(self.lines.iter().flat_map(|l| std::iter::once(l.id).chain(l.corner))).chain(self.labels.iter().map(|l| l.0))
+    }
+    pub(super) fn shares(&self, other: &Pulled) -> bool {
+        self.touched().any(|id| other.touched().any(|o| o == id))
+    }
+}
+/// Whether an end or a corner of one of these paths is on one of the others.
+pub(super) fn meet(a: &[(bool, Vec<XY>)], b: &[(bool, Vec<XY>)]) -> bool {
+    a.iter().flat_map(|p| &p.1).any(|p| b.iter().any(|(_, l)| l.windows(2).any(|w| on(*p, [w[0], w[1]]))))
+}
+
 /// `parts` are all things on the sheet, `moving` the selection.
-fn pulled(parts: &[(u64, Part)], selection: &[u64]) -> Pulled {
+pub(super) fn pulled(parts: &[(u64, Part)], selection: &[u64]) -> Pulled {
     let mut out = Pulled { ids: selection.to_vec(), ..Pulled::default() };
     let mut moving: HashSet<u64> = selection.iter().copied().collect();
     let mut ends: HashMap<u64, [bool; 2]> = HashMap::new();
@@ -349,9 +371,11 @@ impl Doc {
         }
         Ok(out)
     }
-    fn parts(&self) -> R<Vec<(u64, Part)>> {
+    /// Everything that can be joined. The pieces `apart` go by their own number, the others by that of their owner.
+    pub(super) fn parts(&self, apart: &[u64]) -> R<Vec<(u64, Part)>> {
         let mut out = vec![];
-        for (t, &id) in self.items.iter().zip(&self.ids) {
+        for (i, (t, &id)) in self.items.iter().zip(&self.ids).enumerate() {
+            let id = self.pieces.of.get(i).copied().filter(|p| *p != 0 && apart.contains(p)).unwrap_or(id);
             let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
             out.push((id, match t.kind {
                 KB_ITEM_PIN | KB_ITEM_SHEET_PIN => Part::Pin(at, t.kind == KB_ITEM_SHEET_PIN),
@@ -379,15 +403,24 @@ impl Doc {
         if self.kind != KB_DOC_SCHEMATIC {
             return Ok(Pulled { ids: ids.to_vec(), ..Pulled::default() });
         }
-        Ok(pulled(&self.parts()?, ids))
+        if self.are_sheet_pins(ids) {
+            return self.pulled_pins(ids);
+        }
+        Ok(pulled(&self.parts(&[])?, ids))
     }
     pub(super) fn drag_on_sheet(&self, ids: &[u64], delta: XY) -> R<Batch> {
-        let pulled = self.pulled(ids)?;
+        if self.are_sheet_pins(ids) {
+            return self.drag_pins(ids, delta);
+        }
+        self.dragged_on_sheet(&self.pulled(ids)?, ids, delta)
+    }
+    /// What `pulled` makes of the sheet. Pins among it are left to the caller.
+    pub(super) fn dragged_on_sheet(&self, pulled: &Pulled, ids: &[u64], delta: XY) -> R<Batch> {
         let laid = pulled.lay(delta);
         let mut batch = Batch::default();
         let item = |id: u64| -> R<Sexpr> { self.expression(self.get(id)?) };
         let (mut lines, mut legs, mut dots) = (vec![], vec![], std::collections::BTreeSet::new());
-        for &id in &pulled.ids {
+        for &id in pulled.ids.iter().filter(|id| !pieces::is_piece(**id)) {
             let mut n = item(id)?;
             shift(&mut n, delta);
             if let (Some(p), "wire" | "bus") = (n.get("pts"), n.key()) {
@@ -588,6 +621,51 @@ mod tests {
         }
         out.into_values().filter(|n| n.len() > 1).collect()
     }
+    /// `KICAD_TEST_SHEETS` as below, sheets with sub-sheets on them.
+    #[test]
+    #[ignore = "needs the engine and real sheets"]
+    fn pins_of_real_sheets_slide_with_every_connection() {
+        let mut lost = vec![];
+        for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+            let mut doc = open_doc(path.as_ref()).unwrap();
+            let was = doc.render().unwrap();
+            let pins: Vec<u64> = doc.items.iter().zip(&doc.pieces.of).filter(|(t, p)| t.kind == KB_ITEM_SHEET_PIN && **p != 0).map(|p| *p.1).collect();
+            let before = nets(&doc.parts(&pins).unwrap());
+            let (mut done, mut refused, mut more, mut slowest) = (0, 0, 0, 0);
+            for i in (0..pins.len()).step_by(pins.len() / 25 + 1) {
+                for ids in [&pins[i..=i], &pins[i..(i + 3).min(pins.len())]] {
+                    for delta in [[0., 2.54], [0., -3.81], [25.4, 12.7]] {
+                        let clock = std::time::Instant::now();
+                        let laid = doc.pulled(ids).unwrap();
+                        laid.wires(delta);
+                        slowest = slowest.max(clock.elapsed().as_millis());
+                        let edit = Edit::Drag { ids: ids.to_vec(), delta };
+                        match doc.apply("", &edit) {
+                            Err(e) if e.contains("one after the other") => {
+                                refused += 1;
+                                if std::env::var_os("KICAD_TEST_SAY").is_some() {
+                                    println!("note: {delta:?} {e} {:?}", laid.pins.as_ref().unwrap().pins.iter().zip(laid.pins.as_ref().unwrap().slid(delta)).map(|(p, to)| (p.at, p.side, to)).collect::<Vec<_>>());
+                                }
+                                continue
+                            }
+                            done => _ = done.unwrap(),
+                        }
+                        let after = nets(&doc.parts(&pins).unwrap());
+                        if let Some(n) = before.iter().find(|n| !after.iter().any(|a| a.is_superset(n))) {
+                            lost.push(format!("{path}: {ids:?} by {delta:?}: {n:?}"));
+                        }
+                        more += usize::from(after.iter().any(|a| !before.contains(a)));
+                        done += 1;
+                        doc.undo("").unwrap();
+                        assert!(doc.render().unwrap() == was, "undo gives the same bytes");
+                    }
+                }
+            }
+            println!("note: {} pins, {done} drags, {refused} refused, {more} also touched something else, slowest {slowest} ms | {path}", pins.len());
+        }
+        assert!(lost.is_empty(), "{} lost a connection:\n{}", lost.len(), lost[..lost.len().min(12)].join("\n"));
+    }
+
     #[test]
     #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]
     fn dragging_on_real_sheets_keeps_every_connection() {
@@ -596,7 +674,7 @@ mod tests {
         for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
             let mut doc = open_doc(path.as_ref()).unwrap();
             let was = doc.render().unwrap();
-            let parts = doc.parts().unwrap();
+            let parts = doc.parts(&[]).unwrap();
             let before = nets(&parts);
             let mut ids: Vec<u64> = parts.iter().map(|p| p.0).collect();
             ids.dedup();
@@ -609,7 +687,7 @@ mod tests {
                     laid.lay(delta);
                     slowest = slowest.max((clock.elapsed().as_millis() - found, found));
                     doc.apply("", &Edit::Drag { ids: vec![*id], delta }).unwrap();
-                    let after = nets(&doc.parts().unwrap());
+                    let after = nets(&doc.parts(&[]).unwrap());
                     let kind = doc.get(*id).unwrap().kind;
                     if let Some(n) = before.iter().find(|n| !after.iter().any(|a| a.is_superset(n))) {
                         let near: Vec<XY> = parts.iter().filter(|p| p.0 == *id).flat_map(|p| match &p.1 {
@@ -620,7 +698,7 @@ mod tests {
                             Part::Line { ends, .. } | Part::Entry(ends) => near.iter().any(|q| on(*q, *ends) || on(plus(*q, delta), *ends)),
                             Part::Pin(p, _) | Part::Label(p, _) | Part::Dot(p) | Part::Cross(p) => near.iter().any(|q| same(*p, *q)) || near.len() == 2 && [[0., 0.], delta].iter().any(|d| on(*p, [plus(near[0], *d), plus(near[1], *d)])),
                         }).map(|p| format!("{} {:?}", p.0, p.1)).collect::<Vec<_>>().join("\n");
-                        lost.push(format!("{path}: {kind} {id} by {delta:?}: {n:?}\nbefore\n{}\nafter\n{}\n", at(&parts), at(&doc.parts().unwrap())));
+                        lost.push(format!("{path}: {kind} {id} by {delta:?}: {n:?}\nbefore\n{}\nafter\n{}\n", at(&parts), at(&doc.parts(&[]).unwrap())));
                     }
                     done += 1;
                     if after.iter().any(|a| !before.contains(a)) {
@@ -633,7 +711,7 @@ mod tests {
                             || lines.iter().any(|l| p.stay.points.iter().chain(p.stay.lines.iter().flat_map(|o| &o.1)).any(|q| on(*q, *l)));
                         if !own {
                             let news: Vec<_> = after.iter().filter(|a| !before.contains(a)).collect();
-                            forced.push(format!("{kind} {id} by {delta:?}, now {news:?}\n{:?}\n{:?}\n", p.wires(delta), doc.parts().unwrap().iter().filter(|(i, p)| matches!(p, Part::Label(..) | Part::Dot(_)) && news.iter().any(|n| n.iter().any(|m| m.0 == *i)) || matches!(p, Part::Dot(q) if q[0] < 50. && q[1] < 60.)).collect::<Vec<_>>()));
+                            forced.push(format!("{kind} {id} by {delta:?}, now {news:?}\n{:?}\n{:?}\n", p.wires(delta), doc.parts(&[]).unwrap().iter().filter(|(i, p)| matches!(p, Part::Label(..) | Part::Dot(_)) && news.iter().any(|n| n.iter().any(|m| m.0 == *i)) || matches!(p, Part::Dot(q) if q[0] < 50. && q[1] < 60.)).collect::<Vec<_>>()));
                         }
                     }
                     doc.undo("").unwrap();
