@@ -1,0 +1,81 @@
+/// Boxes with round corners as KiCad takes them apart: into sides and arcs for dashes, and into
+/// the corners of a polygon without arcs once a turned part has made one of them.
+namespace kicad_plot
+
+fn BoardPlot.is_round_box(b: BoardPlot, i: u64) -> bool { b.d.name(i).ends_with("rect") && b.d.length(i, "radius") > 0 }
+
+// A box between two corners and the radius that fits it.
+fn round_of(a: P, e: P, radius: i64) -> (pcbnew.geom.Box2, i64) {
+    let box = pcbnew.geom.Box2 { x0: low(a.x, e.x), y0: low(a.y, e.y), x1: high(a.x, e.x), y1: high(a.y, e.y) }
+    let least = low(box.x1 - box.x0, box.y1 - box.y0) / 2
+    (box, low(radius, least))
+}
+
+fn from_board(p: pcbnew.geom.P) -> P { P { x: p.x, y: p.y } }
+
+fn sides_of(a: P, e: P, radius: i64) -> Vec<Edge> {
+    let (box, r) = round_of(a, e, radius)
+    let out: Vec<Edge> = []
+    if r <= 0 { return out }
+    for (from, mid, to) in pcbnew.parts.box_sides(box, r) {
+        out.push(Edge { a: from_board(from), mid: from_board(mid ?? to), b: from_board(to), curve: mid is .Some(_) })
+    }
+    out
+}
+
+/// The corners of the polygon a round box in a turned part is.
+fn BoardPlot.round_corners_of(b: BoardPlot, i: u64, part: u64) -> Vec<P> {
+    let (a, e) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
+    let (w, h) = (size_of(e.x - a.x), size_of(e.y - a.y))
+    let out: Vec<P> = []
+    for p in soft_box(P { x: half_of(a.x + e.x), y: half_of(a.y + e.y) }, w, h, 0.0, low(b.d.length(i, "radius"), low(w, h) / 2), [false, false, false, false], 0, b.error) {
+        out.push(b.placed(part, p))
+    }
+    out
+}
+
+/// The pieces of a dashed round box: side by side and arc by arc, or by the corners of the polygon a turned one is.
+fn BoardPlot.dash_round_box(b: BoardPlot, i: u64, part: u64, style: str, steps: [f64], mut out: Vec<Seg>) {
+    if !b.is_level(part) {
+        let pts = b.round_corners_of(i, part)
+        for k in 0..pts.len() { dash_line(steps, pts[k], pts[(k + 1) % pts.len()], mut out) }
+        return
+    }
+    for e in sides_of(b.placed(part, b.d.spot(i, "start")), b.placed(part, b.d.spot(i, "end")), b.d.length(i, "radius")) {
+        if !e.curve {
+            dash_line(steps, e.a, e.b, mut out)
+            continue
+        }
+        let whole = is_at(e.a, e.b)
+        let o = if whole { P { x: (e.a.x + e.mid.x) / 2, y: (e.a.y + e.mid.y) / 2 } } else { let c = whole_center(e.a, e.mid, e.b); P { x: near(c.x), y: near(c.y) } }
+        let sweep = turn(bearing((e.b.x - o.x).to_f64(), (e.b.y - o.y).to_f64()) - bearing((e.a.x - o.x).to_f64(), (e.a.y - o.y).to_f64()))
+        dash_arc(steps, style, e.a, o, if whole { 360.0 } else { sweep }, mut out)
+    }
+}
+
+/// Whether a part, if any, stands on the board by quarter turns.
+fn BoardPlot.is_level(b: BoardPlot, part: u64) -> bool {
+    if part == 18446744073709551615 { return true }
+    let q = turn(b.parts[part].angle)
+    q == 0.0 || q == 90.0 || q == 180.0 || q == 270.0
+}
+
+test "a round box in a turned part is a polygon, and its dashes go from corner to corner" {
+    provide { std.sys.MemFs() } {
+        let box = "(start 0 0) (end 6 4) (radius 1) (stroke (width 0.1) (type dash)) (fill no) (layer \"F.SilkS\")"
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (5 \"F.SilkS\" user)) (gr_rect $box)
+            (gr_rect (start 0 0) (end 4 4) (stroke (width 0) (type dash)) (fill hatch) (layer \"F.SilkS\"))
+            (footprint \"x\" (layer \"F.Cu\") (at 10 10 30) (fp_rect $box)))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        let i = b.parts[0].shapes[0].node
+        let ring = b.round_corners_of(i, 0)
+        assert ring.len() % 4 == 0 && ring.len() > 16 && is_at(ring[0], b.placed(0, P { x: 0, y: 1000000 }))
+        assert !b.is_level(0) && b.is_level(18446744073709551615)
+        // On the board it is four quarter turns, the last one first, and four sides; dashes of the turns are cut every half degree.
+        let flat = b.dashes(b.drawings[0].node, "rect", 18446744073709551615, "dash", (0, 0))?
+        let turned = b.dashes(i, "rect", 0, "dash", (0, 0))?
+        assert is_at(flat[0].a, P { x: 0, y: 1000000 }) && flat.len() > turned.len()
+        // A filled one without a line has no dashes.
+        assert b.dashes(b.drawings[1].node, "rect", 18446744073709551615, "dash", (0, 0))?.is_empty()
+    }
+}
