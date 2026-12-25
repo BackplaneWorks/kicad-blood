@@ -1,0 +1,1425 @@
+//! Native GPUI Gerber & Excellon Drill Viewer (GerbView parity).
+//!
+//! Supports RS-274X / Gerber X2 (`.gbr`, `.gtl`, `.gbl`, `.gts`, `.gbs`, `.gto`, `.gbo`,
+//! `.gtp`, `.gbp`, `.gm1`, `.gko`), KiCad `.gbrjob` job files (multi-layer auto-load),
+//! and Excellon drill/slot files (`.drl`, `.xln`), rendered directly onto the GPUI 2D
+//! `canvas::Scene` / `Viewport`.
+
+use crate::{
+    canvas::{self, Item, Rect, Scene, Shape, Viewport, XY},
+    theme::Theme,
+    ui::{Icon, icon, tooltip},
+};
+use gpui::{
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window, div,
+    prelude::*, px,
+};
+use std::{
+    collections::BTreeMap,
+    f64::consts::PI,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GerbViewEvent {
+    Open { path: PathBuf, beside: bool },
+}
+
+/// Returns true if `path` has a Gerber, Gerber Job, or Excellon Drill extension.
+pub fn is_gerber_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let e = ext.to_ascii_lowercase();
+    matches!(
+        e.as_str(),
+        "gbr"
+            | "gbrjob"
+            | "gtl"
+            | "gbl"
+            | "gts"
+            | "gbs"
+            | "gto"
+            | "gbo"
+            | "gtp"
+            | "gbp"
+            | "gko"
+            | "gm1"
+            | "gm2"
+            | "gm3"
+            | "drl"
+            | "xln"
+            | "g1"
+            | "g2"
+            | "g3"
+            | "g4"
+            | "g5"
+            | "g6"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Aperture {
+    Circle(f64),
+    Rect(f64, f64),
+    Obround(f64, f64),
+    Polygon(f64, usize, f64),
+}
+
+impl Aperture {
+    fn stroke_width(&self) -> f64 {
+        match *self {
+            Self::Circle(d) => d.max(0.05),
+            Self::Rect(w, h) | Self::Obround(w, h) => w.min(h).max(0.05),
+            Self::Polygon(d, _, _) => d.max(0.05),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GerbPrimitive {
+    Stroke { a: XY, b: XY, width: f64, clear: bool },
+    Circle { center: XY, radius: f64, clear: bool },
+    Rect { center: XY, w: f64, h: f64, clear: bool },
+    Polygon { pts: Vec<XY>, clear: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct GerbLayer {
+    pub path: PathBuf,
+    pub name: String,
+    pub function: String,
+    pub color_rgb: u32,
+    pub visible: bool,
+    pub primitives: Vec<GerbPrimitive>,
+    pub bounds: Option<Rect>,
+}
+
+/// Assigns an authentic KiCad layer color (0xRRGGBB) from X2 `%TF.FileFunction` or filename.
+pub fn layer_color_rgb(function: &str, filename: &str) -> u32 {
+    let f = function.to_ascii_lowercase();
+    let n = filename.to_ascii_lowercase();
+    if f.contains("copper") && f.contains("top") || n.ends_with(".gtl") || n.contains("f_cu") {
+        0xc83434 // F.Cu red
+    } else if f.contains("copper") && f.contains("bot") || n.ends_with(".gbl") || n.contains("b_cu")
+    {
+        0x4d7fc4 // B.Cu blue
+    } else if f.contains("copper") && f.contains("inr") || n.contains("in1_cu") || n.ends_with(".g1")
+    {
+        0x4dbc4d // In1.Cu green
+    } else if f.contains("copper") || n.contains("in2_cu") || n.ends_with(".g2") {
+        0xd4a62a // In2.Cu gold
+    } else if f.contains("soldermask") && f.contains("top")
+        || n.ends_with(".gts")
+        || n.contains("f_mask")
+    {
+        0x8b4da8 // F.Mask purple
+    } else if f.contains("soldermask") && f.contains("bot")
+        || n.ends_with(".gbs")
+        || n.contains("b_mask")
+    {
+        0xb85ca0 // B.Mask magenta
+    } else if f.contains("legend") && f.contains("top")
+        || n.ends_with(".gto")
+        || n.contains("f_silks")
+    {
+        0xe8c448 // F.SilkS gold
+    } else if f.contains("legend") && f.contains("bot")
+        || n.ends_with(".gbo")
+        || n.contains("b_silks")
+    {
+        0x48c4d8 // B.SilkS cyan
+    } else if f.contains("paste") || n.ends_with(".gtp") || n.ends_with(".gbp") || n.contains("paste")
+    {
+        0x9aa4b2 // Paste silver
+    } else if f.contains("profile")
+        || n.ends_with(".gm1")
+        || n.ends_with(".gko")
+        || n.contains("edge_cuts")
+    {
+        0xe5d42e // Edge.Cuts yellow
+    } else if f.contains("drill") || n.ends_with(".drl") || n.ends_with(".xln") {
+        0xf2f4f8 // Drill white
+    } else {
+        0x76e0c3 // Fallback teal
+    }
+}
+
+fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    Some(match a {
+        Some(r) => [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])],
+        None => b,
+    })
+}
+
+fn prim_bounds(p: &GerbPrimitive) -> Option<Rect> {
+    match p {
+        GerbPrimitive::Stroke { a, b, width, .. } => {
+            let h = width * 0.5;
+            Some([
+                a[0].min(b[0]) - h,
+                a[1].min(b[1]) - h,
+                a[0].max(b[0]) + h,
+                a[1].max(b[1]) + h,
+            ])
+        }
+        GerbPrimitive::Circle { center, radius, .. } => Some([
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius,
+        ]),
+        GerbPrimitive::Rect { center, w, h, .. } => Some([
+            center[0] - w * 0.5,
+            center[1] - h * 0.5,
+            center[0] + w * 0.5,
+            center[1] + h * 0.5,
+        ]),
+        GerbPrimitive::Polygon { pts, .. } => {
+            let first = *pts.first()?;
+            let mut r = [first[0], first[1], first[0], first[1]];
+            for p in &pts[1..] {
+                r[0] = r[0].min(p[0]);
+                r[1] = r[1].min(p[1]);
+                r[2] = r[2].max(p[0]);
+                r[3] = r[3].max(p[1]);
+            }
+            Some(r)
+        }
+    }
+}
+
+fn compute_bounds(prims: &[GerbPrimitive]) -> Option<Rect> {
+    let mut acc = None;
+    for p in prims {
+        if let Some(b) = prim_bounds(p) {
+            acc = union_rect(acc, b);
+        }
+    }
+    acc
+}
+
+// ---- RS-274X / Gerber X2 parser
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interp {
+    Linear,
+    Cw,
+    Ccw,
+}
+
+fn parse_coord(raw: &str, int_digits: u32, dec_digits: u32, trailing_zeros: bool) -> Option<f64> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains('.') {
+        return raw.parse::<f64>().ok();
+    }
+    let (neg, digits) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = if trailing_zeros {
+        let total = (int_digits + dec_digits) as usize;
+        let mut padded = digits.to_owned();
+        while padded.len() < total {
+            padded.push('0');
+        }
+        padded.parse::<f64>().ok()? / 10f64.powi(dec_digits as i32)
+    } else {
+        digits.parse::<f64>().ok()? / 10f64.powi(dec_digits as i32)
+    };
+    Some(if neg { -val } else { val })
+}
+
+fn take_axis(s: &str, axis: char) -> Option<String> {
+    let idx = s.find(axis)?;
+    let rest = &s[idx + 1..];
+    let mut end = 0;
+    for (i, ch) in rest.char_indices() {
+        if (i == 0 && (ch == '+' || ch == '-')) || ch.is_ascii_digit() || ch == '.' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > 0).then(|| rest[..end].to_owned())
+}
+
+fn tessellate_arc(
+    start: [f64; 2],
+    end: [f64; 2],
+    ij: [f64; 2],
+    cw: bool,
+    multi_quad: bool,
+) -> Vec<[f64; 2]> {
+    let center = if multi_quad {
+        [start[0] + ij[0], start[1] + ij[1]]
+    } else {
+        // Single-quadrant mode: I, J are unsigned; pick the sign combination whose radius matches end.
+        let candidates = [
+            [start[0] + ij[0], start[1] + ij[1]],
+            [start[0] - ij[0], start[1] + ij[1]],
+            [start[0] + ij[0], start[1] - ij[1]],
+            [start[0] - ij[0], start[1] - ij[1]],
+        ];
+        let mut best = candidates[0];
+        let mut best_err = f64::INFINITY;
+        for c in candidates {
+            let r1 = ((start[0] - c[0]).powi(2) + (start[1] - c[1]).powi(2)).sqrt();
+            let r2 = ((end[0] - c[0]).powi(2) + (end[1] - c[1]).powi(2)).sqrt();
+            let err = (r1 - r2).abs();
+            if err < best_err {
+                best_err = err;
+                best = c;
+            }
+        }
+        best
+    };
+
+    let radius = ((start[0] - center[0]).powi(2) + (start[1] - center[1]).powi(2)).sqrt();
+    if radius < 1e-9 {
+        return vec![start, end];
+    }
+    let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+    let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
+    let mut sweep = if cw { a0 - a1 } else { a1 - a0 };
+    if sweep < -1e-9 {
+        sweep += 2.0 * PI;
+    }
+    if sweep.abs() < 1e-9 && multi_quad && ((start[0] - end[0]).abs() + (start[1] - end[1]).abs()) < 1e-6
+    {
+        sweep = 2.0 * PI;
+    }
+    let steps = ((sweep / (PI / 18.0)).ceil() as usize).clamp(2, 72);
+    let mut pts = Vec::with_capacity(steps + 1);
+    pts.push(start);
+    for i in 1..steps {
+        let t = i as f64 / steps as f64;
+        let a = if cw { a0 - sweep * t } else { a0 + sweep * t };
+        pts.push([center[0] + radius * a.cos(), center[1] + radius * a.sin()]);
+    }
+    pts.push(end);
+    pts
+}
+
+fn push_flash(prims: &mut Vec<GerbPrimitive>, ap: &Aperture, pos: [f64; 2], clear: bool) {
+    let c = [pos[0], -pos[1]];
+    match *ap {
+        Aperture::Circle(d) => prims.push(GerbPrimitive::Circle {
+            center: c,
+            radius: (d * 0.5).max(0.025),
+            clear,
+        }),
+        Aperture::Rect(w, h) => prims.push(GerbPrimitive::Rect { center: c, w, h, clear }),
+        Aperture::Obround(w, h) => {
+            if (w - h).abs() < 1e-6 {
+                prims.push(GerbPrimitive::Circle {
+                    center: c,
+                    radius: (w * 0.5).max(0.025),
+                    clear,
+                });
+            } else if w > h {
+                let half = (w - h) * 0.5;
+                prims.push(GerbPrimitive::Stroke {
+                    a: [c[0] - half, c[1]],
+                    b: [c[0] + half, c[1]],
+                    width: h.max(0.05),
+                    clear,
+                });
+            } else {
+                let half = (h - w) * 0.5;
+                prims.push(GerbPrimitive::Stroke {
+                    a: [c[0], c[1] - half],
+                    b: [c[0], c[1] + half],
+                    width: w.max(0.05),
+                    clear,
+                });
+            }
+        }
+        Aperture::Polygon(od, sides, rot_deg) => {
+            let n = sides.max(3);
+            let r = (od * 0.5).max(0.025);
+            let base = rot_deg.to_radians();
+            let pts = (0..n)
+                .map(|i| {
+                    let a = base + (i as f64) * 2.0 * PI / (n as f64);
+                    [pos[0] + r * a.cos(), -(pos[1] + r * a.sin())]
+                })
+                .collect();
+            prims.push(GerbPrimitive::Polygon { pts, clear });
+        }
+    }
+}
+
+/// Parses an RS-274X / Gerber X2 document into a [`GerbLayer`].
+pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
+    let mut int_digits = 4u32;
+    let mut dec_digits = 6u32;
+    let mut trailing_zeros = false;
+    let mut unit_scale = 1.0f64; // mm default
+    let mut clear = false;
+    let mut interp = Interp::Linear;
+    let mut multi_quad = true;
+    let mut in_region = false;
+    let mut region_pts: Vec<[f64; 2]> = Vec::new();
+    let mut apertures: BTreeMap<u32, Aperture> = BTreeMap::new();
+    let mut current_ap: Option<u32> = None;
+    let mut cur = [0.0f64, 0.0f64];
+    let mut modal_draw = false;
+    let mut function = String::new();
+    let mut prims: Vec<GerbPrimitive> = Vec::new();
+
+    // Split into extended commands (%...%) and normal commands (...*).
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'%' {
+                i += 1;
+            }
+            let block = &text[start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            for raw in block.split('*') {
+                let cmd = raw.trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = cmd.strip_prefix("FS") {
+                    trailing_zeros = rest.starts_with('T');
+                    if let Some(xpos) = rest.find('X') {
+                        let d = &rest[xpos + 1..];
+                        if d.len() >= 2 {
+                            int_digits = d.as_bytes()[0].saturating_sub(b'0') as u32;
+                            dec_digits = d.as_bytes()[1].saturating_sub(b'0') as u32;
+                        }
+                    }
+                } else if cmd == "MOMM" {
+                    unit_scale = 1.0;
+                } else if cmd == "MOIN" {
+                    unit_scale = 25.4;
+                } else if cmd == "LPD" {
+                    clear = false;
+                } else if cmd == "LPC" {
+                    clear = true;
+                } else if let Some(rest) = cmd.strip_prefix("TF.FileFunction,") {
+                    function = rest.trim().to_owned();
+                } else if let Some(rest) = cmd.strip_prefix("ADD") {
+                    let digits_end = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if let Ok(code) = rest[..digits_end].parse::<u32>() {
+                        let spec = &rest[digits_end..];
+                        let (kind, params_str) = spec.split_once(',').unwrap_or((spec, ""));
+                        let params: Vec<f64> = params_str
+                            .split('X')
+                            .filter_map(|p| p.trim().parse::<f64>().ok())
+                            .map(|v| v * unit_scale)
+                            .collect();
+                        let ap = match kind {
+                            "C" => Aperture::Circle(params.first().copied().unwrap_or(0.2)),
+                            "R" => {
+                                let w = params.first().copied().unwrap_or(0.5);
+                                let h = params.get(1).copied().unwrap_or(w);
+                                Aperture::Rect(w, h)
+                            }
+                            "O" => {
+                                let w = params.first().copied().unwrap_or(0.5);
+                                let h = params.get(1).copied().unwrap_or(w);
+                                Aperture::Obround(w, h)
+                            }
+                            "P" => {
+                                let od = params.first().copied().unwrap_or(0.5);
+                                let raw_sides = params_str
+                                    .split('X')
+                                    .nth(1)
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                                    .unwrap_or(6);
+                                let rot = params_str
+                                    .split('X')
+                                    .nth(2)
+                                    .and_then(|s| s.trim().parse::<f64>().ok())
+                                    .unwrap_or(0.0);
+                                Aperture::Polygon(od, raw_sides, rot)
+                            }
+                            _ => Aperture::Circle(params.first().copied().unwrap_or(0.4)),
+                        };
+                        apertures.insert(code, ap);
+                    }
+                }
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'*' && bytes[i] != b'%' {
+                i += 1;
+            }
+            let cmd = text[start..i].trim();
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+            if cmd.is_empty() || cmd.starts_with("G04") || cmd == "M02" || cmd == "M00" {
+                continue;
+            }
+            let mut rest = cmd;
+            // Handle leading G-codes (e.g. G01X...Y...D01, G36, G37, G74, G75, G54D10).
+            while let Some(after_g) = rest.strip_prefix('G') {
+                let dlen = after_g.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if dlen == 0 {
+                    break;
+                }
+                let gcode: u32 = after_g[..dlen].parse().unwrap_or(999);
+                rest = &after_g[dlen..];
+                match gcode {
+                    1 => interp = Interp::Linear,
+                    2 => interp = Interp::Cw,
+                    3 => interp = Interp::Ccw,
+                    36 => {
+                        in_region = true;
+                        region_pts.clear();
+                    }
+                    37 => {
+                        if region_pts.len() >= 3 {
+                            let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
+                            prims.push(GerbPrimitive::Polygon { pts, clear });
+                        }
+                        region_pts.clear();
+                        in_region = false;
+                    }
+                    70 => unit_scale = 25.4,
+                    71 => unit_scale = 1.0,
+                    74 => multi_quad = false,
+                    75 => multi_quad = true,
+                    _ => {}
+                }
+            }
+
+            if rest.is_empty() {
+                continue;
+            }
+
+            // Aperture selection D10+ without coordinates.
+            if let Some(after_d) = rest.strip_prefix('D') {
+                if let Ok(code) = after_d.parse::<u32>() {
+                    if code >= 10 {
+                        current_ap = Some(code);
+                        continue;
+                    }
+                }
+            }
+
+            let nx = take_axis(rest, 'X')
+                .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
+                .map(|v| v * unit_scale);
+            let ny = take_axis(rest, 'Y')
+                .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
+                .map(|v| v * unit_scale);
+            let ni = take_axis(rest, 'I')
+                .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
+                .map(|v| v * unit_scale)
+                .unwrap_or(0.0);
+            let nj = take_axis(rest, 'J')
+                .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
+                .map(|v| v * unit_scale)
+                .unwrap_or(0.0);
+            let dcode = take_axis(rest, 'D').and_then(|s| s.parse::<u32>().ok());
+
+            if let Some(code) = dcode {
+                if code >= 10 {
+                    current_ap = Some(code);
+                    continue;
+                }
+            }
+
+            let next = [nx.unwrap_or(cur[0]), ny.unwrap_or(cur[1])];
+            let op = dcode.unwrap_or(if modal_draw { 1 } else { 2 });
+
+            match op {
+                1 => {
+                    modal_draw = true;
+                    if in_region {
+                        if region_pts.is_empty() {
+                            region_pts.push(cur);
+                        }
+                        match interp {
+                            Interp::Linear => region_pts.push(next),
+                            Interp::Cw | Interp::Ccw => {
+                                let arc = tessellate_arc(
+                                    cur,
+                                    next,
+                                    [ni, nj],
+                                    interp == Interp::Cw,
+                                    multi_quad,
+                                );
+                                region_pts.extend(arc.into_iter().skip(1));
+                            }
+                        }
+                    } else {
+                        let width = current_ap
+                            .and_then(|c| apertures.get(&c))
+                            .map(Aperture::stroke_width)
+                            .unwrap_or(0.15);
+                        match interp {
+                            Interp::Linear => {
+                                prims.push(GerbPrimitive::Stroke {
+                                    a: [cur[0], -cur[1]],
+                                    b: [next[0], -next[1]],
+                                    width,
+                                    clear,
+                                });
+                            }
+                            Interp::Cw | Interp::Ccw => {
+                                let arc = tessellate_arc(
+                                    cur,
+                                    next,
+                                    [ni, nj],
+                                    interp == Interp::Cw,
+                                    multi_quad,
+                                );
+                                for w in arc.windows(2) {
+                                    prims.push(GerbPrimitive::Stroke {
+                                        a: [w[0][0], -w[0][1]],
+                                        b: [w[1][0], -w[1][1]],
+                                        width,
+                                        clear,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    modal_draw = false;
+                    if in_region && region_pts.len() >= 3 {
+                        let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
+                        prims.push(GerbPrimitive::Polygon { pts, clear });
+                        region_pts.clear();
+                    }
+                    if in_region {
+                        region_pts.clear();
+                        region_pts.push(next);
+                    }
+                }
+                3 => {
+                    modal_draw = false;
+                    if let Some(ap) = current_ap.and_then(|c| apertures.get(&c)) {
+                        push_flash(&mut prims, ap, next, clear);
+                    }
+                }
+                _ => {}
+            }
+            cur = next;
+        }
+    }
+
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Layer".into());
+    let color_rgb = layer_color_rgb(&function, &name);
+    let bounds = compute_bounds(&prims);
+    Ok(GerbLayer {
+        path,
+        name,
+        function,
+        color_rgb,
+        visible: true,
+        primitives: prims,
+        bounds,
+    })
+}
+
+// ---- Excellon drill parser
+
+/// Parses an Excellon `.drl` / `.xln` drill file into a [`GerbLayer`].
+pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
+    let mut unit_scale = 1.0f64;
+    let mut dec_digits = 3u32;
+    let mut trailing_zeros = false;
+    let mut tools: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut cur_tool: Option<u32> = None;
+    let mut cur = [0.0f64, 0.0f64];
+    let mut prims: Vec<GerbPrimitive> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line == "%" || line == "M48" || line == "M30"
+        {
+            continue;
+        }
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("METRIC") {
+            unit_scale = 1.0;
+            dec_digits = 3;
+            trailing_zeros = upper.contains("LZ");
+            continue;
+        }
+        if upper.starts_with("INCH") {
+            unit_scale = 25.4;
+            dec_digits = 4;
+            trailing_zeros = upper.contains("LZ");
+            continue;
+        }
+        if let Some(after_t) = upper.strip_prefix('T') {
+            let dlen = after_t.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if let Ok(tnum) = after_t[..dlen].parse::<u32>() {
+                if let Some(cpos) = after_t.find('C') {
+                    let dia_str = &after_t[cpos + 1..];
+                    let dia_end = dia_str
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                        .count();
+                    if let Ok(dia) = dia_str[..dia_end].parse::<f64>() {
+                        tools.insert(tnum, dia * unit_scale);
+                    }
+                } else {
+                    cur_tool = Some(tnum);
+                }
+                continue;
+            }
+        }
+        if upper.contains('X') || upper.contains('Y') {
+            let dia = cur_tool
+                .and_then(|t| tools.get(&t).copied())
+                .unwrap_or(0.8)
+                .max(0.1);
+            if let Some((left, right)) = upper.split_once("G85") {
+                let x1 = take_axis(left, 'X')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(cur[0]);
+                let y1 = take_axis(left, 'Y')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(cur[1]);
+                let x2 = take_axis(right, 'X')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(x1);
+                let y2 = take_axis(right, 'Y')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(y1);
+                prims.push(GerbPrimitive::Stroke {
+                    a: [x1, -y1],
+                    b: [x2, -y2],
+                    width: dia,
+                    clear: false,
+                });
+                cur = [x2, y2];
+            } else {
+                let x = take_axis(&upper, 'X')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(cur[0]);
+                let y = take_axis(&upper, 'Y')
+                    .and_then(|s| parse_coord(&s, 3, dec_digits, trailing_zeros))
+                    .map(|v| v * unit_scale)
+                    .unwrap_or(cur[1]);
+                prims.push(GerbPrimitive::Circle {
+                    center: [x, -y],
+                    radius: dia * 0.5,
+                    clear: false,
+                });
+                cur = [x, y];
+            }
+        }
+    }
+
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Drill".into());
+    let bounds = compute_bounds(&prims);
+    Ok(GerbLayer {
+        path,
+        name,
+        function: "Drill".into(),
+        color_rgb: 0xf2f4f8,
+        visible: true,
+        primitives: prims,
+        bounds,
+    })
+}
+
+/// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
+pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "gbrjob" {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid .gbrjob JSON in {}: {e}", path.display()))?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut layers = Vec::new();
+        if let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) {
+            for entry in files {
+                let Some(rel) = entry.get("Path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let child = dir.join(rel);
+                if !child.is_file() {
+                    continue;
+                }
+                if let Ok(mut loaded) = load_gerber_path(&child) {
+                    if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
+                        for l in &mut loaded {
+                            if l.function.is_empty() {
+                                l.function = func.to_owned();
+                                l.color_rgb = layer_color_rgb(func, &l.name);
+                            }
+                        }
+                    }
+                    layers.extend(loaded);
+                }
+            }
+        }
+        return Ok(layers);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if ext == "drl" || ext == "xln" {
+        Ok(vec![parse_excellon(path.to_path_buf(), &text)?])
+    } else {
+        Ok(vec![parse_gerber(path.to_path_buf(), &text)?])
+    }
+}
+
+/// Builds a GPUI `canvas::Scene` from visible Gerber layers.
+pub fn build_scene(layers: &[GerbLayer], xray: bool, bg_rgb: u32) -> Scene {
+    let alpha = if xray { 0x99u32 } else { 0xe6u32 };
+    let clear_color = (bg_rgb << 8) | 0xff;
+    let mut items = Vec::new();
+    let mut next_id = 1u64;
+
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        if !layer.visible {
+            continue;
+        }
+        let fg = (layer.color_rgb << 8) | alpha;
+        let z = layer_idx as i32;
+        for prim in &layer.primitives {
+            let (color, shape) = match prim {
+                GerbPrimitive::Stroke { a, b, width, clear } => (
+                    if *clear { clear_color } else { fg },
+                    Shape::Line(*a, *b, *width),
+                ),
+                GerbPrimitive::Circle { center, radius, clear } => (
+                    if *clear { clear_color } else { fg },
+                    Shape::Circle(*center, *radius, 0.0),
+                ),
+                GerbPrimitive::Rect { center, w, h, clear } => (
+                    if *clear { clear_color } else { fg },
+                    Shape::Rect(
+                        [center[0] - w * 0.5, center[1] - h * 0.5],
+                        [center[0] + w * 0.5, center[1] + h * 0.5],
+                        0.0,
+                        0.0,
+                    ),
+                ),
+                GerbPrimitive::Polygon { pts, clear } => (
+                    if *clear { clear_color } else { fg },
+                    Shape::Polygon(Arc::from(pts.as_slice()), 0.0),
+                ),
+            };
+            items.push(Item { id: next_id, layer: z, color, shape });
+            next_id += 1;
+        }
+    }
+    Scene::new(items)
+}
+
+pub fn combined_bounds(layers: &[GerbLayer]) -> Option<Rect> {
+    let mut acc = None;
+    for l in layers.iter().filter(|l| l.visible) {
+        if let Some(b) = l.bounds {
+            acc = union_rect(acc, b);
+        }
+    }
+    acc
+}
+
+// ---- GPUI Interactive Gerber Viewer
+
+pub struct GerbView {
+    path: PathBuf,
+    layers: Vec<GerbLayer>,
+    scene: Scene,
+    viewport: Viewport,
+    theme: Theme,
+    focus: FocusHandle,
+    xray: bool,
+    dragging: Option<[f64; 2]>,
+    message: Option<String>,
+}
+
+impl EventEmitter<GerbViewEvent> for GerbView {}
+
+impl Focusable for GerbView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl GerbView {
+    /// Opens a `.gbr`, `.gbrjob`, or `.drl` file as a standalone or embedded GPUI view.
+    pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
+        let layers = load_gerber_path(&path)?;
+        let theme = Theme::default();
+        let scene = build_scene(&layers, true, theme.canvas_bg);
+        let mut viewport = Viewport::default();
+        if let Some(b) = combined_bounds(&layers) {
+            viewport.fit(b);
+        }
+        Ok(Self {
+            path,
+            layers,
+            scene,
+            viewport,
+            theme,
+            focus: cx.focus_handle(),
+            xray: true,
+            dragging: None,
+            message: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "GerbView".into())
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        false
+    }
+
+    pub fn save(&mut self, _cx: &mut Context<Self>) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub fn layers(&self) -> &[GerbLayer] {
+        &self.layers
+    }
+
+    fn rebuild(&mut self) {
+        self.scene = build_scene(&self.layers, self.xray, self.theme.canvas_bg);
+    }
+
+    pub fn fit(&mut self, cx: &mut Context<Self>) {
+        if let Some(b) = combined_bounds(&self.layers) {
+            self.viewport.fit(b);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_layer(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(l) = self.layers.get_mut(idx) {
+            l.visible = !l.visible;
+            self.rebuild();
+            cx.notify();
+        }
+    }
+
+    pub fn solo_layer(&mut self, idx: usize, cx: &mut Context<Self>) {
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            l.visible = i == idx;
+        }
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub fn set_all_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        for l in &mut self.layers {
+            l.visible = visible;
+        }
+        self.rebuild();
+        cx.notify();
+    }
+
+    /// Loads all sibling Gerber & Excellon files in the same directory that are not yet loaded.
+    pub fn load_siblings(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.path.parent() else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && is_gerber_file(p)
+                    && !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"))
+            })
+            .collect();
+        paths.sort();
+        let mut added = 0usize;
+        for p in paths {
+            if self.layers.iter().any(|l| l.path == p) {
+                continue;
+            }
+            if let Ok(loaded) = load_gerber_path(&p) {
+                added += loaded.len();
+                self.layers.extend(loaded);
+            }
+        }
+        self.rebuild();
+        if added > 0 {
+            if let Some(b) = combined_bounds(&self.layers) {
+                self.viewport.fit(b);
+            }
+            self.message = Some(format!("Loaded {added} sibling layer(s)"));
+        } else {
+            self.message = Some("All sibling Gerber/drill layers are already loaded".into());
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match e.keystroke.key.as_str() {
+            "home" | "f" => self.fit(cx),
+            "x" => {
+                self.xray = !self.xray;
+                self.rebuild();
+                cx.notify();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
+impl Render for GerbView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let title = self.title();
+        let dims = combined_bounds(&self.layers)
+            .map(|b| format!("{:.2} × {:.2} mm", (b[2] - b[0]).abs(), (b[3] - b[1]).abs()))
+            .unwrap_or_else(|| "empty".into());
+        let cursor_str = self
+            .viewport
+            .cursor
+            .map(|[x, y]| format!("X {:.3}  Y {:.3} mm", x, -y))
+            .unwrap_or_default();
+
+        let tool_btn = |id: &'static str, glyph: Icon, label: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(3.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(t.raise())
+                .border_1()
+                .border_color(t.line())
+                .text_size(px(11.))
+                .text_color(t.text())
+                .hover(move |s| s.bg(t.hover()))
+                .tooltip(tooltip(tip, None, t))
+                .child(icon(glyph).size(px(13.)).text_color(t.accent()))
+                .child(label)
+        };
+
+        let layer_rows: Vec<_> = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let swatch = gpui::rgb(l.color_rgb);
+                let meta = if l.function.is_empty() {
+                    format!("{} prims", l.primitives.len())
+                } else {
+                    format!("{} · {} prims", l.function, l.primitives.len())
+                };
+                div()
+                    .id(("gerb-layer", i))
+                    .w_full()
+                    .px_2()
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(if l.visible { t.bg() } else { t.panel() })
+                    .border_b_1()
+                    .border_color(t.line())
+                    .hover(move |s| s.bg(t.hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window);
+                        this.toggle_layer(i, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(10.))
+                                    .h(px(10.))
+                                    .flex_shrink_0()
+                                    .bg(if l.visible { swatch } else { t.line() })
+                                    .border_1()
+                                    .border_color(swatch),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(if l.visible { t.text() } else { t.faint() })
+                                            .child(SharedString::from(l.name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(t.faint())
+                                            .child(SharedString::from(meta)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("gerb-solo", i))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .bg(t.raise())
+                            .border_1()
+                            .border_color(t.line())
+                            .text_size(px(9.))
+                            .text_color(t.dim())
+                            .hover(move |s| s.bg(t.hover()))
+                            .child("Solo")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.solo_layer(i, cx);
+                            })),
+                    )
+            })
+            .collect();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg())
+            .text_color(t.text())
+            .text_size(px(12.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(t.panel())
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(icon(Icon::Plot).size(px(14.)).text_color(t.accent()))
+                    .child(SharedString::from(format!("GerbView — {title}")))
+                    .child(div().flex_1())
+                    .child(
+                        tool_btn("gv-fit", Icon::Refresh, "Fit", "Fit board to view (Home / F)")
+                            .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
+                    )
+                    .child(
+                        tool_btn(
+                            "gv-xray",
+                            Icon::View3d,
+                            if self.xray { "X-Ray: On" } else { "X-Ray: Off" },
+                            "Toggle translucent layer overlay (X)",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.xray = !this.xray;
+                            this.rebuild();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        tool_btn(
+                            "gv-siblings",
+                            Icon::Folder,
+                            "Load Folder",
+                            "Load all sibling Gerber and drill files in this folder",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.load_siblings(cx))),
+                    )
+                    .child(
+                        tool_btn("gv-all", Icon::Check, "All", "Show all layers")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_all_visible(true, cx))),
+                    )
+                    .child(
+                        tool_btn("gv-none", Icon::Close, "None", "Hide all layers")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_all_visible(false, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("gerb-canvas")
+                            .flex_1()
+                            .min_w_0()
+                            .size_full()
+                            .on_scroll_wheel(cx.listener(
+                                |this, e: &ScrollWheelEvent, _, cx| {
+                                    let dy = match e.delta {
+                                        ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                                        ScrollDelta::Lines(l) => (l.y as f64) * 24.0,
+                                    };
+                                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                                    this.viewport.zoom(e.position, factor);
+                                    cx.notify();
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, e: &MouseDownEvent, window, _| {
+                                    this.focus.focus(window);
+                                    this.dragging =
+                                        Some([f32::from(e.position.x) as f64, f32::from(e.position.y) as f64]);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, e: &MouseDownEvent, window, _| {
+                                    this.focus.focus(window);
+                                    this.dragging =
+                                        Some([f32::from(e.position.x) as f64, f32::from(e.position.y) as f64]);
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                                let cur =
+                                    [f32::from(e.position.x) as f64, f32::from(e.position.y) as f64];
+                                this.viewport.pointer(e.position);
+                                if let Some(prev) = this.dragging {
+                                    this.viewport.pan([cur[0] - prev[0], cur[1] - prev[1]]);
+                                    this.dragging = Some(cur);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                    this.dragging = None;
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                    this.dragging = None;
+                                }),
+                            )
+                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme)),
+                    )
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .bg(t.bg())
+                            .border_l_1()
+                            .border_color(t.line())
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(5.))
+                                    .bg(t.panel())
+                                    .border_b_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .text_color(t.faint())
+                                    .child(SharedString::from(format!(
+                                        "LAYERS ({})",
+                                        self.layers.len()
+                                    ))),
+                            )
+                            .child(div().flex_1().min_h_0().flex().flex_col().children(layer_rows)),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(t.panel())
+                    .border_t_1()
+                    .border_color(t.line())
+                    .text_size(px(11.))
+                    .text_color(t.dim())
+                    .child(SharedString::from(format!("Bounds: {dims}")))
+                    .child(SharedString::from(
+                        self.message.clone().unwrap_or(cursor_str),
+                    )),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_GERBER: &str = r#"G04 Sample RS-274X / Gerber X2*
+%FSLAX46Y46*%
+%MOMM*%
+%TF.FileFunction,Copper,L1,Top*%
+%ADD10C,0.250000*%
+%ADD11R,1.200000X0.800000*%
+%ADD12O,1.600000X0.800000*%
+%ADD13P,1.000000X6X0*%
+%LPD*%
+D10*
+G01*
+X0Y0D02*
+X10000000Y0D01*
+G75*
+G03*
+X10000000Y10000000I0J5000000D01*
+G01*
+D11*
+X5000000Y5000000D03*
+D12*
+X2000000Y5000000D03*
+D13*
+X8000000Y5000000D03*
+G36*
+X0Y0D02*
+X4000000Y0D01*
+X4000000Y4000000D01*
+X0Y4000000D01*
+X0Y0D01*
+G37*
+%LPC*%
+D10*
+X2000000Y2000000D03*
+M02*
+"#;
+
+    const SAMPLE_EXCELLON: &str = r#"M48
+; DRILL FILE
+METRIC,TZ
+T1C0.800
+T2C1.000
+%
+T1
+X10.0Y20.0
+X15.0Y20.0
+T2
+X20.0Y20.0G85X25.0Y20.0
+M30
+"#;
+
+    #[test]
+    fn parses_rs274x_apertures_arcs_regions_and_clear_polarity() {
+        let layer = parse_gerber(PathBuf::from("board-F_Cu.gbr"), SAMPLE_GERBER).unwrap();
+        assert_eq!(layer.function, "Copper,L1,Top");
+        assert_eq!(layer.color_rgb, 0xc83434);
+        assert!(layer.primitives.iter().any(|p| matches!(p, GerbPrimitive::Stroke { clear: false, .. })));
+        assert!(layer.primitives.iter().any(|p| matches!(p, GerbPrimitive::Rect { .. })));
+        assert!(layer.primitives.iter().any(|p| matches!(p, GerbPrimitive::Polygon { .. })));
+        assert!(layer.primitives.iter().any(|p| matches!(p, GerbPrimitive::Circle { clear: true, .. })));
+        let b = layer.bounds.unwrap();
+        assert!(b[2] - b[0] >= 10.0);
+        assert!(b[3] - b[1] >= 10.0);
+    }
+
+    #[test]
+    fn parses_excellon_drills_and_routed_slots() {
+        let layer = parse_excellon(PathBuf::from("board-PTH.drl"), SAMPLE_EXCELLON).unwrap();
+        assert_eq!(layer.function, "Drill");
+        let circles = layer
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, GerbPrimitive::Circle { .. }))
+            .count();
+        let slots = layer
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, GerbPrimitive::Stroke { .. }))
+            .count();
+        assert_eq!((circles, slots), (2, 1));
+    }
+
+    #[test]
+    fn gbrjob_loads_multiple_layers_and_visibility_controls_scene() {
+        let dir = std::env::temp_dir().join(format!("kb-gerbview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("top.gbr"), SAMPLE_GERBER).unwrap();
+        std::fs::write(dir.join("drill.drl"), SAMPLE_EXCELLON).unwrap();
+        let job_path = dir.join("board.gbrjob");
+        std::fs::write(
+            &job_path,
+            r#"{
+              "FilesAttributes": [
+                {"Path": "top.gbr", "FileFunction": "Copper,L1,Top"},
+                {"Path": "drill.drl", "FileFunction": "Drill"}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut layers = load_gerber_path(&job_path).unwrap();
+        assert_eq!(layers.len(), 2);
+        let full = build_scene(&layers, true, 0x10161e);
+        assert!(!full.items().is_empty());
+
+        layers[0].visible = false;
+        let drill_only = build_scene(&layers, false, 0x10161e);
+        assert_eq!(drill_only.items().len(), 3);
+        assert!(is_gerber_file(&job_path));
+        assert!(is_gerber_file(Path::new("board.gtl")));
+        assert!(!is_gerber_file(Path::new("board.kicad_pcb")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
