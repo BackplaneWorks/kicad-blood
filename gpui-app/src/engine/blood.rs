@@ -93,6 +93,8 @@ pub mod via_stacks;
 pub mod outset;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
+#[path = "zone_settings.rs"]
+mod zone_settings;
 #[path = "zone_shapes.rs"]
 pub(crate) mod zone_shapes;
 #[path = "connection.rs"]

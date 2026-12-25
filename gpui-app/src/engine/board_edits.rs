@@ -1245,6 +1245,12 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
+        if kind == "zone" {
+            let all: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+            if zone_settings::set(n, key, value, &all, self.file_version()?)? {
+                return Ok(());
+            }
+        }
         if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
@@ -1289,9 +1295,6 @@ impl Doc {
                 // Whether it is cut out of a block stands behind the layer's name.
                 let cut = n.get("layer").filter(|l| l.flag("knockout")).map(|_| atom("knockout"));
                 n.set(list("layer", std::iter::once(quote(value)).chain(cut)));
-                if kind == "zone" {
-                    without_net(n);
-                }
                 if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
                     t.set(list("layer", [quote(value)]));
                 }
@@ -1305,7 +1308,7 @@ impl Doc {
                 };
                 exposed::lay(n, &copper, open, margin);
             }
-            "Net" if kind == "zone" && !is_poured(n) => return Err("Only a zone on copper has a net".into()),
+            "Net" if kind == "zone" && !zone_settings::has_net(n) => return Err("Only a zone of copper that is no thieving has a net".into()),
             "Net" => {
                 if kind != "zone" {
                     self.named_nets()?;
@@ -1452,7 +1455,7 @@ impl Doc {
                 }
             }
         }
-        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && is_poured(n) {
+        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && zone_settings::has_net(n) {
             add("Net", of(n, "net").unwrap_or_default());
         }
         if let Some(d) = dimensions::Dimension::read(n) {
@@ -1491,11 +1494,18 @@ impl Doc {
                         Some("thru_hole_only") => "thermal for through holes",
                         _ => "thermal",
                     };
-                    add("Pad connection", how.into());
-                    if let Some(fill) = n.get("fill") {
+                    // Thieving joins nothing.
+                    let joins = zone_settings::has_net(n);
+                    if joins {
+                        add("Pad connection", how.into());
+                    }
+                    if let Some(fill) = n.get("fill").filter(|_| joins) {
                         add("Thermal gap", of(fill, "thermal_gap").unwrap_or_default());
                         add("Thermal spoke width", of(fill, "thermal_bridge_width").unwrap_or_default());
                     }
+                }
+                for (key, value) in zone_settings::properties(n) {
+                    add(&key, value);
                 }
             }
             k if k.starts_with("gr_") => {
