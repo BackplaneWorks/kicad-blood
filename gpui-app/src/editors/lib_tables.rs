@@ -221,6 +221,27 @@ impl Table {
     }
 }
 
+/// A second explicit request may discard only the draft that prompted it.
+#[derive(Default)]
+struct Reload(Option<Sexpr>);
+impl Reload {
+    fn confirmed(&mut self, table: &Table) -> bool {
+        if table.saved == table.root || self.0.as_ref() == Some(&table.root) {
+            self.0 = None;
+            true
+        } else {
+            self.0 = Some(table.root.clone());
+            false
+        }
+    }
+
+    fn cancel(&mut self, message: &mut Option<String>) {
+        if self.0.take().is_some() {
+            *message = None;
+        }
+    }
+}
+
 pub struct Manager {
     project: PathBuf,
     table: Table,
@@ -231,7 +252,7 @@ pub struct Manager {
     theme: Theme,
     focus: FocusHandle,
     global: bool,
-    discard: bool,
+    reload: Reload,
 }
 impl Focusable for Manager {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -251,7 +272,7 @@ impl Manager {
             theme,
             focus: cx.focus_handle(),
             global: false,
-            discard: false,
+            reload: Reload::default(),
         }))
     }
     pub fn path(&self) -> &Path {
@@ -265,6 +286,7 @@ impl Manager {
         self.table.root != self.table.saved
     }
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.reload.cancel(&mut self.message);
         let result = self.table.save();
         self.message = Some(match &result {
             Ok(_) => "Saved".into(),
@@ -272,7 +294,6 @@ impl Manager {
         });
         if result.is_ok() {
             self.editing = None;
-            self.discard = false;
         }
         cx.notify();
         result
@@ -294,12 +315,13 @@ impl Manager {
     fn select(&mut self, n: usize) {
         self.editing = None;
         self.message = None;
-        self.discard = false;
+        self.reload.cancel(&mut self.message);
         self.selected = n.min(self.table.indexes().len().saturating_sub(1));
         self.scroll
             .scroll_to_item(self.selected, gpui::ScrollStrategy::Center);
     }
     fn field(&mut self, i: usize) {
+        self.reload.cancel(&mut self.message);
         if let Some(row) = self.table.root.all("lib").nth(self.selected) {
             self.editing = Some((i, TextBox::line(value(row, i))));
         }
@@ -310,7 +332,7 @@ impl Manager {
         let at = self.selected;
         let current = rows.get(at).copied();
         if cmd != "Reload" {
-            self.discard = false
+            self.reload.cancel(&mut self.message);
         }
         match cmd {
             "Project" | "Global" => {
@@ -322,9 +344,9 @@ impl Manager {
                 let _ = self.save(cx);
             }
             "Reload" => {
-                if self.is_unsaved() && !self.discard {
-                    self.discard = true;
-                    self.message = Some("Click Reload again to discard unsaved changes".into());
+                if !self.reload.confirmed(&self.table) {
+                    self.message =
+                        Some("Press F5 or click Reload again to discard unsaved changes".into());
                 } else {
                     match Table::open(self.table.file.clone()) {
                         Ok(table) => {
@@ -373,6 +395,8 @@ impl Manager {
         cx.notify()
     }
     fn browse(&mut self, cx: &mut Context<Self>) {
+        self.reload.cancel(&mut self.message);
+        cx.notify();
         let sym = kind(&self.project) == Some(SYM);
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: sym,
@@ -394,6 +418,7 @@ impl Manager {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(p) = paths.first() {
+                            this.reload.cancel(&mut this.message);
                             let uri = if this.global {
                                 None
                             } else {
@@ -433,10 +458,15 @@ impl Manager {
         let cmd = k.modifiers.secondary();
         let key = k.key.as_str();
         cx.stop_propagation();
-        self.discard = false;
+        if key == "f5" {
+            if !e.is_held {
+                self.action("Reload", cx);
+            }
+            return;
+        }
+        self.reload.cancel(&mut self.message);
         match key {
             "s" if cmd => self.action("Save", cx),
-            "f5" => self.action("Reload", cx),
             "escape" | "enter" => self.editing = None,
             "tab" => self.field(
                 self.editing
@@ -706,6 +736,28 @@ mod tests {
             assert!(again.save().is_err());
         }
     }
+    #[test]
+    fn reload_requires_two_requests_for_the_same_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::open(dir.path().join(SYM)).unwrap();
+        let mut reload = Reload::default();
+        assert!(reload.confirmed(&table));
+        let i = table.add();
+        assert!(!reload.confirmed(&table));
+        assert!(reload.confirmed(&table));
+
+        // Browse interrupts the sequence even if the chooser is dismissed.
+        assert!(!reload.confirmed(&table));
+        let mut warning = Some("Discard edits?".into());
+        reload.cancel(&mut warning);
+        assert!(warning.is_none());
+        assert!(!reload.confirmed(&table));
+        // A new result arriving while a warning is up needs fresh consent.
+        put(&mut table.root.items_mut()[i], 1, "new.kicad_sym");
+        assert!(!reload.confirmed(&table));
+        assert!(reload.confirmed(&table));
+    }
+
     #[test]
     fn paths_expand_custom_and_stock_vars() {
         let dir = tempfile::tempdir().unwrap();
