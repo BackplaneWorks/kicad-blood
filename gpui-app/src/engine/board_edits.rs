@@ -1510,7 +1510,8 @@ impl Doc {
                         add("Thermal spoke width", of(fill, "thermal_bridge_width").unwrap_or_default());
                     }
                 }
-                for (key, value) in zone_settings::properties(n) {
+                let all: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+                for (key, value) in zone_settings::properties(n, &all) {
                     add(&key, value);
                 }
             }
