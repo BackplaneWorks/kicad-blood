@@ -151,7 +151,7 @@ impl Face {
         new
     }
     /// Changes `n`, which was `was`, into this.
-    fn write(&self, was: &Self, n: &mut Sexpr) {
+    fn write(&self, was: &Self, n: &mut Sexpr, place: &Place, rel_angle: f64) {
         let now = self;
         let pad = n.key() == "pad";
         let order: &[&str] = if pad { &ORDER } else { &IN_LAYER };
@@ -164,14 +164,16 @@ impl Face {
             }
         }
         if now.size != was.size {
-            put(n, order, "size", Some(list("size", now.size.map(num))));
+            let size = Place::unscale_xy(now.size, place.size_scale(now.shape, rel_angle));
+            put(n, order, "size", Some(list("size", size.map(num))));
         }
         let some = |key: &str, v: XY| (v != [0.; 2]).then(|| list(key, v.map(num)));
         if now.delta != was.delta {
             put(n, order, "rect_delta", some("rect_delta", now.delta));
         }
         if now.offset != was.offset {
-            let new = some("offset", now.offset);
+            let offset = Place::unscale_xy(now.offset, place.child_scale(rel_angle));
+            let new = some("offset", offset);
             if pad { put_offset(n, new) } else { put(n, order, "offset", new) }
         }
         if (now.shape, now.radius, now.chamfer, now.corners) != (was.shape, was.radius, was.chamfer, was.corners) {
@@ -288,27 +290,78 @@ fn whole(a: f64) -> f64 {
 struct Place {
     at: XY,
     turn: f64,
+    scale: XY,
 }
 impl Place {
     fn of(fp: &Sexpr) -> R<Self> {
         let new = fp.get("transform");
-        // Sizes in the file are then not those on the board.
-        if new.and_then(|t| t.xy("scale")).is_some_and(|s| s.iter().any(|v| !same(*v, 1.))) {
-            return Err("This footprint is scaled. Edit its pads in KiCad".into());
+        let scale = new.and_then(|t| t.xy("scale")).unwrap_or([1.; 2]);
+        if scale[0].abs() < 1e-9 || scale[1].abs() < 1e-9 {
+            return Err("This footprint has a zero scale".into());
         }
         Ok(Self {
             at: new.and_then(|t| t.xy("translate")).or_else(|| fp.xy("at")).unwrap_or_default(),
             turn: new.map_or_else(|| fp.get("at")?.num(2), |t| t.get("rotate")?.num(0)).unwrap_or(0.),
+            scale,
         })
     }
+    fn is_unit(&self) -> bool {
+        same(self.scale[0], 1.) && same(self.scale[1], 1.)
+    }
     fn out(&self, [x, y]: XY) -> XY {
+        let [x, y] = [x * self.scale[0], y * self.scale[1]];
         let (s, c) = self.turn.to_radians().sin_cos();
         [self.at[0] + x * c + y * s, self.at[1] - x * s + y * c].map(rounded)
     }
     fn into(&self, p: XY) -> XY {
         let (s, c) = self.turn.to_radians().sin_cos();
         let [x, y] = [p[0] - self.at[0], p[1] - self.at[1]];
-        [x * c - y * s, x * s + y * c].map(rounded)
+        [(x * c - y * s) / self.scale[0], (x * s + y * c) / self.scale[1]].map(rounded)
+    }
+    /// KiCad `scaleInChildFrame`: conjugates the footprint scale by the pad's relative orientation.
+    fn child_scale(&self, rel_angle: f64) -> XY {
+        if self.is_unit() {
+            return [1.; 2];
+        }
+        let (s, c) = rel_angle.to_radians().sin_cos();
+        let (sx, sy) = (self.scale[0].abs(), self.scale[1].abs());
+        [sx * c * c + sy * s * s, sx * s * s + sy * c * c]
+    }
+    /// KiCad `derivePadBoardSize`: circular pads use the uniform mean of `|sx|` and `|sy|`.
+    fn size_scale(&self, shape: usize, rel_angle: f64) -> XY {
+        if self.is_unit() {
+            return [1.; 2];
+        }
+        if shape == CIRCLE {
+            [(self.scale[0].abs() + self.scale[1].abs()) * 0.5; 2]
+        } else {
+            self.child_scale(rel_angle)
+        }
+    }
+    /// KiCad `derivePadBoardDrill`: circular drills use the uniform mean; oval drills use the pad frame.
+    fn drill_scale(&self, slot: bool, rel_angle: f64) -> XY {
+        if self.is_unit() {
+            return [1.; 2];
+        }
+        if !slot {
+            [(self.scale[0].abs() + self.scale[1].abs()) * 0.5; 2]
+        } else {
+            self.child_scale(rel_angle)
+        }
+    }
+    fn scale_xy(v: XY, k: XY) -> XY {
+        if k == [1.; 2] { v } else { [rounded(v[0] * k[0]), rounded(v[1] * k[1])] }
+    }
+    fn unscale_xy(v: XY, k: XY) -> XY {
+        if k == [1.; 2] { v } else { [rounded(v[0] / k[0]), rounded(v[1] / k[1])] }
+    }
+    fn board_face(&self, f: Face, rel_angle: f64) -> Face {
+        if self.is_unit() {
+            return f;
+        }
+        let ks = self.size_scale(f.shape, rel_angle);
+        let ko = self.child_scale(rel_angle);
+        Face { size: Self::scale_xy(f.size, ks), offset: Self::scale_xy(f.offset, ko), ..f }
     }
 }
 
@@ -322,7 +375,8 @@ impl Look {
             "smd" | "connect" if metal.is_empty() => APERTURE,
             word => KINDS.iter().position(|k| k.0 == word).unwrap_or(SMD),
         };
-        let Face { shape, size, offset, delta, radius, chamfer, corners } = Face::read(n);
+        let angle = turned(n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) - place.turn);
+        let Face { shape, size, offset, delta, radius, chamfer, corners } = place.board_face(Face::read(n), angle);
         let drill = n.get("drill");
         let slot = drill.is_some_and(|d| d.arg(0) == "oval");
         let bore = |i: usize| drill.and_then(|d| d.num(i + usize::from(slot)));
@@ -341,7 +395,7 @@ impl Look {
             kind,
             shape,
             at: place.out(n.xy("at").unwrap_or_default()),
-            angle: turned(n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) - place.turn),
+            angle,
             size,
             offset,
             delta,
@@ -349,7 +403,7 @@ impl Look {
             chamfer,
             corners,
             slot,
-            hole: bore(0).map_or([0.; 2], |x| [x, bore(1).unwrap_or(x)]),
+            hole: bore(0).map_or([0.; 2], |x| Place::scale_xy([x, bore(1).unwrap_or(x)], place.drill_scale(slot, angle))),
             die: of("die_length").unwrap_or(0.),
             delay: of("die_delay").unwrap_or(0.),
             property: n.get("property").and_then(|p| PROPERTIES.iter().position(|k| k.0 == p.arg(0))).unwrap_or(0),
@@ -367,7 +421,7 @@ impl Look {
             hull: n.at(&["options", "clearance"]).is_some_and(|c| c.arg(0) == "convexhull"),
             drops: Style::read(n),
             stack: super::padstack::mode(n),
-            layers: stack_of(n).filter(|l| l.arg(0) != "F.Cu").map(|l| (l.arg(0), Face::read(l))).collect(),
+            layers: stack_of(n).filter(|l| l.arg(0) != "F.Cu").map(|l| (l.arg(0), place.board_face(Face::read(l), angle))).collect(),
             machining: Machining::read(n),
         }
     }
@@ -570,15 +624,15 @@ impl Look {
         }
         for l in stack(n) {
             if let Some((_, f)) = now.layers.iter().find(|f| f.0 == l.arg(0)) {
-                let old = Face::read(l);
-                f.write(&old, l);
+                let old = place.board_face(Face::read(l), was.angle);
+                f.write(&old, l, place, now.angle);
                 if f.shape != old.shape {
                     let usual = usual_spoke_angle(l, f.shape);
                     put(l, &IN_LAYER, "thermal_bridge_angle", one("thermal_bridge_angle", Some(now.spoke_angle).filter(|a| !same(*a, usual))));
                 }
             }
         }
-        now.face(0).write(&was.face(0), n);
+        now.face(0).write(&was.face(0), n, place, now.angle);
         if now.at != was.at || now.angle != was.angle {
             // The board's place of an unmoved pad has been rounded.
             let at = if now.at == was.at { n.xy("at").unwrap_or_default() } else { place.into(now.at) };
@@ -586,21 +640,27 @@ impl Look {
             put(n, &ORDER, "at", Some(list("at", [Some(at[0]), Some(at[1]), nonzero(angle)].into_iter().flatten().map(num))));
         }
         if (now.hole, now.slot) != (was.hole, was.slot) {
-            let holed = now.hole[0] > 0.;
+            let hole = Place::unscale_xy(now.hole, place.drill_scale(now.slot, now.angle));
+            let offset = if now.offset == was.offset {
+                n.get("drill").and_then(|d| d.xy("offset")).unwrap_or_default()
+            } else {
+                Place::unscale_xy(now.offset, place.child_scale(now.angle))
+            };
+            let holed = hole[0] > 0.;
             let mut d = vec![];
             if now.slot {
                 d.push(atom("oval"));
             }
             if holed {
-                d.push(num(now.hole[0]));
-                if !same(now.hole[0], now.hole[1]) {
-                    d.push(num(now.hole[1]));
+                d.push(num(hole[0]));
+                if !same(hole[0], hole[1]) {
+                    d.push(num(hole[1]));
                 }
             }
-            if now.offset != [0.; 2] {
-                d.push(list("offset", now.offset.map(num)));
+            if offset != [0.; 2] {
+                d.push(list("offset", offset.map(num)));
             }
-            put(n, &ORDER, "drill", (holed || now.offset != [0.; 2]).then(|| list("drill", d)));
+            put(n, &ORDER, "drill", (holed || offset != [0.; 2]).then(|| list("drill", d)));
         }
         now.machining.write(&was.machining, n);
         if now.property != was.property {

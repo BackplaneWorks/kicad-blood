@@ -5,7 +5,7 @@ fn copper(n: &[&str]) -> Vec<String> {
     n.iter().map(|s| s.to_string()).collect()
 }
 fn part(turn: f64) -> Place {
-    Place { at: [10., 20.], turn }
+    Place { at: [10., 20.], turn, scale: [1.; 2] }
 }
 /// The pad after a change to what it reads as.
 fn after(text: &str, turn: f64, change: impl FnOnce(&mut Look)) -> String {
@@ -242,4 +242,64 @@ fn a_front_named_in_the_stack_gives_way_to_the_pads_own() {
         v.size = [3.; 2];
     });
     assert_eq!(new, pad.replace("(size 1 1) (drill", "(size 3 3) (drill").replace(r#"(layer "F.Cu" (shape rect) (size 1 1)) "#, ""));
+}
+
+#[test]
+fn pads_of_scaled_footprints_round_trip_like_kicad() {
+    let zero = sexpr::parse(r#"(footprint "R" (transform (translate 10 20) (rotate 0) (scale 0 1)))"#).unwrap();
+    assert!(Place::of(&zero).is_err());
+
+    // Non-uniform scale (2, 4) on a 90-degree footprint; pad at (1, 2) with 0 relative angle (at 1 2 90).
+    let fp = sexpr::parse(r#"(footprint "R" (transform (translate 10 20) (rotate 90) (scale 2 4)))"#).unwrap();
+    let place = Place::of(&fp).unwrap();
+    let mut rect = sexpr::parse(r#"(pad "1" thru_hole rect (at 1 2 90) (size 1 2) (drill oval 0.5 1 (offset 0.25 0.5)) (layers "*.Cu") (padstack (mode custom) (layer "B.Cu" (shape rect) (size 1.5 1))))"#).unwrap();
+    let was = Look::read(&rect, &place, &copper(&TWO));
+    // Scaled local (2, 8) rotated +90 deg CCW (x' = x*c + y*s = 8, y' = -x*s + y*c = -2) around (10, 20).
+    assert_eq!(was.at, [18., 18.]);
+    assert_eq!(was.angle, 0.);
+    assert_eq!(was.size, [2., 8.]);
+    assert_eq!(was.hole, [1., 4.]);
+    assert_eq!(was.offset, [0.5, 2.]);
+    assert_eq!(was.layers[0].1.size, [3., 4.]);
+    // Unchanged write preserves exact bytes.
+    let before = rect.compact();
+    was.write(&was, &mut rect, &place, &copper(&TWO));
+    assert_eq!(rect.compact(), before);
+    // Edit position, size, oval drill, offset, and back padstack face; verify inverse lib values.
+    let mut now = was.clone();
+    now.at = [14., 16.]; // delta (4, -4) -> unrotated (4, 4) -> unscaled (2, 1)
+    now.size = [4., 12.]; // -> lib (2, 3)
+    now.hole = [2., 6.]; // -> lib (1, 1.5)
+    now.offset = [1., 1.]; // -> lib (0.5, 0.25)
+    now.layers[0].1.size = [5., 8.]; // -> lib (2.5, 2)
+    now.write(&was, &mut rect, &place, &copper(&TWO));
+    let out = rect.compact();
+    assert!(out.contains("(at 2 1 90)"), "{out}");
+    assert!(out.contains("(size 2 3)"), "{out}");
+    assert!(out.contains("(drill oval 1 1.5 (offset 0.5 0.25))"), "{out}");
+    assert!(out.contains(r#"(layer "B.Cu" (shape rect) (size 2.5 2))"#), "{out}");
+
+    // 90-degree pad relative angle on scale (2, 4): scaleInChildFrame swaps axes to (4, 2).
+    let flat = Place { at: [0., 0.], turn: 0., scale: [2., 4.] };
+    let mut turned_pad = sexpr::parse(r#"(pad "2" thru_hole rect (at 0 0 90) (size 1 2) (drill oval 0.5 1 (offset 0.25 0.5)) (layers "*.Cu"))"#).unwrap();
+    let was = Look::read(&turned_pad, &flat, &copper(&TWO));
+    assert_eq!(was.size, [4., 4.]);
+    assert_eq!(was.hole, [2., 2.]);
+    assert_eq!(was.offset, [1., 1.]);
+    let mut now = was.clone();
+    now.size = [8., 6.]; // -> lib (2, 3)
+    now.write(&was, &mut turned_pad, &flat, &copper(&TWO));
+    assert!(turned_pad.compact().contains("(size 2 3)"), "{}", turned_pad.compact());
+
+    // Circular pad and circular drill use the uniform mean (|2| + |4|) / 2 = 3.
+    let mut round = sexpr::parse(r#"(pad "3" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu"))"#).unwrap();
+    let was = Look::read(&round, &flat, &copper(&TWO));
+    assert_eq!(was.size, [3., 3.]);
+    assert_eq!(was.hole, [1.5, 1.5]);
+    let mut now = was.clone();
+    now.size = [6., 6.];
+    now.hole = [3., 3.];
+    now.write(&was, &mut round, &flat, &copper(&TWO));
+    let out = round.compact();
+    assert!(out.contains("(size 2 2)") && out.contains("(drill 1)"), "{out}");
 }
