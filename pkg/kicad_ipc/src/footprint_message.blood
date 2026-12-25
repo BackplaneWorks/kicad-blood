@@ -1,0 +1,923 @@
+/// Footprints as kiapi.board.types.FootprintInstance with all that is in them, and the texts and drawings of boards and
+/// footprints, field for field what KiCad's own server writes. What a file leaves out gets the value KiCad's reader gives it.
+namespace kicad_ipc
+
+/// What the text of an item does not say about its board.
+priv struct Around {
+    version: i64 = 99999999
+    numbered: Map<str, str> = Map.new()
+    /// The files embedded in the board, whose contents a footprint only names.
+    files: Vec<kicad_sexpr.Tree> = []
+}
+
+/// From this version on the texts, points and zones of a footprint are in the file as they are in the library.
+priv const LIBRARY_PLACES: i64 = 20260616
+
+priv fn as_point(p: Pos) -> pcbnew.geom.P { pcbnew.geom.pt(p.x, p.y) }
+priv fn as_pos(p: pcbnew.geom.P) -> Pos { Pos { x: p.x, y: p.y } }
+
+priv fn Standing.on(s: Standing, p: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.placed(p.x.to_f64(), p.y.to_f64(), s.deg, pcbnew.geom.pt(s.x, s.y)) }
+priv fn Standing.off(s: Standing, p: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.rotate(pcbnew.geom.pt(p.x - s.x, p.y - s.y), -s.deg) }
+
+priv fn on_board(s: Standing, p: Pos) -> Pos { as_pos(s.on(as_point(p))) }
+
+/// An angle within [0, 360), as KiCad folds it.
+priv fn norm360(deg: f64) -> f64 {
+    let v = deg
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn own_id(t: kicad_sexpr.Tree, parent: str = "") -> str {
+    let id = t.value("uuid", 0)
+    if id.is_empty() { id = t.value("tstamp", 0) }
+    // KiCad makes a new one each time it loads the file; this one stays the same.
+    if id.is_empty() { endpoint_uuid("$parent:${t.pretty()}") } else { full_id(id) }
+}
+
+/// The id KiCad makes of the time stamps of old files.
+priv fn full_id(id: str) -> str { if id.len() == 8 && !id.contains("-") { "00000000-0000-0000-0000-0000${id.lower()}" } else { id.lower() } }
+
+priv fn put_customs(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree) {
+    for x in t.parts() {
+        if !x.is("custom_property") { continue }
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, x.arg(0))
+        put_text(mut m, 2, x.arg(1))
+        put_message(mut o, num, m)
+    }
+}
+
+/// The name of the net an item is on.
+priv fn net_said(x: kicad_sexpr.Tree, a: Around) -> str {
+    let net = x.arg(0)
+    if !x.arg(1).is_empty() { net = x.arg(1) } else if !x.parts()[1].raw().starts_with("\"") && a.numbered.lookup(net) is .Some(name) { net = name }
+    if a.version < 20210606 { kicad_doc.netclass.overbars(net) } else { net }
+}
+
+// ---- texts ----
+
+/// A text as it is before its own words are read.
+priv struct Lettering {
+    text: str = ""
+    id: str = ""
+    layer: u64 = 0
+    knockout: bool = false
+    locked: bool = false
+    seen: bool = true
+    at: Pos = Pos { x: 0, y: 0 }
+    /// The angle of an absent field turns with its footprint.
+    angle: f64 = 0.0
+    face: str = ""
+    wide: i64 = 1524000
+    high: i64 = 1524000
+    pen: i64 = 0
+    spacing: f64 = 1.0
+    bold: bool = false
+    italic: bool = false
+    mirrored: bool = false
+    upright: bool = false
+    across: u64 = 2
+    down: u64 = 2
+    customs: Vec<(str, str)> = []
+}
+
+priv fn text_length(v: i64) -> i64 { std.num.min(std.num.max(v, 1000), 250000000) }
+
+/// Reads the words of a text; whether `(effects ...)` was among them.
+priv fn take_words(mut l: Lettering, t: kicad_sexpr.Tree, from: u64, home: Option<Standing>, a: Around) -> bool {
+    let styled = false
+    let spot: Option<Pos> = .None
+    let turn = 0.0
+    if home.is_some() { l.upright = true }
+    let parts = t.parts()
+    for i in from..parts.len() {
+        let x = parts[i]
+        let word = if x.head().is_empty() { x.text() } else { x.head() }
+        match word {
+            "at" => {
+                spot = .Some(pair_at(x))
+                turn = number_at(x, 2)
+                for k in 2..4 { if x.arg(k) == "unlocked" { l.upright = false } }
+            }
+            "layer" => {
+                l.layer = bg_layer_num(x.arg(0))
+                if x.arg(1) == "knockout" { l.knockout = true }
+            }
+            "uuid" | "tstamp" => l.id = full_id(x.arg(0))
+            "hide" => l.seen = !tree_yes(x)
+            "locked" => l.locked = tree_yes(x)
+            "unlocked" => l.upright = !tree_yes(x)
+            "custom_property" => l.customs.push((x.arg(0), x.arg(1)))
+            "effects" => {
+                styled = true
+                l.effects(x, a)
+            }
+            _ => {}
+        }
+    }
+    let .Some(s) = home else {
+        l.at = spot ?? Pos { x: 0, y: 0 }
+        l.angle = norm360(turn)
+        l.seen = true
+        return styled
+    }
+    if a.version >= LIBRARY_PLACES {
+        l.at = as_pos(s.on(as_point(spot ?? Pos { x: 0, y: 0 })))
+        l.angle = norm360(turn)
+        return styled
+    }
+    // Older files have the text beside its unturned footprint. Every step on the way rounds.
+    let inside = if spot is .Some(p) { s.off(as_point(p)) } else { pcbnew.geom.pt(0, 0) }
+    inside = s.off(pcbnew.geom.rotate(s.on(inside), s.deg))
+    if spot.is_some() { inside = s.off(pcbnew.geom.add(s.on(inside), pcbnew.geom.pt(s.x, s.y))) }
+    l.at = as_pos(s.on(inside))
+    let own = norm360(norm360(turn - s.deg) + s.deg) - s.deg
+    let shown = norm360(norm360(own - s.deg) + s.deg)
+    l.angle = norm360(shown + s.deg)
+    styled
+}
+
+priv fn Lettering.effects(mut l: Lettering, x: kicad_sexpr.Tree, a: Around) {
+    l.across = 2
+    l.down = 2
+    l.mirrored = false
+    if a.version < 20210606 { l.text = kicad_doc.netclass.overbars(l.text) }
+    let sized = false
+    for e in x.parts() {
+        match if e.head().is_empty() { e.text() } else { e.head() } {
+            "font" => {
+                for f in e.parts() {
+                    match if f.head().is_empty() { f.text() } else { f.head() } {
+                        "face" => l.face = f.arg(0)
+                        "size" => {
+                            sized = true
+                            l.high = text_length(length_at(f, 0))
+                            l.wide = text_length(length_at(f, 1))
+                        }
+                        "line_spacing" => l.spacing = number_at(f, 0)
+                        "thickness" => l.pen = length_at(f, 0)
+                        "bold" => l.bold = tree_yes(f)
+                        "italic" => l.italic = tree_yes(f)
+                        _ => {}
+                    }
+                }
+            }
+            "justify" => {
+                for i in 0..4 {
+                    match e.arg(i) { "left" => l.across = 1, "right" => l.across = 3, "top" => l.down = 1, "bottom" => l.down = 3, "mirror" => l.mirrored = true, _ => {} }
+                }
+            }
+            "hide" => l.seen = !tree_yes(e)
+            _ => {}
+        }
+    }
+    if !sized {
+        l.wide = 1524000
+        l.high = 1524000
+    }
+    // The pen of bold text used to be saved as thick as it draws.
+    if a.version < 20260826 && l.bold && l.pen > 1 && (l.face.is_empty() || l.face == "KiCad Font") {
+        l.pen = std.num.max(2, pcbnew.geom.round(l.pen.to_f64() / 1.6))
+    }
+}
+
+priv fn looks_message(l: Lettering, visible: bool = true) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, l.face)
+    put_uint(mut m, 2, l.across)
+    put_uint(mut m, 3, l.down)
+    put_angle(mut m, 4, l.angle)
+    put_double(mut m, 5, l.spacing)
+    put_distance(mut m, 6, l.pen)
+    put_bool(mut m, 7, l.italic)
+    put_bool(mut m, 8, l.bold)
+    put_bool(mut m, 10, visible)
+    put_bool(mut m, 11, l.mirrored)
+    put_bool(mut m, 12, true)
+    put_bool(mut m, 13, l.upright)
+    put_pos(mut m, 14, Pos { x: l.wide, y: l.high })
+    m
+}
+
+/// BoardText.
+priv fn Lettering.message(l: Lettering, parent: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(256)
+    put_id(mut o, 1, if l.id.is_empty() { endpoint_uuid("$parent:text:${l.layer}:${l.at.x},${l.at.y}:${l.text}") } else { l.id.clone() })
+    let m = std.bytes.Bytes.new()
+    put_pos(mut m, 2, l.at)
+    put_message(mut m, 3, looks_message(l))
+    put_text(mut m, 5, l.text)
+    put_message(mut o, 2, m)
+    put_uint(mut o, 3, l.layer)
+    put_bool(mut o, 4, l.knockout)
+    put_uint(mut o, 5, if l.locked { 2 } else { 1 })
+    if !parent.is_empty() { put_id(mut o, 6, parent) }
+    for c in l.customs {
+        let k = std.bytes.Bytes.new()
+        put_text(mut k, 1, c.0)
+        put_text(mut k, 2, c.1)
+        put_message(mut o, 7, k)
+    }
+    o
+}
+
+priv struct FieldRow { number: i64, name: str, text: Lettering }
+
+priv fn FieldRow.message(f: FieldRow, parent: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let id = std.bytes.Bytes.new()
+    put_int(mut id, 1, f.number)
+    put_message(mut o, 1, id)
+    put_text(mut o, 2, f.name)
+    put_message(mut o, 3, f.text.message(parent))
+    put_bool(mut o, 4, f.text.seen)
+    for c in f.text.customs {
+        let k = std.bytes.Bytes.new()
+        put_text(mut k, 1, c.0)
+        put_text(mut k, 2, c.1)
+        put_message(mut o, 5, k)
+    }
+    o
+}
+
+/// The words texts of old footprints use for the reference and the value.
+priv fn new_words(s: str) -> str { s.replace("%V", r"${VALUE}").replace("%R", r"${REFERENCE}") }
+
+/// A `(gr_text ...)` of a board.
+priv fn text_to_proto(t: kicad_sexpr.Tree, id: str, parent: str, a: Around) -> std.bytes.Bytes {
+    let from: u64 = 1
+    let l = Lettering { layer: layer_number("F.SilkS") }
+    if t.arg(0) == "locked" && t.parts().len() > 2 && t.parts()[2].head().is_empty() {
+        l.locked = true
+        from = 2
+    }
+    l.text = new_words(t.arg(from - 1))
+    let _ = take_words(mut l, t, from + 1, .None, a)
+    l.id = id.clone()
+    l.message(parent)
+}
+
+// ---- drawings ----
+
+priv fn put_color(mut o: std.bytes.Bytes, num: u64, r: f64, g: f64, b: f64, alpha: f64) {
+    if r == 0.0 && g == 0.0 && b == 0.0 && alpha == 0.0 { return }
+    let m = std.bytes.Bytes.new()
+    for p in [(1u64, r), (2u64, g), (3u64, b), (4u64, alpha)] { put_double(mut m, p.0, p.1) }
+    put_message(mut o, num, m)
+}
+
+/// `(stroke ...)`; `width` where the file does not say.
+priv fn stroke_message(x: Option<kicad_sexpr.Tree>, width: i64, style: str) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    put_distance(mut m, 1, width)
+    put_uint(mut m, 2, bg_stroke_style_to_proto(style))
+    if x is .Some(t) {
+        if t.find("color") is .Some(c) { put_color(mut m, 3, number_at(c, 0) / 255.0, number_at(c, 1) / 255.0, number_at(c, 2) / 255.0, std.num.min(std.num.max(number_at(c, 3), 0.0), 1.0)) }
+    }
+    m
+}
+
+priv fn put_ending(mut o: std.bytes.Bytes, num: u64, x: Option<kicad_sexpr.Tree>) {
+    let .Some(t) = x else { return }
+    let style: u64 = match t.arg(0) { "arrow" => 2, "circle" => 3, "square" => 4, "arrow_open" => 5, _ => 1 }
+    if style == 1 { return }
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, style)
+    let num2: u64 = 2
+    for name in ["length", "width"] {
+        let v = kicad_sexpr.fixed(t.value(name, 0), 6) ?? 0
+        if v > 0 { put_distance(mut m, num2, v) }
+        num2 += 1
+    }
+    if t.find("stroke") is .Some(s) {
+        let v = kicad_sexpr.fixed(s.value("width", 0), 6) ?? 0
+        let kind = s.value("type", 0)
+        if v > 0 { put_message(mut m, 4, stroke_message(.Some(s), v, if kind.is_empty() { "default" } else { kind })) }
+    }
+    put_message(mut o, num, m)
+}
+
+/// The outline in `(pts ...)`, moved to where it is on the board.
+priv fn outline_of(t: kicad_sexpr.Tree, home: Option<Standing>) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    for x in t.parts() {
+        if x.is("xy") {
+            let p = moved(pair_at(x), home)
+            add_corner(mut out, Corner { arc: false, a: p, mid: p, end: p })
+        } else if x.is("arc") {
+            let spots: Vec<Pos> = []
+            for name in ["start", "mid", "end"] { spots.push(if x.find(name) is .Some(q) { moved(pair_at(q), home) } else { Pos { x: 0, y: 0 } }) }
+            add_corner(mut out, Corner { arc: true, a: spots[0], mid: spots[1], end: spots[2] })
+        }
+    }
+    out
+}
+
+priv fn moved(p: Pos, home: Option<Standing>) -> Pos { if home is .Some(s) { as_pos(s.on(as_point(p))) } else { p } }
+
+priv fn spot_of(t: kicad_sexpr.Tree, name: str) -> Pos { if t.find(name) is .Some(x) { pair_at(x) } else { Pos { x: 0, y: 0 } } }
+
+/// Start, middle and end the way round KiCad keeps them.
+priv fn ordered_arc(a: pcbnew.geom.P, m: pcbnew.geom.P, b: pcbnew.geom.P) -> (pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P) {
+    let .Some(c) = pcbnew.geom.arc_center(a, m, b) else { return (a, m, b) }
+    let middle = pcbnew.geom.arc_from_center(c.0, a, b)[1]
+    if pcbnew.geom.norm(middle, m) > pcbnew.geom.norm(middle, c.0) { (b, m, a) } else { (a, m, b) }
+}
+
+/// The arc of a drawing, or none where KiCad reads a line.
+priv fn arc_said(t: kicad_sexpr.Tree, a: Around, home: Option<Standing>) -> Option<(pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P)> {
+    let q = (as_point(spot_of(t, "start")), as_point(spot_of(t, "mid")), as_point(spot_of(t, "end")))
+    if a.version <= 20210925 {
+        // The centre, the start and how far it goes.
+        let deg = std.num.parse_f64(t.value("angle", 0)) ?? 0.0
+        let c = q.0
+        let start = q.2
+        let end = pcbnew.geom.rotate_about(start, c, -deg)
+        if deg < 0.0 {
+            let first = start
+            start = end
+            end = first
+        }
+        q = (start, pcbnew.geom.arc_from_center(c, start, end)[1], end)
+    } else {
+        if pcbnew.geom.straight(q.0, q.1, q.2) { return .None }
+        q = ordered_arc(q.0, q.1, q.2)
+    }
+    let .Some(s) = home else { return .Some(q) }
+    .Some(ordered_arc(s.on(q.0), s.on(q.1), s.on(q.2)))
+}
+
+pub fn is_drawing(word: str) -> bool {
+    if !word.starts_with("gr_") && !word.starts_with("fp_") { return false }
+    match word[3..word.len()] { "line" | "vector" | "arc" | "circle" | "curve" | "rect" | "bbox" | "poly" | "ellipse" | "ellipse_arc" => true, _ => false }
+}
+
+/// GraphicShape of a drawing in a board, in a footprint that stands at `home`, or in a pad.
+priv fn shape_message(t: kicad_sexpr.Tree, home: Option<Standing>, a: Around, proxy: bool, in_pad: bool = false) -> std.bytes.Bytes fails { Unsupported } {
+    let word = t.head()
+    let kind = word[3..word.len()]
+    let stroke = t.find("stroke")
+    let width = kicad_sexpr.fixed(t.value("width", 0), 6) ?? 0
+    let style = "solid"
+    if stroke is .Some(s) {
+        width = kicad_sexpr.fixed(s.value("width", 0), 6) ?? 0
+        if s.find("type") is .Some(x) { style = x.arg(0) }
+    }
+    let fill: u64 = 1
+    if t.find("fill") is .Some(x) {
+        for w in x.parts() {
+            match if w.head().is_empty() { w.text() } else { w.arg(0) } { "yes" | "solid" => fill = 2, "none" | "no" => fill = 1, "hatch" => fill = 5, "reverse_hatch" => fill = 6, "cross_hatch" => fill = 7, _ => {} }
+        }
+    } else if width == 0 && (kind == "rect" || kind == "bbox" || kind == "circle") || kind == "poly" && t.value("layer", 0) != "Edge.Cuts" { fill = 2 }
+    if width <= 0 && fill == 1 { width = 100000 }
+    if proxy { width = if kind == "vector" { 500000 } else { 1 } }
+
+    let o = std.bytes.Bytes.with_capacity(256)
+    let looks = std.bytes.Bytes.new()
+    put_message(mut looks, 1, stroke_message(stroke, width, style))
+    let paint = std.bytes.Bytes.new()
+    put_uint(mut paint, 1, fill)
+    put_message(mut looks, 2, paint)
+    put_message(mut o, 3, looks)
+
+    let g = std.bytes.Bytes.new()
+    match kind {
+        "line" | "vector" => {
+            put_pos(mut g, 1, moved(spot_of(t, "start"), home))
+            put_pos(mut g, 2, moved(spot_of(t, "end"), home))
+            put_message(mut o, 4, g)
+        }
+        "arc" => {
+            if arc_said(t, a, home) is .Some(q) {
+                put_pos(mut g, 1, as_pos(q.0))
+                put_pos(mut g, 2, as_pos(q.1))
+                put_pos(mut g, 3, as_pos(q.2))
+                put_message(mut o, 6, g)
+            } else {
+                put_pos(mut g, 1, moved(spot_of(t, "start"), home))
+                put_pos(mut g, 2, moved(spot_of(t, "end"), home))
+                put_message(mut o, 4, g)
+            }
+        }
+        "circle" => {
+            put_pos(mut g, 1, moved(spot_of(t, "center"), home))
+            put_pos(mut g, 2, moved(spot_of(t, "end"), home))
+            put_message(mut o, 7, g)
+        }
+        "rect" | "bbox" => {
+            let p = spot_of(t, "start")
+            let q = spot_of(t, "end")
+            let round = kicad_sexpr.fixed(t.value("radius", 0), 6) ?? 0
+            let corners: Vec<Pos> = []
+            for c in [p, Pos { x: q.x, y: p.y }, q, Pos { x: p.x, y: q.y }] { corners.push(moved(c, home)) }
+            let turned = if home is .Some(s) { std.f64.floor(s.deg / 90.0) * 90.0 != s.deg } else { false }
+            if turned {
+                need(round == 0, "a rounded rectangle at an odd angle")?
+                let ring: Vec<Corner> = []
+                for c in corners { ring.push(Corner { arc: false, a: c, mid: c, end: c }) }
+                put_polygon(mut g, 1, ring, [])
+                put_message(mut o, 8, g)
+            } else {
+                let least = corners[0]
+                let most = corners[0]
+                for c in corners {
+                    least = Pos { x: std.num.min(least.x, c.x), y: std.num.min(least.y, c.y) }
+                    most = Pos { x: std.num.max(most.x, c.x), y: std.num.max(most.y, c.y) }
+                }
+                put_pos(mut g, 1, least)
+                put_pos(mut g, 2, most)
+                put_distance(mut g, 3, round)
+                put_message(mut o, 5, g)
+            }
+        }
+        "poly" => {
+            let ring: Vec<Corner> = []
+            if t.find("pts") is .Some(x) { ring = outline_of(x, home) }
+            put_polygon(mut g, 1, ring, [], !in_pad && home.is_none())
+            put_message(mut o, 8, g)
+        }
+        "curve" => {
+            let num: u64 = 1
+            if t.find("pts") is .Some(x) { for y in x.parts() { if y.is("xy") && num < 5 { put_pos(mut g, num, moved(pair_at(y), home)); num += 1 } } }
+            put_message(mut o, 9, g)
+        }
+        "ellipse" | "ellipse_arc" => {
+            put_pos(mut g, 1, moved(spot_of(t, "center"), home))
+            put_distance(mut g, 2, kicad_sexpr.fixed(t.value("major_radius", 0), 6) ?? 0)
+            put_distance(mut g, 3, kicad_sexpr.fixed(t.value("minor_radius", 0), 6) ?? 0)
+            let deg = std.num.parse_f64(t.value("rotation_angle", 0)) ?? 0.0
+            put_angle(mut g, 4, if home is .Some(s) { deg - s.deg } else { deg })
+            if kind == "ellipse_arc" {
+                put_angle(mut g, 5, std.num.parse_f64(t.value("start_angle", 0)) ?? 0.0)
+                put_angle(mut g, 6, std.num.parse_f64(t.value("end_angle", 0)) ?? 0.0)
+            }
+            put_message(mut o, if kind == "ellipse" { 10 } else { 11 }, g)
+        }
+        _ => fail Unsupported { what: "($word ...)" }
+    }
+    put_ending(mut o, 12, t.find("start_shape"))
+    put_ending(mut o, 13, t.find("end_shape"))
+    o
+}
+
+/// BoardGraphicShape. In a pad, a vector and a box stand for its thermal spokes and the room for its number.
+priv fn drawing_to_proto(t: kicad_sexpr.Tree, id: str, parent: str, home: Option<Standing>, a: Around, in_pad: bool = false) -> std.bytes.Bytes fails { Unsupported } {
+    let o = std.bytes.Bytes.with_capacity(320)
+    let proxy = in_pad && (t.is("gr_vector") || t.is("gr_bbox"))
+    put_message(mut o, 1, shape_message(t, home, a, proxy, in_pad)?)
+    let layer = if in_pad && t.find("layer").is_none() { F_CU } else { bg_layer_num(t.value("layer", 0)) }
+    let opened = false
+    if t.find("layers") is .Some(x) {
+        for w in x.parts() {
+            let name = w.text()
+            if name.ends_with(".Mask") { opened = true } else if bg_layer_num(name) != 0 { layer = bg_layer_num(name) }
+        }
+    }
+    put_uint(mut o, 2, if layer == 0 { F_CU } else { layer })
+    put_net(mut o, 3, if t.find("net") is .Some(x) { net_said(x, a) } else { "" })
+    if !id.is_empty() { put_id(mut o, 4, id) }
+    let locked = t.arg(0) == "locked"
+    if t.find("locked") is .Some(x) { locked = tree_yes(x) }
+    put_uint(mut o, 5, if locked { 2 } else { 1 })
+    if !parent.is_empty() { put_id(mut o, 6, parent) }
+    if opened {
+        let m = std.bytes.Bytes.new()
+        if t.find("solder_mask_margin") is .Some(x) { put_distance(mut m, 1, length_at(x, 0)) }
+        put_bool(mut m, 2, true)
+        put_message(mut o, 7, m)
+    }
+    put_customs(mut o, 8, t)
+    if proxy {
+        let m = std.bytes.Bytes.new()
+        put_bool(mut m, if t.is("gr_bbox") { 1 } else { 2 }, true)
+        put_message(mut o, 9, m)
+    }
+    o
+}
+
+// ---- footprints ----
+
+priv fn put_xyz(mut o: std.bytes.Bytes, num: u64, t: kicad_sexpr.Tree, name: str, usual: f64) {
+    let v: [f64; 3] = [usual, usual, usual]
+    // In inches before KiCad 5.
+    let unit: f64 = 1.0
+    let said = t.find(name)
+    if said.is_none() && name == "offset" {
+        said = t.find("at")
+        unit = 25.399999618530273f64
+    }
+    if said is .Some(x) { if x.find("xyz") is .Some(p) { for i in 0..3 { v[i] = number_at(p, i) * unit } } }
+    let m = std.bytes.Bytes.new()
+    for i in 0..3 { put_double(mut m, i + 1, v[i]) }
+    put_message(mut o, num, m)
+}
+
+priv fn seen_said(t: kicad_sexpr.Tree) -> bool {
+    if t.find("hide") is .Some(x) { return !tree_yes(x) }
+    for x in t.parts() { if x.raw() == "hide" { return false } }
+    true
+}
+
+priv fn model_message(t: kicad_sexpr.Tree) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, t.arg(0))
+    put_xyz(mut m, 2, t, "scale", 1.0)
+    put_xyz(mut m, 3, t, "rotate", 0.0)
+    put_xyz(mut m, 4, t, "offset", 0.0)
+    put_bool(mut m, 5, seen_said(t))
+    put_double(mut m, 6, if t.find("opacity") is .Some(x) { number_at(x, 0) } else { 1.0 })
+    m
+}
+
+/// `(model (type extruded) ...)`.
+priv fn body_message(t: kicad_sexpr.Tree, parent: str) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, own_id(t))
+    put_id(mut o, 2, parent)
+    put_uint(mut o, 3, 1)
+    put_xyz(mut o, 4, t, "scale", 1.0)
+    put_xyz(mut o, 5, t, "rotate", 0.0)
+    put_xyz(mut o, 6, t, "offset", 0.0)
+    put_bool(mut o, 7, seen_said(t))
+    let m = std.bytes.Bytes.new()
+    put_distance(mut m, 1, kicad_sexpr.fixed(t.value("overall_height", 0), 6) ?? 0)
+    put_distance(mut m, 2, kicad_sexpr.fixed(t.value("body_pcb_gap", 0), 6) ?? 0)
+    let layer = t.value("layer", 0)
+    let number = layer_number(layer)
+    put_uint(mut m, 3, if layer == "pad_bbox" { 2 } else if number == 0 { 1 } else { number })
+    put_uint(mut m, 4, match t.value("material", 0) { "matte" => 2, "metal" => 3, "copper" => 4, _ => 1 })
+    if t.find("color") is .Some(c) { if c.arg(0) != "unspecified" { put_color(mut m, 5, number_at(c, 0), number_at(c, 1), number_at(c, 2), number_at(c, 3)) } }
+    put_message(mut o, 8, m)
+    o
+}
+
+priv fn point_message(t: kicad_sexpr.Tree, parent: str, home: Option<Standing>, a: Around) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, own_id(t))
+    put_uint(mut o, 2, bg_layer_num(t.value("layer", 0)))
+    let p = spot_of(t, "at")
+    if home is .Some(s) { p = as_pos(s.on(if a.version < LIBRARY_PLACES { s.off(as_point(p)) } else { as_point(p) })) }
+    put_pos(mut o, 3, p)
+    put_distance(mut o, 4, if t.find("size") is .Some(x) { length_at(x, 0) } else { 1000000 })
+    put_uint(mut o, 5, 1)
+    put_id(mut o, 6, parent)
+    put_customs(mut o, 7, t)
+    o
+}
+
+/// The pads a net tie joins: names between commas, a backslash before a comma that belongs to one.
+priv fn tied_pads(group: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = std.bytes.Bytes.new()
+    let plain = false
+    for c in std.bytes.of_str(group) {
+        if plain {
+            plain = false
+            name.push_byte(c)
+        } else if c == '\\' { plain = true }
+        else if c == ',' {
+            out.push(name.to_str() ?? "")
+            name = std.bytes.Bytes.new()
+        } else { name.push_byte(c) }
+    }
+    out.push(name.to_str() ?? "")
+    let named: Vec<str> = []
+    for s in out { let t = s.trim(); if !t.is_empty() { named.push(t) } }
+    named
+}
+
+priv fn put_names(mut o: std.bytes.Bytes, num: u64, names: Vec<str>) {
+    let m = std.bytes.Bytes.new()
+    for n in names { put_part(mut m, 1, std.bytes.of_str(n)) }
+    put_message(mut o, num, m)
+}
+
+priv fn overrides_message(t: kicad_sexpr.Tree, a: Around) -> std.bytes.Bytes {
+    // Before KiCad 9 zero stood for the board's own value.
+    let zero_counts = a.version > 20240201
+    let o = std.bytes.Bytes.new()
+    let v = kicad_sexpr.fixed(t.value("solder_mask_margin", 0), 6)
+    if v is .Some(n) { if zero_counts || n != 0 { let m = std.bytes.Bytes.new(); put_distance(mut m, 1, n); put_message(mut o, 1, m) } }
+    let paste = std.bytes.Bytes.new()
+    let any = false
+    if kicad_sexpr.fixed(t.value("solder_paste_margin", 0), 6) is .Some(n) { if zero_counts || n != 0 { put_distance(mut paste, 1, n); any = true } }
+    let part = t.value("solder_paste_margin_ratio", 0)
+    if part.is_empty() { part = t.value("solder_paste_ratio", 0) }
+    if !part.is_empty() {
+        let n = std.num.parse_f64(part) ?? 0.0
+        if zero_counts || n != 0.0 { let m = std.bytes.Bytes.new(); put_double(mut m, 1, n); put_message(mut paste, 2, m); any = true }
+    }
+    if any { put_message(mut o, 2, paste) }
+    if kicad_sexpr.fixed(t.value("clearance", 0), 6) is .Some(n) { if zero_counts || n != 0 { put_distance(mut o, 3, n) } }
+    put_uint(mut o, 4, match t.value("zone_connect", 0) { "0" => 2, "1" => 3, "2" => 4, "3" => 5, _ => 1 })
+    o
+}
+
+priv struct Marks { through: bool = false, smd: bool = false, loose: bool = false, no_place: bool = false, no_bom: bool = false, no_sim: bool = false, bare: bool = false, dnp: bool = false, bridges: bool = false }
+
+priv fn marks_of(t: kicad_sexpr.Tree, a: Around) -> Marks {
+    let m = Marks {}
+    if t.find("attr") is .Some(x) {
+        for w in x.parts() {
+            match w.text() {
+                "through_hole" => m.through = true
+                "smd" => m.smd = true
+                "board_only" => m.loose = true
+                "virtual" => { m.no_place = true; m.no_bom = true }
+                "exclude_from_pos_files" => m.no_place = true
+                "exclude_from_bom" => m.no_bom = true
+                "exclude_from_sim" => m.no_sim = true
+                "allow_missing_courtyard" => m.bare = true
+                "dnp" => m.dnp = true
+                "allow_soldermask_bridges" => m.bridges = true
+                _ => {}
+            }
+        }
+    }
+    if a.version < 20200826 && !(m.through || m.smd || m.loose || m.no_place || m.no_bom || m.no_sim || m.dnp) { m.through = true }
+    m
+}
+
+/// All fields, the four that every footprint has first, and the texts and drawings as messages.
+priv fn field_rows(t: kicad_sexpr.Tree, home: Standing, back: bool, a: Around, mut texts: Vec<(u64, Lettering)>) -> Vec<FieldRow> {
+    let rows: Vec<FieldRow> = []
+    let own = norm360(home.deg)
+    for k in [(1i64, "Reference", "F.SilkS", true), (2i64, "Value", "F.Fab", true), (4i64, "Datasheet", "F.Fab", false), (5i64, "Description", "F.Fab", false)] {
+        rows.push(FieldRow { number: k.0, name: k.1.clone(), text: Lettering { layer: layer_number(k.2), seen: k.3, at: Pos { x: home.x, y: home.y }, angle: own, wide: 1270000, high: 1270000, upright: true } })
+    }
+    let parts = t.parts()
+    for i in 1..parts.len() {
+        let x = parts[i]
+        if x.is("property") {
+            let name = x.arg(0)
+            let value = x.arg(1)
+            if a.version < 20230620 {
+                if name == "ki_keywords" || name == "ki_locked" || name == "Sheetfile" || name == "Sheet file" || name == "Sheetname" || name == "Sheet name" { continue }
+                if name == "ki_description" { rows[3].text.text = value; continue }
+            }
+            if name == "ki_fp_filters" || name == "Footprint" { continue }
+            let at: Option<u64> = .None
+            for k in 0..rows.len() { if at.is_none() && rows[k].name == name { at = .Some(k) } }
+            let fresh = at.is_none()
+            if fresh {
+                let shown = name
+                if shown.is_empty() { shown = "Field${42 + rows.len() - 4}" }
+                at = .Some(rows.len())
+                rows.push(FieldRow { number: 0, name: shown, text: Lettering { layer: layer_number(if back { "B.Fab" } else { "F.Fab" }) } })
+            }
+            let k = at ?? 0
+            rows[k].text.text = value
+            rows[k].text.seen = a.version >= 20230620
+            let styled = take_words(mut rows[k].text, x, 3, .Some(home), a)
+            if fresh && !styled {
+                // KiCad's own look: it reads the project's after the board.
+                rows[k].text.wide = 1000000
+                rows[k].text.high = 1000000
+                rows[k].text.pen = 150000
+                rows[k].text.upright = false
+                rows[k].text.mirrored = layer_text(rows[k].text.layer).starts_with("B.")
+            }
+        } else if x.is("fp_text") {
+            let kind = x.arg(0)
+            let from: u64 = 2
+            let l = Lettering { layer: layer_number(if back { "B.SilkS" } else { "F.SilkS" }) }
+            if x.arg(1) == "locked" && parts[i].parts().len() > 3 && x.parts()[3].head().is_empty() { l.locked = true; from = 3 }
+            l.text = new_words(x.arg(from - 1))
+            let _ = take_words(mut l, x, from + 1, .Some(home), a)
+            if kind == "reference" || kind == "value" { 
+                let k: u64 = if kind == "value" { 1 } else { 0 }
+                rows[k].text = move l
+            }
+            else if !l.seen { rows.push(FieldRow { number: 0, name: "Field${rows.len()}", text: move l }) }
+            else { texts.push((i, move l)) }
+        }
+    }
+    rows
+}
+
+/// A `(footprint ...)` of a board, whose id is `parent`.
+priv fn footprint_message(t: kicad_sexpr.Tree, parent: str, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    need(t.is("footprint") || t.is("module"), "no footprint")?
+    let home = standing_of(t)?
+    let id = own_id(t)
+    let back = t.value("layer", 0) == "B.Cu"
+    let marks = marks_of(t, a)
+    let texts: Vec<(u64, Lettering)> = []
+    let rows = field_rows(t, home, back, a, mut texts)
+    let locked = false
+    if t.find("locked") is .Some(x) { locked = tree_yes(x) }
+    for x in t.parts() { if x.raw() == "locked" { locked = true } }
+
+    let o = std.bytes.Bytes.with_capacity(4096)
+    put_id(mut o, 1, id)
+    put_pos(mut o, 2, Pos { x: home.x, y: home.y })
+    put_angle(mut o, 3, home.deg)
+    put_uint(mut o, 4, if back { B_CU } else { F_CU })
+    put_uint(mut o, 5, if locked { 2 } else { 1 })
+    put_message(mut o, 6, definition_message(t, id, home, rows, texts, a)?)
+    for k in 0..4 { put_message(mut o, 7 + k, rows[k].message(id)) }
+
+    let m = std.bytes.Bytes.new()
+    for p in [(3u64, marks.loose), (4u64, marks.no_place), (5u64, marks.no_bom), (6u64, marks.bare), (7u64, marks.dnp)] { put_bool(mut m, p.0, p.1) }
+    put_uint(mut m, 8, if marks.through { 1 } else if marks.smd { 2 } else { 3 })
+    put_bool(mut m, 9, marks.bridges)
+    put_bool(mut m, 10, marks.no_sim)
+    put_message(mut o, 11, m)
+    put_message(mut o, 12, overrides_message(t, a))
+
+    let path = std.bytes.Bytes.new()
+    for step in t.value("path", 0).split("/") { if !step.is_empty() { put_id(mut path, 1, full_id(step)) } }
+    put_message(mut o, 13, path)
+    let (name, file, filters) = (t.value("sheetname", 0), t.value("sheetfile", 0), "")
+    for x in t.parts() {
+        if !x.is("property") { continue }
+        match x.arg(0) {
+            "ki_fp_filters" => filters = x.arg(1)
+            "Sheetname" | "Sheet name" => if a.version < 20230620 { name = x.arg(1) }
+            "Sheetfile" | "Sheet file" => if a.version < 20230620 { file = x.arg(1) }
+            _ => {}
+        }
+    }
+    put_text(mut o, 14, name)
+    put_text(mut o, 15, file)
+    put_text(mut o, 16, filters)
+    if !parent.is_empty() { put_id(mut o, 17, parent) }
+    put_message(mut o, 18, enclosed_message(t, a))
+    put_customs(mut o, 19, t)
+
+    let kinds: Vec<(str, kicad_sexpr.Tree)> = []
+    for x in t.parts() { if x.is("variant") && !x.value("name", 0).is_empty() { kinds.push((x.value("name", 0).lower(), x.clone())) } }
+    kinds.sort_by { p, q => p.0.cmp(q.0) }
+    for k in kinds {
+        let v = std.bytes.Bytes.new()
+        put_text(mut v, 1, k.1.value("name", 0))
+        for f in [(2u64, "dnp", marks.dnp), (3u64, "exclude_from_bom", marks.no_bom), (4u64, "exclude_from_pos_files", marks.no_place), (5u64, "exclude_from_sim", marks.no_sim)] {
+            put_bool(mut v, f.0, if k.1.find(f.1) is .Some(x) { tree_yes(x) } else { f.2 })
+        }
+        for x in k.1.parts() {
+            if !x.is("field") || x.value("name", 0).is_empty() { continue }
+            let f = std.bytes.Bytes.new()
+            put_part(mut f, 1, std.bytes.of_str(x.value("name", 0)))
+            put_part(mut f, 2, std.bytes.of_str(x.value("value", 0)))
+            put_message(mut v, 6, f)
+        }
+        put_message(mut o, 20, v)
+    }
+    if t.find("units") is .Some(x) {
+        for u in x.parts() {
+            if !u.is("unit") { continue }
+            let v = std.bytes.Bytes.new()
+            put_text(mut v, 1, u.value("name", 0))
+            if u.find("pins") is .Some(p) { for i in 1..p.parts().len() { put_part(mut v, 2, std.bytes.of_str(p.arg(i - 1))) } }
+            put_message(mut o, 21, v)
+        }
+    }
+    o
+}
+
+/// What is the footprint's own, as in its library, but where it is on the board.
+priv fn definition_message(t: kicad_sexpr.Tree, id: str, home: Standing, rows: Vec<FieldRow>, texts: Vec<(u64, Lettering)>, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    let name = t.arg(0)
+    if last_at(name, ":") is .Some(i) { put_lib_id(mut o, 1, name[0..i], name[i + 1..name.len()]) } else { put_lib_id(mut o, 1, "", name) }
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, t.value("descr", 0))
+    put_text(mut m, 2, t.value("tags", 0))
+    put_message(mut o, 3, m)
+
+    if t.find("net_tie_pad_groups") is .Some(x) { for i in 1..x.parts().len() { put_names(mut o, 5, tied_pads(x.arg(i - 1))) } }
+    if a.version <= 20220815 && t.value("tags", 0).starts_with("net tie") {
+        let all: Vec<str> = []
+        for x in t.parts() { if x.is("pad") && !x.arg(0).trim().is_empty() { all.push(x.arg(0)) } }
+        if !all.is_empty() { put_names(mut o, 5, all) }
+    }
+    if t.find("private_layers") is .Some(x) {
+        let list = std.bytes.Bytes.new()
+        for n in pad_layers(x) { push_varint(mut list, n) }
+        if !list.is_empty() { put_message(mut o, 6, list) }
+    }
+
+    for f in rows { if f.number == 0 { put_any(mut o, 11, "kiapi.board.types.Field", f.message(id).view_of()) } }
+    let parts = t.parts()
+    for x in parts { if x.is("pad") { put_any(mut o, 11, PAD_TYPE, pad_to_proto(x, home, id, a, word_said(t, "locked"))?.view_of()) } }
+    let next: u64 = 0
+    for i in 1..parts.len() {
+        let x = parts[i]
+        if next < texts.len() && texts[next].0 == i {
+            put_any(mut o, 11, BOARD_TEXT_TYPE, texts[next].1.message(id).view_of())
+            next += 1
+            continue
+        }
+        if is_drawing(x.head()) { put_any(mut o, 11, BOARD_SHAPE_TYPE, drawing_to_proto(x, own_id(x, id), id, .Some(home), a)?.view_of()) }
+        match x.head() {
+            "table" => put_any(mut o, 11, "kiapi.board.types.Table", table_message(x, own_id(x, id), id, a, .Some(home)).view_of()),
+            "fp_text_box" => put_any(mut o, 11, "kiapi.board.types.BoardTextBox", text_box_message(x, id, a, .Some(home)).view_of()),
+            // Its points are where they are on the board, whatever the footprint.
+            "dimension" => put_any(mut o, 11, "kiapi.board.types.Dimension", dimension_message(x, own_id(x, id), id, a)?.view_of()),
+            "image" | "barcode" => fail Unsupported { what: "(${x.head()} ...)" }
+            _ => {}
+        }
+    }
+    for x in parts { if x.is("point") { put_any(mut o, 11, "kiapi.board.types.ReferencePoint", point_message(x, id, .Some(home), a).view_of()) } }
+    for x in parts { if x.is("zone") {
+        let m = footprint_zone(x, id, home, a)?
+        if !m.is_empty() { put_any(mut o, 11, ZONE_TYPE, m.view_of()) }
+    } }
+    for x in parts {
+        if !x.is("model") || x.value("type", 0) != "extruded" { continue }
+        if (kicad_sexpr.fixed(x.value("overall_height", 0), 6) ?? 0) > 0 { put_any(mut o, 11, "kiapi.board.types.Body3D", body_message(x, id).view_of()) }
+    }
+    for x in parts { if x.is("model") && x.value("type", 0) != "extruded" { put_any(mut o, 11, "kiapi.board.types.Footprint3DModel", model_message(x).view_of()) } }
+
+    let j = std.bytes.Bytes.new()
+    put_bool(mut j, 1, t.value("duplicate_pad_numbers_are_jumpers", 0) == "yes")
+    if t.find("jumper_pad_groups") is .Some(x) {
+        for g in x.parts() {
+            let names: Vec<str> = []
+            for w in g.parts() { if !w.text().is_empty() && !names.contains(w.text()) { names.push(w.text()) } }
+            names.sort()
+            if !names.is_empty() { put_names(mut j, 2, names) }
+        }
+    }
+    put_message(mut o, 12, j)
+    let high = kicad_sexpr.fixed(t.value("height", 0), 6) ?? 0
+    if high > 0 { put_distance(mut o, 13, high) }
+    o
+}
+
+/// A zone in a footprint. Its outline is in the message as in the library.
+priv fn footprint_zone(t: kicad_sexpr.Tree, parent: str, home: Standing, a: Around) -> std.bytes.Bytes fails { Unsupported } {
+    let z = area_of(t.pretty(), a.numbered)?
+    if bare_zone(z) { return std.bytes.Bytes.new() }
+    if a.version < LIBRARY_PLACES {
+        for r in 0..z.rings.len() {
+            for i in 0..z.rings[r].len() {
+                let c = z.rings[r][i]
+                z.rings[r][i] = Corner { arc: c.arc, a: as_pos(home.off(as_point(c.a))), mid: as_pos(home.off(as_point(c.mid))), end: as_pos(home.off(as_point(c.end))) }
+            }
+        }
+    }
+    area_message(z, full_id(z.id), parent)
+}
+
+/// The files a footprint carries. Those the board has as well are saved there only.
+priv fn enclosed_message(t: kicad_sexpr.Tree, a: Around) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let .Some(all) = t.find("embedded_files") else { return o }
+    let files: Vec<(str, kicad_sexpr.Tree)> = []
+    for x in all.parts() {
+        if !x.is("file") { continue }
+        let name = x.value("name", 0)
+        if !x.value("data", 0).is_empty() { files.push((name, x.clone())) }
+        else { for f in a.files { if f.value("name", 0) == name && !f.value("data", 0).is_empty() { files.push((name, f.clone())); break } } }
+    }
+    files.sort_by { p, q => p.0.cmp(q.0) }
+    for f in files {
+        let data = std.bytes.Bytes.new()
+        if f.1.find("data") is .Some(d) { for i in 1..d.parts().len() { data.push_str(d.parts()[i].raw()) } }
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, f.0)
+        put_uint(mut m, 2, pdoc_word_to_eft(f.1.value("type", 0)))
+        put_part(mut m, 3, std.bytes.of_str((data.to_str() ?? "").replace("|", "")))
+        put_text(mut m, 4, f.1.value("checksum", 0))
+        put_message(mut o, 1, m)
+    }
+    o
+}
+
+/// The files embedded in the board itself, which KiCad writes last.
+priv fn board_files(d: Open) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let whole = (kicad_doc.render(d.src) catch { _ => return out }).trim_end().clone()
+    let .Some(at) = last_at(whole, "(embedded_files") else { return out }
+    let t = kicad_sexpr.tree(whole[at..whole.len() - 1].trim_end().clone()) catch { _ => return out }
+    for x in t.parts() { if x.is("file") { out.push(x.clone()) } }
+    out
+}
+
+/// Where a footprint stands.
+priv fn standing_of(t: kicad_sexpr.Tree) -> Standing fails { Unsupported } {
+    let at = Standing { x: kicad_sexpr.fixed(t.value("at", 0), 6) ?? 0, y: kicad_sexpr.fixed(t.value("at", 1), 6) ?? 0, deg: std.num.parse_f64(t.value("at", 2)) ?? 0.0 }
+    if t.find("transform") is .Some(m) {
+        at = Standing { x: kicad_sexpr.fixed(m.value("translate", 0), 6) ?? 0, y: kicad_sexpr.fixed(m.value("translate", 1), 6) ?? 0, deg: std.num.parse_f64(m.value("rotate", 0)) ?? 0.0 }
+        for i in 0..2 { let s = m.value("scale", i); need((std.num.parse_f64(s) ?? 1.0) == 1.0, "a scaled footprint")? }
+    }
+    while at.deg > 180.0 { at.deg -= 360.0 }
+    while at.deg <= -180.0 { at.deg += 360.0 }
+    at
+}
+
+/// What `footprint_message` needs to know of an open board.
+priv fn around(d: Open) -> Around { Around { version: d.version, numbered: d.numbered.clone() } }
+
+priv fn item_tree(text: str) -> kicad_sexpr.Tree fails { Unsupported } { kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "text that cannot be read" } } }
+
+/// The message for a text or a drawing of a board; none for other items.
+priv fn graphic_message(text: str, id: str, parent: str, a: Around) -> Option<(str, std.bytes.Bytes)> fails { Unsupported } {
+    let t = item_tree(text)?
+    if t.is("gr_text") { return .Some((BOARD_TEXT_TYPE, text_to_proto(t, id, parent, a))) }
+    if t.head().starts_with("gr_") && is_drawing(t.head()) { return .Some((BOARD_SHAPE_TYPE, drawing_to_proto(t, id, parent, .None, a)?)) }
+    .None
+}

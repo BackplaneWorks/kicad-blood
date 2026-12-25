@@ -320,7 +320,7 @@ fn tidy(legs: Vec<(bool, [XY; 2])>, lines: &[(bool, [XY; 2])]) -> Vec<(bool, [XY
 
 /// Whether a label or a pin of this name stands for a bus.
 fn names_bus(name: &str) -> bool {
-    name.contains('{') && name.contains('}') && !name.contains("${") && !name.contains("~{") && !name.contains("_{") && !name.contains("^{")
+    sheet_nets::bus_group(name).is_some()
         || name.find('[').is_some_and(|i| name[i..].contains("..") && name[i..].contains(']'))
 }
 
@@ -514,7 +514,10 @@ mod tests {
         let p = pulled(&parts, &[1]);
         assert_eq!(moved(&p), [1, 2, 4]);
         assert_eq!(p.wires([1., 0.]), [(false, vec![[20., 12.54], [3.54, 12.54]])]);
-        assert_eq!(["D[0..7]", "{SCL SDA}", "USB{D+ D-}", "~{RST}", "${NET}", "A[1]"].map(names_bus), [true, true, true, false, false, false]);
+        assert_eq!(
+            ["D[0..7]", "{SCL SDA}", "USB{D+ D-}", "PCIe_{C1x1}{PCIe}", "I2C_{SYS}{I2C}", "~{RST}", "PCIe_{C1x1}.~{CLKREQ}", "${NET}", "A[1]"].map(names_bus),
+            [true, true, true, true, true, false, false, false, false]
+        );
     }
 
     #[test]

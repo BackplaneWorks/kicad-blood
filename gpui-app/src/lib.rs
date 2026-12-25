@@ -4,6 +4,8 @@ pub mod canvas;
 pub mod coedit;
 pub mod editors;
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod gpus;
 pub mod ipc;
 #[cfg(any(unix, windows))]
 mod nng;

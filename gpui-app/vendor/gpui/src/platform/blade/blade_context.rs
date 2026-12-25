@@ -15,6 +15,17 @@ pub fn set_vk_driver_files_auto_narrowed(narrowed: bool) {
     AUTO_NARROWED_VK_DRIVER_FILES.store(narrowed, std::sync::atomic::Ordering::Release);
 }
 
+#[cfg(target_os = "linux")]
+static ON_FAILURE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Backplane (PATCH.md): what to do when no GPU could be opened, before that is reported. For an application that chose
+/// the Vulkan drivers itself and would start anew without that choice: unlike `set_vk_driver_files_auto_narrowed` this
+/// changes no environment variable here, so the GPU can still be opened beside other threads.
+#[cfg(target_os = "linux")]
+pub fn on_gpu_init_failure(act: fn()) {
+    let _ = ON_FAILURE.set(act);
+}
+
 /// Pure retry helper for auto-narrowed `VK_DRIVER_FILES` fallback (Backplane patch, PATCH.md).
 /// Re-exported so the client can unit-test the fallback state machine deterministically.
 #[cfg(target_os = "linux")]
@@ -90,7 +101,13 @@ impl BladeContext {
                 }
             },
         )
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        .map_err(|e| {
+            if let Some(act) = ON_FAILURE.get() {
+                log::warn!("Vulkan init failed: {e:?}");
+                act();
+            }
+            anyhow::anyhow!("{e:?}")
+        })?;
         #[cfg(not(target_os = "linux"))]
         let ctx = unsafe { gpu::Context::init(desc) }.map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let gpu = Arc::new(ctx);

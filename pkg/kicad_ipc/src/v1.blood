@@ -108,9 +108,36 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if dispatch_board_ops(mut s.docs[index], c, body) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
+    for row in BOARD_FACTS {
+        if row.0 != c.kind { continue }
+        // This one names nets and no document.
+        let loose = c.kind.ends_with(".GetNetClassForNets")
+        let doc = part(body, 1)
+        if !loose && uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, if loose { "" } else { text(doc, 4) }) else {
+            return if s.docs.any({ d => d.kind == DOC_PCB }) { refuse(BAD, "the requested document ${text(doc, 4)} is not open") } else { unhandled(c.kind) }
+        }
+        return board_fact(s.docs[index], c, body)
+    }
+    for row in ITEM_QUERIES {
+        if row.0 != c.kind { continue }
+        let doc = query_document(c.kind, body)
+        if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        return item_query(s.docs[index], c, body)
+    }
+    for row in ITEM_MEASURES {
+        if row.0 != c.kind { continue }
+        // The board's own command names it, the common ones in a header.
+        let doc = if c.kind.starts_with("kiapi.board.") { part(body, 1) } else { part(part(body, 1), 1) }
+        if uint(doc, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, text(doc, 4)) else { return unhandled(c.kind) }
+        return item_measure(mut s.docs[index], c, body)
+    }
     if dispatch_jobs_rpc(s, c, body) is .Some(reply) { return reply }
     if dispatch_jobs_tasks(mut s, c, body) is .Some(reply) { return reply }
     if dispatch_project_doc(mut s, c, body) is .Some(reply) { return reply }
+    if dispatch_tuning_profiles(s, c, body) is .Some(reply) { return reply }
     for row in PCB_SYNC_COMMANDS {
         if row.0 != c.kind { continue }
         if !sync_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
@@ -284,7 +311,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.backplane.SketchRoute" => sketch_route(mut s.docs[i], c, body),
         "kiapi.backplane.OptimizeTracks" => optimize_tracks(mut s.docs[i], c, body),
         "kiapi.board.commands.FlipItems" => flip_items(mut s.docs[i], c, body),
-        "kiapi.board.commands.GetNets" => nets(s.docs[i], body),
+        "kiapi.board.commands.GetNets" => if s.docs[i].kind == DOC_PCB { nets_reply(s.docs[i], body) } else { unhandled(c.kind) },
         "kiapi.board.commands.ImportNetlist" => import_netlist(mut s.docs[i], c, body),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
@@ -377,6 +404,9 @@ priv fn served(s: Server) -> Vec<(str, str)> {
     let sch = find_doc(s, DOC_SCH, "").is_some()
     if pcb {
         for row in BOARD_OPS_COMMANDS { out.push((row.0.clone(), row.1.clone())) }
+        for row in BOARD_FACTS { out.push((row.0.clone(), row.1.clone())) }
+        for row in ITEM_QUERIES { out.push((row.0.clone(), row.1.clone())) }
+        for row in ITEM_MEASURES { out.push((row.0.clone(), row.1.clone())) }
         for row in REPLICATE_LIB_RPCS { out.push((row.0.clone(), row.1.clone())) }
         for row in PCB_SYNC_COMMANDS { if sync_ready(row.0) { out.push((row.0.clone(), row.1.clone())) } }
     }
@@ -391,6 +421,7 @@ priv fn served(s: Server) -> Vec<(str, str)> {
             out.push((row.0.clone(), row.1.clone()))
         }
     }
+    for row in TUNING_PROFILE_COMMANDS { out.push((row.0.clone(), row.1.clone())) }
     for row in PROJECT_DOC_COMMANDS {
         let is_pcb = row.0.starts_with("kiapi.board.")
         if !row.2 || (is_pcb && pcb) || (!is_pcb && (pcb || sch)) {
@@ -663,24 +694,29 @@ priv fn defer_edit(mut d: Open, c: Call, label: str, e: kicad_doc.Edit) -> bool 
 // ---- items ----
 
 priv fn copper_of(d: Open, id: str, item: str) -> Result<Copper, str> {
-    try { .Ok(from_text(item, d.numbered)?) } catch { Unsupported { what } => .Err("item $id has something this server cannot represent yet: $what") }
+    try {
+        let c = from_text(item, d.numbered)?
+        // Boards from before KiCad 10 have no filled, capped, plugged or covered vias, whatever the stackup says.
+        if c.kind == VIA && d.version < 20250228 {
+            if c.cap == 0 { c.cap = 2 }
+            if c.fill == 0 { c.fill = 2 }
+            if c.front.cover == 0 { c.front.cover = 2 }
+            if c.back.cover == 0 { c.back.cover = 2 }
+            if c.front.plug == 0 { c.front.plug = 2 }
+            if c.back.plug == 0 { c.back.plug = 2 }
+        }
+        .Ok(c)
+    } catch { Unsupported { what } => .Err("item $id has something this server cannot represent yet: $what") }
 }
 
 /// The heads a file uses for the items of an API type served elsewhere.
 priv fn heads(kind: u64) -> str {
-    match kind {
-        1 | 2 | 5 => "(footprint",
-        3 => "(gr_line (gr_arc (gr_circle (gr_rect (gr_poly (gr_curve",
-        4 => "(image",
-        6 => "(generated",
-        7 => "(gr_text",
-        8 => "(gr_text_box",
-        9 | 10 => "(table",
-        15 => "(dimension",
-        16 => "(zone",
-        17 => "(group",
-        _ => "",
-    }
+    match kind { 54 => "(grid_item", 57 => "(drill_chart", 58 => "(drill_map", 60 => "(stackup_table", _ => "" }
+}
+
+/// Whether KiCad has a list of the items of this kind on a board.
+priv fn board_kind(kind: u64) -> bool {
+    match kind { 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 15 | 16 | 17 | 52 | 53 | 54 | 56 | 57 | 58 | 60 => true, _ => false }
 }
 
 /// "(zone" of a serialized zone.
@@ -723,52 +759,72 @@ priv fn append_sheet_items(mut o: std.bytes.Bytes, d: Open, c: Call, kinds: Vec<
     }
 }
 
-priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
+priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply needs { std.sys.Fs } {
+    let a = around(d)
+    if kinds.is_empty() || kinds.contains(KOT_FOOTPRINT) { a.files = board_files(d) }
     let ids = visible(d, c.actor)
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
     let all = kinds.is_empty()
-    for k in kinds {
-        if k == 0 || k > 17 { return refuse(BAD, "none of the requested types are valid for a Board object") }
+    let some = all
+    for k in kinds { if board_kind(k) { some = true } }
+    if !some { return refuse(BAD, "none of the requested types are valid for a Board object") }
+    let loose: Vec<(str, std.bytes.Bytes, u64)> = []
+    if all || kinds.contains(KOT_ZONE) {
+        loose = placed_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") }
     }
+    let given: u64 = 0
+    let zones: u64 = 0
     for id in ids {
         let .Some(item) = seen_by(d, c.actor, id) else { continue }
         let kind = kind_of(item)
         if kind == 0 {
             let h = opening(item)
-            if h == "(footprint" {
-                if !all && !kinds.contains(KOT_FOOTPRINT) { continue }
-                let .Some(pb) = fp_to_proto(item, d.id) else {
-                    return refuse(INTERNAL, "failed to encode footprint $id")
+            if h == "(footprint" || h == "(module" {
+                if kinds.contains(KOT_PAD) {
+                    let pads = footprint_pads(item, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint $id has $what, which this server cannot represent yet") }
+                    for q in pads { put_any(mut o, 3, PAD_TYPE, q.1.view_of()) }
                 }
+                if !all && !kinds.contains(KOT_FOOTPRINT) { continue }
+                let pb = { footprint_message(item_tree(item)?, d.id, a)? } catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint $id has $what, which this server cannot represent yet") }
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
             if h == "(zone" {
                 if !all && !kinds.contains(KOT_ZONE) { continue }
+                while given < loose.len() && loose[given].2 <= zones {
+                    put_any(mut o, 3, ZONE_TYPE, loose[given].1.view_of())
+                    given += 1
+                }
+                zones += 1
                 let pb = zone_to_proto(item, id, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone $id has something this server cannot represent yet: $what") }
                 if !pb.is_empty() { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
                 continue
             }
             if h == "(gr_text" {
                 if !all && !kinds.contains(KOT_BOARD_TEXT) { continue }
-                let .Some(pb) = board_text_to_proto(item, id, d.id) else {
-                    return refuse(INTERNAL, "failed to encode board text $id")
-                }
-                put_any(mut o, 3, BOARD_TEXT_TYPE, pb.view_of())
+                let made = graphic_message(item, id, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+                if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
                 continue
             }
-            if is_board_shape_head(h) {
+            if h.starts_with("(gr_") && is_drawing(h[1..h.len()]) {
                 if !all && !kinds.contains(KOT_BOARD_SHAPE) { continue }
-                let .Some(pb) = board_shape_to_proto(item, id, d.id) else {
-                    return refuse(INTERNAL, "failed to encode board shape $id")
-                }
-                put_any(mut o, 3, BOARD_SHAPE_TYPE, pb.view_of())
+                let made = graphic_message(item, id, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+                if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
                 continue
             }
+            let other = other_kind(h[1..h.len()])
+            if other != 0 {
+                if !all && !kinds.contains(other) { continue }
+                let made = other_message(d, c.actor, item, id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+                if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
+                continue
+            }
+            // KiCad gives no layer targets.
+            if h == "(target" { continue }
             let asked = all
             for k in kinds { for w in heads(k).split(" ") { if w == h { asked = true } } }
-            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias, zones and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
+            if asked { return refuse(UNIMPLEMENTED, "this server does not give ${h[1..h.len()]} items as messages yet; kiapi.backplane.v2.ListItems gives any item as file text") }
             continue
         }
         if !all && !kinds.contains(kind) { continue }
@@ -777,10 +833,7 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
             .Err(e) => return refuse(UNIMPLEMENTED, e),
         }
     }
-    if all || kinds.contains(KOT_ZONE) {
-        let more = nameless_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") }
-        for (_, pb) in more { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
-    }
+    for k in given..loose.len() { put_any(mut o, 3, ZONE_TYPE, loose[k].1.view_of()) }
     good("kiapi.common.commands.GetItemsResponse", move o)
 }
 
@@ -796,7 +849,8 @@ priv fn visible(d: Open, actor: str) -> Vec<str> {
     out
 }
 
-priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
+priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply needs { std.sys.Fs } {
+    let a = around(d)
     let o = std.bytes.Bytes.new()
     put_uint(mut o, 2, 1)
     let n: u64 = 0
@@ -824,10 +878,9 @@ priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
         }
         let kind = kind_of(item)
         if kind == 0 {
-            if opening(item) == "(footprint" {
-                let .Some(pb) = fp_to_proto(item, d.id) else {
-                    return refuse(INTERNAL, "failed to encode footprint $id")
-                }
+            if opening(item) == "(footprint" || opening(item) == "(module" {
+                if a.files.is_empty() && item.contains("(embedded_files") { a.files = board_files(d) }
+                let pb = { footprint_message(item_tree(item)?, d.id, a)? } catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint $id has $what, which this server cannot represent yet") }
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
@@ -837,20 +890,21 @@ priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
                 continue
             }
             if opening(item) == "(gr_text" {
-                let .Some(pb) = board_text_to_proto(item, id, d.id) else {
-                    return refuse(INTERNAL, "failed to encode board text $id")
-                }
-                put_any(mut o, 3, BOARD_TEXT_TYPE, pb.view_of())
+                let made = graphic_message(item, id, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+                if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
                 continue
             }
-            if is_board_shape_head(opening(item)) {
-                let .Some(pb) = board_shape_to_proto(item, id, d.id) else {
-                    return refuse(INTERNAL, "failed to encode board shape $id")
-                }
-                put_any(mut o, 3, BOARD_SHAPE_TYPE, pb.view_of())
+            if opening(item).starts_with("(gr_") && is_drawing(opening(item)[1..opening(item).len()]) {
+                let made = graphic_message(item, id, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+                if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
                 continue
             }
-            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via, zone or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
+            let made = other_message(d, c.actor, item, id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item $id has $what, which this server cannot represent yet") }
+            if made is .Some(m) {
+                put_any(mut o, 3, m.0, m.1.view_of())
+                continue
+            }
+            return refuse(UNIMPLEMENTED, "item $id is not one this server gives as a message yet; kiapi.backplane.v2.GetItem gives any item as file text")
         }
         match copper_of(d, id, item) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
@@ -964,7 +1018,7 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
                     row.code = 100
                     late.push(move e)
                 } else { edits.push(move e) }
-                if fp_to_proto(updated, d.id) is .Some(pb) { row.body = pb.into_vec() }
+                if fp_to_proto(updated, d.id, Around { version: d.version, numbered: d.numbered.clone() }) is .Some(pb) { row.body = pb.into_vec() }
             }
             rows.push(move row)
             continue
@@ -1190,7 +1244,7 @@ priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs
                 late.push(move e)
             } else { edits.push(move e) }
             row.kind = FOOTPRINT_TYPE
-            if fp_to_proto(updated, d.id) is .Some(pb) { row.body = pb.into_vec() }
+            if fp_to_proto(updated, d.id, Around { version: d.version, numbered: d.numbered.clone() }) is .Some(pb) { row.body = pb.into_vec() }
             rows.push(move row)
             continue
         }
@@ -1289,24 +1343,6 @@ priv fn delete_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.
         put_message(mut o, 3, m)
     }
     good("kiapi.common.commands.DeleteItemsResponse", move o)
-}
-
-priv fn nets(d: Open, body: [u8]) -> Reply {
-    if d.kind != DOC_PCB { return unhandled("kiapi.board.commands.GetNets") }
-    if has(body, 2) { return refuse(UNIMPLEMENTED, "GetNets by net class") }
-    let by: Vec<(str, u64)> = []
-    for i in 0..d.nets.len() { by.push((d.nets[i].clone(), i)) }
-    by.sort_by { a, b => a.0.cmp(b.0) }
-    let o = std.bytes.Bytes.new()
-    for n in by {
-        let code = std.bytes.Bytes.new()
-        put_uint(mut code, 1, n.1)
-        let m = std.bytes.Bytes.new()
-        put_message(mut m, 1, code)
-        put_text(mut m, 2, n.0)
-        put_message(mut o, 1, m)
-    }
-    good("kiapi.board.commands.NetsResponse", move o)
 }
 
 // ---- co-editing ----

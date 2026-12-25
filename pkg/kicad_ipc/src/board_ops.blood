@@ -1,139 +1,16 @@
 /// Live PCB board operations for KiCad 10 IPC v1:
-///   - `kiapi.board.commands.GetBoardStackup`
 ///   - `kiapi.board.commands.UpdateBoardStackup`
 ///   - `kiapi.board.commands.SetBoardEnabledLayers`
 ///   - `kiapi.board.commands.RefillZones`
 ///   - `kiapi.board.commands.PlaceFootprintFromLibrary`
 namespace kicad_ipc
 
-pub const BOARD_OPS_COMMANDS: [(str, str, bool); 5] = [
-    ("kiapi.board.commands.GetBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
+pub const BOARD_OPS_COMMANDS: [(str, str, bool); 4] = [
     ("kiapi.board.commands.UpdateBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
     ("kiapi.board.commands.SetBoardEnabledLayers", "kiapi.board.commands.BoardEnabledLayersResponse", true),
     ("kiapi.board.commands.RefillZones", "google.protobuf.Empty", true),
     ("kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.common.commands.PlaceFromLibraryResponse", true),
 ]
-
-priv fn stackup_layer_type(t: str) -> u64 {
-    match t {
-        "copper" => 1,
-        "core" | "prepreg" | "dielectric" => 2,
-        "Top Silk Screen" | "Bottom Silk Screen" | "silkscreen" => 3,
-        "Top Solder Mask" | "Bottom Solder Mask" | "soldermask" => 4,
-        "Top Solder Paste" | "Bottom Solder Paste" | "solderpaste" => 5,
-        _ => 7,
-    }
-}
-
-priv fn dielectric_type(t: str) -> u64 {
-    if t == "core" { return 2 }
-    if t == "prepreg" { return 3 }
-    1
-}
-
-/// Encode `kiapi.board.commands.BoardStackupResponse` from the open board's `(setup (stackup ...))`.
-pub fn get_board_stackup(d: Open) -> Reply {
-    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
-    let nodes = kicad_sexpr.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board") }
-    let stackup = std.bytes.Bytes.new()
-    let found_stackup = false
-
-    for i in 0..nodes.len() {
-        if head(raw, nodes, i) != "stackup" { continue }
-        found_stackup = true
-        let j = i + 2
-        while j < nodes[i].after {
-            let h = head(raw, nodes, j)
-            if h == "copper_finish" && j + 2 < nodes[j].after {
-                let fin = std.bytes.Bytes.new()
-                put_text(mut fin, 1, kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone()))
-                put_message(mut stackup, 1, fin)
-            } else if h == "dielectric_constraints" && j + 2 < nodes[j].after {
-                let imp = std.bytes.Bytes.new()
-                put_bool(mut imp, 1, raw[nodes[j + 2].start..nodes[j + 2].end] == "yes")
-                put_message(mut stackup, 2, imp)
-            } else if h == "castellated_pads" || h == "edge_plating" {
-                // Handled in BoardEdgeSettings below if needed
-            } else if h == "layer" && j + 2 < nodes[j].after {
-                let lname = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone())
-                let ltype_str = ""
-                let thick_nm: i64 = 0
-                let mat = ""
-                let er: f64 = 0.0
-                let lt: f64 = 0.0
-                let k = j + 3
-                while k < nodes[j].after {
-                    let kh = head(raw, nodes, k)
-                    if kh == "type" && k + 2 < nodes[k].after {
-                        ltype_str = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                    } else if kh == "thickness" && k + 2 < nodes[k].after {
-                        thick_nm = kicad_scene.nano(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                    } else if kh == "material" && k + 2 < nodes[k].after {
-                        mat = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
-                    } else if kh == "epsilon_r" && k + 2 < nodes[k].after {
-                        er = std.num.parse_f64(raw[nodes[k + 2].start..nodes[k + 2].end]) ?? 0.0
-                    } else if kh == "loss_tangent" && k + 2 < nodes[k].after {
-                        lt = std.num.parse_f64(raw[nodes[k + 2].start..nodes[k + 2].end]) ?? 0.0
-                    }
-                    k = nodes[k].after
-                }
-                let lm = std.bytes.Bytes.new()
-                if thick_nm > 0 { put_distance(mut lm, 1, thick_nm) }
-                let lid = layer_number(lname)
-                if lid > 0 { put_uint(mut lm, 2, lid) }
-                put_bool(mut lm, 3, true)
-                let lt_enum = stackup_layer_type(ltype_str)
-                put_uint(mut lm, 4, lt_enum)
-                if lt_enum == 2 {
-                    let dp = std.bytes.Bytes.new()
-                    put_double(mut dp, 1, er)
-                    put_double(mut dp, 2, lt)
-                    put_text(mut dp, 3, mat)
-                    if thick_nm > 0 { put_distance(mut dp, 4, thick_nm) }
-                    let dl = std.bytes.Bytes.new()
-                    put_message(mut dl, 1, dp)
-                    put_uint(mut dl, 2, dielectric_type(ltype_str))
-                    put_message(mut lm, 5, dl)
-                } else if lt_enum == 4 {
-                    let sm = std.bytes.Bytes.new()
-                    put_double(mut sm, 1, er)
-                    put_double(mut sm, 2, lt)
-                    put_text(mut sm, 3, mat)
-                    if thick_nm > 0 { put_distance(mut sm, 4, thick_nm) }
-                    put_message(mut lm, 9, sm)
-                } else if lt_enum == 3 {
-                    let sk = std.bytes.Bytes.new()
-                    put_text(mut sk, 1, mat)
-                    put_message(mut lm, 10, sk)
-                }
-                put_text(mut lm, 7, mat)
-                if lid > 0 { put_text(mut lm, 8, lname) }
-                put_message(mut stackup, 4, lm)
-            }
-            j = nodes[j].after
-        }
-        break
-    }
-
-    if !found_stackup {
-        // Default 2-layer stackup (F.Cu 35um, FR4 1.51mm, B.Cu 35um)
-        for pair in [("F.Cu", 1u64, 35_000i64, ""), ("dielectric 1", 2u64, 1_510_000i64, "FR4"), ("B.Cu", 1u64, 35_000i64, "")] {
-            let lm = std.bytes.Bytes.new()
-            put_distance(mut lm, 1, pair.2)
-            let lid = layer_number(pair.0)
-            if lid > 0 { put_uint(mut lm, 2, lid) }
-            put_bool(mut lm, 3, true)
-            put_uint(mut lm, 4, pair.1)
-            put_text(mut lm, 7, pair.3)
-            if lid > 0 { put_text(mut lm, 8, pair.0) }
-            put_message(mut stackup, 4, lm)
-        }
-    }
-
-    let o = std.bytes.Bytes.new()
-    put_message(mut o, 1, stackup)
-    good("kiapi.board.commands.BoardStackupResponse", move o)
-}
 
 priv fn replace_board_text(mut d: Open, move updated: str) -> Option<Reply> {
     let next_src = kicad_doc.open_owned(move updated) catch {
@@ -174,108 +51,185 @@ priv fn stackup_type_to_str(ltype: u64, lid: u64, diel_type: u64) -> str {
     }
 }
 
+priv const MOST: i64 = 2147483647
+
+/// The colour of a layer of the message: by name, or as #RRGGBBAA of its parts.
+priv fn layer_color(l: [u8]) -> str {
+    if !text(l, 11).is_empty() || !has(l, 6) { return text(l, 11) }
+    let out = "#"
+    for k in 1..5 {
+        let v = pcbnew.geom.round(double(part(l, 6), k) * 255.0).to_u64()
+        out.push("${"0123456789ABCDEF"[v / 16..v / 16 + 1]}${"0123456789ABCDEF"[v % 16..v % 16 + 1]}")
+    }
+    out
+}
+
+/// Whether a material can be: how it holds a field, and how it loses it.
+priv fn material_can_be(eps: f64, loss: f64) -> bool { eps >= 1.0 && eps - eps == 0.0 && loss >= 0.0 && loss - loss == 0.0 }
+
+/// The submessage `num`, put together when it comes in several pieces.
+priv fn whole(b: [u8], num: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in every(b, num) { out.push_bytes(b[f.from..f.to]) }
+    out
+}
+
+/// What KiCad has against a stackup, whose layers have to be those of `now`.
+priv fn stackup_fault(st: [u8], now: [u8]) -> Option<str> {
+    let given = every(st, 4)
+    let own = every(now, 4)
+    let copper = uint(st, 6)
+    if given.len() != own.len() || copper != 0 && copper != uint(now, 6) { return .Some("Layer count mismatch. Use SetBoardEnabledLayers first, then GetBoardStackup.") }
+    let total: i64 = 0
+    for i in 0..given.len() {
+        let l = st[given[i].from..given[i].to]
+        let mine = now[own[i].from..own[i].to]
+        let at = "stackup.layers[$i]:"
+        let kind = uint(l, 4)
+        if uint(l, 3) == 0 || uint(l, 2) != uint(mine, 2) || kind != uint(mine, 4) { return .Some("$at expected enabled layer and type in GetBoardStackup order") }
+        // Of several details the last one is meant.
+        let said: u64 = 0
+        for f in fields(l) ?? [] { if f.num == 5 || f.num == 9 || f.num == 10 { said = f.num } }
+        if said != (match kind { 2 => 5u64, 3 => 10u64, 4 => 9u64, _ => 0u64 }) { return .Some("$at details do not match layer type") }
+        let named = !text(l, 11).is_empty()
+        if (kind < 2 || kind > 4) && (named || has(l, 6)) { return .Some("$at color applies only to mask, silk or dielectric") }
+        if !named { for k in 1..5 { let v = double(part(l, 6), k); if !(v >= 0.0 && v <= 1.0) { return .Some("$at color components must be in [0,1]") } } }
+        if kind == 1 {
+            let thick = int(part(l, 1), 1)
+            if thick <= 0 || thick > MOST - total { return .Some("$at invalid copper thickness or total overflow") }
+            total += thick
+        } else if kind == 4 {
+            let m = part(l, 9)
+            let thick = int(part(m, 4), 1)
+            if !material_can_be(double(m, 1), double(m, 2)) || thick <= 0 || thick > MOST - total { return .Some("$at invalid soldermask material, thickness or total overflow") }
+            total += thick
+        } else if kind == 2 {
+            let d = part(l, 5)
+            let plies = every(d, 1)
+            if plies.is_empty() || !(uint(d, 2) is 2 | 3) { return .Some("$at expected core or prepreg with at least one ply") }
+            for k in 0..plies.len() {
+                let p = d[plies[k].from..plies[k].to]
+                let thick = int(part(p, 4), 1)
+                let turns = double(p, 6)
+                if !material_can_be(double(p, 1), double(p, 2)) || !(turns >= 0.0 && turns - turns == 0.0) || uint(p, 7) > 2 || thick <= 0 || thick > MOST - total {
+                    return .Some("$at invalid dielectric properties, thickness or total overflow at ply $k")
+                }
+                total += thick
+            }
+        }
+    }
+    if uint(whole(whole(st, 3).view_of(), 1).view_of(), 1) > 3 { return .Some("Invalid edge connector type") }
+    for i in 0..given.len() {
+        let l = st[given[i].from..given[i].to]
+        let name = text(l, 8)
+        if uint(l, 4) == 2 && !name.is_empty() || name.contains("\"") || name.contains("\n") || name.contains("\r") { return .Some("Invalid user_name at stackup.layers[$i]") }
+    }
+    .None
+}
+
+/// The names the layers of a stackup are to have, each with its layer. Without one a layer goes by its usual name.
+priv fn stackup_names(st: [u8]) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for f in every(st, 4) {
+        let l = st[f.from..f.to]
+        if uint(l, 4) == 2 { continue }
+        let name = text(l, 8)
+        out.push((uint(l, 2), if name.is_empty() { layer_label(metadata(), uint(l, 2)) } else { name }))
+    }
+    out
+}
+
+/// `raw` with other names for some layers in its list.
+priv fn with_layer_names(raw: str, names: [(u64, str)]) -> str {
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return raw.clone() }
+    let .Some(list) = kicad_sexpr.child(raw, nodes, 0, "layers") else { return raw.clone() }
+    let o = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    let done: u64 = 0
+    let k = list + 2
+    while k < nodes[list].after {
+        // (0 "F.Cu" signal "Top")
+        if nodes[k].list && k + 3 < nodes[k].after {
+            let layer = layer_number(atom(raw, nodes, k + 2))
+            for x in names {
+                if x.0 != layer { continue }
+                o.push_str(raw[done..nodes[k + 3].end])
+                if x.1 != layer_text(layer) { o.push_str(" ${quoted(x.1)}") }
+                done = nodes[k].end - 1
+            }
+        }
+        k = nodes[k].after
+    }
+    o.push_str(raw[done..raw.len()])
+    (try o.to_str()).ok() ?? raw.clone()
+}
+
 /// Update `(setup (stackup ...))` on the open board and return the normalized `BoardStackupResponse`.
-pub fn update_board_stackup(mut d: Open, body: [u8]) -> Reply {
+pub fn update_board_stackup(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
     if !has(body, 2) { return refuse(BAD, "stackup is required") }
     let st = part(body, 2)
-    let finish = text(part(st, 1), 1)
-    let has_imp = has(st, 2)
-    let imp_ctrl = uint(part(st, 2), 1) != 0
-    let edge = part(st, 3)
-    let castellated = uint(edge, 1) != 0
-    let edge_plating = uint(edge, 2) != 0
+    let now = stackup_reply(d)
+    if now.code != OK { return now }
+    if stackup_fault(st, part(now.body.view_of(), 1)) is .Some(why) { return refuse(BAD, why) }
+    let edge = whole(st, 3)
+    let names = stackup_names(st)
+    let taken: Vec<str> = []
+    for n in d.layers { if !names.any({ x => x.0 == n }) { taken.push(layer_label(d.meta, n)) } }
+    for x in names {
+        if taken.contains(x.1) { return refuse(BAD, "Duplicate layer name: ${x.1}") }
+        taken.push(x.1.clone())
+    }
 
     let sb = std.bytes.Bytes.with_capacity(512)
     sb.push_str("(stackup")
     let diel_idx: u64 = 1
+    let thickness: i64 = 0
     for lf in every(st, 4) {
         let lm = st[lf.from..lf.to]
-        let thick_nm = int(part(lm, 1), 1)
         let lid = uint(lm, 2)
-        let ltype = uint(lm, 4)
-        let mat = text(lm, 7)
-        let uname = text(lm, 8)
-        let er: f64 = 0.0
-        let lt: f64 = 0.0
-        let diel_type: u64 = 2
-
-        if has(lm, 5) {
-            let dl = part(lm, 5)
-            let dt = uint(dl, 2)
-            if dt == 2 || dt == 3 { diel_type = dt }
-            let dps = every(dl, 1)
-            if !dps.is_empty() {
-                let dp = dl[dps[0].from..dps[0].to]
-                er = double(dp, 1)
-                lt = double(dp, 2)
-                let dmat = text(dp, 3)
-                if !dmat.is_empty() { mat = move dmat }
-                let dth = int(part(dp, 4), 1)
-                if dth > 0 && thick_nm <= 0 { thick_nm = dth }
+        let kind = uint(lm, 4)
+        let within = part(lm, 5)
+        // KiCad names the layers itself, whatever the message calls them.
+        let name = if kind == 2 { "dielectric $diel_idx" } else { layer_text(lid) }
+        if kind == 2 { diel_idx += 1 }
+        sb.push_str("\n\t\t\t(layer ${quoted(name)}\n\t\t\t\t(type ${quoted(stackup_type_to_str(kind, lid, uint(within, 2)))})")
+        let plies: Vec<std.bytes.Bytes> = []
+        if kind == 2 { for p in every(within, 1) { let one = std.bytes.Bytes.new(); one.push_bytes(within[p.from..p.to]); plies.push(move one) } }
+        if plies.is_empty() {
+            // One ply, from what the layer says of itself.
+            let one = std.bytes.Bytes.new()
+            let own = if kind == 4 { part(lm, 9) } else { part(lm, 10) }
+            if kind == 3 { put_text(mut one, 3, text(own, 1)) }
+            if kind == 4 { put_double(mut one, 1, double(own, 1)); put_double(mut one, 2, double(own, 2)); put_text(mut one, 3, text(own, 3)) }
+            if kind == 2 { put_text(mut one, 3, text(lm, 7)) }
+            put_distance(mut one, 4, int(part(if kind == 4 && has(own, 4) { own } else { lm }, if kind == 4 && has(own, 4) { 4 } else { 1 }), 1))
+            plies.push(move one)
+        }
+        for k in 0..plies.len() {
+            let p = plies[k].view_of()
+            if k > 0 { sb.push_str(" addsublayer") }
+            let color = if k == 0 { layer_color(lm) } else { text(p, 8) }
+            if kind >= 2 && kind <= 4 && !color.is_empty() && kicad_plot.is_told(color) { sb.push_str("\n\t\t\t\t(color ${quoted(color)})") }
+            if kind == 1 || kind == 2 || kind == 4 {
+                sb.push_str("\n\t\t\t\t(thickness ${kicad_scene.millimetres(int(part(p, 4), 1))}")
+                thickness += int(part(p, 4), 1)
+                if kind == 2 && uint(p, 5) != 0 { sb.push_str(" locked") }
+                sb.push_str(")")
             }
-        } else if has(lm, 9) {
-            let sm = part(lm, 9)
-            er = double(sm, 1)
-            lt = double(sm, 2)
-            let smat = text(sm, 3)
-            if !smat.is_empty() { mat = move smat }
-            let sth = int(part(sm, 4), 1)
-            if sth > 0 && thick_nm <= 0 { thick_nm = sth }
-        } else if has(lm, 10) {
-            let sk = part(lm, 10)
-            let kmat = text(sk, 1)
-            if !kmat.is_empty() { mat = move kmat }
-        }
-
-        let lname = if !uname.is_empty() {
-            uname.clone()
-        } else if lid > 0 && !layer_text(lid).is_empty() {
-            layer_text(lid)
-        } else if ltype == 2 {
-            let s = "dielectric $diel_idx"
-            diel_idx += 1
-            move s
-        } else {
-            "layer"
-        }
-        let tstr = stackup_type_to_str(ltype, lid, diel_type)
-        sb.push_str("\n\t\t\t(layer ")
-        sb.push_str(quoted(lname))
-        sb.push_str("\n\t\t\t\t(type ")
-        sb.push_str(quoted(tstr))
-        sb.push_str(")")
-        if !mat.is_empty() {
-            sb.push_str("\n\t\t\t\t(material ")
-            sb.push_str(quoted(mat))
-            sb.push_str(")")
-        }
-        if thick_nm > 0 {
-            sb.push_str("\n\t\t\t\t(thickness ")
-            sb.push_str(kicad_scene.millimetres(thick_nm))
-            sb.push_str(")")
-        }
-        if er > 0.0 {
-            sb.push_str("\n\t\t\t\t(epsilon_r ")
-            sb.push_str(fmt_f64_trim(er))
-            sb.push_str(")")
-        }
-        if lt > 0.0 {
-            sb.push_str("\n\t\t\t\t(loss_tangent ")
-            sb.push_str(fmt_f64_trim(lt))
-            sb.push_str(")")
+            let material = text(p, 3)
+            if kind < 2 || kind > 4 || material.is_empty() || !kicad_plot.is_told(material) { continue }
+            sb.push_str("\n\t\t\t\t(material ${quoted(material)})")
+            if kind == 3 { continue }
+            sb.push_str("\n\t\t\t\t(epsilon_r ${fmt_f64_trim(double(p, 1))})\n\t\t\t\t(loss_tangent ${fmt_f64_trim(double(p, 2))})")
+            if kind == 2 && has(p, 6) { sb.push_str("\n\t\t\t\t(spec_frequency ${fmt_f64_trim(double(p, 6))})\n\t\t\t\t(dielectric_model ${if uint(p, 7) == 2 { "djordjevic_sarkar" } else { "constant" }})") }
         }
         sb.push_str("\n\t\t\t)")
     }
-    if !finish.is_empty() {
-        sb.push_str("\n\t\t\t(copper_finish ")
-        sb.push_str(quoted(finish))
-        sb.push_str(")")
-    }
-    if has_imp {
-        sb.push_str(if imp_ctrl { "\n\t\t\t(dielectric_constraints yes)" } else { "\n\t\t\t(dielectric_constraints no)" })
-    }
-    if castellated { sb.push_str("\n\t\t\t(castellated_pads yes)") }
-    if edge_plating { sb.push_str("\n\t\t\t(edge_plating yes)") }
+    let finish = text(part(st, 1), 1)
+    if !finish.is_empty() && kicad_plot.is_told(finish) { sb.push_str("\n\t\t\t(copper_finish ${quoted(finish)})") }
+    sb.push_str("\n\t\t\t(dielectric_constraints ${if uint(part(st, 2), 1) != 0 { "yes" } else { "no" }})")
+    let connector = uint(whole(edge.view_of(), 1).view_of(), 1)
+    if connector > 1 { sb.push_str("\n\t\t\t(edge_connector ${if connector > 2 { "bevelled" } else { "yes" }})") }
+    if uint(whole(edge.view_of(), 3).view_of(), 1) != 0 { sb.push_str("\n\t\t\t(edge_plating yes)") }
     sb.push_str("\n\t\t)")
     let new_stackup = sb.to_str() ?? "(stackup)"
 
@@ -311,8 +265,24 @@ pub fn update_board_stackup(mut d: Open, body: [u8]) -> Reply {
         let ins = nodes[0].end - 1
         updated = "${raw[0..ins]}\n\t(setup\n\t\t$new_stackup\n\t)\n${raw[ins..raw.len()]}"
     }
+    // The board is as thick as its layers.
+    let again = kicad_sexpr.parse(updated) catch { _ => return refuse(INTERNAL, "failed to parse board") }
+    if kicad_sexpr.child(updated, again, 0, "general") is .Some(g) {
+        let said = "(thickness ${kicad_scene.millimetres(thickness)})"
+        if kicad_sexpr.child(updated, again, g, "thickness") is .Some(t) {
+            updated = "${updated[0..again[t].start]}$said${updated[again[t].end..updated.len()]}"
+        } else {
+            let ins = again[g].end - 1
+            updated = "${updated[0..ins]}\n\t\t$said\n\t${updated[ins..updated.len()]}"
+        }
+    }
+    updated = with_layer_names(updated, names)
     if replace_board_text(mut d, move updated) is .Some(err) { return err }
-    get_board_stackup(d)
+    let aliases: Vec<(u64, str)> = []
+    for x in d.meta.aliases { if !names.any({ y => y.0 == x.0 }) { aliases.push(x.clone()) } }
+    for x in names { aliases.push(x.clone()) }
+    d.meta.aliases = move aliases
+    stackup_reply(d)
 }
 
 priv fn file_layer_id(api_id: u64) -> u64 {
@@ -451,6 +421,8 @@ pub fn set_board_enabled_layers(mut d: Open, body: [u8]) -> Reply {
         }
         out.push_str(raw[cursor..raw.len()])
         let updated = out.to_str() ?? raw.clone()
+        // In the order KiCad numbers its layers.
+        enabled.sort_by { x, y => pcbnew.board.layer_id(layer_text(x)).cmp(pcbnew.board.layer_id(layer_text(y))) }
         if replace_board_text(mut d, move updated) is .Some(err) { return err }
         d.sheet.copper = cu_count
         d.layers = enabled.clone()
@@ -899,17 +871,16 @@ pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply n
     let rep = std.bytes.Bytes.new()
     let hdr = part(body, 1)
     if hdr.len() > 0 { put_part(mut rep, 1, hdr) }
-    if fp_to_proto(placed, d.id) is .Some(fp_msg) {
+    if fp_to_proto(placed, d.id, Around { version: d.version, numbered: d.numbered.clone() }) is .Some(fp_msg) {
         put_any(mut rep, 2, FOOTPRINT_TYPE, fp_msg.view_of())
     }
     good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
 }
 
-/// Unified dispatcher for `GetBoardStackup`, `UpdateBoardStackup`, `SetBoardEnabledLayers`, `RefillZones`, and `PlaceFootprintFromLibrary`.
+/// Unified dispatcher for `UpdateBoardStackup`, `SetBoardEnabledLayers`, `RefillZones`, and `PlaceFootprintFromLibrary`.
 pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     if d.kind != DOC_PCB { return .None }
     match c.kind {
-        "kiapi.board.commands.GetBoardStackup" => .Some(get_board_stackup(d)),
         "kiapi.board.commands.UpdateBoardStackup" => .Some(update_board_stackup(mut d, body)),
         "kiapi.board.commands.SetBoardEnabledLayers" => .Some(set_board_enabled_layers(mut d, body)),
         "kiapi.board.commands.RefillZones" => .Some(refill_zones(mut d, c, body)),

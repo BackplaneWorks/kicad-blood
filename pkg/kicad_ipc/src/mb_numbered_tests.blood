@@ -1,0 +1,46 @@
+namespace kicad_ipc
+
+test "numbered ECO creates missing net with its pads in one undoable change" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let pcb = r#"(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+(net 0 "") (net 1 "OLD") (net 3 "KEEP")
+(footprint "lib:PinHeader" (layer "F.Cu") (at 10 10) (property "Reference" "J1")
+(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "OLD"))
+(pad "1" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 1 "OLD"))))"#
+        std.sys.Fs.write("/child.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, "/child.kicad_pcb").is_none()
+        let opened = kicad_doc.render(s.docs[0].src) ?? ""
+        let req = std.bytes.Bytes.new()
+        put_text(mut req, 2, "/sys.kicad_mbsch")
+        put_text(mut req, 3, "(kicad_mbsch (version 20261208) (module a (entry J2 (pin 1))) (module m (pcb child.kicad_pcb) (entry J1 (pin 1))) (connection c (from a J2) (to m J1) (pin_map 1 1 (system_net NEW))))")
+        let preview = handle_multiboard(meta_call("kiapi.backplane.assembly.ValidateMultiBoard", "human"), req.view_of())
+        let diff = text(preview.body.view_of(), 4)
+        let c = meta_call("kiapi.backplane.assembly.ApplyMultiBoardEco", "agent")
+        put_bool(mut req, 4, true)
+        put_text(mut req, 5, diff)
+        put_text(mut req, 6, "ECO_PUSH_1")
+        let base = kicad_doc.sequence(s.docs[0].src.doc)
+        let pushed = mb_push(mut s.docs[0], c, req.view_of())
+        assert pushed.words == ""
+        assert pushed.code == OK
+        journal(mut s, 0)
+        let result = kicad_doc.render(s.docs[0].src) ?? ""
+        assert kicad_doc.sequence(s.docs[0].src.doc) == base + 1
+        assert result.contains("(net 2 \"NEW\")\n(footprint")
+        assert result.split("(net 2 \"NEW\")").len() == 4
+        assert !result.contains("eco_nets")
+        assert s.docs[0].numbered.lookup("2") == .Some("NEW")
+        assert s.docs[0].numbered.lookup("3") == .Some("KEEP")
+        assert mb_push(mut s.docs[0], c, req.view_of()).code == BAD
+        assert kicad_doc.undo(mut s.docs[0].src.doc, "agent")
+        journal(mut s, 0)
+        assert (kicad_doc.render(s.docs[0].src) ?? "") == opened
+        assert (std.sys.Fs.read_text("/child.kicad_pcb") ?? "") == pcb
+        assert !s.docs[0].numbered.contains("2") && !s.docs[0].net_seen.contains("NEW")
+        assert kicad_doc.redo(mut s.docs[0].src.doc, "agent")
+        journal(mut s, 0)
+        assert (kicad_doc.render(s.docs[0].src) ?? "") == result
+        assert s.docs[0].numbered.lookup("2") == .Some("NEW")
+    }
+}

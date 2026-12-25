@@ -5,6 +5,7 @@ priv const BAD_ARGS: u8 = 1
 priv const REFUSED: u8 = 2
 priv const BAD_INPUT: u8 = 3
 priv const BAD_OUTPUT: u8 = 4
+priv const NO_FLAT: str = "The target supports variants, so there is nothing to flatten."
 priv const TAKEN: str = "The output path already exists or is inaccessible. Choose a new destination."
 
 /// The versions there is a writer for, newest first.
@@ -20,6 +21,7 @@ pub struct Ask {
     pub output: str = ""
     pub target: str = ""
     pub report: str = ""
+    pub json: str = ""
     pub variant: str = ""
     pub force: bool = false
     pub dry: bool = false
@@ -37,11 +39,11 @@ pub fn ask(args: [str]) -> Ask fails { kicad_cli.upgrade.NoUpgrade } {
             "--force" => a.force = true,
             "--dry-run" => a.dry = true,
             "--drop-approximations" => a.omit = true,
-            "-o" | "--output" | "--target" | "--report" | "--variant" => {
+            "-o" | "--output" | "--target" | "--report" | "--report-json" | "--variant" => {
                 if i == args.len() { fail kicad_cli.upgrade.NoUpgrade { what: "option without a value" } }
                 let v = args[i].clone()
                 i += 1
-                match word { "--target" => a.target = v, "--report" => a.report = v, "--variant" => a.variant = v, _ => a.output = v }
+                match word { "--target" => a.target = v, "--report" => a.report = v, "--report-json" => a.json = v, "--variant" => a.variant = v, _ => a.output = v }
             }
             _ => {
                 if word.starts_with("-") || !a.input.is_empty() { fail kicad_cli.upgrade.NoUpgrade { what: "option ${if word.starts_with("-") { word } else { "count" }}" } }
@@ -81,26 +83,34 @@ priv fn design_file(path: str) -> bool {
     name == "sym-lib-table" || name == "fp-lib-table"
 }
 
-priv fn label(f: Fate) -> str { match f { .Lower => "approximate", .Drop => "drop", .Block => "block" } }
+priv fn label(f: Fate) -> str { match f { .Lower => "approximate", .Drop => "drop", .Block => "block", .Keep => "keep", .Skip => "skip" } }
+
+priv fn fated(losses: [Loss], what: str) -> bool {
+    for l in losses { if label(l.fate) == what { return true } }
+    false
+}
+
+/// Whether the copy says less than the original.
+priv fn lossy(losses: [Loss]) -> bool { fated(losses, "drop") || fated(losses, "approximate") }
 
 /// The report as KiCad's `--report` writes it.
 pub fn report_text(target: str, losses: [Loss]) -> str {
-    let blocked = false
-    for l in losses { if l.fate is .Block { blocked = true } }
+    let blocked = fated(losses, "block")
     let out = "KiCad Compatibility Report\nTarget: $target\n\nCompatibility preview. This report describes planned changes.\n"
-    out.push(if blocked { "Export is blocked by unsupported features." } else if !losses.is_empty() { "Export requires approval for the changes below." } else { "No compatibility changes were reported." })
-    out.push("\n\nCounts cover reported items only.\n\nKeep: 0\n")
-    for part in [("Approximate", "approximate"), ("Drop", "drop"), ("Cannot export", "block")] {
+    out.push(if blocked { "Export is blocked by unsupported features." } else if lossy(losses) { "Export requires approval for the changes below." } else { "No compatibility changes were reported." })
+    out.push("\n\nCounts cover reported items only.")
+    out.push("\n")
+    for part in [("Keep", "keep"), ("Approximate", "approximate"), ("Drop", "drop"), ("Cannot export", "block"), ("Not exported (not this project's)", "skip")] {
         let count: u64 = 0
         let rows = ""
         for l in losses {
             if label(l.fate) != part.1 { continue }
             count += l.count
-            rows.push("  ${l.what} (${l.count})\n    ${l.note}\n")
+            rows.push("  ${l.what} (${l.count})\n")
+            if !l.note.is_empty() { rows.push("    ${l.note}\n") }
         }
         out.push("\n${part.0}: $count\n$rows")
     }
-    out.push("\nNot exported (not this project's): 0\n")
     out
 }
 
@@ -113,6 +123,7 @@ priv fn from_root(path: str) -> str needs { std.sys.Fs } {
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
+    if !a.json.is_empty() { fail refuse("option --report-json") }
     let pcb = args[0] == "pcb"
     let input = kicad_cli.paths.portable(a.input)
     let output = plain_path(a.output)
@@ -145,6 +156,7 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
         if target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
         fail kicad_cli.upgrade.NoUpgrade { what: "option --variant" }
     }
+    check_companion(input)?
     let src = std.sys.Fs.read_text(input) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
     let stem = if input.ends_with(".kicad_pcb") { input[0..input.len() - 10].clone() } else { input.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
@@ -162,6 +174,10 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     std.sys.Fs.write_atomic(output, std.bytes.of_str(done.text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
     say("Saved downgraded board to '${from_root(output)}'\n")
     0
+}
+
+priv fn say_losses(losses: [Loss]) needs { std.sys.Stdio } {
+    for l in losses { say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n") }
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () } }

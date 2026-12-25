@@ -1,0 +1,418 @@
+/// `project downgrade`: a copy of a whole project for an older KiCad.
+namespace kicad_cli.downgrade;
+
+priv fn at_end(files: [str], ext: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { if f.ends_with(ext) { out.push(f.clone()) } }
+    out
+}
+
+/// Whether a folder only holds what an editor keeps for itself.
+priv fn working_folder(name: str) -> bool { name == ".history" || name == ".git" || name.ends_with("-backups") }
+
+/// All files below `dir`, by their names there, folder by folder.
+priv fn walk(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let entries = std.sys.Fs.list(kicad_cli.paths.join(dir, prefix)) catch { _ => fail refuse("a folder that cannot be read") }
+    let files: Vec<str> = []
+    let below: Vec<str> = []
+    for e in entries {
+        if e.name == "." || e.name == ".." || e.name.starts_with("_autosave-") { continue }
+        let name = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        match e.kind {
+            .Dir => { if !working_folder(e.name) { below.push(name) } }
+            .File => files.push(name),
+            _ => {
+                let seen = std.sys.Fs.stat(kicad_cli.paths.join(dir, name)) catch { _ => fail refuse("a link that leads nowhere") }
+                if seen.kind == .File { files.push(name) } else { fail refuse("a folder that is a link") }
+            }
+        }
+    }
+    files.sort()
+    below.sort()
+    for f in files { out.push(f.clone()) }
+    for b in below { walk(dir, b, mut out)? }
+}
+
+/// Which files are the project's: its board, its sheets, its settings and rules, and what lies in no other project's folder.
+priv struct Scope { stem: str, sheets: Map<str, bool>, others: Vec<str> }
+
+/// The sheet file `path` and those it names.
+priv fn note_sheets(path: str, mut seen: Map<str, bool>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    if seen.contains(path) || !(std.sys.Fs.exists(path) ?? false) { return }
+    seen.insert(path.clone(), true)
+    let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
+    let first = true
+    for part in src.split("(property") {
+        if first { first = false; continue }
+        let s = part.trim_start().clone()
+        let named = false
+        for word in ["\"Sheetfile\"", "\"Sheet file\"", "\"SheetFile\"", "\"Sheet File\""] { if s.starts_with(word) { s = s[word.len()..s.len()].trim_start().clone(); named = true; break } }
+        if !named || !s.starts_with("\"") { continue }
+        let end = s[1..s.len()].find("\"") ?? continue
+        if end == 0 { continue }
+        let file = kicad_cli.paths.portable(s[1..end + 1].clone())
+        note_sheets(kicad_cli.paths.normalize(if kicad_cli.paths.absolute(file) { file } else { kicad_cli.paths.join(kicad_cli.paths.parent(path), file) }), mut seen)?
+    }
+}
+
+priv fn Scope.of(dir: str, stem: str, files: [str]) -> Scope needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let seen: Map<str, bool> = Map.new()
+    note_sheets("$dir/$stem.kicad_sch", mut seen)?
+    let s = Scope { stem: stem.clone(), sheets: Map.new(), others: [] }
+    for p in seen.keys() { if p.starts_with("$dir/") { s.sheets.insert(p[dir.len() + 1..p.len()].clone(), true) } }
+    for f in at_end(files, ".kicad_pro") { if f.contains("/") { s.others.push("${kicad_cli.paths.parent(f)}/") } }
+    s
+}
+
+/// Whether `file` is another project's, or belongs to none.
+priv fn Scope.stray(s: Scope, file: str) -> bool {
+    for o in s.others { if file.starts_with(o) { return true } }
+    if file.ends_with(".kicad_pcb") { return file != "${s.stem}.kicad_pcb" }
+    if file.ends_with(".kicad_sch") { return !s.sheets.contains(file) }
+    for ext in [".kicad_pro", ".kicad_prl", ".kicad_dru"] { if file.ends_with(ext) { return file != "${s.stem}$ext" } }
+    false
+}
+
+/// The design file that a file of Backplane's goes with.
+priv fn companion_of(file: str) -> Option<str> {
+    for end in [".backplane.json", ".backplane-assembly.json"] { if file.ends_with(end) { return .Some(file[0..file.len() - end.len()].clone()) } }
+    .None
+}
+
+/// Whether a companion file says nothing of the drawing itself: only version 2 does, and it must be well formed.
+priv fn plain_companion(text: str) -> bool {
+    let doc = std.json.Value.parse(text) catch { _ => return false }
+    let format = doc.get("format") catch { _ => return false }
+    let version = doc.get("version") catch { _ => return false }
+    let more = doc.get("extensions") catch { _ => return false }
+    if format.as_str() != .Some("backplane-kicad-metadata") || version.as_i64() != .Some(2) { return false }
+    let .Object { values } = more else { return false }
+    for i in 0..values.len() { if !values[i].is_object() { return false } }
+    true
+}
+
+/// Refuses a drawing whose companion file changes it, or cannot be read.
+priv fn check_companion(path: str) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let beside = "$path.backplane.json"
+    if !(std.sys.Fs.exists(beside) ?? false) { return }
+    if !plain_companion(std.sys.Fs.read_text(beside) ?? "") { fail refuse("a companion file that changes the drawing") }
+}
+
+priv struct TableRow { parts: Map<str, str>, disabled: bool = false, hidden: bool = false }
+
+/// Reads a library table as strictly as KiCad does.
+priv struct TableReader { s: Vec<u8>, at: u64 = 0 }
+
+priv fn TableReader.skip(mut r: TableReader) -> bool {
+    let from = r.at
+    while r.at < r.s.len() && (blank(r.s[r.at]) || r.s[r.at] == 11 || r.s[r.at] == 12) { r.at += 1 }
+    r.at > from
+}
+
+priv fn TableReader.take(mut r: TableReader, word: str) -> bool {
+    let w = bytes_of(word)
+    if r.at + w.len() > r.s.len() || !same_bytes(r.s[r.at..r.at + w.len()], w) { return false }
+    r.at += w.len()
+    true
+}
+
+priv fn TableReader.value(mut r: TableReader) -> Option<str> {
+    let out: Vec<u8> = []
+    if r.take("\"") {
+        while r.at < r.s.len() && r.s[r.at] != '"' {
+            let c = r.s[r.at]
+            r.at += 1
+            if c != '\\' { out.push(c); continue }
+            if r.at >= r.s.len() { return .None }
+            match r.s[r.at] {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                '\\' | '"' => out.push(r.s[r.at]),
+                _ => { out.push('\\'); out.push(r.s[r.at]) }
+            }
+            r.at += 1
+        }
+        if !r.take("\"") { return .None }
+        return (try out.to_str()).ok()
+    }
+    while r.at < r.s.len() && !(r.s[r.at] is '(' | ')' | ' ' | '\t' | '\n' | '\r') { out.push(r.s[r.at]); r.at += 1 }
+    if out.is_empty() { .None } else { (try out.to_str()).ok() }
+}
+
+/// The rows of a library table, or nothing when KiCad would not read it.
+priv fn table_rows(src: str) -> Option<Vec<TableRow>> {
+    let r = TableReader { s: bytes_of(src) }
+    if !r.take("(sym_lib_table") && !r.take("(fp_lib_table") && !r.take("(design_block_lib_table") { return .None }
+    let _ = r.skip()
+    if r.take("(version") { if !r.skip() || r.value() is .None || !r.take(")") { return .None } }
+    let rows: Vec<TableRow> = []
+    loop {
+        let _ = r.skip()
+        if r.take(")") { break }
+        if !r.take("(") { return .None }
+        let _ = r.skip()
+        if !r.take("lib") || !r.skip() { return .None }
+        let row = TableRow { parts: Map.new() }
+        let count: u64 = 0
+        loop {
+            let _ = r.skip()
+            if r.take(")") { break }
+            count += 1
+            if r.take("(hidden)") { row.hidden = true; continue }
+            if r.take("(disabled)") { row.disabled = true; continue }
+            let named = false
+            for key in ["name", "type", "uri", "options", "descr"] {
+                if !r.take("($key") { continue }
+                if !r.skip() { return .None }
+                let .Some(v) = r.value() else { return .None }
+                if !r.take(")") { return .None }
+                row.parts.insert(key.clone(), v)
+                named = true
+                break
+            }
+            if !named { return .None }
+        }
+        if count == 0 { return .None }
+        rows.push(row)
+    }
+    let _ = r.skip()
+    if r.at == r.s.len() { .Some(rows) } else { .None }
+}
+
+/// A value for a library table that the older version reads back the same, or nothing.
+priv fn table_value(v: str, v9: bool) -> Option<str> {
+    if v.contains("\0") { return .None }
+    if v9 { return .Some("\"${v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"") }
+    if !v.contains("\"") { return .Some("\"$v\"") }
+    if v.starts_with("\"") { return .None }
+    for c in ["(", ")", " ", "\t", "\n", "\r"] { if v.contains(c) { return .None } }
+    .Some(v.clone())
+}
+
+/// A library table for the older version. Paths into the folder `from` lead into `to`, unless that is empty.
+priv fn lower_table(src: str, path: str, target: Target, from: str, to: str, mut bad: str) -> str fails { kicad_cli.upgrade.NoUpgrade } {
+    let v9 = target.id == "9.0"
+    let .Some(rows) = table_rows(src) else { fail refuse("a library table that cannot be read") }
+    let out = "${if path.ends_with("sym-lib-table") { "(sym_lib_table" } else { "(fp_lib_table" }} (version 7)\n"
+    for r in rows {
+        if v9 && (r.parts.lookup("type") ?? "") == "Table" { bad = "Library table '$path' uses a nested table that ${target.name} cannot open."; return "" }
+        out.push("  (lib")
+        for key in ["name", "type", "uri", "options", "descr"] {
+            let v = r.parts.lookup(key) ?? ""
+            if key == "type" && v.is_empty() { continue }
+            if key == "uri" && !to.is_empty() && kicad_cli.paths.absolute(v) {
+                let whole = kicad_cli.paths.normalize(v)
+                if whole.starts_with("$from/") { v = "$to/${whole[from.len() + 1..whole.len()]}" }
+            }
+            let .Some(quoted) = table_value(v, v9) else { bad = "Library table '$path' contains a quoted value that ${target.name} cannot represent exactly."; return "" }
+            out.push(" ($key $quoted)")
+        }
+        if r.disabled { out.push(" (disabled)") }
+        if r.hidden { out.push(" (hidden)") }
+        out.push(")\n")
+    }
+    "$out)\n"
+}
+
+/// The report as KiCad's `--report-json` writes it.
+priv fn report_json(target: str, losses: [Loss], omit: bool) -> str {
+    let rows: Vec<std.json.Value> = []
+    for l in losses {
+        let one = json_of("{}")
+        let category = match l.fate { .Lower => "lower", _ => label(l.fate) }
+        for f in [("category", category), ("feature", l.what.clone()), ("detail", l.note.clone())] { one = with_member(one, f.0, string_json(f.1)) }
+        rows.push(with_member(one, "count", number_json(l.count.to_i64())))
+    }
+    let out = with_member(with_member(json_of("{}"), "target", string_json(target)), "entries", list_json(rows))
+    for f in [("blocked", fated(losses, "block")), ("lossy", lossy(losses)), ("drop_approximations", omit)] { out = with_member(out, f.0, .Bool { value: f.1 }) }
+    "${sorted_json(out, 0)}\n"
+}
+
+/// Files for the copy, or why there will be none.
+priv struct Plan { said: str = "", late: str = "", files: Vec<(str, Vec<u8>)> = [], losses: Vec<Loss> = [] }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } { std.sys.Fs.read_text(path) catch { _ => fail refuse("a file that cannot be read") } }
+
+/// `path` from the folder `dir`, or nothing when it lies elsewhere.
+priv fn below(path: str, dir: str) -> str { if path.starts_with("$dir/") { path[dir.len() + 1..path.len()].clone() } else { "" } }
+
+/// What becomes of the project `stem` in the folder `dir`. `to` is the folder for the copy.
+priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Plan needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let out = Plan {}
+    let v9 = target.id == "9.0"
+    let files: Vec<str> = []
+    walk(dir, "", mut files)?
+    let pcb = "$stem.kicad_pcb"
+    let sch = "$stem.kicad_sch"
+    let has_board = std.sys.Fs.exists("$dir/$pcb") ?? false
+    let has_sheets = std.sys.Fs.exists("$dir/$sch") ?? false
+    if !has_board && !has_sheets { out.said = "This project has no board or schematic to export."; return out }
+    let scope = Scope.of(dir, stem, files)?
+    for f in files { if design_file(f) && scope.stray(f) { out.losses.push(Loss { fate: .Skip, what: f.clone(), note: "Not this project's board, sheet or settings (a build output, backup or other project): left out of the export.", count: 1 }) } }
+    let beside: Vec<str> = []
+    for f in files {
+        let .Some(base) = companion_of(f) else { continue }
+        if scope.stray(base) { continue }
+        out.losses.push(Loss { fate: .Keep, what: "Backplane companion '$f'", note: "Kept; ignored by stock KiCad.", count: 1 })
+        beside.push(f.clone())
+    }
+    let project = read_file("$dir/$stem.kicad_pro")?
+    let doc = std.json.Value.parse(project) catch { _ => fail refuse("a project file that cannot be read") }
+    let _ = lower_settings(doc, v9, mut out.losses)?
+    if fated(out.losses, "block") { return out }
+    if !a.variant.is_empty() {
+        if v9 { fail refuse("option --variant") }
+        out.said = "Could not read the ${if has_board { "board" } else { "schematic" }} to check compatibility.\n\n$NO_FLAT"
+        return out
+    }
+    // What is converted, by name. All else is copied.
+    let made: Map<str, str> = Map.new()
+    if has_board {
+        check_companion("$dir/$pcb")?
+        let done = downgrade_board(read_file("$dir/$pcb")?, project, target, a.omit, a.dry)?
+        merge_losses(mut out.losses, done.losses)
+        made.insert(pcb.clone(), done.text.clone())
+    }
+    for f in at_end(files, ".kicad_mod") {
+        let leaf = kicad_cli.paths.leaf(f)
+        let done = downgrade_footprint(read_file("$dir/$f")?, leaf[0..leaf.len() - 10], target, a.omit)?
+        merge_losses(mut out.losses, done.losses)
+        made.insert(f.clone(), done.text.clone())
+    }
+    if has_sheets {
+        let losses: Vec<Loss> = []
+        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit }, "$dir/$sch", target, mut losses)?
+        merge_losses(mut out.losses, losses)
+        if !done.counted {
+            out.said = "Could not read the schematic to check compatibility.\n"
+            for s in done.said { out.said.push("\n$s") }
+            return out
+        }
+        if done.code != 0 { fail refuse("a sheet outside the project folder") }
+        for f in done.files { made.insert(f.0.clone(), f.1.clone()) }
+        if done.realiased { doc = std.json.Value.parse(done.project) catch { _ => fail refuse("a project file that cannot be read") } }
+        // Another root sheet counts as no part of the project, and then the copy misses it.
+        let lost = ""
+        for s in done.sheets {
+            // What lies below a sheet that is not there is not asked for.
+            let rel = below(s.0, dir)
+            let up = below(s.1, dir)
+            if !rel.is_empty() && scope.stray(rel) && (up.is_empty() || !scope.stray(up)) && !lost.contains("/$rel for") { lost.push("\nUnable to open $to/$rel for reading.") }
+        }
+        if done.roots.len() > 1 { lost = "" }
+        if !lost.is_empty() { out.late = "Export failed: the schematic could not be converted. Nothing was written.\n\nCannot export: the schematic did not load completely.$lost" }
+        for r in done.roots {
+            let rel = below(r, dir)
+            if out.late.is_empty() && !scope.sheets.contains(rel) {
+                if rel.is_empty() { fail refuse("a root sheet outside the project folder") }
+                out.late = "Export failed: the schematic could not be converted. Nothing was written.\n\nCannot export: top-level schematic '$to/$rel' is missing."
+            }
+        }
+    }
+    for f in at_end(files, ".kicad_sym") {
+        let done = downgrade_symbols(read_file("$dir/$f")?, target, a.omit, true)?
+        merge_losses(mut out.losses, done.losses)
+        made.insert(f.clone(), done.text.clone())
+    }
+    let bad = ""
+    for f in files {
+        let leaf = kicad_cli.paths.leaf(f)
+        if (leaf != "sym-lib-table" && leaf != "fp-lib-table") || scope.stray(f) || !bad.is_empty() { continue }
+        let src = read_file("$dir/$f")?
+        if !src.is_empty() { made.insert(f.clone(), lower_table(src, "$dir/$f", target, dir, to, mut bad)?) }
+    }
+    if !bad.is_empty() { out.losses.push(Loss { fate: .Block, what: "Project library tables", note: bad, count: 1 }) }
+    if std.sys.Fs.exists("$dir/$stem.kicad_dru") ?? false {
+        let rules = lower_rules(read_file("$dir/$stem.kicad_dru")?, target)?
+        if !rules.bad.is_empty() { out.losses.push(Loss { fate: .Block, what: "Invalid custom DRC rules", note: rules.bad.clone(), count: 1 }) }
+        for g in rules.gone {
+            merge_losses(mut out.losses, [Loss { fate: .Drop, what: "Custom DRC rule '${if g.name.is_empty() { "unnamed" } else { g.name }}'", count: 1,
+                note: "${target.name} cannot evaluate it with the same meaning (it uses ${g.why}). Its DRC there will no longer check ${g.checks}. The rule is kept as a comment." }])
+        }
+        made.insert("$stem.kicad_dru", rules.text.clone())
+    }
+    if a.dry || fated(out.losses, "block") || !out.late.is_empty() { return out }
+    let again: Vec<Loss> = []
+    made.insert("$stem.kicad_pro", "${sorted_json(lower_settings(doc, v9, mut again)?, 0)}\n")
+    for f in files {
+        if !design_file(f) || scope.stray(f) { continue }
+        if made.lookup(f) is .Some(text) { out.files.push((f.clone(), std.bytes.of_str(text))); continue }
+        if f.ends_with(".kicad_sch") { fail refuse("a sheet that belongs to no page") }
+        out.files.push((f.clone(), std.sys.Fs.read("$dir/$f") catch { _ => fail refuse("a file that cannot be read") }))
+    }
+    for f in beside { out.files.push((f.clone(), std.sys.Fs.read("$dir/$f") catch { _ => fail refuse("a file that cannot be read") })) }
+    out
+}
+
+/// Writes the copy, or says why not and leaves nothing of it.
+priv fn save_project(dir: str, to: str, files: [(str, Vec<u8>)], late: str) -> str needs { std.sys.Fs } {
+    if to == dir || to.starts_with("$dir/") || (std.sys.Fs.resolve(to) ?? to) == (std.sys.Fs.resolve(dir) ?? dir) { return "Choose a destination outside the current project." }
+    let there = std.sys.Fs.exists(to) ?? false
+    if there { if (std.sys.Fs.list(to) catch { _ => return "Could not create the folder '$to'." }).len() > 0 { return "The folder '$to' is not empty. Choose a new or empty folder." } }
+    if !late.is_empty() { return late.clone() }
+    std.sys.Fs.make_dir_all(to) catch { _ => return "Could not create the folder '$to'." }
+    for f in files {
+        let path = "$to/${f.0}"
+        let ok = kicad_cli.paths.ensure_parent(path) && (try std.sys.Fs.write(path, f.1)).is_ok()
+        if ok { continue }
+        if !there { std.sys.Fs.remove_tree(to) catch { _ => return "Could not copy the project. Some files could not be removed from '$to'." } }
+        else { for g in files { std.sys.Fs.remove("$to/${g.0}") catch { _ => () } } }
+        return "Could not copy the project."
+    }
+    ""
+}
+
+/// Runs `project downgrade`.
+pub fn run_project(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = ask(args[2..args.len()])?
+    let input = from_root(kicad_cli.paths.portable(a.input))
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Project file does not exist or is not accessible"); return BAD_INPUT }
+    let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
+    if !a.dry && a.output.is_empty() { std.sys.Stdio.eprintln("An output folder is required. Use --output."); return BAD_ARGS }
+    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
+    if !input.ends_with(".kicad_pro") { fail refuse("a project by another name") }
+    let dir = kicad_cli.paths.parent(input)
+    for part in dir.split("/") { if working_folder(part) { fail refuse("a project in a folder of backups") } }
+    let json = if a.json.is_empty() { "" } else { from_root(kicad_cli.paths.portable(a.json)) }
+    if json.starts_with("$dir/") && (std.sys.Fs.exists(json) ?? false) && (design_file(json) || companion_of(json) is .Some(_)) {
+        std.sys.Stdio.eprintln("The report file must differ from the source project files.")
+        return BAD_ARGS
+    }
+    let leaf = kicad_cli.paths.leaf(input)
+    let to = from_root(plain_path(a.output))
+    let plan = plan_project(a, dir, leaf[0..leaf.len() - 10].clone(), to, target)?
+    if !plan.said.is_empty() { std.sys.Stdio.eprintln(plan.said); return REFUSED }
+    say_losses(plan.losses)
+    if !a.report.is_empty() {
+        std.sys.Fs.write_atomic(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, plan.losses))) catch { _ => { std.sys.Stdio.eprintln("Could not write the report to '${a.report}'."); return BAD_ARGS } }
+    }
+    if !json.is_empty() {
+        std.sys.Fs.write_atomic(json, std.bytes.of_str(report_json(target.name, plan.losses, a.omit))) catch { _ => { std.sys.Stdio.eprintln("Could not write the JSON report to '$json'"); return REFUSED } }
+    }
+    if a.dry { return 0 }
+    if fated(plan.losses, "block") { std.sys.Stdio.eprintln("Cannot export: the project uses features the target cannot represent."); return REFUSED }
+    if lossy(plan.losses) && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
+    let wrong = save_project(dir, to, plan.files, plan.late)
+    if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
+    say("Exported to '$to'\n")
+    0
+}
+
+test "library tables are written again for the older version" {
+    let .Some(nine) = find_target("9.0") else { assert false; return }
+    let .Some(ten) = find_target("10.0") else { assert false; return }
+    let src = "(sym_lib_table\n  (version 7)\n  (lib (name \"a\")(type \"KiCad\")(uri \"/p/lib/a.kicad_sym\")(options \"\")(descr \"x\\\\y\") (hidden))\n)\n"
+    let bad = ""
+    let old = lower_table(src, "/p/sym-lib-table", nine, "/p", "/q", mut bad) catch { _ => "" }
+    assert old == "(sym_lib_table (version 7)\n  (lib (name \"a\") (type \"KiCad\") (uri \"/q/lib/a.kicad_sym\") (options \"\") (descr \"x\\\\y\") (hidden))\n)\n"
+    let new = lower_table(src, "/p/sym-lib-table", ten, "/p", "", mut bad) catch { _ => "" }
+    assert new.contains("(uri \"/p/lib/a.kicad_sym\")") && new.contains("(descr \"x\\y\")") && bad.is_empty()
+    assert table_rows("(sym_lib_table (lib ))") is .None && table_rows("(fp_lib_table)") is .Some(_)
+}
+
+test "only a companion that leaves the drawing alone is passed on" {
+    let head = "{\"format\": \"backplane-kicad-metadata\", "
+    assert plain_companion("$head\"version\": 2, \"extensions\": {\"a\": {\"b\": 1}}}")
+    assert !plain_companion("$head\"version\": 2, \"extensions\": {\"a\": 1}}") && !plain_companion("$head\"version\": 1, \"items\": {}}")
+    assert !plain_companion("{}") && !plain_companion("")
+}

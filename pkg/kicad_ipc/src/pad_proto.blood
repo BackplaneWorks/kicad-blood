@@ -1,0 +1,410 @@
+/// Pads as kiapi.board.types.Pad, field for field what KiCad's own server writes. What a file leaves out gets the value
+/// KiCad's reader gives it.
+namespace kicad_ipc
+
+pub const PAD_TYPE: str = "kiapi.board.types.Pad"
+pub const KOT_PAD: u64 = 2
+
+/// Where a footprint stands, for the pads in it.
+@derive(Copy)
+pub struct Standing { x: i64, y: i64, deg: f64 }
+
+/// The copper of a pad on one layer.
+priv struct PadShape {
+    layer: str
+    shape: u64 = 1
+    size: Pos = Pos { x: 0, y: 0 }
+    offset: Pos = Pos { x: 0, y: 0 }
+    delta: Pos = Pos { x: 0, y: 0 }
+    round: f64 = 0.0
+    chamfer: f64 = 0.0
+    corners: [bool; 4] = [false, false, false, false]
+    /// The pad at the middle of a drawn shape: 1 round, 2 square.
+    anchor: u64 = 2
+    drawn: Vec<kicad_sexpr.Tree> = []
+}
+
+priv fn length_at(t: kicad_sexpr.Tree, i: u64) -> i64 { kicad_sexpr.fixed(t.arg(i), 6) ?? 0 }
+
+priv fn number_at(t: kicad_sexpr.Tree, i: u64) -> f64 { std.num.parse_f64(t.arg(i)) ?? 0.0 }
+
+/// `(name yes)`, `(name)` and the bare word say yes.
+priv fn tree_yes(t: kicad_sexpr.Tree) -> bool { let w = t.arg(0); w != "no" && w != "false" }
+
+priv fn pair_at(t: kicad_sexpr.Tree) -> Pos { Pos { x: length_at(t, 0), y: length_at(t, 1) } }
+
+priv fn shape_number(word: str) -> u64 {
+    match word { "circle" => 1, "rect" => 2, "oval" => 3, "trapezoid" => 4, "roundrect" => 5, "custom" => 7, _ => 0 }
+}
+
+/// Reads one word of a pad, or of a layer in its padstack, that is about copper.
+priv fn PadShape.read(mut s: PadShape, x: kicad_sexpr.Tree) {
+    match x.head() {
+        "shape" => s.shape = shape_number(x.arg(0))
+        "size" => s.size = pair_at(x)
+        "offset" => s.offset = pair_at(x)
+        "rect_delta" => s.delta = pair_at(x)
+        "roundrect_rratio" => s.round = number_at(x, 0)
+        "chamfer_ratio" => {
+            s.chamfer = number_at(x, 0)
+            if s.chamfer > 0.0 { s.shape = 6 }
+        }
+        "chamfer" => {
+            let k: u64 = 0
+            for name in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+                for i in 0..4 { if x.arg(i) == name { s.corners[k] = true; s.shape = 6 } }
+                k += 1
+            }
+        }
+        "options" => if x.find("anchor") is .Some(a) { s.anchor = if a.arg(0) == "rect" { 2 } else { 1 } }
+        "primitives" => {
+            s.drawn = []
+            for p in x.items() { if p.head().starts_with("gr_") { s.drawn.push(p.clone()) } }
+        }
+        _ => {}
+    }
+}
+
+priv fn put_shape(mut o: std.bytes.Bytes, s: PadShape, parent: str, a: Around) fails { Unsupported } {
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, layer_number(s.layer))
+    put_uint(mut m, 2, s.shape)
+    let least = Pos { x: 1000, y: 1000 }
+    put_pos(mut m, 3, if s.size.x <= 0 || s.size.y <= 0 { least } else { s.size })
+    put_double(mut m, 4, s.round)
+    put_double(mut m, 5, s.chamfer)
+    if s.corners[0] || s.corners[1] || s.corners[2] || s.corners[3] {
+        let c = std.bytes.Bytes.new()
+        for k in 0..4 { put_bool(mut c, k + 1, s.corners[k]) }
+        put_message(mut m, 6, c)
+    }
+    for text in s.drawn {
+        put_message(mut m, 7, drawing_to_proto(text, own_id(text, parent), parent, .None, a, true)?)
+    }
+    put_uint(mut m, 8, s.anchor)
+    if s.shape == 4 { put_pos(mut m, 10, s.delta) }
+    put_pos(mut m, 11, s.offset)
+    put_message(mut o, 5, m)
+}
+
+/// The layers a pad is on, in the order of KiCad's own numbers.
+priv fn pad_layers(t: kicad_sexpr.Tree) -> Vec<u64> {
+    let named: Vec<u64> = []
+    for x in t.items() { named_layers(x.text(), mut named) }
+    let numbered: Vec<(u64, u64)> = []
+    for n in named {
+        let at = kicad_plot.layer_number(layer_text(n))
+        if !numbered.any({ q => q.1 == n }) { numbered.push((at, n)) }
+    }
+    numbered.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u64> = []
+    for q in numbered { out.push(q.1) }
+    out
+}
+
+priv fn side_said(word: str) -> u64 { match word { "yes" => 1, "no" => 2, _ => 0 } }
+
+/// `(tenting (front yes) (back none))`, or `(tenting front)`: masked, open, or nothing said.
+priv fn said_sides(x: kicad_sexpr.Tree) -> (u64, u64) {
+    let front: u64 = 0
+    let back: u64 = 0
+    if x.find("front") is .Some(f) { front = side_said(f.arg(0)) }
+    if x.find("back") is .Some(f) { back = side_said(f.arg(0)) }
+    for i in 0..2 { if x.arg(i) == "front" { front = 1 } else if x.arg(i) == "back" { back = 1 } }
+    (front, back)
+}
+
+/// A hole that is drilled again from one side.
+priv fn put_backdrill(mut o: std.bytes.Bytes, num: u64, x: kicad_sexpr.Tree) {
+    let size = kicad_sexpr.fixed(x.value("size", 0), 6) ?? 0
+    let start = layer_number(x.value("layers", 0))
+    if size <= 0 || start == 0 { return }
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, start)
+    put_uint(mut m, 2, layer_number(x.value("layers", 1)))
+    put_pos(mut m, 3, Pos { x: size, y: size })
+    put_uint(mut m, 4, 3)
+    put_message(mut o, num, m)
+}
+
+priv fn put_machining(mut o: std.bytes.Bytes, num: u64, x: kicad_sexpr.Tree) {
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, if x.arg(0) == "counterbore" { 2 } else { 3 })
+    put_distance(mut m, 2, kicad_sexpr.fixed(x.value("size", 0), 6) ?? 0)
+    put_distance(mut m, 3, kicad_sexpr.fixed(x.value("depth", 0), 6) ?? 0)
+    put_angle(mut m, 4, std.f64.round((std.num.parse_f64(x.value("angle", 0)) ?? 0.0) * 10.0) / 10.0)
+    put_message(mut o, num, m)
+}
+
+priv fn put_optional_length(mut o: std.bytes.Bytes, num: u64, v: Option<i64>) { if v is .Some(n) { put_distance(mut o, num, n) } }
+
+/// What a pad says about its teardrops. Without a word KiCad has its own values; with one it starts from others.
+priv fn pad_teardrop(x: Option<kicad_sexpr.Tree>) -> std.bytes.Bytes {
+    let on = false
+    let two = true
+    let prefer = true
+    let curved = false
+    let length: i64 = 1000000
+    let width: i64 = 2000000
+    let best_length = 0.5
+    let best_width = 1.0
+    let filter = 0.9
+    if x is .Some(t) {
+        two = false
+        prefer = false
+        for p in t.items() {
+            match p.head() {
+                "enabled" => on = tree_yes(p)
+                "allow_two_segments" => two = tree_yes(p)
+                "prefer_zone_connections" => prefer = p.arg(0) == "yes" || p.arg(0) == "true"
+                "best_length_ratio" => best_length = number_at(p, 0)
+                "max_length" => length = length_at(p, 0)
+                "best_width_ratio" => best_width = number_at(p, 0)
+                "max_width" => width = length_at(p, 0)
+                "curve_points" => curved = number_at(p, 0) > 0.0
+                "curved_edges" => curved = tree_yes(p)
+                "filter_ratio" => filter = number_at(p, 0)
+                _ => {}
+            }
+        }
+    }
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, if on { 2 } else { 1 })
+    put_bool(mut m, 2, curved)
+    put_bool(mut m, 3, two)
+    put_bool(mut m, 4, prefer)
+    put_distance(mut m, 5, length)
+    put_distance(mut m, 6, width)
+    put_double(mut m, 7, best_length)
+    put_double(mut m, 8, best_width)
+    put_double(mut m, 9, filter)
+    m
+}
+
+priv fn pin_type(word: str) -> u64 {
+    let k: u64 = 1
+    for name in ["input", "output", "bidirectional", "tri_state", "passive", "free", "unspecified", "power_in", "power_out", "open_collector", "open_emitter", "no_connect"] {
+        if name == word { return k }
+        k += 1
+    }
+    0
+}
+
+/// `(pad ...)` of a footprint that stands at `at`. `parent` is the footprint's id; the pads of a locked one, `held`, are locked too.
+priv fn pad_to_proto(t: kicad_sexpr.Tree, at: Standing, parent: str, a: Around, held: bool = false) -> std.bytes.Bytes fails { Unsupported } {
+    let kind = t.arg(1)
+    let kind_number: u64 = match kind { "thru_hole" => 1, "smd" => 2, "connect" => 3, "np_thru_hole" => 4, "non_component" => 5, _ => 0 }
+    need(kind_number != 0, "a pad of kind $kind")?
+    let holed = kind_number == 1 || kind_number == 4
+
+    // The words before the padstack are about all copper, or its front.
+    let front = PadShape { layer: "F.Cu", round: 0.25, chamfer: 0.2, anchor: 1, shape: shape_number(t.arg(2)), size: Pos { x: 1524000, y: 1524000 } }
+    need(front.shape != 0, "a pad of shape ${t.arg(2)}")?
+    let stack: Vec<PadShape> = []
+    let mode: u64 = 1
+    let spot = Pos { x: 0, y: 0 }
+    let turn = 0.0
+    let layers: Vec<u64> = []
+    let number = t.arg(0)
+    let net = ""
+    let id = ""
+    let pin = ""
+    let pin_word = ""
+    let sim: u64 = 0
+    let fab: u64 = 1
+    let die_length: i64 = 0
+    let die_delay: i64 = 0
+    let hole = if kind_number == 1 { Pos { x: 1, y: 1 } } else if holed { Pos { x: 762000, y: 762000 } } else { Pos { x: 0, y: 0 } }
+    let slot = false
+    let unused: u64 = 1
+    let mask: (u64, u64) = (0, 0)
+    let flashed: Option<Vec<u64>> = .None
+    let mask_margin: Option<i64> = .None
+    let paste_margin: Option<i64> = .None
+    let paste_ratio: Option<f64> = .None
+    let clearance: Option<i64> = .None
+    let zone: u64 = 1
+    let spoke: Option<i64> = .None
+    let gap: Option<i64> = .None
+    let spoke_turn: Option<f64> = .None
+    let customs: Vec<(str, str)> = []
+    // Before KiCad 9 zero stood for the parent's own value.
+    let zero_counts = a.version > 20240201
+    for x in t.items() {
+        if x.head().is_empty() { continue }
+        front.read(x)
+        match x.head() {
+            "at" => { spot = pair_at(x); turn = number_at(x, 2) }
+            "layers" => layers = pad_layers(x)
+            "drill" => {
+                let place: u64 = 0
+                for i in 1..x.parts().len() {
+                    let w = x.parts()[i]
+                    if w.head() == "offset" { front.offset = pair_at(w); continue }
+                    if w.text() == "oval" { slot = true; continue }
+                    let v = kicad_sexpr.fixed(w.text(), 6) ?? 0
+                    if !holed { continue }
+                    if place == 0 { hole = Pos { x: v, y: v } } else { hole.y = v }
+                    place += 1
+                }
+            }
+            "net" => {
+                net = net_said(x, a)
+            }
+            "uuid" | "tstamp" => id = full_id(x.arg(0))
+            "pinfunction" => pin = x.arg(0)
+            "pintype" => pin_word = x.arg(0)
+            "sim_electrical_type" => sim = if x.arg(0) == "source" { 1 } else { 2 }
+            "die_length" => die_length = length_at(x, 0)
+            "die_delay" => die_delay = length_at(x, 0)
+            "solder_mask_margin" => if zero_counts || length_at(x, 0) != 0 { mask_margin = .Some(length_at(x, 0)) }
+            "solder_paste_margin" => if zero_counts || length_at(x, 0) != 0 { paste_margin = .Some(length_at(x, 0)) }
+            "solder_paste_margin_ratio" => if zero_counts || number_at(x, 0) != 0.0 { paste_ratio = .Some(number_at(x, 0)) }
+            "clearance" => if zero_counts || length_at(x, 0) != 0 { clearance = .Some(length_at(x, 0)) }
+            "zone_connect" => zone = match x.arg(0) { "0" => 2, "1" => 3, "2" => 4, "3" => 5, _ => 1 }
+            "thermal_width" | "thermal_bridge_width" => spoke = .Some(length_at(x, 0))
+            "thermal_bridge_angle" => spoke_turn = .Some(number_at(x, 0))
+            "thermal_gap" => gap = .Some(length_at(x, 0))
+            "remove_unused_layers" => unused = if tree_yes(x) { 2 } else { 1 }
+            "keep_end_layers" => unused = if tree_yes(x) { 3 } else { 2 }
+            "tenting" => mask = said_sides(x)
+            "zone_layer_connections" => {
+                let on: Vec<u64> = []
+                for w in x.items() { let n = layer_number(w.text()); if n != 0 { on.push(n) } }
+                flashed = .Some(on)
+            }
+            "property" => {
+                for w in x.items() {
+                    let k: u64 = 2
+                    for name in ["pad_prop_bga", "pad_prop_fiducial_glob", "pad_prop_fiducial_loc", "pad_prop_testpoint", "pad_prop_heatsink", "pad_prop_castellated", "pad_prop_mechanical", "pad_prop_pressfit"] {
+                        if w.text() == name { fab = k }
+                        k += 1
+                    }
+                    if w.text() == "none" { fab = 1 }
+                }
+            }
+            "padstack" => {
+                for w in x.items() {
+                    if w.head() == "mode" { mode = if w.arg(0) == "custom" { 3 } else { 2 } }
+                    if w.head() != "layer" { continue }
+                    let one = PadShape { layer: if w.arg(0) == "Inner" { "In1.Cu" } else { w.arg(0) } }
+                    for q in w.items() { one.read(q) }
+                    stack.push(one)
+                }
+            }
+            "custom_property" => customs.push((x.arg(0), x.arg(1)))
+            _ => {}
+        }
+    }
+    // Pads that only open the paste have no number and no net, nor do holes without copper.
+    let copper = layers.any({ n => n >= F_CU && n <= B_CU })
+    if kind_number == 4 || !copper && layers.any({ n => layer_text(n).ends_with(".Paste") }) { number = "" }
+    let round_middle = front.shape == 1 || front.shape == 7 && front.anchor == 1 && a.version > 20211014
+
+    let p = std.bytes.Bytes.new()
+    put_uint(mut p, 1, mode)
+    if !layers.is_empty() {
+        let list = std.bytes.Bytes.new()
+        for n in layers { push_varint(mut list, n) }
+        put_message(mut p, 2, list)
+    }
+    let drill = std.bytes.Bytes.new()
+    put_uint(mut drill, 1, if holed { layer_number("F.Cu") } else { 1 })
+    put_uint(mut drill, 2, if holed { layer_number("B.Cu") } else { 1 })
+    put_pos(mut drill, 3, hole)
+    put_uint(mut drill, 4, if slot { 2 } else if holed { 1 } else { 3 })
+    put_message(mut p, 3, drill)
+    put_uint(mut p, 4, unused)
+    put_shape(mut p, front, parent, a)?
+    if mode != 1 {
+        // The back is the last of three, but the second when every layer has its own.
+        if mode == 2 { stack.sort_by { a, b => (if a.layer == "B.Cu" { 1u64 } else { 0u64 }).cmp(if b.layer == "B.Cu" { 1u64 } else { 0u64 }) } }
+        else { stack.sort_by { a, b => kicad_plot.layer_number(a.layer).cmp(kicad_plot.layer_number(b.layer)) } }
+        for s in stack { if s.layer != "F.Cu" { put_shape(mut p, s, parent, a)? } }
+    }
+    // KiCad works these out from the part's angle since pads are kept as in the library.
+    put_angle(mut p, 6, if a.version >= LIBRARY_PLACES { norm360(turn) } else { turn })
+    for side in [(7u64, mask.0), (8u64, mask.1)] {
+        let m = std.bytes.Bytes.new()
+        put_uint(mut m, 1, side.1)
+        if mask_margin is .Some(v) {
+            let x = std.bytes.Bytes.new()
+            put_distance(mut x, 1, v)
+            put_message(mut m, 3, x)
+        }
+        if paste_margin.is_some() || paste_ratio.is_some() {
+            let x = std.bytes.Bytes.new()
+            put_optional_length(mut x, 1, paste_margin)
+            if paste_ratio is .Some(v) {
+                let r = std.bytes.Bytes.new()
+                put_double(mut r, 1, v)
+                put_message(mut x, 2, r)
+            }
+            put_message(mut m, 4, x)
+        }
+        if !m.is_empty() { put_message(mut p, side.0, m) }
+    }
+    let zones = std.bytes.Bytes.new()
+    put_uint(mut zones, 1, zone)
+    let spokes = std.bytes.Bytes.new()
+    put_optional_length(mut spokes, 1, spoke)
+    put_angle(mut spokes, 2, spoke_turn ?? (if round_middle { 45.0 } else { 90.0 }))
+    put_optional_length(mut spokes, 3, gap)
+    put_message(mut zones, 2, spokes)
+    put_message(mut p, 9, zones)
+    if t.find("backdrill") is .Some(x) { put_backdrill(mut p, 10, x) }
+    if t.find("tertiary_drill") is .Some(x) { put_backdrill(mut p, 11, x) }
+    if t.find("front_post_machining") is .Some(x) { put_machining(mut p, 12, x) }
+    if t.find("back_post_machining") is .Some(x) { put_machining(mut p, 13, x) }
+
+    let o = std.bytes.Bytes.with_capacity(256)
+    if id.is_empty() { id = own_id(t, parent) }
+    put_id(mut o, 1, id)
+    put_lock(mut o, 2, held)
+    put_text(mut o, 3, number)
+    put_net(mut o, 4, if kind_number == 4 { "" } else { net })
+    put_uint(mut o, 5, kind_number)
+    put_message(mut o, 6, p)
+    let here = pcbnew.geom.placed(spot.x.to_f64(), spot.y.to_f64(), at.deg, pcbnew.geom.pt(at.x, at.y))
+    put_pos(mut o, 7, Pos { x: here.x, y: here.y })
+    put_optional_length(mut o, 8, clearance)
+    put_distance(mut o, 9, die_length)
+    let symbol = std.bytes.Bytes.new()
+    put_text(mut symbol, 1, pin)
+    let bare = pin_word.split("+")
+    if pin_type(bare[0]) != 0 {
+        put_uint(mut symbol, 2, pin_type(bare[0]))
+        put_bool(mut symbol, 3, pin_word.ends_with("+no_connect"))
+    }
+    put_message(mut o, 10, symbol)
+    put_distance(mut o, 11, die_delay)
+    put_uint(mut o, 12, sim)
+    put_id(mut o, 13, parent)
+    put_message(mut o, 14, pad_teardrop(t.find("teardrops")))
+    if flashed is .Some(on) {
+        for n in layers {
+            if n < F_CU || n > B_CU { continue }
+            let m = std.bytes.Bytes.new()
+            put_uint(mut m, 1, n)
+            put_uint(mut m, 2, if on.contains(n) { 2 } else { 3 })
+            put_message(mut o, 15, m)
+        }
+    }
+    put_uint(mut o, 16, fab)
+    for c in customs {
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, c.0)
+        put_text(mut m, 2, c.1)
+        put_message(mut o, 17, m)
+    }
+    o
+}
+
+/// The pads of a footprint's text with their ids, in the order of the file.
+priv fn footprint_pads(sexpr: str, a: Around) -> Vec<(str, std.bytes.Bytes)> fails { Unsupported } {
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    let t = item_tree(sexpr)?
+    let at = standing_of(t)?
+    for x in t.parts() { if x.is("pad") { out.push((own_id(x, own_id(t)), pad_to_proto(x, at, own_id(t), a, lock_said(t))?)) } }
+    out
+}

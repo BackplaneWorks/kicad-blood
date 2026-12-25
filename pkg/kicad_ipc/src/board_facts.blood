@@ -1,0 +1,221 @@
+/// What KiCad's own commands say about an open board: its stackup and the looks of new drawings.
+namespace kicad_ipc
+
+pub const BOARD_FACTS: [(str, str, bool); 4] = [
+    ("kiapi.board.commands.GetBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
+    ("kiapi.board.commands.GetGraphicsDefaults", "kiapi.board.commands.GraphicsDefaultsResponse", true),
+    ("kiapi.board.commands.GetBoardDesignRules", "kiapi.board.commands.BoardDesignRulesResponse", true),
+    ("kiapi.board.commands.GetNetClassForNets", "kiapi.board.commands.NetClassForNetsResponse", true),
+]
+
+/// The answer to one of `BOARD_FACTS`.
+priv fn board_fact(d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    match cut_dots(c.kind) {
+        "GetBoardStackup" => stackup_reply(d),
+        "GetGraphicsDefaults" => looks_reply(d),
+        "GetBoardDesignRules" => rules_reply(d),
+        "GetNetClassForNets" => net_classes_reply(d, body),
+        _ => unhandled(c.kind),
+    }
+}
+
+priv fn board_plot(d: Open) -> kicad_plot.BoardPlot needs { std.sys.Fs } fails { kicad_plot.Unsupported } {
+    let text = kicad_doc.render(d.src) catch { _ => fail kicad_plot.Unsupported { what: "the board" } }
+    kicad_plot.board_from(text, d.path, kicad_plot.BoardOptions { frame: false })?
+}
+
+/// The stackup with every line KiCad shows, also the ones a file leaves out.
+priv fn stackup_reply(d: Open) -> Reply needs { std.sys.Fs } {
+    let s = { board_plot(d)?.stackup()? } catch { kicad_plot.Unsupported { what } => return refuse(INTERNAL, "cannot read the stackup: $what") }
+    let o = std.bytes.Bytes.new()
+    let finish = std.bytes.Bytes.new()
+    put_text(mut finish, 1, s.finish)
+    put_message(mut o, 1, finish)
+    let impedance = std.bytes.Bytes.new()
+    put_bool(mut impedance, 1, s.controlled)
+    put_message(mut o, 2, impedance)
+    let edge = std.bytes.Bytes.new()
+    let connector = std.bytes.Bytes.new()
+    put_uint(mut connector, 1, match s.connector { .None => 1, .Plain => 2, .Bevelled => 3 })
+    put_message(mut edge, 1, connector)
+    let plating = std.bytes.Bytes.new()
+    put_bool(mut plating, 1, s.plated)
+    put_message(mut edge, 3, plating)
+    put_message(mut o, 3, edge)
+    for l in s.lines { put_message(mut o, 4, stack_line(d, l)) }
+    put_distance(mut o, 5, s.thickness)
+    let copper: u64 = 0
+    for l in s.lines { if l.kind == .Copper { copper += 1 } }
+    put_uint(mut o, 6, copper)
+    let out = std.bytes.Bytes.new()
+    put_message(mut out, 1, o)
+    good("kiapi.board.commands.BoardStackupResponse", move out)
+}
+
+priv fn stack_line(d: Open, l: kicad_plot.StackLine) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let first = l.plies[0]
+    // A dielectric has no layer of the board, which KiCad says with 1.
+    let layer = match l.layer { .Some(n) => layer_number(kicad_plot.layer_code(n)), .None => 1 }
+    put_distance(mut o, 1, first.thickness)
+    put_uint(mut o, 2, layer)
+    put_bool(mut o, 3, true)
+    put_uint(mut o, 4, match l.kind { .Copper => 1, .Dielectric => 2, .Silk => 3, .Mask => 4, .Paste => 5 })
+    if l.kind == .Dielectric {
+        let m = std.bytes.Bytes.new()
+        let nth: u64 = 0
+        for p in l.plies {
+            let one = std.bytes.Bytes.new()
+            put_double(mut one, 1, p.epsilon)
+            put_double(mut one, 2, p.loss)
+            put_text(mut one, 3, p.material)
+            put_distance(mut one, 4, p.thickness)
+            put_bool(mut one, 5, p.locked)
+            put_double(mut one, 6, p.hertz)
+            put_uint(mut one, 7, if p.causal { 2 } else { 1 })
+            // The first ply's colour is told of the whole layer, below.
+            if nth > 0 && kicad_plot.is_told(p.color) { put_text(mut one, 8, p.color) }
+            nth += 1
+            put_message(mut m, 1, one)
+        }
+        put_uint(mut m, 2, match l.title { "core" => 2, "prepreg" => 3, _ => 1 })
+        put_message(mut o, 5, m)
+    }
+    if (l.kind == .Dielectric || l.kind == .Mask || l.kind == .Silk) && kicad_plot.is_told(first.color) {
+        let (r, g, b, a) = kicad_plot.color_parts(first.color)
+        let m = std.bytes.Bytes.new()
+        for pair in [(1u64, r), (2u64, g), (3u64, b), (4u64, a)] { put_double(mut m, pair.0, pair.1.to_f64() / 255.0) }
+        put_message(mut o, 6, m)
+    }
+    if l.kind == .Copper { put_text(mut o, 7, "copper") }
+    if l.kind != .Dielectric { put_text(mut o, 8, layer_label(d.meta, layer)) }
+    if l.kind == .Mask {
+        let m = std.bytes.Bytes.new()
+        put_double(mut m, 1, first.epsilon)
+        put_double(mut m, 2, first.loss)
+        put_text(mut m, 3, first.material)
+        put_distance(mut m, 4, first.thickness)
+        put_message(mut o, 9, m)
+    }
+    if l.kind == .Silk {
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, first.material)
+        put_message(mut o, 10, m)
+    }
+    if (l.kind == .Mask || l.kind == .Silk || l.kind == .Dielectric) && kicad_plot.is_told(first.color) { put_text(mut o, 11, first.color) }
+    o
+}
+
+/// A member of the project's settings for boards, by its path there.
+priv fn design_setting(settings: std.json.Value, path: str) -> std.json.Value {
+    let v = settings.clone()
+    for name in path.split(".") { v = v.get(name) catch { _ => return .Null } }
+    v
+}
+
+/// The settings for boards in the project file; nothing without one.
+priv fn design_settings(d: Open) -> std.json.Value needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro")).ok() else {
+        let setup = board_setup(d) catch { _ => return .Null }
+        return std.json.Value.parse(told_by_board(setup)) catch { _ => .Null }
+    }
+    let doc = std.json.Value.parse(text) catch { _ => return .Null }
+    design_setting(doc, "board.design_settings")
+}
+
+/// What the board file itself says, as boards did before KiCad 6, in the words of a project file. KiCad goes by it where
+/// there is no project.
+priv fn told_by_board(setup: kicad_sexpr.Tree) -> str {
+    let (looks, rules): (Vec<str>, Vec<str>) = ([], [])
+    let (tracks, vias, pairs): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let told: Vec<kicad_sexpr.Tree> = setup.items()
+    if setup.find("defaults") is .Some(t) { for x in t.items() { told.push(x.clone()) } }
+    for x in told {
+        let word = x.head()
+        let (a, b, c) = (plain_number(x.arg(0)), plain_number(x.arg(1)), plain_number(x.arg(2)))
+        for k in [("clearance_min", "min_clearance"), ("trace_min", "min_track_width"), ("via_min_annulus", "min_via_annular_width"),
+                  ("via_min_size", "min_via_diameter"), ("through_hole_min", "min_through_hole_diameter"), ("via_min_drill", "min_through_hole_diameter"),
+                  ("hole_to_hole_min", "min_hole_to_hole"), ("uvia_min_size", "min_microvia_diameter"), ("uvia_min_drill", "min_microvia_drill"),
+                  ("edge_clearance", "min_copper_edge_clearance")] {
+            if word == k.0 { rules.push("\"${k.1}\":$a") }
+        }
+        for k in [("segment_width", "copper_line_width"), ("edge_width", "board_outline_line_width"), ("mod_edge_width", "silk_line_width"),
+                  ("pcb_text_width", "copper_text_thickness"), ("mod_text_width", "silk_text_thickness"), ("copper_line_width", "copper_line_width"),
+                  ("courtyard_line_width", "courtyard_line_width"), ("edge_cuts_line_width", "board_outline_line_width"), ("silk_line_width", "silk_line_width"),
+                  ("fab_layers_line_width", "fab_line_width"), ("other_layers_line_width", "other_line_width")] {
+            if word == k.0 { looks.push("\"${k.1}\":$a") }
+        }
+        for k in [("pcb_text_size", "copper"), ("mod_text_size", "silk")] {
+            if word == k.0 { looks.push("\"${k.1}_text_size_h\":$a,\"${k.1}_text_size_v\":$b") }
+        }
+        for k in [("copper_text_dims", "copper"), ("silk_text_dims", "silk"), ("fab_layers_text_dims", "fab"), ("other_layers_text_dims", "other")] {
+            if word != k.0 { continue }
+            for y in x.items() {
+                match if y.head().is_empty() { y.text() } else { y.head() } {
+                    "size" => looks.push("\"${k.1}_text_size_h\":${plain_number(y.arg(0))},\"${k.1}_text_size_v\":${plain_number(y.arg(1))}")
+                    "thickness" => looks.push("\"${k.1}_text_thickness\":${plain_number(y.arg(0))}")
+                    "italic" => looks.push("\"${k.1}_text_italic\":true")
+                    "keep_upright" => looks.push("\"${k.1}_text_upright\":true")
+                    _ => {}
+                }
+            }
+        }
+        match word {
+            "user_trace_width" => { if tracks.is_empty() { tracks.push("0") }; tracks.push(a) }
+            "user_via" => { if vias.is_empty() { vias.push("{\"diameter\":0,\"drill\":0}") }; vias.push("{\"diameter\":$a,\"drill\":$b}") }
+            "user_diff_pair" => { if pairs.is_empty() { pairs.push("{\"width\":0,\"gap\":0,\"via_gap\":0}") }; pairs.push("{\"width\":$a,\"gap\":$b,\"via_gap\":$c}") }
+            _ => {}
+        }
+    }
+    "{\"defaults\":{${with_commas(looks)}},\"rules\":{${with_commas(rules)}},\"track_widths\":[${with_commas(tracks)}],\"via_dimensions\":[${with_commas(vias)}],\"diff_pair_dimensions\":[${with_commas(pairs)}]}"
+}
+
+priv fn with_commas(all: Vec<str>) -> str {
+    let o = std.bytes.Bytes.new()
+    for s in all {
+        if !o.is_empty() { o.push_str(",") }
+        o.push_str(s)
+    }
+    o.to_str() ?? ""
+}
+
+/// A number of a board file as JSON takes it.
+priv fn plain_number(word: str) -> str { kicad_sexpr.unfixed(kicad_sexpr.fixed(word, 6) ?? 0, 6) }
+
+/// A length in the settings, in nm. KiCad takes its own for one out of bounds.
+priv fn setting_nm(settings: std.json.Value, path: str, usual: i64, least: i64, most: i64) -> i64 {
+    let .Some(mm) = design_setting(settings, path).as_f64() else { return usual }
+    let v = std.f64.round(mm * 1000000.0).to_i64()
+    if v < least || v > most { usual } else { v }
+}
+
+/// The line and the text that a new drawing gets, by kind of layer: silkscreen, copper, edges, courtyard, fab, others.
+priv fn looks_reply(d: Open) -> Reply needs { std.sys.Fs } {
+    let all = design_settings(d)
+    let m = std.bytes.Bytes.new()
+    let class: u64 = 0
+    for k in [("silk", "silk_line_width", 100000i64, 1000000i64, 100000i64), ("copper", "copper_line_width", 200000, 1500000, 300000), ("", "board_outline_line_width", 50000, 1000000, 150000),
+              ("", "courtyard_line_width", 50000, 1000000, 150000), ("fab", "fab_line_width", 100000, 1000000, 150000), ("other", "other_line_width", 100000, 1000000, 150000)] {
+        class += 1
+        let own = !k.0.is_empty()
+        let part = "defaults.${k.0}_text_"
+        let (wide, high) = if own { (setting_nm(all, "${part}size_h", k.3, 1000, 250000000), setting_nm(all, "${part}size_v", k.3, 1000, 250000000)) } else { (k.3, k.3) }
+        let pen = if own { setting_nm(all, "${part}thickness", k.4, 1, 100000000) } else { k.4 }
+        let t = std.bytes.Bytes.new()
+        put_distance(mut t, 6, pen)
+        put_bool(mut t, 7, own && design_setting(all, "${part}italic").as_bool() == .Some(true))
+        put_bool(mut t, 13, own && design_setting(all, "${part}upright").as_bool() == .Some(true))
+        let box = std.bytes.Bytes.new()
+        put_int(mut box, 1, wide)
+        put_int(mut box, 2, high)
+        put_message(mut t, 14, box)
+        let one = std.bytes.Bytes.new()
+        put_uint(mut one, 1, class)
+        put_message(mut one, 2, t)
+        put_distance(mut one, 3, setting_nm(all, "defaults.${k.1}", k.2, 1, 100000000))
+        put_message(mut m, 1, one)
+    }
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, m)
+    good("kiapi.board.commands.GraphicsDefaultsResponse", move o)
+}
