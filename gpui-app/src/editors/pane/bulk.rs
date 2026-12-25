@@ -98,6 +98,18 @@ impl Field {
     }
 }
 
+const VIA_FIELDS: [&str; 9] = [
+    "Copper on",
+    "Front tented",
+    "Back tented",
+    "Front covered",
+    "Back covered",
+    "Front plugged",
+    "Back plugged",
+    "Capped",
+    "Filled",
+];
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     /// Tick it, open its list or type in it.
@@ -247,6 +259,9 @@ impl Form {
                 let own: Vec<String> = [CLASS.to_owned()].into_iter().chain(self.vias.iter().map(|(s, d)| format!("{} / {}", mm(*s), mm(*d)))).collect();
                 self.one("Via size / drill", KEEP, own);
                 self.one("Track layer", KEEP, copper());
+                for key in VIA_FIELDS {
+                    self.one(key, KEEP, crate::engine::pads::via_choices(key, &[]));
+                }
             }
             Kind::Delete => {
                 let found = SORTS.map(|(name, is)| (self.lines.iter().filter(|l| is(l)).count(), name));
@@ -329,7 +344,7 @@ impl Form {
         let differs = |a: f64, b: f64| (a - b).abs() > 1e-7;
         match self.kind {
             Kind::Tracks => {
-                if ["Track width", "Via size / drill", "Track layer"].iter().all(|n| self.chosen(n).is_none()) {
+                if ["Track width", "Via size / drill", "Track layer"].into_iter().chain(VIA_FIELDS).all(|n| self.chosen(n).is_none()) {
                     return Err("Choose what to change them to".into());
                 }
                 let (mut changes, mut tracks, mut vias) = (vec![], 0, 0);
@@ -343,9 +358,16 @@ impl Form {
                             changes.push((l.id, "Layer".to_owned(), y.to_owned()));
                         }
                         tracks += usize::from(changes.len() > before);
-                    } else if let Some((s, d)) = self.new_via(l).filter(|v| differs(v.0, l.size) || differs(v.1, l.drill)) {
-                        changes.extend(via_sizes(l.id, l.drill, s, d));
-                        vias += 1;
+                    } else {
+                        if let Some((s, d)) = self.new_via(l).filter(|v| differs(v.0, l.size) || differs(v.1, l.drill)) {
+                            changes.extend(via_sizes(l.id, l.drill, s, d));
+                        }
+                        for key in VIA_FIELDS {
+                            if let Some(value) = self.chosen(key) {
+                                changes.push((l.id, key.to_owned(), value.to_owned()));
+                            }
+                        }
+                        vias += usize::from(changes.len() > before);
                     }
                 }
                 let what = match (tracks, vias) {
@@ -961,6 +983,24 @@ mod tests {
         // Never a drill as wide as the via on the way.
         assert_eq!(via_sizes(4, 0.5, 0.4, 0.2)[0].1, "Drill");
         assert_eq!(via_sizes(4, 0.3, 0.9, 0.5)[0].1, "Size");
+    }
+    #[test]
+    fn edit_tracks_and_vias_sets_annular_rings_and_protection() {
+        let mut f = form(Kind::Tracks);
+        set(&mut f, "Copper on", "connected layers only");
+        set(&mut f, "Front tented", "yes");
+        set(&mut f, "Filled", "yes");
+        assert_eq!(
+            changes(&f),
+            [
+                (4, "Copper on connected layers only".into()),
+                (4, "Front tented yes".into()),
+                (4, "Filled yes".into()),
+            ]
+        );
+        assert_eq!(f.edit().unwrap().1, "1 via will change");
+        set(&mut f, "On net", "SIG");
+        assert!(f.edit().is_err());
     }
     #[test]
     fn deleting_leaves_what_is_locked() {
