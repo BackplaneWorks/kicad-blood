@@ -31,7 +31,16 @@ def opened(side, reference, payload):
 def check_locks(server, board):
     manifest = json.loads(subprocess.check_output([server, "--describe"]))
     caps = set(manifest["capabilities"])
-    assert {"headless-pcb", "headless-sch", "headless-no-lock", "no-load-migration"} <= caps
+    assert {
+        "headless-pcb", "headless-sch", "headless-no-lock", "no-load-migration",
+        "drc-zone-guard", "global-tables-seeded", "routing-plan", "plan-keys",
+        "plan-view-api", "replicate-layout", "footprint-library", "library-authoring",
+        "sch-workflow", "board-structure", "rigid-flex", "assembly", "multiboard", "openems",
+    } <= caps
+    assert caps.isdisjoint({
+        "embed-autopanels", "embed-gl-fallback", "comment-key-63", "runaction-frame",
+        "sim-frame", "em-sim-frame", "plan-select", "pcb-sync-3d",
+    })
     owner = b'{"username":"Alex","hostname":"workstation","token":"private"}'
     for kind, suffix, content, held in [
         (3, ".kicad_pcb", owner, True), (6, ".kicad_pro", owner, False),
