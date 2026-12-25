@@ -343,9 +343,10 @@ impl HierarchyTree {
         self.nodes.iter().filter(|n| !n.looped).count()
     }
 
-    /// Where a sheet is by the names of those around it: `/` for the root, else `/Power/Input/`.
+    /// KiCad includes the root name in human-readable paths only for multi-root projects.
     pub fn name_path(&self, instance_path: &str) -> String {
-        self.breadcrumbs(instance_path).iter().skip(1).fold("/".to_owned(), |path, n| path + &n.name + "/")
+        let single = !self.nodes.iter().any(|n| n.depth == 0 && n.instance_path != "/");
+        self.breadcrumbs(instance_path).iter().skip(usize::from(single)).fold("/".to_owned(), |path, n| path + &n.name + "/")
     }
 
     pub fn find_by_path(&self, instance_path: &str) -> Option<&SheetNode> {
@@ -1197,6 +1198,7 @@ mod tests {
         assert_eq!(tree.nodes.len(), 3);
         assert_eq!(tree.unique_files().len(), 2);
         assert_eq!(tree.children_of("/").len(), 2);
+        assert_eq!(tree.name_path("/"), "/");
         assert_eq!(tree.nodes[1].name, "Channel 1");
         assert_eq!(tree.nodes[1].pins.len(), 1);
         assert_eq!(tree.nodes[1].symbol_count, 1);
@@ -1371,6 +1373,10 @@ fn separate_project_roots_share_a_child() {
     assert_eq!(children.len(), 1);
     let child = children[0];
     assert_eq!(child.file, tree.children_of("/")[0].file);
+    assert_eq!(tree.name_path("/"), "/Root/");
+    assert_eq!(tree.name_path(&tree.children_of("/")[0].instance_path), "/Root/shared1/");
+    assert_eq!(tree.name_path(&second), "/top_level_sheet_1/");
+    assert_eq!(tree.name_path(&child.instance_path), "/top_level_sheet_1/shared1/");
     assert_eq!(tree.breadcrumbs(&child.instance_path).len(), 2);
     assert_eq!(tree.resolve_reference("C1")[0].instance_path, child.instance_path);
     assert_eq!(tree.kicad_instance_path(child), "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b");
