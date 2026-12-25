@@ -1,0 +1,269 @@
+namespace kicad_import
+
+// Texts of metafiles, as libwmf lays them out and draws them with the fonts that KiCad brings along for it.
+
+/// `file` is one of WMF_FONTS. `plain` when the metafile gave no width.
+struct WmfFont { tall: i64, wide: i64, plain: bool, turn: i64, file: u64 }
+
+const WMF_FONTS: [str; 13] = [
+    "NimbusMonoPS-Regular", "NimbusMonoPS-Italic", "NimbusMonoPS-Bold", "NimbusMonoPS-BoldItalic"
+    "NimbusSans-Regular", "NimbusSans-Italic", "NimbusSans-Bold", "NimbusSans-BoldItalic"
+    "NimbusRoman-Regular", "NimbusRoman-Italic", "NimbusRoman-Bold", "NimbusRoman-BoldItalic", "StandardSymbolsPS"
+]
+
+/// Without a font of its own a metafile has Times, 12 high.
+fn wmf_font() -> WmfFont { WmfFont { tall: 12, wide: 12, plain: true, turn: 0, file: 8 } }
+
+/// Which file a font's name, weight and slant lead to.
+fn wmf_font_file(name: str, bold: bool, slant: bool) -> u64 {
+    let base: Option<u64> = match name {
+        "Courier" | "Modern" | "Monotype Corsiva" | "System" => .Some(0)
+        "Calibri" | "Helvetica" | "News Gothic" => .Some(4)
+        "Symbol" => .Some(12)
+        "Times" => .Some(8)
+        _ => .None
+    }
+    for (part, to) in [("Arial", 4u64), ("Calibri", 4), ("Courier", 0), ("Fixed", 0), ("Helvetica", 4), ("Sans", 4), ("Sym", 12), ("Terminal", 0), ("Times", 8), ("Wingdings", 12)] {
+        if base is .None && name.contains(part) { base = .Some(to) }
+    }
+    let to = base ?? 8
+    if to == 12 { 12 } else { to + if slant { 1 } else { 0 } + if bold { 2 } else { 0 } }
+}
+
+/// Reads a font record: from word 9 on it has the name.
+fn wmf_font_of(d: [u8], at: u64, words: u64) -> Option<WmfFont> {
+    if words < 9 { return .None }
+    let name = std.bytes.Bytes.new()
+    for i in at + 18..at + 2 * words { if d[i] == 0 { break }; name.push_byte(d[i]) }
+    let (tall, wide) = (size_of(wmf_short(little(d, at + 0, 2))), size_of(wmf_short(little(d, at + 2, 2))))
+    .Some(WmfFont { tall, wide: if wide == 0 { tall } else { wide }, plain: wide == 0, turn: wmf_short(little(d, at + 4, 2)), file: wmf_font_file(name.into_str_lossy(), little(d, at + 8, 2) > 550, little(d, at + 10, 2) & 255 == 1) })
+}
+
+/// The font files that a metafile's texts may need; none without texts.
+fn wmf_fonts_of(d: [u8]) -> Vec<u64> {
+    let at: u64 = if little(d, 0, 4) == 0x9AC6CDD7 { 40 } else { 18 }
+    let out: Vec<u64> = [8]
+    let texts = false
+    while at + 6 <= d.len() {
+        let (size, kind) = (little(d, at, 4), little(d, at + 4, 2))
+        if size < 3 || at + 2 * size > d.len() || kind == 0 { break }
+        if kind is 0x521 | 0xa32 { texts = true }
+        if kind == 0x2fb { if wmf_font_of(d, at + 6, size - 3) is .Some(f) { if !out.contains(f.file) { out.push(f.file) } } }
+        at += 2 * size
+    }
+    if texts { out } else { [] }
+}
+
+/// What is needed to draw letters: the fonts by their number in WMF_FONTS.
+struct WmfLetters { fonts: Vec<Option<kicad_plot.LetterFont>> }
+
+fn wmf_no_letters() -> WmfLetters { let fonts: Vec<Option<kicad_plot.LetterFont>> = []; for _ in 0..13 { fonts.push(.None) }; WmfLetters { fonts } }
+
+/// Reads the fonts that a metafile needs. One that is not there stays out.
+fn WmfLetters.fetch(mut l: WmfLetters, d: [u8], places: kicad_plot.FontPlaces) needs { std.sys.Fs } {
+    for i in wmf_fonts_of(d) {
+        if l.fonts[i].is_some() { continue }
+        for folder in places.kicad {
+            let data = std.sys.Fs.read("$folder/libwmf/fonts/${WMF_FONTS[i]}.t1") catch { _ => continue }
+            l.fonts[i] = (try kicad_plot.LetterFont.read(data)).ok()
+            if l.fonts[i].is_some() { break }
+        }
+    }
+}
+
+/// The font in use.
+fn Wmf.font(w: Wmf) -> WmfFont fails { WmfEnd } {
+    let i = w.s.font ?? return wmf_font()
+    if w.slots[i].was != 3 { fail .Beyond }
+    w.slots[i].font.clone()
+}
+
+/// How far letters reach from the first on, for a height of 1: at 12 points on 300 by 100 dots to the inch.
+/// `whole` counts the last one too, and leaves out characters that the font does not have.
+fn Wmf.stretch(mut w: Wmf, f: WmfFont, text: [u8], whole: bool) -> f32 fails { WmfEnd } {
+    if w.letters.fonts[f.file].is_none() { fail .Beyond }
+    let sum: f32 = 0.0
+    let n = if whole || text.is_empty() { text.len() } else { text.len() - 1 }
+    if w.letters.fonts[f.file] is .Some(kept) {
+        let font = kept.clone()
+        font.size(3200, 1067)
+        for i in 0..n {
+            let g = font.letter(wmf_code(text[i]))
+            if whole && g == 0 { continue }
+            sum += (font.advance(g) >> 6).to_f32()
+        }
+    }
+    let (points, dots): (f32, f32) = (72.0, 3600.0)
+    sum * points / dots
+}
+
+/// libwmf reads characters as signed, so that those above 127 are in no font.
+fn wmf_code(c: u8) -> u64 { if c > 127 { 0xffffffff } else { c.to_u64() } }
+
+/// A text on its way to be drawn. `back` are the corners of what is painted behind it.
+struct WmfText { at: WmfPoint, back: Vec<WmfPoint>, tall: f64, ratio: f64, font: WmfFont }
+
+/// ExtTextOut and TextOut.
+fn Wmf.text(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
+    let long = w.word(r, if kind == 0x521 { 0 } else { 2 }) catch { e => if kind == 0xa32 && r.words >= 4 { fail e } else { fail .Bad } }
+    let half = (long + 1) / 2
+    let follow = w.s.align & 1 != 0
+    let (x, y) = w.here
+    let (low, high) = (WmfPoint { x: 0.0, y: 0.0 }, WmfPoint { x: 0.0, y: 0.0 })
+    let from: u64 = 1
+    if kind == 0x521 {
+        if long == 0 { return }
+        if r.words < half + (if follow { 1 } else { 3 }) { fail .Bad }
+        if !follow { x = w.short(r, r.words - 1)?; y = w.short(r, r.words - 2)? }
+    } else {
+        if r.words < 4 { fail .Bad }
+        if !follow { x = w.short(r, 1)?; y = w.short(r, 0)? }
+        if long == 0 { let _ = w.point(x, y)?; return }
+        from = 4
+        if w.word(r, 3)? & 6 != 0 {
+            from = 8
+            if r.words < 8 + half { fail .Bad }
+            low = w.point(w.short(r, 4)?, w.short(r, 5)?)?
+            high = w.point(w.short(r, 6)?, w.short(r, 7)?)?
+            if !w.draw { w.reach(low, 0.0); w.reach(high, 0.0) }
+        } else if r.words < 4 + half { fail .Bad }
+    }
+    let at = w.point(x, y)?
+    let font = w.font()?
+    if font.tall == 0 { fail .Beyond }
+    let t = WmfText { at, back: [], tall: font.tall.to_f64() * std.f64.abs(w.s.unit_y), ratio: font.wide.to_f64() / font.tall.to_f64(), font: font.clone() }
+    if !font.plain { t.ratio *= std.f64.abs(w.s.unit_x) / std.f64.abs(w.s.unit_y) }
+    let all: Vec<u8> = []
+    for i in 0..long { let v = w.word(r, from + i / 2)?; all.push((if i % 2 == 1 { v >> 8 } else { v & 255 }).to_u8()) }
+    let text = wmf_until_zero(all)
+    let wide = (w.stretch(font, text, true)?.to_f64() * t.tall * t.ratio).to_f32()
+    // The steps between letters, when the record has them all.
+    let steps: Vec<u64> = []
+    if kind == 0xa32 && r.words - from - half >= long {
+        let sum: u64 = 0
+        for i in 0..long { let v = w.word(r, from + half + i)?; steps.push(v); sum += v }
+        wide = w.point(wmf_short(sum & 0xffff), 0)?.x - w.point(0, 0)?.x
+    }
+    let theta = -(font.turn.to_f64() / 10.0 * 3.14159265358979323846 / 180.0)
+    let (cos, sin) = (std.f64.cos(theta).to_f32(), std.f64.sin(theta).to_f32())
+    let lean = (cos, sin)
+    if w.s.align & 24 == 0 {
+        let q = wmf_turned(lean, 0.0, t.tall.to_f32())
+        t.at.x += q.x
+        t.at.y += q.y
+    }
+    let (up, down) = ((-t.tall * 0.77).to_f32(), (t.tall * 0.23).to_f32())
+    let two: f32 = 2.0
+    let none: f32 = 0.0
+    let p = t.at.clone()
+    let box: Vec<WmfPoint> = []
+    // From the top left corner on clockwise. A text set to the right is centered too.
+    if w.s.align & 6 != 0 {
+        let (a, b) = (wmf_turned(lean, wide / two, up), wmf_turned(lean, wide / two, down))
+        box = [WmfPoint { x: p.x - b.x, y: p.y - b.y }, WmfPoint { x: p.x + a.x, y: p.y + a.y }, WmfPoint { x: p.x + b.x, y: p.y + b.y }, WmfPoint { x: p.x - a.x, y: p.y - a.y }]
+        let q = wmf_turned(lean, -wide / two, none)
+        t.at.x += q.x
+        t.at.y += q.y
+    } else {
+        for c in [wmf_turned(lean, none, up), wmf_turned(lean, wide, up), wmf_turned(lean, wide, down), wmf_turned(lean, none, down)] { box.push(WmfPoint { x: p.x + c.x, y: p.y + c.y }) }
+        if follow {
+            let (ux, uy) = w.units()?
+            let (vx, vy) = (((p.x + w.view.x).to_f64() / ux).to_f32(), ((p.y + w.view.y).to_f64() / uy).to_f32())
+            w.here = (std.f64.trunc(vx.to_f64()).to_i64() + w.s.org_x, std.f64.trunc(vy.to_f64()).to_i64() + w.s.org_y)
+        }
+    }
+    if !w.draw { for q in box { w.reach(q, 0.0) }; return }
+    let given = high.x > low.x && high.y > low.y
+    t.back = if given { [low.clone(), WmfPoint { x: high.x, y: low.y }, high.clone(), WmfPoint { x: low.x, y: high.y }] } else { box }
+    if steps.is_empty() { w.letters_at(t, text)?; return }
+    let (start, ratio) = (t.at.clone(), t.ratio)
+    let sum: u64 = 0
+    let zero = w.point(0, 0)?
+    for i in 0..long {
+        let on = w.point(wmf_short(sum & 0xffff), 0)?.x - zero.x
+        t.at = WmfPoint { x: start.x + on * cos, y: start.y + on * sin }
+        let room = w.point(wmf_short(steps[i]), 0)?.x - zero.x
+        let one: [u8] = if all[i] == 0 { [] } else { [all[i]] }
+        let own = (w.stretch(font, one, true)?.to_f64() * t.tall * ratio).to_f32()
+        t.ratio = if room < own { ratio * (room / own).to_f64() } else { ratio }
+        // What is behind a text is painted again for every letter when the record says how large it is.
+        w.letters_at(t, one)?
+        sum += steps[i]
+        if !given { t.back = [] }
+    }
+}
+
+/// A step along and across a text that leans by `lean`, its cosine and sine.
+fn wmf_turned(lean: (f32, f32), x: f32, y: f32) -> WmfPoint { WmfPoint { x: x * lean.0 - y * lean.1, y: x * lean.1 + y * lean.0 } }
+
+fn wmf_until_zero(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in d { if c == 0 { break }; out.push(c) }
+    out
+}
+
+/// wmf_gd_draw_text.
+fn Wmf.letters_at(mut w: Wmf, t: WmfText, text: [u8]) fails { WmfEnd } {
+    if !w.s.clear && !t.back.is_empty() {
+        let p: Vec<(i64, i64)> = []
+        for q in t.back { p.push(w.pixel(q)) }
+        let ink = WmfInk { color: w.s.back, nib: .None, dashes: [], at: 0, hatch: .None, back: 0, tile: [], across: 0 }
+        w.fill(p, mut ink)
+    }
+    let theta = -(t.font.turn.to_f64() / 10.0 * 3.14159265358979323846 / 180.0)
+    if text.len() <= 1 { w.letter_at(t, theta, if text.is_empty() { 0 } else { wmf_code(text[0]) })?; return }
+    let (cos, sin) = (std.f64.cos(theta).to_f32(), std.f64.sin(theta).to_f32())
+    for i in 0..text.len() {
+        let on = (w.stretch(t.font, text[0..i + 1], false)?.to_f64() * t.tall * t.ratio).to_f32()
+        let one = WmfText { at: WmfPoint { x: t.at.x + on * cos, y: t.at.y + on * sin }, back: [], tall: t.tall, ratio: t.ratio, font: t.font.clone() }
+        w.letter_at(one, theta, wmf_code(text[i]))?
+    }
+}
+
+fn Wmf.letter_at(mut w: Wmf, t: WmfText, theta: f64, code: u64) fails { WmfEnd } {
+    let tall = wmf_part(t.tall, w.low.y, w.high.y, w.h)
+    let ratio = wmf_part(t.tall * t.ratio, w.low.x, w.high.x, w.w) / tall
+    let many: f32 = 64.0
+    let (px, py) = ((many * tall * ratio).to_f64(), (many * tall).to_f64())
+    if !(px >= -1000000.0 && px <= 1000000.0 && py <= 1000000.0) { fail .Beyond }
+    let phi = std.f64.atan2(std.f64.sin(theta), ratio.to_f64() * std.f64.cos(theta))
+    let (c, s) = (std.f64.trunc(std.f64.cos(phi) * 65536.0).to_i64(), std.f64.sin(phi) * 65536.0)
+    let x = (t.at.x.to_f64() - w.low.x.to_f64()) / (w.high.x.to_f64() - w.low.x.to_f64()) * w.w.to_f64()
+    let y = (t.at.y.to_f64() - w.low.y.to_f64()) / (w.high.y.to_f64() - w.low.y.to_f64()) * w.h.to_f64()
+    let by = (std.f64.floor((x - std.f64.floor(x)) * 64.0).to_i64(), std.f64.floor((y - std.f64.floor(y)) * 64.0).to_i64())
+    let drawn: Option<kicad_plot.GreyLetter> = .None
+    if w.letters.fonts[t.font.file] is .Some(kept) {
+        let font = kept.clone()
+        // A width of 0 is the height.
+        let wide = std.f64.trunc(px).to_i64()
+        font.size(if wide == 0 { std.f64.trunc(py).to_i64() } else { wide }, if py < 1.0 { wide } else { std.f64.trunc(py).to_i64() })
+        drawn = (try font.grey(font.letter(code), [c, std.f64.trunc(s).to_i64(), std.f64.trunc(-s).to_i64(), c], by)).ok()
+    }
+    let k = drawn ?? fail .Beyond
+    let (left, top) = (std.f64.floor(x).to_i64() + k.left, std.f64.floor(y).to_i64() - k.top)
+    let (ink, back) = (w.s.ink, if w.s.clear { 0xffffff } else { w.s.back })
+    let full: f32 = 255.0
+    let one: f32 = 1.0
+    let steps: f32 = 256.0
+    for j in 0..k.h { for i in 0..k.w {
+        let v = k.d[(j * k.w + i).to_u64()]
+        if v == 0 { continue }
+        let color = ink
+        if v < 255 {
+            let grey = v.to_f32() / full
+            color = 0
+            for n in 0..3u64 {
+                let (a, b) = ((ink >> 8 * n & 255).to_f32(), (back >> 8 * n & 255).to_f32())
+                let mix = std.num.min((grey * a + (one - grey) * b) / full, one)
+                color = color | std.num.min((mix * steps).to_i64(), 255).to_u64() << 8 * n
+            }
+        }
+        w.set(left + i, top + j, color)
+    } }
+}
+
+test "which font a metafile gets" {
+    assert wmf_font_file("Arial", false, false) == 4 && wmf_font_file("Arial Narrow", true, true) == 7
+    assert wmf_font_file("MS Sans Serif", true, false) == 6 && wmf_font_file("Verdana", false, true) == 9
+    assert wmf_font_file("Symbol", true, true) == 12 && wmf_font_file("System", false, false) == 0
+}

@@ -79,6 +79,7 @@ def small_bitmap():
     more=struct.pack('<4I',r,g,b,a)+bytes(max(0,head-56)); f=54+len(more)
     return b'BM'+struct.pack('<IHHI',f+len(d),0,0,f)+struct.pack('<IiiHHIIiiII',head,w,up,1,deep,3,len(d),res,res,0,0)+more+bytes(d)
 
+LETTERS=[*range(32,127)]*3+[196,228,223,181,9]
 def metafile():
     X,Y=R.choice([(400,300),(4000,2250),(90,120),(20000,9000)]); rec=[]
     def put(f,*a): rec.append((f,[v&0xffff for v in a]))
@@ -92,7 +93,7 @@ def metafile():
     if R.random()<.15: put(0x410,R.randint(1,5),R.randint(1,5),R.randint(1,5),R.randint(1,5))
     if R.random()<.3: put(0x201,R.randrange(65536),R.randrange(256))
     put(0x102,R.choice([1,2])); put(0x104,13)
-    slots=[None]*6; saves=0
+    slots=[None]*6; saves=0; texts=R.random()<.6
     pt=lambda:(R.randint(0,X)+ox,R.randint(0,Y)+oy)
     def dib():
         deep=R.choice([1,4,8,16,24,24,32]); w,h=R.randint(1,20),R.randint(1,16)
@@ -108,6 +109,20 @@ def metafile():
         return w,h,struct.unpack('<%dH'%(len(b)//2),b)
     for _ in range(R.randint(3,25)):
         q=R.random(); free=[i for i,s in enumerate(slots) if s is None]
+        if texts and R.random()<.5:
+            k=R.random(); a=pt(); t=bytes(R.choice(LETTERS) for _ in range(R.randint(1,R.choice([1,6,24])))); z=t+bytes(len(t)%2); t2=struct.unpack('<%dH'%(len(z)//2),z)
+            if k<.35 and free:
+                name=R.choice(['Arial','Times New Roman','Courier New','Symbol','Helvetica','Calibri','Verdana','MS Sans Serif','System','Wingdings','Terminal','Arial Narrow']).encode()+b'\0'; name+=bytes(len(name)%2)
+                put(0x2fb,R.choice([1,-1,-1])*max(1,R.randint(Y//60,Y//8)),R.choice([0,0,0,R.randint(1,X//12)]),*[R.choice([0,0,0,900,1800,2700,450,R.randint(-3600,3600)])]*2,R.choice([400,400,700,0]),R.choice([0,0,1]),0,0,*struct.unpack('<%dH'%(len(name)//2),name)); slots[free[0]]='f'
+            elif k<.42: put(0x209,R.randrange(65536),R.randrange(256))
+            elif k<.47: put(0x201,R.randrange(65536),R.randrange(256))
+            elif k<.52: put(0x102,R.choice([1,2]))
+            elif k<.60: put(0x12e,R.choice([0,24,8,6,2,30,1,25,0]))
+            elif k<.78: put(0x521,len(t),*t2,a[1],a[0])
+            else:
+                f=R.choice([0,0,2,4,6]); b=pt()
+                put(0xa32,a[1],a[0],len(t),f,*([*a,*b] if f else []),*t2,*([R.randint(0,X//15) for _ in t] if R.random()<.5 else []))
+            continue
         if R.random()<.4:
             a,b=pt(),pt(); k=R.randrange(9); size=(R.choice([1,1,1,-1])*R.randint(0,X//2),R.choice([1,1,1,-1])*R.randint(0,Y//2)); rop=R.choice([(0x20,0xcc),(0x29,0xaa),(0x42,0),(0x62,0xff),(0x21,0xf0)])
             if k==0: c,d=R.choice([(pt(),pt()),(a,a)]); put(R.choice([0x817,0x81a,0x830]),d[1],d[0],c[1],c[0],b[1],b[0],a[1],a[0])

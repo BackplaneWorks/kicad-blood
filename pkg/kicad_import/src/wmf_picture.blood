@@ -2,16 +2,16 @@ namespace kicad_import
 
 // Windows metafiles made of lines and areas, drawn the way KiCad has libwmf and its gd library draw them.
 // The arithmetic goes through 32-bit floats where theirs does, so that every pixel comes out the same.
-// A metafile with texts is not drawn here.
+// A metafile that holds an EMF is not drawn here.
 
 struct WmfPen { style: u64, color: u64, w: f64, h: f64 }
 /// `tile` are the pixels of a brush with a pattern, `across` in a row.
 struct WmfBrush { style: u64, color: u64, hatch: u64, tile: Vec<u64>, across: u64 }
 
-/// What a slot holds: 0 nothing, 1 a pen, 2 a brush, 3 something else, 4 a region. A deleted object can still be in use,
+/// What a slot holds: 0 nothing, 1 a pen, 2 a brush, 3 a font, 4 a region, 5 a palette. A deleted object can still be in use,
 /// and is then seen through what was put in its place: in libwmf pens and brushes share their memory.
 /// A brush leaves nothing of the size of a pen that was there.
-struct WmfSlot { kind: u64, was: u64, pen: WmfPen, brush: WmfBrush, rgn: WmfRegion }
+struct WmfSlot { kind: u64, was: u64, pen: WmfPen, brush: WmfBrush, rgn: WmfRegion, font: WmfFont }
 
 struct WmfState {
     pen: Option<u64>
@@ -25,6 +25,11 @@ struct WmfState {
     unit_y: f64
     mode: u64
     clip: Vec<WmfBox>
+    font: Option<u64>
+    // How texts are drawn: their colour, whether nothing is painted behind them, and how they are set.
+    ink: u64
+    clear: bool
+    align: u64
 }
 
 struct WmfPoint { x: f32, y: f32 }
@@ -52,13 +57,14 @@ struct Wmf {
     h: i64
     rgb: Vec<u8>
     mask: Vec<[i64; 4]>
+    letters: WmfLetters
 }
 
 /// Why a metafile gives no picture: broken, which KiCad finds as well, or beyond what is drawn here.
 enum WmfEnd { Bad, Beyond }
 
 fn wmf_state() -> WmfState {
-    WmfState { pen: .None, brush: .None, back: 0xffffff, org_x: 0, org_y: 0, wide: 1024, tall: 1024, unit_x: 1.0, unit_y: 1.0, mode: 1, clip: [] }
+    WmfState { pen: .None, brush: .None, back: 0xffffff, org_x: 0, org_y: 0, wide: 1024, tall: 1024, unit_x: 1.0, unit_y: 1.0, mode: 1, clip: [], font: .None, ink: 0, clear: false, align: 0 }
 }
 
 fn wmf_short(v: u64) -> i64 { if v >= 0x8000 { v.to_i64() - 0x10000 } else { v.to_i64() } }
@@ -443,12 +449,17 @@ fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
             w.slots[i].pen.h = 0.0
             w.s.brush = .Some(i)
         }
-        // A font is of no matter without text.
-        0x2fb => { let _ = w.keep(3)? }
+        0x2fb => {
+            let i = w.keep(3)?
+            w.slots[i].font = wmf_font_of(w.d, r.at, r.words) ?? fail .Bad
+            w.s.font = .Some(i)
+        }
+        // A palette is only kept.
+        0xf7 => { let _ = w.keep(5)? }
         0x12d => {
             let i = w.word(r, 0)?
             if i >= w.slots.len() { fail .Bad }
-            match w.slots[i].kind { 1 => w.s.pen = .Some(i), 2 => w.s.brush = .Some(i), _ => {} }
+            match w.slots[i].kind { 1 => w.s.pen = .Some(i), 2 => w.s.brush = .Some(i), 3 => w.s.font = .Some(i), _ => {} }
         }
         0x1f0 => {
             let i = w.word(r, 0)?
@@ -456,11 +467,13 @@ fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
             w.slots[i].kind = 0
         }
         0x201 => w.s.back = wmf_color(w.word(r, 0)?, w.word(r, 1)?)
-        // Colour of texts, and modes that change no line.
-        0x209 => { let _ = w.word(r, 0)?; let _ = w.word(r, 1)? }
-        0x102 | 0x104 | 0x106 | 0x108 | 0x12e | 0x20a => { let _ = w.word(r, 0)? }
-        // The background is white again after this, until what was saved comes back.
-        0x1e => { w.saved.push(w.s.clone()); w.s.back = 0xffffff }
+        0x209 => w.s.ink = wmf_color(w.word(r, 0)?, w.word(r, 1)?)
+        0x102 => w.s.clear = w.word(r, 0)? == 1
+        0x12e => w.s.align = w.word(r, 0)?
+        // Modes that change nothing here.
+        0x104 | 0x106 | 0x108 | 0x20a => { let _ = w.word(r, 0)? }
+        // Colours and the setting of texts are as in the beginning after this, until what was saved comes back.
+        0x1e => { w.saved.push(w.s.clone()); w.s.back = 0xffffff; w.s.ink = 0; w.s.clear = false; w.s.align = 0 }
         0x127 => { w.s = w.saved.pop() ?? fail .Bad; w.clipped() }
         0x6ff => w.banded(r)?
         0x12c => {
@@ -475,7 +488,7 @@ fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
             let (color, way) = (wmf_color(w.word(r, 1)?, w.word(r, 2)?), w.word(r, 0)?)
             if w.draw { w.flood(w.pixel(p), color, kind == 0x548 && way == 1) } else { w.reach(p, 0.0) }
         }
-        0x521 | 0xa32 => fail .Beyond
+        0x521 | 0xa32 => w.text(kind, r)?
         _ => {}
     }
 }
@@ -537,18 +550,18 @@ fn wmf_holds_emf(d: [u8], start: u64) -> bool {
 }
 
 /// The picture of a metafile in at most so many pixels; none for a broken one.
-fn wmf_picture(d: [u8], most_w: i64, most_h: i64) -> Option<kicad_plot.Pixels> fails { Broken } {
+fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters) -> Option<kicad_plot.Pixels> fails { Broken } {
     let placeable = little(d, 0, 4) == 0x9AC6CDD7
     let at: u64 = if placeable { 22 } else { 0 }
     if d.len() >= at + 18 && wmf_holds_emf(d, at + 18) { fail broken("") }
     if d.len() < at + 18 || little(d, at + 2, 2) != 9 { return .None }
     let w = Wmf {
         d: d.to_vec(), placeable, dpi: if placeable { little(d, 14, 2) } else { 0 }, start: at + 18, longest: little(d, at + 12, 4), slots: [], s: wmf_state(), saved: [],
-        view: WmfPoint { x: 0.0, y: 0.0 }, view_w: 0, view_h: 0, here: (0, 0), seen: false, low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 }, draw: false, w: 0, h: 0, rgb: [], mask: []
+        view: WmfPoint { x: 0.0, y: 0.0 }, view_w: 0, view_h: 0, here: (0, 0), seen: false, low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 }, draw: false, w: 0, h: 0, rgb: [], mask: [], letters: letters.clone()
     }
     let slots = little(d, at + 10, 2)
     if w.start + slots * 6 > d.len() || w.longest > 0x7fffffff || w.start + w.longest * 2 > d.len() { return .None }
-    for _ in 0..slots { w.slots.push(WmfSlot { kind: 0, was: 0, pen: WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }, brush: WmfBrush { style: 1, color: 0, hatch: 0, tile: [], across: 0 }, rgn: WmfRegion { all: [], low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 } } }) }
+    for _ in 0..slots { w.slots.push(WmfSlot { kind: 0, was: 0, pen: WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }, brush: WmfBrush { style: 1, color: 0, hatch: 0, tile: [], across: 0 }, rgn: WmfRegion { all: [], low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 } }, font: wmf_font() }) }
     w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }
 
     // The size on paper, at 144 dots an inch.
@@ -572,16 +585,17 @@ test "a filled square in a metafile" {
     let words: Vec<u64> = [1, 9, 0x300, 0, 0, 2, 11, 0, 0, 8, 0, 0x2fa, 5, 0, 0, 0, 0, 7, 0, 0x2fc, 0, 0xff00, 0, 0, 12, 0, 0x324, 4, 0, 0, 4, 0, 4, 4, 0, 4, 3, 0, 0]
     let d: Vec<u8> = []
     for w in words { d.push((w & 255).to_u8()); d.push((w >> 8).to_u8()) }
-    let k = (try wmf_picture(d, 100, 100)).ok()
+    let k = (try wmf_picture(d, 100, 100, wmf_no_letters())).ok()
     assert k is .Some(.Some(p)) && p.w == 10 && p.h == 10 && p.rgb[55 * 3] == 0 && p.rgb[55 * 3 + 1] == 255 && p.rgb[55 * 3 + 2] == 0
-    // One that ends in the middle of a record has no picture, one with a text is left to KiCad.
-    assert (try wmf_picture(d[0..60], 100, 100)).ok() is .Some(.None)
+    // One that ends in the middle of a record has no picture, one with a text and no font for it is left to KiCad.
+    assert (try wmf_picture(d[0..60], 100, 100, wmf_no_letters())).ok() is .Some(.None)
     // One that holds an EMF is KiCad's as well.
     let more: Vec<u8> = d[0..d.len() - 6].to_vec()
     for v in [22u64, 0, 0x626, 15, 34, 0x4D57, 0x4346] { more.push((v & 255).to_u8()); more.push((v >> 8).to_u8()) }
     for _ in 0..30 { more.push(0) }
-    assert (try wmf_picture(more, 100, 100)).ok() is .None
+    assert (try wmf_picture(more, 100, 100, wmf_no_letters())).ok() is .None
     d[(9 + 2) * 2] = 0x21
     d[(9 + 2) * 2 + 1] = 5
-    assert (try wmf_picture(d, 100, 100)).ok() is .None
+    d[(9 + 3) * 2] = 1
+    assert (try wmf_picture(d, 100, 100, wmf_no_letters())).ok() is .None
 }
