@@ -827,7 +827,9 @@ fn find_ngspice_with(
 ) -> Result<PathBuf, String> {
     if let Some(p) = env_override {
         if p.is_file() {
-            return Ok(p.to_path_buf());
+            return Ok(std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.to_path_buf()));
         }
         return Err(format!(
             "KICAD_NGSPICE points to a missing file: {}. Install ngspice or update KICAD_NGSPICE.",
