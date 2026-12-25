@@ -29,6 +29,7 @@ pub fn LibraryHome.path(h: LibraryHome, uri: str, project: str) -> str {
     let out = uri.replace(r"${KIPRJMOD}", project).replace(r"$(KIPRJMOD)", project)
     if !out.contains(open_b) && !out.contains(open_p) { return out }
     for name in h.vars.keys() {
+        if !out.contains(name) { continue }
         let val = h.vars.lookup(name) ?? ""
         let mark_b = open_b.clone()
         mark_b.push(name)
@@ -39,6 +40,13 @@ pub fn LibraryHome.path(h: LibraryHome, uri: str, project: str) -> str {
         mark_p.push(")")
         out = out.replace(mark_p, val)
     }
+    out
+}
+
+/// The home with the path variables `all` has besides its own.
+pub fn LibraryHome.with_vars(h: LibraryHome, all: Map<str, str>) -> LibraryHome {
+    let out = LibraryHome { config: h.config.clone(), stock: h.stock.clone(), vars: h.vars.clone() }
+    for k in all.keys() { if k != "KIPRJMOD" && !out.vars.contains(k) { out.vars.insert(k.clone(), all.lookup(k) ?? "") } }
     out
 }
 
@@ -346,6 +354,37 @@ priv fn read_footprint_pads(path: str) -> Option<Set<str>> needs { std.sys.Fs } 
     .Some(pads)
 }
 
+/// The storages of an Altium library, one for each symbol, or None when the data is no compound file.
+/// What the symbols look like is not read, so none of them counts as changed.
+fn altium_names(data: [u8]) -> Option<Set<str>> {
+    let magic: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+    if data.len() < 512 { return .None }
+    for i in 0..8 { if data[i] != magic[i] { return .None } }
+    let out: Set<str> = Set.new()
+    // A directory entry takes 128 bytes: the name in UTF-16, its size in bytes with the end mark, and the kind.
+    let at: u64 = 512
+    while at + 128 <= data.len() {
+        let size = data[at + 64].to_u64() + data[at + 65].to_u64() * 256
+        if data[at + 66] == 1 && size >= 4 && size <= 64 && size % 2 == 0 {
+            let name = std.bytes.Bytes.new()
+            let plain = true
+            for k in 0..(size / 2 - 1) {
+                if data[at + 2 * k + 1] != 0 || data[at + 2 * k] == 0 || data[at + 2 * k] > 126 { plain = false } else { name.push_byte(data[at + 2 * k]) }
+            }
+            if plain { out.insert(lower(name.to_str() ?? "")) }
+        }
+        at += 128
+    }
+    .Some(out)
+}
+
+/// The storage of a symbol: 31 letters at most, without those a storage can't have.
+fn storage_name(name: str) -> str {
+    let s = lower(name.replace("{slash}", "/"))
+    for c in ["/", "\\", ":", "!"] { s = s.replace(c, "_") }
+    if s.len() > 31 { s[0..31].clone() } else { s }
+}
+
 priv fn find_symbol(
     rows: Map<str, TableRow>, lib: str, name: str, mut cache: Map<str, Option<Library>>,
 ) -> LibraryState needs { std.sys.Fs } {
@@ -355,6 +394,13 @@ priv fn find_symbol(
         // One file for each symbol.
         if exists("${row.uri}/$name.kicad_sym") { return .Ok }
         return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.uri.clone() } }
+    }
+    if lower(row.uri).ends_with(".schlib") {
+        let .Some(data) = (try std.sys.Fs.read(row.uri)).ok() else { return .Unloadable { uri: row.uri.clone() } }
+        return match altium_names(data) {
+            .None => .Unloadable { uri: row.uri.clone() }
+            .Some(names) => if names.contains(storage_name(name)) { .Ok } else { .NoSymbol }
+        }
     }
     if !cache.contains(lib) { cache.insert(lib.clone(), read_library(row.uri)) }
     if cache.get_view(lib) is .Some(found) {
