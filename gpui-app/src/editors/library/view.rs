@@ -31,6 +31,9 @@ const MIXED: &str = "(mixed)";
 const BODY_GRIDS: &[f64] = &[1.27, 0.635, 0.254, 2.54];
 const PAD_GRIDS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.];
 
+/// In the order of `dimensions::Kind::ALL`.
+const KINDS: [&str; 5] = ["Between two points", "Across or up and down", "Radius", "Leader", "Centre mark"];
+
 enum Drag {
     Pan(Point<Pixels>),
     Move { from: XY, to: XY },
@@ -266,6 +269,17 @@ impl LibraryEditor {
         Some((id, node(self.cell()?, id)?))
     }
 
+    /// Where the pointer means: on the grid, but for a dimension also at a pad or a corner within reach.
+    fn aim(&self, raw: XY) -> XY {
+        let measures = match &self.drag {
+            Some(Drag::Grip { .. }) => self.held().is_some_and(|(_, n)| n.key() == "dimension"),
+            _ => matches!(self.tool, Tool::Dimension(_)),
+        };
+        let far = |p: &XY| (p[0] - raw[0]).hypot(p[1] - raw[1]);
+        let mark = self.cell().filter(|_| measures).and_then(|c| grips::marks(c).into_iter().min_by(|a, b| far(a).total_cmp(&far(b))));
+        mark.filter(|p| far(p) <= 1.6 * self.reach()).unwrap_or_else(|| self.view.snap(raw))
+    }
+
     /// Its points on the canvas.
     fn grips(&self) -> Vec<(Grip, XY)> {
         let mut all = self.held().map_or(vec![], |(_, n)| grips::grips(n, self.reach()));
@@ -312,7 +326,7 @@ impl LibraryEditor {
             None | Some(Drag::Pan(_) | Drag::Grip { .. }) => out.extend(discs(&self.grips(), None, self.reach())),
             _ => {}
         }
-        if let (Some(&a), Some(c)) = (self.points.last(), self.view.cursor.map(|c| self.view.snap(c))) {
+        if let (Some(&a), Some(c)) = (self.points.last(), self.view.cursor.map(|c| self.aim(c))) {
             match (self.tool, &self.points[..]) {
                 (Tool::Line | Tool::Polygon, placed) => {
                     out.extend(placed.windows(2).map(|s| line(Shape::Line(s[0], s[1], hair))));
@@ -327,6 +341,15 @@ impl LibraryEditor {
                 }
                 (Tool::Arc, [start, end]) => out.push(line(arc_through(*start, c, *end, hair))),
                 (Tool::Arc, _) => out.push(line(Shape::Line(a, c, hair))),
+                (Tool::Dimension(kind), [start, rest @ ..]) => {
+                    let new = dimensions::Style::default().start(kind, self.layer, *start);
+                    let d = new.drawn(*rest.first().unwrap_or(&c), rest.first().map(|_| c));
+                    if !d.flat() {
+                        out.extend(d.shapes().into_iter().map(line));
+                        let w = &d.words;
+                        out.extend((kind != dimensions::Kind::Center).then(|| line(Shape::Text(w.at, w.text.clone(), w.size[1], w.angle))));
+                    }
+                }
                 (Tool::Curve | Tool::Ellipse | Tool::EllipseArc, placed) => {
                     let mut run = |v: &[XY]| out.extend(v.windows(2).map(|s| line(Shape::Line(s[0], s[1], hair))));
                     let mut p = placed.to_vec();
@@ -864,7 +887,7 @@ impl LibraryEditor {
             return;
         }
         let raw = self.view.pointer(e.position);
-        let at = self.view.snap(raw);
+        let at = self.aim(raw);
         if e.button != MouseButton::Left {
             self.drag = Some(Drag::Pan(e.position));
             return;
@@ -935,7 +958,7 @@ impl LibraryEditor {
                     self.set_tool(Tool::Select, cx);
                 }
             }
-            Tool::Rect | Tool::Circle | Tool::Arc | Tool::Curve | Tool::Ellipse | Tool::EllipseArc => {
+            Tool::Rect | Tool::Circle | Tool::Arc | Tool::Curve | Tool::Ellipse | Tool::EllipseArc | Tool::Dimension(_) => {
                 let flat = matches!(self.tool, Tool::Ellipse | Tool::EllipseArc)
                     && matches!(self.points[..], [a] if (0..2).any(|i| (a[i] - at[i]).abs() < 1e-6));
                 if self.points.last() != Some(&at) && !flat {
@@ -959,7 +982,7 @@ impl LibraryEditor {
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let raw = self.view.pointer(e.position);
-        let at = self.view.snap(raw);
+        let at = self.aim(raw);
         match &mut self.drag {
             Some(Drag::Pan(last)) => {
                 let d = e.position - *last;
@@ -1789,6 +1812,20 @@ impl LibraryEditor {
                         })),
                 )
             })
+            .when_some(if let Tool::Dimension(kind) = self.tool { Some(kind) } else { None }, |d, kind| {
+                let at = dimensions::Kind::ALL.iter().position(|k| *k == kind);
+                d.child(labelled("dimension", KINDS[at.unwrap_or(0)].into(), "What the dimension measures", "").on_click(cx.listener(
+                    move |this, e: &gpui::ClickEvent, _, cx| {
+                        this.menu = Some(Menu {
+                            at: e.position(),
+                            options: KINDS.iter().map(|k| ((*k).into(), None)).collect(),
+                            current: at,
+                            pick: Rc::new(|this, i, cx| this.set_tool(Tool::Dimension(dimensions::Kind::ALL[i]), cx)),
+                        });
+                        cx.notify();
+                    },
+                )))
+            })
             .when(symbols, |d| {
                 d.child(gap())
                     .child(labelled("unit", format!("Unit {} of {units}", unit.number), "Unit shown", "").on_click(cx.listener(
@@ -1931,7 +1968,8 @@ impl Render for LibraryEditor {
             .border_r_1()
             .border_color(t.line());
         for (i, (tool, label, key)) in self.kind.tools().iter().enumerate() {
-            rail = rail.child(icon_button(("tool", i), tool.icon(self.doc.symbols), *label, *key, *tool == self.tool, t).on_click(
+            let on = *tool == self.tool || matches!((tool, self.tool), (Tool::Dimension(_), Tool::Dimension(_)));
+            rail = rail.child(icon_button(("tool", i), tool.icon(self.doc.symbols), *label, *key, on, t).on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.focus.focus(window);
                     this.commit_field(cx);

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     canvas::{Item, Shape, XY},
+    engine::{Dimension, dimensions::{self, DIMENSION}},
     theme::layer_color_u32,
 };
 
@@ -156,6 +157,7 @@ impl Kind for FootprintKind {
             (Tool::EllipseArc, "Elliptical arc", "I"),
             (Tool::Polygon, "Polygon", "G"),
             (Tool::Text, "Text", "T"),
+            (Tool::Dimension(dimensions::Kind::Aligned), "Dimension", "D"),
             (Tool::Number, "Number pads in order", "U"),
             (Tool::Origin, "Set origin", "O"),
         ]
@@ -192,6 +194,13 @@ impl Kind for FootprintKind {
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                         let text = n.arg(1).replace("${REFERENCE}", &reference).replace("%R", &reference);
                         pen.words((key, color(&layer)), at, n, &text, angle, doc.heavy());
+                    }
+                    "dimension" => {
+                        let Some(d) = Dimension::read(n) else { continue };
+                        d.shapes().into_iter().for_each(|s| pen.push(key, color(&layer), s));
+                        if let Some(t) = n.get("gr_text").filter(|_| d.kind != dimensions::Kind::Center) {
+                            pen.words((key, color(&layer)), d.words.at, t, &d.words.text, d.words.angle, doc.heavy());
+                        }
                     }
                     "zone" => {
                         for outline in n.all("polygon") {
@@ -268,6 +277,12 @@ impl Kind for FootprintKind {
             }
             Tool::Polygon if p.len() > 2 => {
                 made.push(finish("fp_poly", vec![list("pts", p.iter().map(|p| at("xy", *p)))], true))
+            }
+            Tool::Dimension(kind) if p.len() > 1 => {
+                let d = dimensions::Style::default().start(kind, layer, a).drawn(p[1], p.get(2).copied());
+                if !d.flat() {
+                    made.push(d.node(layer, list("uuid", [uuid()])));
+                }
             }
             Tool::Text => {
                 let head = [atom("user"), quote("Text"), list("at", [num(a[0]), num(a[1]), num(0.)])];
@@ -432,6 +447,15 @@ impl Kind for FootprintKind {
                     f("Hidden", &["hide"], 0, Flag),
                 ]);
             }
+            "dimension" => {
+                let setting = |(key, value): (&str, String)| {
+                    let choices = Dimension::choices(key);
+                    let kind = if choices.is_empty() { Text } else { Choice(choices) };
+                    Some(Field { label: key.into(), path: vec![DIMENSION], index: 0, kind, value })
+                };
+                out.extend(Dimension::read(n).into_iter().flat_map(|d| d.properties()).map(setting));
+                out.push(f("Layer", &["layer"], 0, Choice(LAYERS)));
+            }
             _ => {
                 for (l, k) in [("Start", "start"), ("Mid", "mid"), ("End", "end"), ("Centre", "center")] {
                     out.push(f(&format!("{l} X"), &[k], 0, Number));
@@ -454,6 +478,13 @@ impl Kind for FootprintKind {
     }
 
     fn settle(&self, before: &Sexpr, after: &mut Sexpr) {
+        // The text of a dimension is on its layer and goes by its identity.
+        for d in after.items_mut().iter_mut().filter(|n| n.key() == "dimension") {
+            let own: Vec<Sexpr> = ["layer", "uuid"].iter().filter_map(|k| d.get(k).cloned()).collect();
+            if let Some(t) = d.get_mut("gr_text") {
+                own.into_iter().filter(|n| t.get(n.key()).is_some_and(|o| o != n)).collect::<Vec<_>>().into_iter().for_each(|n| t.set(n));
+            }
+        }
         let pads = |c: &Sexpr| c.all("pad").map(|p| p.arg(1)).collect::<Vec<_>>();
         if pads(before) == pads(after) {
             return;
@@ -517,6 +548,60 @@ mod tests {
         assert!(again.text().starts_with("(kicad_footprint_lib"));
         assert_eq!(again.cell(cell).unwrap().all("pad").count(), 3);
         assert!(LibDoc::from_text(Path::new("t.kicad_mod"), "(kicad_footprint_lib (version 1))").is_err());
+    }
+
+    #[test]
+    fn a_dimension_is_drawn_and_has_its_settings() {
+        let shape = dimensions::Style::default().start(dimensions::Kind::Aligned, "F.Fab", [-2., 2.]).drawn([2., 2.], Some([0., 5.]));
+        let node = shape.node("F.Fab", list("uuid", [quote("u")]));
+        let text = FP.replacen("(model", &format!("{} (model", node.compact()), 1);
+        let d = LibDoc::from_text(Path::new("t.kicad_mod"), &text).unwrap();
+        let cell = d.cell(0).unwrap();
+        let bar = pad(&d, [-1., 5.]).unwrap();
+        assert_eq!(super::super::library::node(cell, bar).unwrap().key(), "dimension");
+        let fields = FootprintKind.fields(cell, Some(bar));
+        let value = |label: &str| fields.iter().find(|f| f.label == label).map(|f| f.value.clone());
+        assert_eq!((value("Text place").as_deref(), value("Layer").as_deref()), (Some("outside"), Some("F.Fab")));
+        assert!(super::super::library::anchor(super::super::library::node(cell, bar).unwrap()) == Some([-2., 2.]));
+        // Its text follows it to another layer.
+        let mut d = d;
+        let f = fields.iter().find(|f| f.label == "Layer").unwrap().clone();
+        d.edit(&FootprintKind, 0, |c| set_field(node_mut(c, bar).unwrap(), &f, "F.SilkS")).unwrap();
+        assert_eq!(super::super::library::node(d.cell(0).unwrap(), bar).unwrap().at(&["gr_text", "layer"]).unwrap().arg(0), "F.SilkS");
+    }
+
+    #[test]
+    fn a_dimension_is_drawn_moved_turned_and_set() {
+        use super::super::library::{mirror, spin};
+        let mut d = doc();
+        let make = |d: &mut LibDoc, kind, p: &[XY]| d.edit(&FootprintKind, 0, |c| Ok(FootprintKind.create(c, Tool::Dimension(kind), p, UNIT, "F.Fab"))).unwrap();
+        assert_eq!(make(&mut d, dimensions::Kind::Leader, &[[1., 1.], [1., 1.]]), None);
+        for kind in dimensions::Kind::ALL {
+            let p: &[XY] = &[[-2., 2.], [2., 2.], [0., 5.]];
+            let made = make(&mut d, kind, &p[..Tool::Dimension(kind).points().unwrap()]).unwrap();
+            assert_eq!(Dimension::read(node(d.cell(0).unwrap(), made).unwrap()).unwrap().kind, kind);
+        }
+        assert_eq!(d.cell(0).unwrap().items().last().unwrap().key(), "model");
+        let bar = pad(&d, [-1., 5.]).unwrap();
+        let of = |d: &LibDoc| Dimension::read(node(d.cell(0).unwrap(), bar).unwrap()).unwrap();
+        let was = of(&d);
+        let near = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
+        let mut change = |f: &dyn Fn(&mut Sexpr)| {
+            d.edit(&FootprintKind, 0, |c| Ok(f(node_mut(c, bar).unwrap()))).unwrap();
+            of(&d)
+        };
+        // Its text goes with it.
+        let now = change(&|n| transform(n, &|[x, y]| [x + 1., y + 2.], 0.));
+        assert!(near(now.start, [-1., 4.]) && near(now.words.at, [was.words.at[0] + 1., was.words.at[1] + 2.]));
+        let now = change(&|n| transform(n, &|p| spin(p, [0., 0.], 90.), 90.));
+        assert!(near(now.start, [4., 1.]) && now.words.angle == 90., "{now:?}");
+        let now = change(&|n| mirror(n, [0., 0.], false));
+        assert!(near(now.start, [-4., 1.]) && now.bar().0[0] < -4., "{now:?}");
+        let set = |label: &'static str, value: &'static str| Field { label: label.into(), path: vec![DIMENSION], index: 0, kind: FieldKind::Text, value: value.into() };
+        let now = change(&|n| set_field(n, &set("Text height", ""), "2").unwrap());
+        assert_eq!(now.words.size, [2., 2.]);
+        assert_eq!(change(&|n| set_field(n, &set("Prefix", ""), "~").unwrap()).words.text, "~4");
+        assert!(set_field(node_mut(&mut d.cell(0).unwrap().clone(), bar).unwrap(), &set("Net", ""), "GND").is_err());
     }
 
     #[test]

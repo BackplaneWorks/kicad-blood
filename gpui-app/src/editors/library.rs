@@ -5,6 +5,7 @@ use super::{corners::{Figure, Oval}, tools::Mirror};
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
     canvas::{self, Item, Rect, Shape, XY},
+    engine::dimensions,
     ui::icons::Icon,
 };
 use std::{
@@ -49,6 +50,8 @@ pub enum Tool {
     EllipseArc,
     Polygon,
     Text,
+    /// In a footprint: from one point to another, and for some where the line goes.
+    Dimension(dimensions::Kind),
     /// Click pins or pads in turn to number them.
     Number,
     /// Click the point that becomes the origin.
@@ -70,6 +73,7 @@ impl Tool {
             Self::EllipseArc => Icon::EllipseArc,
             Self::Polygon => Icon::Polygon,
             Self::Text => Icon::Text,
+            Self::Dimension(_) => Icon::Dimension,
             Self::Number => Icon::Annotate,
             Self::Origin => Icon::Origin,
         }
@@ -80,6 +84,7 @@ impl Tool {
         match self {
             Self::Rect | Self::Circle | Self::Ellipse => Some(2),
             Self::Arc => Some(3),
+            Self::Dimension(kind) => Some(if kind.barred() { 3 } else { 2 }),
             Self::Curve | Self::EllipseArc => Some(4),
             _ => None,
         }
@@ -107,6 +112,14 @@ impl Tool {
             (Self::Ellipse | Self::EllipseArc, 1) => "Click the opposite corner",
             (Self::EllipseArc, 2) => "Click towards the start",
             (Self::Ellipse | Self::EllipseArc, _) => "Click towards the end",
+            (Self::Dimension(dimensions::Kind::Center | dimensions::Kind::Radial), 0) => "Click the centre",
+            (Self::Dimension(dimensions::Kind::Center), _) => "Click how far its arms reach",
+            (Self::Dimension(dimensions::Kind::Radial), _) => "Click a point on the circle",
+            (Self::Dimension(dimensions::Kind::Leader), 0) => "Click what it points at",
+            (Self::Dimension(dimensions::Kind::Leader), _) => "Click where the text begins",
+            (Self::Dimension(_), 0) => "Click where it measures from",
+            (Self::Dimension(_), 1) => "Click where it measures to",
+            (Self::Dimension(_), _) => "Click where its line goes",
             (Self::Number, _) => "Click each one in order",
             (Self::Origin, _) => "Click the new origin",
         }
@@ -182,6 +195,14 @@ fn ensure<'a>(node: &'a mut Sexpr, key: &str) -> &'a mut Sexpr {
 
 pub fn set_field(node: &mut Sexpr, f: &Field, value: &str) -> Result<(), String> {
     let missing = || format!("{} is no longer there", f.label);
+    if f.path == [dimensions::DIMENSION] {
+        let mut d = dimensions::Dimension::read(node).ok_or_else(missing)?;
+        if !d.set(&f.label, value)? {
+            return Err(missing());
+        }
+        d.write(node);
+        return Ok(());
+    }
     if let FieldKind::Word(word, group) = f.kind {
         let n = f.path.iter().fold(node, |n, k| ensure(n, k));
         let items = n.items_mut();
@@ -663,6 +684,9 @@ pub fn uuid() -> Sexpr {
 /// Apply `f` to every coordinate the item places in its parent, and turn it by `degrees` (visual, CCW).
 pub fn transform(n: &mut Sexpr, f: &dyn Fn(XY) -> XY, degrees: f64) {
     let kind = n.key().to_string();
+    if kind == "dimension" {
+        return dimensions::carry(n, f, degrees);
+    }
     // Free text in a symbol stores tenths of a degree.
     let unit = if kind == "text" { 10. } else { 1. };
     let turns = matches!(kind.as_str(), "pin" | "pad" | "text" | "fp_text" | "property");
@@ -714,6 +738,9 @@ pub fn shape_nodes(tool: Tool, p: &[XY], y: f64) -> Option<Vec<Sexpr>> {
 
 /// Mirror the item in the line through `c`: left to right, or top to bottom when `vertical`.
 pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
+    if n.key() == "dimension" {
+        return dimensions::mirror(n, c, vertical);
+    }
     let axis = usize::from(vertical);
     let flip = |mut p: XY, about: XY| {
         p[axis] = 2. * about[axis] - p[axis];

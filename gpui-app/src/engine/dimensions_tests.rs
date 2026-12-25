@@ -1,5 +1,5 @@
-use super::{Dimension, INLINE, Kind, MANUAL, Style};
-use crate::{editors::{sexpr::{atom, list, parse, quote}, tools::Edit}, engine::Document};
+use super::{Dimension, INLINE, Kind, MANUAL, Style, carry, mirror};
+use crate::{canvas::XY, editors::{sexpr::{Sexpr, atom, list, parse, quote}, tools::Edit}, engine::Document};
 use std::path::PathBuf;
 
 fn from(kind: Kind) -> Dimension {
@@ -87,6 +87,56 @@ fn it_goes_in_and_out_of_a_file() {
         assert_eq!((n.items()[2].key(), Dimension::read(&n).unwrap().start), ("locked", [0., 0.]));
     }
     assert!(Dimension::read(&parse("(dimension 5 (width 0.1) (layer Dwgs.User) (gr_text x (at 1 1)))").unwrap()).is_none());
+}
+
+#[test]
+fn a_level_text_has_no_angle() {
+    // A hair below level is 359.6 degrees, which is written as whole ones.
+    let d = from(Kind::Radial).drawn([10.8, 9.98], None);
+    assert_eq!(d.words.angle, 0.);
+    let d = from(Kind::Radial).drawn([10.8, 10.02], None);
+    assert_eq!(d.words.angle, 0.);
+}
+
+#[test]
+fn it_turns_and_mirrors_as_drawn() {
+    let near = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
+    let about = [3., -4.];
+    for kind in Kind::ALL {
+        for third in [[15., 5.], [15., 30.], [2., 12.], [40., 12.]] {
+            let d = from(kind).drawn([24., 21.], Some(third));
+            let same = |n: &Sexpr, f: &dyn Fn(XY) -> XY, how: &str| {
+                let new = Dimension::read(n).unwrap();
+                assert!(near(new.start, f(d.start)) && near(new.end, f(d.end)), "{kind:?} {how}");
+                if kind.barred() {
+                    assert!(near(new.bar().0, f(d.bar().0)) && near(new.bar().1, f(d.bar().1)), "{kind:?} {third:?} {how}");
+                } else if kind != Kind::Center {
+                    assert!(near(new.words.at, f(d.words.at)), "{kind:?} {how}");
+                }
+                assert_eq!(new.words.text, d.words.text);
+            };
+            let node = d.node("F.SilkS", list("uuid", [quote("u")]));
+            for degrees in [0., 90., 180., 270., -90.] {
+                let turn = |p| crate::editors::library::spin(p, about, degrees);
+                let mut n = node.clone();
+                carry(&mut n, &turn, degrees);
+                same(&n, &turn, &format!("{degrees}"));
+            }
+            for vertical in [false, true] {
+                let i = usize::from(vertical);
+                let flip = |mut p: XY| {
+                    p[i] = 2. * about[i] - p[i];
+                    p
+                };
+                let mut n = node.clone();
+                mirror(&mut n, about, vertical);
+                same(&n, &flip, &format!("mirrored {vertical}"));
+                assert!(!Dimension::read(&n).unwrap().words.mirror);
+                mirror(&mut n, about, vertical);
+                assert_eq!(n.compact(), node.compact(), "{kind:?} {vertical}");
+            }
+        }
+    }
 }
 
 /// Every dimension of KICAD_TEST_BOARD is read and written without a change. Its lines go to

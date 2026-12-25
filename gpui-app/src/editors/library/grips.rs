@@ -117,6 +117,15 @@ pub(super) fn grips(n: &Sexpr, reach: f64) -> Vec<(Grip, XY)> {
     }
     drawing(n).map_or(vec![], |f| spread(f.grips(), reach))
 }
+/// What a dimension measures from and to: the middles of pads, and the points of drawings.
+pub(super) fn marks(cell: &Sexpr) -> Vec<XY> {
+    let of = |n: &Sexpr| match n.key() {
+        "pad" => n.xy("at").into_iter().collect(),
+        "dimension" | "zone" => vec![],
+        _ => drawing(n).map_or(vec![], |f| f.grips().into_iter().filter(|g| !matches!(g.0, Grip::Side(..))).map(|g| g.1).collect::<Vec<_>>()),
+    };
+    cell.items().iter().filter(|n| !n.items().is_empty()).flat_map(of).collect()
+}
 /// The item with that point at `to`.
 pub(super) fn pulled(n: &Sexpr, grip: Grip, to: XY) -> Result<Sexpr, String> {
     if n.key() == "pad" {
@@ -213,6 +222,16 @@ mod tests {
         }
         // Too small on the screen to tell the points apart.
         assert_eq!(grips(&pad("rect", "(at 0 0) (size 2 2)"), 1.), []);
+    }
+
+    #[test]
+    fn a_dimension_can_begin_at_pads_and_corners() {
+        let cell = sexpr::parse(r#"(footprint "T" (layer "F.Cu") (fp_line (start -2 -2) (end 2 -2)) (pad "1" smd rect (at -1 0.33) (size 1 2) (drill (offset 1 1))) (fp_rect (start 5 5) (end 9 8)))"#).unwrap();
+        let all = marks(&cell);
+        for p in [[-2., -2.], [2., -2.], [-1., 0.33], [5., 5.], [9., 8.], [7., 6.5]] {
+            assert!(all.contains(&p), "{p:?} in {all:?}");
+        }
+        assert!(!all.contains(&[7., 5.]));
     }
 
     #[test]

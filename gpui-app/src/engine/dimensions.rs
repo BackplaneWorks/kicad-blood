@@ -337,6 +337,12 @@ impl Dimension {
             }
         }
         let Some(t) = n.get_mut("gr_text") else { return };
+        if let Some(font) = t.get_mut("effects").and_then(|e| e.get_mut("font")) {
+            let size = [self.words.size[1], self.words.size[0]];
+            if font.xy("size") != Some(size) {
+                font.set(list("size", size.map(num)));
+            }
+        }
         if t.arg(0) != self.words.text {
             t.items_mut()[1] = quote(&self.words.text);
             t.items_mut().retain(|c| c.key() != "render_cache");
@@ -402,7 +408,7 @@ impl Dimension {
         }
         self.words.text = self.saying();
         match self.kind {
-            Kind::Radial if self.turns => self.words.angle = reading(sub(self.words.at, self.knee())).round(),
+            Kind::Radial if self.turns => self.words.angle = reading(sub(self.words.at, self.knee())).round() % 360.,
             Kind::Aligned | Kind::Orthogonal => {
                 let (a, b) = self.bar();
                 let to = sub(half(a, b), a);
@@ -614,6 +620,46 @@ impl Dimension {
         new.settle();
         new
     }
+}
+
+/// The path of a field that is a setting of a dimension, by the name in `properties`.
+pub const DIMENSION: &str = "dimension:";
+
+/// Move a dimension's node by `f`, and turn it by `degrees` against the clock.
+pub fn carry(n: &mut Sexpr, f: &dyn Fn(XY) -> XY, degrees: f64) {
+    let Some(mut d) = Dimension::read(n) else { return };
+    (d.start, d.end, d.words.at) = (f(d.start), f(d.end), f(d.words.at));
+    if d.kind == Kind::Orthogonal {
+        // It lies flat or upright, whichever is nearer.
+        let by = degrees.rem_euclid(360.);
+        let (quarter, half, back) = (by > 45. && by <= 135., by > 135. && by < 225., (225. ..315.).contains(&by));
+        if half || quarter && d.upright || back && !d.upright {
+            d.height = -d.height;
+        }
+        d.upright ^= quarter || back;
+    }
+    if degrees != 0. {
+        d.words.angle = (d.words.angle + degrees).rem_euclid(360.);
+    }
+    d.settle();
+    d.write(n);
+}
+/// Mirror it about `c`: from top to bottom, or else from left to right. KiCad's Mirror leaves dimensions
+/// where they are. Here they stay with what they measure, and their text can still be read.
+pub fn mirror(n: &mut Sexpr, c: XY, vertical: bool) {
+    let Some(mut d) = Dimension::read(n) else { return };
+    let axis = usize::from(vertical);
+    let flip = |mut p: XY| {
+        p[axis] = 2. * c[axis] - p[axis];
+        p
+    };
+    (d.start, d.end, d.words.at) = (flip(d.start), flip(d.end), flip(d.words.at));
+    if d.kind == Kind::Aligned || d.kind == Kind::Orthogonal && d.upright != vertical {
+        d.height = -d.height;
+    }
+    d.words.angle = (-d.words.angle).rem_euclid(360.);
+    d.settle();
+    d.write(n);
 }
 
 /// What a new dimension starts with: the board's settings, or KiCad's own.
