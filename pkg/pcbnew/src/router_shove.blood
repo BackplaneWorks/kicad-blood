@@ -125,11 +125,19 @@ priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut
     true
 }
 
+// Same-net copper may overlap, but distinct bores must obey the drill rules.
+priv fn bores_fit(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segment,gap: i64) -> bool {
+    if a.a == z.a { return true }
+    if idx.compiled.is_empty() { return sketch_distance(a.a,z.a) >= idx.drill.to_f64() }
+    lanes_clear(mut b,idx,a,z,gap)
+}
+
 // A lane is continuous on its own. Its net always comes from the board.
-priv fn append_lane(mut r: Request,b: pcbnew.board.Board,name: str,path: [Segment],drill: i64) -> bool {
+priv fn append_lane(mut r: Request,mut b: pcbnew.board.Board,idx: BoardIndex,name: str,path: [Segment],drill: i64) -> bool {
     let .Some(net) = b.net_ids.lookup(name) else { return false }
     if net == 0 { return false }
     let copper = b.enabled & pcbnew.board.ALL_CU
+    let first = r.path.len()
     for i in 0..path.len() {
         let s = path[i]
         if s.a == s.b && (drill <= 0 || drill >= s.trace.width || s.trace.layers != copper) { return false }
@@ -137,6 +145,12 @@ priv fn append_lane(mut r: Request,b: pcbnew.board.Board,name: str,path: [Segmen
         if s.trace.layers & copper != s.trace.layers { return false }
         if s.a != s.b && s.trace.layers & (s.trace.layers-1) != 0 { return false }
         s.trace.net = net.to_i64()
+        if s.a == s.b {
+            for j in first..r.path.len() {
+                let prev = r.path[j]
+                if prev.a == prev.b && !bores_fit(mut b,idx,prev,s,0) { return false }
+            }
+        }
         r.path.push(s)
     }
     true
@@ -154,11 +168,8 @@ priv fn lane_fits(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,f
                 let a = path[i]
                 let z = path[j]
                 if a.trace.net == z.trace.net {
-                    if a.a != a.b || z.a != z.b || a.a == z.a { continue }
-                    if idx.compiled.is_empty() {
-                        if sketch_distance(a.a,z.a) < idx.drill.to_f64() { return false }
-                        continue
-                    }
+                    if a.a == a.b && z.a == z.b && !bores_fit(mut b,idx,a,z,gaps[k]) { return false }
+                    continue
                 }
                 if !lanes_clear(mut b,idx,a,z,gaps[k]) { return false }
             }
@@ -254,9 +265,9 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
                      leads: Vec<(Segment,u64)>) -> Option<Request> {
     let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,
                       ids:q.ids.clone(),drill:q.drill }
-    if !append_lane(mut r,b,q.net,q.path,q.drill) { return .None }
+    if !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) { return .None }
     if !q.mate_path.is_empty() {
-        if q.mate_net == q.net || !append_lane(mut r,b,q.mate_net,q.mate_path,q.drill) { return .None }
+        if q.mate_net == q.net || !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
         if !lane_fits(mut b,idx,r.path,q.path.len(),[q.mate_gap],[q.path.len()]) { return .None }
     }
     // Where each lane ends, and the distance it asks for.
@@ -268,7 +279,7 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
     }
     for m in q.mates {
         let first = r.path.len()
-        if !append_lane(mut r,b,m.net,m.path,q.drill) { return .None }
+        if !append_lane(mut r,mut b,idx,m.net,m.path,q.drill) { return .None }
         let apart: Vec<i64> = []
         for g in gaps { apart.push(std.num.max(m.gap,g)) }
         if !lane_fits(mut b,idx,r.path,first,apart,ends) { return .None }
