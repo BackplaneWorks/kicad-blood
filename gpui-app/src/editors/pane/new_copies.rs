@@ -22,8 +22,50 @@ impl KicadBloodPane {
         let tree = self.hierarchy.tree.as_ref()?;
         Some(tree.nodes.iter().map(|n| (tree.kicad_instance_path(n), n.file.clone())).collect())
     }
-    /// The person's edits. The parts inside sheets that are new with them are numbered too.
+    /// The person's edits. What was turned or flipped in the hand is put down so in one step.
     pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
+        let [first, then @ ..] = edits else { return Ok(vec![]) };
+        if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. })) {
+            return self.apply_counted(edits);
+        }
+        let new = matches!(first, Edit::Duplicate { .. } | Edit::Paste { .. });
+        let mode = self.mode();
+        let (last, chosen) = (self.last_made.clone(), self.sheet()?.tools.selection.clone());
+        crate::engine::steps::together(|| {
+            let made = self.apply_counted(std::slice::from_ref(first))?;
+            for edit in then {
+                let mut edit = edit.clone();
+                if let (true, Edit::Rotate { ids, .. } | Edit::Flip { ids, .. }) = (new, &mut edit) {
+                    ids.clone_from(&made);
+                }
+                if let Err(e) = self.apply_counted(&[edit]) {
+                    // All of it or nothing, also on the sheets inside whose parts were numbered.
+                    let step = self.sheet()?.doc.history().last();
+                    let files: Vec<&mut Sheet> = if mode == EditorMode::Schematic { self.open_schematics().collect() } else { vec![self.sheet()?] };
+                    for sheet in files {
+                        let mut any = false;
+                        while step.is_some() && sheet.doc.history().last() == step {
+                            sheet.doc.take_back()?;
+                            any = true;
+                        }
+                        if any {
+                            sheet.refresh()?;
+                        }
+                    }
+                    self.last_made = last;
+                    self.sheet()?.tools.selection = chosen;
+                    self.refresh(mode)?;
+                    return Err(e);
+                }
+            }
+            if mode == EditorMode::Schematic && let Some(again) = Self::to_repeat(self.sheet()?, first, &made) {
+                self.last_made = Some(again);
+            }
+            Ok(made)
+        })
+    }
+    /// The parts inside sheets that are new with the edits are numbered too.
+    fn apply_counted(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         let before = if self.mode() == EditorMode::Schematic && edits.iter().any(may_add_copies) { self.copies_now() } else { None };
         let Some(before) = before else { return self.apply_edits(edits) };
         let (made, numbered) = crate::engine::steps::together(|| {

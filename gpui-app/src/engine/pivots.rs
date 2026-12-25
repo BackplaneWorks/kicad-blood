@@ -75,6 +75,15 @@ fn points_to(n: &Sexpr) -> Option<f64> {
     }
 }
 
+/// The one angle of what is on the clipboard for a board, as `Doc::orientation` has it for items.
+pub(crate) fn clip_angle(text: &str) -> Option<f64> {
+    let clip = crate::editors::sexpr::parse(text).ok()?;
+    let own = |n: &Sexpr| n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2)).unwrap_or(0.);
+    let one = |n: &Sexpr| if n.key() == "footprint" { Some(own(n)) } else { points_to(n) };
+    let all = || std::iter::once(&clip).chain(clip.items());
+    all().find(|n| n.key() == "footprint").and_then(one).or_else(|| all().find_map(one))
+}
+
 impl Doc {
     /// One angle for all of these: that of the first footprint, else of the first that points somewhere,
     /// else from the first to the next one that is elsewhere.
@@ -166,6 +175,15 @@ mod tests {
             (r#"(dimension (type aligned) (gr_text "7" (at 1 1 344)))"#, Some(344.)),
         ] {
             assert_eq!(points_to(&of(text)), angle, "{text}");
+        }
+        for (text, angle) in [
+            (r#"(kicad_pcb (version 1) (segment (start 1 1) (end 5 -3)) (footprint "a" (at 1 1 30)))"#, Some(30.)),
+            (r#"(footprint "a" (transform (translate 1 1) (rotate 15) (scale 1 1)))"#, Some(15.)),
+            ("(kicad_pcb (via (at 1 1)) (segment (start 1 1) (end 5 -3)))", Some(45.)),
+            ("(kicad_pcb (via (at 1 1)))", None),
+            ("no clip", None),
+        ] {
+            assert_eq!(clip_angle(text), angle, "{text}");
         }
         let rect = of("(gr_rect (start 0 0) (end 4 4))");
         assert_eq!(on_board(&rect, 7, [0.; 2], false), Pivot::Middle(vec![7], 0.));

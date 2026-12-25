@@ -20,6 +20,8 @@ mod item_form;
 mod cleanup;
 #[path = "cleanup_drawings.rs"]
 mod cleanup_drawings;
+#[path = "options.rs"]
+mod options;
 #[path = "outset.rs"]
 mod outset;
 #[path = "via_stacks.rs"]
@@ -46,6 +48,8 @@ pub(super) enum Kind {
     Outset,
     /// Microvia stack properties.
     Stack,
+    /// Editing Options, which change no document.
+    Options,
     Layers,
     Move,
     Relative,
@@ -68,6 +72,7 @@ impl Kind {
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
+            Self::Options => ("Editing Options", Icon::Settings, "Set"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -305,7 +310,7 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
-            Kind::Outset | Kind::Stack => {}
+            Kind::Outset | Kind::Stack | Kind::Options => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -451,6 +456,7 @@ impl Form {
             Kind::Neaten => self.neat_edit(),
             Kind::Outset => self.outset_edit(),
             Kind::Stack => self.stack_edit(),
+            Kind::Options => Err("These change no document".into()),
             _ => self.place(),
         }
     }
@@ -590,6 +596,7 @@ impl KicadBloodPane {
             Kind::Own => return self.open_own(),
             Kind::Outset => return self.open_outset(),
             Kind::Stack => return self.open_stack(None, vec![]),
+            Kind::Options => return self.open_options(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -719,6 +726,9 @@ impl KicadBloodPane {
         if form.kind == Kind::Import {
             return self.apply_import();
         }
+        if form.kind == Kind::Options {
+            return self.keep_options();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
@@ -746,7 +756,7 @@ impl KicadBloodPane {
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Outset => self.outset_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops => what,
+            Kind::Drops | Kind::Options => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

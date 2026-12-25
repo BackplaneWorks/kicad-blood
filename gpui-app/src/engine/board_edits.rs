@@ -19,6 +19,8 @@ pub(super) struct Batch {
     pub join: bool,
     /// Boards only: new pieces by their UUID, and the item that each was a part of. They go into its group.
     pub born: Vec<(String, u64)>,
+    /// Boards only: `made` is turned about this point once it is written.
+    pub turn: Option<(XY, f64)>,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -745,14 +747,24 @@ impl Doc {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
                         (true, true) => flip_footprint(&mut n, center[0], copper)?,
-                        (true, false) => flip_item(&mut n, center[0], copper)?,
+                        (true, false) => {
+                            flip_item(&mut n, center[0], copper)?;
+                            // Its text keeps the angle it gets from left to right, as in KiCad: half a turn back beforehand.
+                            if *mirror == Mirror::Vertical && n.key() == "dimension" && let Some(t) = n.get_mut("gr_text") {
+                                map_angle(t, |a| a + 180.);
+                            }
+                        }
                         _ => mirror_symbolic(&mut n, *center, *mirror)?,
                     }
                     batch.put.push(n);
                 }
                 if board {
                     batch.made = (0..batch.put.len()).collect();
-                    batch.put.extend(self.stacks_flipped(ids, center[0], copper)?);
+                    // From top to bottom is from left to right and half a turn.
+                    let down = *mirror == Mirror::Vertical;
+                    batch.turn = down.then_some((*center, 180.));
+                    let over = |p: XY| if down { [p[0], 2. * center[1] - p[1]] } else { [2. * center[0] - p[0], p[1]] };
+                    batch.put.extend(self.stacks_flipped(ids, &over, copper)?);
                 }
             }
             Edit::Duplicate { ids, delta, numbers } => {
@@ -976,6 +988,14 @@ impl Doc {
         } else {
             Default::default()
         };
+        let mut turns = vec![];
+        if let Some((about, degrees)) = batch.turn {
+            for &i in &batch.made {
+                let n = &mut batch.put[i];
+                // The marks of a map are at the holes, and the engine leaves a picture's own angle alone.
+                if pictures::is(n) { pictures::turn(n, about, degrees)? } else if !drills::is_map(n) { turns.push((keys[i], units(degrees)?, units(about[0])?, units(about[1])?)) }
+            }
+        }
         let mut tx = 0;
         status("begin", unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
@@ -988,6 +1008,9 @@ impl Doc {
             for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
                 let text = text(n);
                 status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
+            }
+            for ((hi, lo), by, x, y) in turns {
+                status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, by, x, y) })?;
             }
             self.stage_drops(tx)?;
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })

@@ -683,7 +683,7 @@ impl Sheet {
         self.scene.guides.clear();
         self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
-        if let Some([dx, dy]) = self.tools.carried() {
+        if self.tools.carried().is_some() {
             if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
                 let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
                 let loose = self.doc.loose(&ids)?;
@@ -691,7 +691,7 @@ impl Sheet {
                 self.carried = Some((revision, ids, loose));
             }
             for l in self.carried.iter().flat_map(|c| &c.2) {
-                let here = l.here.iter().map(|p| [p[0] + dx, p[1] + dy]);
+                let here = l.here.iter().map(|p| self.tools.lands(*p));
                 let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
                 self.scene.guides.extend(nearest.map(|n| n.1));
             }
@@ -902,6 +902,7 @@ pub struct KicadBloodPane {
     corners: reshape::Last,
     /// What the outset form was last given, by the names of its rows.
     outset_kept: Vec<(String, String)>,
+    editing: super::editing::Editing,
     /// The preset of the last microvia stack.
     stack_kept: String,
     /// For Repeat Last Item: what was last drawn on a sheet.
@@ -1168,6 +1169,7 @@ impl KicadBloodPane {
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
             outset_kept: vec![],
+            editing: super::editing::Editing::kept(),
             stack_kept: String::new(),
             last_made: None,
             viewer: None,
@@ -3043,6 +3045,8 @@ impl KicadBloodPane {
     fn tool_command(&mut self, command: Command, window: &Window) -> Result<Vec<Edit>, String> {
         use Command::*;
         let schematic = self.mode() == EditorMode::Schematic;
+        // A symbol has only quarter turns.
+        let own = if schematic { Default::default() } else { self.editing };
         let (sheet, filter) = self.picked()?;
         let turn = matches!(command, Rotate | RotateBack | RotateFreely);
         let mut stands = None;
@@ -3065,6 +3069,13 @@ impl KicadBloodPane {
             Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()),
             None => None,
         };
+        if matches!(command, Flip | FlipVertical) {
+            let other = |l: &str| l.strip_prefix("F.").map(|r| format!("B.{r}")).or_else(|| Some(format!("F.{}", l.strip_prefix("B.")?)));
+            sheet.tools.far = sheet.layers.iter().filter_map(|l| {
+                let far = other(&l.name)?;
+                Some((l.id, sheet.layers.iter().find(|l| l.name == far)?.color))
+            }).collect();
+        }
         let (seen, near) = (sheet.view.cursor, 3. / sheet.view.px_per_mm());
         let cursor = seen.unwrap_or_default();
         let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
@@ -3081,15 +3092,15 @@ impl KicadBloodPane {
             Drag => tools.pick_up(true, false, &mut pick),
             DragFree => tools.pick_up_free(&mut pick),
             Duplicate => tools.pick_up(false, true, &mut pick),
-            Rotate => edits = tools.rotate(90., center, stands, &mut pick),
-            RotateBack => edits = tools.rotate(-90., center, stands, &mut pick),
+            Rotate => edits = tools.rotate(own.step, center, stands, &mut pick),
+            RotateBack => edits = tools.rotate(-own.step, center, stands, &mut pick),
             RotateFreely => {
                 if let (Some(pivot), Some(at)) = (center, stands) {
                     // Nearer than that a pixel would swing it wildly.
                     tools.turn_freely(pivot, at, seen.filter(|p| (p[0] - pivot[0]).hypot(p[1] - pivot[1]) > near));
                 }
             }
-            Flip => edits = tools.flip(center, Mirror::Horizontal, &mut pick),
+            Flip => edits = tools.flip(center, own.flip, &mut pick),
             FlipVertical => edits = tools.flip(center, Mirror::Vertical, &mut pick),
             Wire => tools.set_mode(Mode::Wire { bus: false }),
             Bus => tools.set_mode(Mode::Wire { bus: true }),
@@ -4267,6 +4278,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.pad" => return Some(Bulk(bulk::Kind::Pad)),
         "edit.teardrops" => return Some(Bulk(bulk::Kind::Drops)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
+        "file.editing_options" => return Some(Bulk(bulk::Kind::Options)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,

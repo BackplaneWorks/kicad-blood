@@ -2,6 +2,7 @@
 pub mod align;
 pub mod board_setup;
 pub mod corners;
+pub mod editing;
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;
