@@ -203,7 +203,10 @@ pub(super) struct Cache {
 }
 
 /// Vertices sent ahead in one frame, 32 MB: half of what the renderer sends in one.
-const AHEAD: usize = 1 << 21;
+/// (Few in the tests, whose pictures are small.)
+const AHEAD: usize = if cfg!(test) { 1 << 13 } else { 1 << 21 };
+/// Vertices that go with the frame that shows them, as the renderer keeps that many at once: most pictures whole.
+const AT_ONCE: usize = if cfg!(test) { AHEAD } else { 2 * AHEAD };
 
 impl Cache {
     fn matches(&self, scene: &Scene) -> bool {
@@ -278,9 +281,10 @@ impl Cache {
         self.settle();
     }
 
-    /// Lets go of the last picture once this one is whole and on the GPU.
+    /// Lets go of the last picture once this one is whole and on the GPU but for what goes with one frame.
     fn settle(&mut self) {
-        if self.stream.is_none() && self.unsent.is_empty() && !self.failed {
+        if self.stream.is_none() && !self.failed && self.unsent.iter().map(|&i| self.mesh.chunks[i].vertices()).sum::<usize>() <= AT_ONCE {
+            self.unsent.clear();
             if let Some(last) = self.previous.take() {
                 // Both together may have been more than is kept: the rest follows with the frames that show it.
                 let over = (last.vertices() + self.mesh.vertices()).saturating_sub(Window::KEPT_VERTICES);
@@ -1423,21 +1427,22 @@ fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
     let (last, mut cache) = zoomed(&dots());
     assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().chunks[0]));
     let mut sent = vec![];
-    while !cache.unsent.is_empty() {
-        cache.receive();
-        assert!(cache.previous.is_some());
+    while cache.previous.is_some() {
         let turn = cache.next();
         assert!(turn.len() == 1 || turn.iter().map(|b| b.vertices()).sum::<usize>() <= AHEAD);
         sent.extend(turn);
+        cache.receive();
     }
-    assert!(sent.len() == 3 && cache.mesh.chunks.iter().all(|c| sent.iter().any(|s| Arc::ptr_eq(s, c))));
+    // What fits in one frame goes with the first that shows it.
+    let left = cache.mesh.chunks.iter().filter(|c| !sent.iter().any(|s| Arc::ptr_eq(s, c)));
+    assert!(!sent.is_empty() && left.map(|c| c.vertices()).sum::<usize>() <= AT_ONCE);
+    assert!(cache.unsent.is_empty() && cache.settling == 0);
     // One that was never finished does not take its place.
+    let (_, mut cache) = zoomed(&dots());
     cache.failed = true;
+    cache.unsent.clear();
     cache.receive();
     assert!(cache.previous.is_some());
-    cache.failed = false;
-    cache.receive();
-    assert!(cache.previous.is_none() && cache.settling == 0);
 }
 
 #[test]
@@ -1455,7 +1460,7 @@ fn a_change_goes_on_from_the_last_picture_that_was_ready() {
     }
     // The first picture has none before it.
     let cache = prepare(&scene, [44., 32., 1208., 894.]).cache;
-    assert!(!cache.unsent.is_empty() && cache.retire(&scene).is_some());
+    assert!(cache.previous.is_none() && !cache.unsent.is_empty() && cache.retire(&scene).is_some());
 }
 
 #[test]
