@@ -3073,11 +3073,6 @@ impl KicadBloodPane {
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
                 match id.as_str() {
-                    "tools.spice" | "sch.spice" | "sim.run" => {
-                        self.spice_sim.is_open = true;
-                        cx.notify();
-                        return;
-                    }
                     "sch.place_power" => {
                         self.open_symbol_browser(true, cx);
                         cx.notify();
@@ -3091,6 +3086,11 @@ impl KicadBloodPane {
                     _ => {}
                 }
                 match palette(&id) {
+                    Some(Entry::Spice) => {
+                        self.spice_sim.is_open = true;
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
@@ -3975,6 +3975,7 @@ fn tool_command(tool: ToolKind) -> Command {
 }
 
 enum Entry {
+    Spice,
     PageSettings,
     Fields,
     Assign,
@@ -4006,6 +4007,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.assign_footprints" => return Some(Assign),
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
+        "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
         "edit.sheet_page" => return Some(SheetPage),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),

@@ -165,6 +165,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "F8",
         ),
         CommandEntry::new("tools.update_schematic", "Update Schematic from PCB (Back-Annotate)", "Tools", ""),
+        CommandEntry::new("tools.spice", "SPICE Simulator — Run ngspice Circuit Simulation", "Tools", ""),
         CommandEntry::new("file.page_settings", "Page Settings — Paper and Title Block", "File", ""),
         CommandEntry::new("file.board_setup", "Board Setup: Stackup, Net Classes, Constraints, Custom Rules", "File", ""),
         CommandEntry::new("edit.cut", "Cut", "Edit", "Ctrl+X"),
@@ -442,6 +443,7 @@ fn command_icon(id: &str) -> Icon {
         "tools.assign_footprints" => Icon::PlaceFootprint,
         "tools.update_pcb" => Icon::UpdatePcb,
         "tools.update_schematic" => Icon::UpdateSchematic,
+        "tools.spice" => Icon::Simulate,
         "edit.replace" | "edit.change_symbol" | "tools.update_symbols" | "edit.change_footprint" | "tools.update_footprints" => Icon::Replace,
         "align.left"
         | "align.right"
@@ -625,6 +627,10 @@ mod tests {
 
         let f8 = filter_commands("F8", &cmds);
         assert!(f8.iter().any(|c| c.id == "tools.update_pcb"));
+
+        let spice = filter_commands("spice", &cmds);
+        assert!(spice.iter().any(|c| c.id == "tools.spice"));
+        assert_eq!(command_icon("tools.spice"), Icon::Simulate);
     }
 }
 
