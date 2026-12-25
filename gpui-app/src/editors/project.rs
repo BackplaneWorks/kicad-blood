@@ -474,8 +474,8 @@ pub struct ProjectManager {
     load: u64,
     /// The load that landed last.
     landed: u64,
-    /// When the project's folder last got or lost a file, as listed.
-    changed: Option<std::time::SystemTime>,
+    /// When the project's folder (or its Gerber subfolders) last got or lost a file, as listed.
+    changed: Option<FolderStamp>,
     focus: FocusHandle,
     theme: Theme,
 }
@@ -527,7 +527,7 @@ impl ProjectManager {
     /// Lists the files again when the folder got or lost one. A load under way is left alone.
     fn look_at_folder(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project.as_ref().filter(|_| self.load == self.landed) else { return };
-        let (file, now) = (p.file.clone(), folder_time(&p.file));
+        let (file, now) = (p.file.clone(), folder_stamp(&p.file));
         if now.is_some() && now != self.changed {
             // Also when the reading fails, so that it is not tried again every second.
             self.changed = now;
@@ -541,7 +541,7 @@ impl ProjectManager {
         let load = self.load;
         let work = cx.background_executor().spawn(async move {
             // The time of before the reading, so that a file made during it is seen as a change.
-            let time = if path.is_dir() { folder_time(&path.join("x")) } else { folder_time(&path) };
+            let time = folder_stamp(&path);
             (Project::load(&path), time)
         });
         cx.spawn(async move |this, cx| {
@@ -694,9 +694,17 @@ fn new_project_base(project: Option<&Project>) -> PathBuf {
         .unwrap_or_default()
 }
 
-fn folder_time(file: &Path) -> Option<std::time::SystemTime> {
+type FolderStamp = [Option<std::time::SystemTime>; 3];
+
+fn folder_stamp(file: &Path) -> Option<FolderStamp> {
     let dir = if file.is_dir() { file } else { file.parent()? };
-    dir.metadata().and_then(|m| m.modified()).ok()
+    let mtime = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let root = mtime(dir)?;
+    Some([
+        Some(root),
+        mtime(&dir.join("mfg/gerbers")),
+        mtime(&dir.join("gerbers")),
+    ])
 }
 
 /// Where a new file of the project goes.
@@ -1127,6 +1135,7 @@ mod tests {
         let sub = dir("gerbers-sub.rev2");
         std::fs::create_dir_all(sub.join("mfg/gerbers")).unwrap();
         std::fs::create_dir_all(sub.join("gerbers")).unwrap();
+        std::fs::create_dir_all(sub.join("x")).unwrap();
         std::fs::write(sub.join("mfg/gerbers/top.gbr"), "M02*\n").unwrap();
         std::fs::write(sub.join("gerbers/holes.drl"), "M30\n").unwrap();
         let sub_p = Project::load(&sub).unwrap();
@@ -1136,6 +1145,11 @@ mod tests {
         assert!(sub_p.name().ends_with(".rev2"), "dotted folder name should not be stripped");
         assert_eq!(new_project_base(Some(&sub_p)), sub.parent().unwrap().to_path_buf());
         assert_eq!(here(Some(&sub_p)), sub);
+        // Folder stamp agrees across load(&sub) and look_at_folder(&sub_p.file) even when sub/x exists,
+        // and records mfg/gerbers and gerbers mtimes independently.
+        let stamp_before = folder_stamp(&sub).unwrap();
+        assert_eq!(stamp_before, folder_stamp(&sub_p.file).unwrap());
+        assert!(stamp_before[1].is_some() && stamp_before[2].is_some());
         let sub_gerbs: Vec<_> = sub_p
             .entries
             .iter()
