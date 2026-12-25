@@ -56,18 +56,19 @@ impl KicadBloodPane {
         }
         let give = |to: Entity<Self>, request, cx: &mut Context<Self>| window.defer(cx, move |window, cx| to.update(cx, |p, cx| p.handle(request, window, cx)));
         let Some(id) = closing.or(request.tx_id) else {
-            // Without a number: the document may have one all the same.
+            // Without a number: the document may have one all the same, begun here or in another pane. It is
+            // not sent there, since that pane may show something else by now.
             let Ok(mode) = self.target(request.document.as_deref(), true) else { return Some((request, false)) };
-            let sheet = self.sheets.get(&mode)?;
-            let (on, path) = (sheet.doc.handle(), sheet.doc.path().to_owned());
-            if self.open_transaction(&actor, mode, on).is_some() {
-                return Some((request, true));
-            }
-            let Some(owner) = self.other_panes().into_iter().find(|p| p.read(cx).open_transaction(&actor, mode, on).is_some()) else {
-                return Some((request, false));
+            let on = self.sheets.get(&mode)?.doc.handle();
+            let open = self.open_transaction(&actor, mode, on)
+                .or_else(|| self.other_panes().iter().find_map(|p| p.read(cx).open_transaction(&actor, mode, on)));
+            let Some(id) = open else { return Some((request, false)) };
+            let why = match request.command {
+                TxBegin { .. } => format!("{actor} already has a transaction open: {id}"),
+                EditApply { .. } => format!("Transaction {id} is open; pass its tx_id"),
+                _ => format!("Transaction {id} is open: commit it or roll it back first"),
             };
-            request.document = Some(path.to_string_lossy().into_owned());
-            give(owner, request, cx);
+            request.reply_err(why);
             return None;
         };
         let Some(tx) = self.transactions.get(&id) else {

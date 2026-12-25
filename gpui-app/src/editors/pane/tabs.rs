@@ -460,13 +460,20 @@ impl KicadBloodPane {
             }
         });
     }
+    /// A view of another kind may have written files that panes show.
+    pub(crate) fn files_written(&mut self, cx: &mut Context<Self>) {
+        self.look_again(cx);
+        let peers = self.other_panes();
+        cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
+        cx.notify();
+    }
     /// Something was changed or saved in another pane, or by an agent.
     pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
-        let mut errors = vec![];
+        let (mut errors, mut anew) = (vec![], false);
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
             sheet.look = true;
-            // Read again in another pane, because someone else wrote the file.
-            if sheet.doc.superseded() && !sheet.doc.dirty() {
+            // Someone else wrote the file: another program, or a view that only writes files.
+            if (sheet.doc.superseded() || sheet.doc.written_elsewhere()) && !sheet.doc.dirty() {
                 let path = sheet.doc.path().to_owned();
                 match Sheet::load(&path, None) {
                     Ok(read) => {
@@ -474,6 +481,7 @@ impl KicadBloodPane {
                         let mut old = std::mem::replace(sheet, Sheet::new(read));
                         old.doc.withdraw();
                         sheet.come_back(Some(Left { camera, chosen: Default::default() }));
+                        anew = true;
                     }
                     Err(e) => errors.push(e),
                 }
@@ -490,7 +498,7 @@ impl KicadBloodPane {
         if !errors.is_empty() {
             self.message = Some(errors.join("; "));
         }
-        self.stale_3d |= self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
+        self.stale_3d |= anew || self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
         self.title(cx);
         self.sync();
         self.update_3d(cx);

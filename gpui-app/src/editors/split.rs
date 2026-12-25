@@ -95,7 +95,7 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         let id = view.entity_id();
         cx.subscribe(&view, move |this, _, event: &MultiBoardEvent, cx| match event {
             MultiBoardEvent::Open { path, beside } => this.open_from(id, path.clone(), *beside, cx),
-            MultiBoardEvent::Changed => cx.notify(),
+            MultiBoardEvent::Changed => this.files_written(cx),
         })
         .detach();
         return Some(Ok(Rc::new(view)));
