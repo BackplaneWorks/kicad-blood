@@ -95,6 +95,7 @@ mod replace;
 mod page_settings;
 #[path = "pane/transactions.rs"]
 mod transactions;
+mod idf;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -2686,30 +2687,37 @@ impl KicadBloodPane {
             }
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
-            let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-            let before = export_snapshot(&out, is_dir_output, format);
-            let mut cmd = std::process::Command::new(&cli);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let extra = export_cli_extra_args(domain, verb, &layers);
-            let run = cmd
-                .args([domain, "export", verb, "-o"])
-                .arg(&out)
-                .args(extra)
-                .arg(&path)
-                .env("BLOOD_KICAD_NO_BRIDGE", "1")
-                .output()
-                .map_err(|e| format!("{}: {e}", cli.display()))?;
-            // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
-            let said = String::from_utf8_lossy(&run.stderr);
-            let written = fresh_export_written(&out, is_dir_output, format, &before, began);
-            if run.status.success() && !said.contains("exited with status") && written {
-                Ok(())
+            let export_to = |out: &Path| {
+                let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+                let before = export_snapshot(out, is_dir_output, format);
+                let mut cmd = std::process::Command::new(&cli);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                let extra = export_cli_extra_args(domain, verb, &layers);
+                let run = cmd
+                    .args([domain, "export", verb, "-o"])
+                    .arg(out)
+                    .args(extra)
+                    .arg(&path)
+                    .env("BLOOD_KICAD_NO_BRIDGE", "1")
+                    .output()
+                    .map_err(|e| format!("{}: {e}", cli.display()))?;
+                // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
+                let said = String::from_utf8_lossy(&run.stderr);
+                let written = fresh_export_written(out, is_dir_output, format, &before, began);
+                if run.status.success() && !said.contains("exited with status") && written {
+                    Ok(())
+                } else {
+                    Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
+                }
+            };
+            if verb == "idf" {
+                idf::export(&out, export_to)
             } else {
-                Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
+                export_to(&out)
             }
         });
         cx.spawn(async move |this, cx| {
