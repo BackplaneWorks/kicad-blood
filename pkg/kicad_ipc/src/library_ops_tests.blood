@@ -1,0 +1,87 @@
+/// Unit tests for Backplane library authoring & import RPCs (`library_ops.blood`).
+namespace kicad_ipc
+
+priv fn libops_call(kind: str) -> Call {
+    Call { kind: kind.clone(), client: "test", actor: "test", arrived: 0, now: 0 }
+}
+
+test "library_ops GetLibraryPluginTypes matches KiCad 17.4 counts and error" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        let .Some(r0) = dispatch_library_ops(s, libops_call("kiapi.backplane.GetLibraryPluginTypes"), []) else { assert false; return }
+        assert r0.code == BAD && r0.words.contains("LT_SYMBOL or LT_FOOTPRINT")
+
+        let q1 = std.bytes.Bytes.new()
+        put_uint(mut q1, 1, 1) // LT_SYMBOL
+        let .Some(r1) = dispatch_library_ops(s, libops_call("kiapi.backplane.GetLibraryPluginTypes"), q1.view_of()) else { assert false; return }
+        assert r1.code == OK && every(r1.body.view_of(), 1).len() == 14
+
+        let q2 = std.bytes.Bytes.new()
+        put_uint(mut q2, 1, 2) // LT_FOOTPRINT
+        let .Some(r2) = dispatch_library_ops(s, libops_call("kiapi.backplane.GetLibraryPluginTypes"), q2.view_of()) else { assert false; return }
+        assert r2.code == OK && every(r2.body.view_of(), 1).len() == 13
+    }
+}
+
+test "library_ops ImportLibraryItems and DeleteLibraryItems for footprints and symbols" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let s = server("human")
+        std.sys.Fs.make_dir_all("/proj/my.pretty")?
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)))"#))?
+        std.sys.Fs.write("/proj/my.kicad_sym", std.bytes.of_str(r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor"))"#))?
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str(r#"(fp_lib_table (version 7) (lib (name "MyFP")(type "KiCad")(uri "${KIPRJMOD}/my.pretty")(options "")(descr "")))"#))?
+        std.sys.Fs.write("/proj/sym-lib-table", std.bytes.of_str(r#"(sym_lib_table (version 7) (lib (name "MySym")(type "KiCad")(uri "${KIPRJMOD}/my.kicad_sym")(options "")(descr "")))"#))?
+        let open_req = std.bytes.Bytes.new()
+        put_uint(mut open_req, 1, DOC_PCB)
+        put_text(mut open_req, 2, "/proj/demo.kicad_pcb")
+        let _ = open_document(mut s, open_req.view_of())
+
+        // Dry run, real import, duplicate check, overwrite, delete for footprint
+        let fp_text = r#"(footprint "R_Test" (version 20241229) (generator "pcbnew") (layer "F.Cu"))"#
+        let dry = std.bytes.Bytes.new()
+        put_uint(mut dry, 1, 2)
+        put_text(mut dry, 3, fp_text)
+        put_text(mut dry, 7, "MyFP")
+        put_bool(mut dry, 10, true)
+        let .Some(rdry) = dispatch_library_ops(s, libops_call("kiapi.backplane.ImportLibraryItems"), dry.view_of()) else { assert false; return }
+        assert rdry.code == OK && uint(part(rdry.body.view_of(), 1), 2) == LIS_WOULD_SAVE
+
+        let imp = std.bytes.Bytes.new()
+        put_uint(mut imp, 1, 2)
+        put_text(mut imp, 3, fp_text)
+        put_text(mut imp, 7, "MyFP")
+        let .Some(rimp) = dispatch_library_ops(s, libops_call("kiapi.backplane.ImportLibraryItems"), imp.view_of()) else { assert false; return }
+        assert rimp.code == OK && uint(part(rimp.body.view_of(), 1), 2) == LIS_SAVED
+
+        let .Some(rdup) = dispatch_library_ops(s, libops_call("kiapi.backplane.ImportLibraryItems"), imp.view_of()) else { assert false; return }
+        assert rdup.code == OK && uint(part(rdup.body.view_of(), 1), 2) == LIS_EXISTS
+
+        put_bool(mut imp, 8, true)
+        let .Some(row) = dispatch_library_ops(s, libops_call("kiapi.backplane.ImportLibraryItems"), imp.view_of()) else { assert false; return }
+        assert row.code == OK && uint(part(row.body.view_of(), 1), 2) == LIS_SAVED && uint(part(row.body.view_of(), 1), 4) == 1
+
+        let del = std.bytes.Bytes.new()
+        put_uint(mut del, 1, 2)
+        put_text(mut del, 2, "MyFP")
+        put_text(mut del, 3, "R_Test")
+        put_text(mut del, 3, "Missing")
+        let .Some(rdel) = dispatch_library_ops(s, libops_call("kiapi.backplane.DeleteLibraryItems"), del.view_of()) else { assert false; return }
+        assert rdel.code == OK && every(rdel.body.view_of(), 1).len() == 2
+
+        // Import & delete symbol
+        let sym_text = r#"(kicad_symbol_lib (version 20241209) (symbol "S_Test" (in_bom yes)))"#
+        let simp = std.bytes.Bytes.new()
+        put_uint(mut simp, 1, 1)
+        put_text(mut simp, 3, sym_text)
+        put_text(mut simp, 7, "MySym")
+        let .Some(rsimp) = dispatch_library_ops(s, libops_call("kiapi.backplane.ImportLibraryItems"), simp.view_of()) else { assert false; return }
+        assert rsimp.code == OK && uint(part(rsimp.body.view_of(), 1), 2) == LIS_SAVED
+
+        let sdel = std.bytes.Bytes.new()
+        put_uint(mut sdel, 1, 1)
+        put_text(mut sdel, 2, "MySym")
+        put_text(mut sdel, 3, "S_Test")
+        let .Some(rsdel) = dispatch_library_ops(s, libops_call("kiapi.backplane.DeleteLibraryItems"), sdel.view_of()) else { assert false; return }
+        assert rsdel.code == OK && uint(part(rsdel.body.view_of(), 1), 2) == LIS_DELETED
+    }
+}
