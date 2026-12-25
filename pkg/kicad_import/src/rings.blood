@@ -1,0 +1,104 @@
+namespace kicad_import
+
+// Outlines of points and arcs, joined up the way KiCad's line chains are.
+
+/// How closely KiCad follows an arc in an outline, and in the areas it makes.
+const FINE: i64 = 5000
+
+/// A point, or an arc from `p` through `m` to `e`.
+@derive(Copy)
+pub struct Node { p: kicad_plot.P, m: kicad_plot.P, e: kicad_plot.P, round: bool }
+
+/// A closed outline.
+pub struct Ring { nodes: Vec<Node> }
+
+fn dot(p: kicad_plot.P) -> Node { Node { p, m: p, e: p, round: false } }
+fn plus(a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P { pt(a.x + b.x, a.y + b.y) }
+fn minus(a: kicad_plot.P, b: kicad_plot.P) -> kicad_plot.P { pt(a.x - b.x, a.y - b.y) }
+fn alike(a: kicad_plot.P, b: kicad_plot.P) -> bool { a.x == b.x && a.y == b.y }
+fn size_of(v: i64) -> i64 { if v < 0 { -v } else { v } }
+fn nearest(v: f64) -> i64 { std.f64.round(v).to_i64() }
+fn length(v: kicad_plot.P) -> f64 { std.f64.sqrt(v.x.to_f64() * v.x.to_f64() + v.y.to_f64() * v.y.to_f64()) }
+fn apart(a: kicad_plot.P, b: kicad_plot.P) -> f64 { length(minus(a, b)) }
+
+/// An angle from 0 up to a whole turn.
+fn turned(a: f64) -> f64 {
+    let v = a
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    v
+}
+
+fn radians(a: f64) -> f64 { a * 3.14159265358979323846 / 180.0 }
+
+/// The arc around `center` from `from` that runs `sweep` degrees.
+fn arc_around(center: kicad_plot.P, from: kicad_plot.P, sweep: f64) -> Node {
+    let v = kicad_plot.PF { x: (from.x - center.x).to_f64(), y: (from.y - center.y).to_f64() }
+    let m = kicad_plot.spin(v, -sweep / 2.0)
+    let e = kicad_plot.spin(v, -sweep)
+    let (cx, cy) = (center.x.to_f64(), center.y.to_f64())
+    Node { p: from, m: pt(nearest(m.x + cx), nearest(m.y + cy)), e: pt(nearest(e.x + cx), nearest(e.y + cy)), round: true }
+}
+
+fn Ring.new() -> Ring { Ring { nodes: [] } }
+
+fn Ring.last(r: Ring) -> kicad_plot.P { r.nodes[r.nodes.len() - 1].e }
+
+fn Ring.point(mut r: Ring, p: kicad_plot.P) { if r.nodes.is_empty() || !alike(r.last(), p) { r.nodes.push(dot(p)) } }
+
+fn Ring.arc(mut r: Ring, n: Node) {
+    let way: Vec<kicad_plot.P> = [n.p]
+    kicad_plot.arc_points(mut way, n.p, n.m, n.e)
+    // An arc flat enough for one line is that line.
+    if way.len() <= 2 { for p in way { r.point(p) }; return }
+    if !r.nodes.is_empty() && !r.nodes[r.nodes.len() - 1].round && alike(r.last(), n.p) { let _ = r.nodes.pop() catch { _ => dot(n.p) } }
+    r.nodes.push(n)
+}
+
+/// Joins the end to the start.
+fn Ring.close(mut r: Ring) {
+    if r.nodes.len() > 1 && !r.nodes[r.nodes.len() - 1].round && alike(r.last(), r.nodes[0].p) { let _ = r.nodes.pop() catch { _ => dot(pt(0, 0)) } }
+    if r.nodes.len() > 1 && !r.nodes[0].round && alike(r.last(), r.nodes[0].p) { let _ = (try r.nodes.remove(0)).ok() }
+}
+
+/// The ring in straight lines.
+fn Ring.points(r: Ring) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for n in r.nodes {
+        if out.is_empty() || !alike(out[out.len() - 1], n.p) { out.push(n.p) }
+        if n.round { kicad_plot.arc_points(mut out, n.p, n.m, n.e) }
+    }
+    if out.len() > 1 && alike(out[0], out[out.len() - 1]) { let _ = out.pop() catch { _ => pt(0, 0) } }
+    out
+}
+
+fn ring_of(points: [kicad_plot.P]) -> Ring {
+    let r = Ring.new()
+    for p in points { r.nodes.push(dot(p)) }
+    r
+}
+
+/// The outline an Altium record draws.
+fn joined(corners: [Corner]) -> Ring {
+    let r = Ring.new()
+    for c in corners {
+        if !c.round { r.point(c.at); continue }
+        let sweep = turned(c.end - c.start)
+        let (a, b) = (radians(c.start), radians(c.end))
+        let long = c.radius.to_f64()
+        let from = plus(c.center, pt(nearest(std.f64.cos(a) * long), nearest(-std.f64.sin(a) * long)))
+        let to = plus(c.center, pt(nearest(std.f64.cos(b) * long), nearest(-std.f64.sin(b) * long)))
+        let short = apart(from, to) < 1000.0 || sweep < 0.2
+        if apart(from, c.at) < apart(to, c.at) {
+            if short { r.point(from); r.point(to) } else { r.arc(arc_around(c.center, from, -sweep)) }
+        } else if short { r.point(to); r.point(from) } else { r.arc(arc_around(c.center, to, sweep)) }
+    }
+    r.close()
+    r
+}
+
+fn area_of(rings: [Ring]) -> kicad_plot.PolySet {
+    let out: Vec<Vec<kicad_plot.P>> = []
+    for r in rings { out.push(r.points()) }
+    kicad_plot.PolySet { polys: [out] }
+}

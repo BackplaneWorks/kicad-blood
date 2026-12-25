@@ -1,0 +1,160 @@
+namespace kicad_import
+
+// The components of an Altium board and their 3D models.
+
+/// The last part of a Windows path.
+fn last_part(s: str) -> str {
+    let from: u64 = 0
+    for i in 0..s.len() { let c = s.byte(i); if c == '\\' || c == '/' { from = i + 1 } }
+    s[from..s.len()].clone()
+}
+
+/// A file's name without its folder and what follows the last dot.
+fn stem(s: str) -> str {
+    let name = last_part(s)
+    if name.len() > 1 && name.byte(1) == ':' { name = name[2..name.len()].clone() }
+    let k = name.len()
+    while k > 1 { k -= 1; if name.byte(k) == '.' { return name[0..k].clone() } }
+    name
+}
+
+fn library_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c < ' ' || c == '\\' || c == ':' { '_' } else { c }) }
+    out.into_str_lossy()
+}
+
+fn item_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '\\' => out.push("{backslash}"), '<' => out.push("{lt}"), '>' => out.push("{gt}"), ':' => out.push("{colon}"), '"' => out.push("{dblquote}"),
+            '\n' | '\r' => { }
+            '\t' => out.push("_"),
+            _ => out.push(s[i..i + 1]),
+        }
+    }
+    out
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+fn hex_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+fn big_end(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = (v << 8) | d[at + i].to_u64() }
+    v
+}
+
+/// The id KiCad gives an Altium one: a hash in a space of its own.
+fn id_of_unique(unique: str) -> str {
+    let space: [u8; 16] = [0x6f, 0x96, 0x19, 0xff, 0x8b, 0x86, 0xd0, 0x11, 0xb4, 0x2d, 0x00, 0xcf, 0x4f, 0xc9, 0x64, 0xff]
+    let whole = std.bytes.Bytes.new()
+    for b in space { whole.push_byte(b) }
+    let name: [u8] = unique
+    whole.push_bytes(name)
+    let d = std.crypto.sha1(whole.view_of())
+    kicad_scene.uuid_text((big_end(d, 0) & 0xffffffffffff0fff) | 0x5000, (big_end(d, 8) & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+/// What KiCad's ids make of a text: a short number, an id, or something new, which here follows from the text.
+fn id_of_text(s: str) -> str {
+    let plain = !s.is_empty() && s.len() <= 8
+    for i in 0..s.len() { if !hex_digit(s.byte(i)) { plain = false } }
+    if plain { return "00000000-0000-0000-0000-${"00000000"[0..8 - s.len()]}${lower(s)}" }
+    if s.len() == 36 && s.byte(8) == '-' && s.byte(13) == '-' && s.byte(18) == '-' && s.byte(23) == '-' {
+        let good = true
+        for i in 0..36u64 { if i != 8 && i != 13 && i != 18 && i != 23 && !hex_digit(s.byte(i)) { good = false } }
+        if good { return lower(s) }
+    }
+    id_of_unique("path $s")
+}
+
+fn Board.add_component(mut b: Board, c: Component) {
+    let name = if c.designator.is_empty() || all_digits(c.designator) { "UNK${c.designator}" } else { c.designator.clone() }
+    let words = plain_words(name, F_SILK, c.at, 1270000, 0)
+    words.hidden = !c.name_on
+    let value = plain_words("", F_FAB, c.at, 1270000, 0)
+    value.hidden = !c.comment_on
+    b.foots.push(Foot {
+        lib: library_name(stem(c.library)), name: item_name(last_part(c.pattern)), back: c.layer != A_TOP, at: c.at, angle: signed_turn(c.angle), locked: c.locked,
+        height: c.height, reference: words, value, path: "/${id_of_text(c.path)}/${id_of_unique(c.unique)}", sheet: c.path.clone(), sheet_file: "${c.path}.kicad_sch",
+    })
+    b.parts = b.foots.len()
+}
+
+/// An angle over minus half a turn up to half a turn.
+fn signed_turn(a: f64) -> f64 {
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
+}
+
+fn half_turned(a: f64) -> f64 {
+    let v = a
+    while v < -180.0 { v += 360.0 }
+    while v >= 180.0 { v -= 360.0 }
+    v
+}
+
+fn Board.add_models(mut b: Board, mut r: Reader, file: Compound, folder: str) fails { Broken } {
+    let i: u64 = 0
+    let found: Map<str, (str, str)> = Map.new()
+    while r.left() >= 4 {
+        let m = read_model(mut r)?
+        let good = !m.name.is_empty() && !has_any(m.name, ["*", "?"])
+        for k in 0..m.name.len() { if m.name.byte(k) >= 128 { good = false } }
+        let name = if good { m.name.clone() } else { "model_$i" }
+        let stream = "$folder\\$i"
+        i += 1
+        if !file.has(stream) { b.tell(2, "File not found: '$stream'. 3D-model not imported."); continue }
+        if !found.contains(m.id) { found.insert(m.id.clone(), (name, stream)) }
+    }
+    let ids: Vec<str> = []
+    for id in found.keys() { ids.push(id.clone()) }
+    ids.sort()
+    let seen: Map<str, u64> = Map.new()
+    for id in ids {
+        let .Some((name, stream)) = found.lookup(id) else { continue }
+        let n = seen.lookup(name) ?? 0
+        seen.insert(name.clone(), n + 1)
+        if n > 0 {
+            let k = name.len()
+            while k > 0 && name.byte(k - 1) != '.' { k -= 1 }
+            name = if k == 0 { "${name}_$n" } else { "${name[0..k - 1]}_$n.${name[k..name.len()]}" }
+        }
+        b.models.push(Model { id: id.clone(), name, stream })
+    }
+}
+
+fn Board.add_body(mut b: Board, e: Body, at: Map<str, u64>) fails { Broken } {
+    if e.component == NO_COMPONENT { return }
+    if e.component >= b.parts { fail broken("ComponentsBodies6 stream tries to access component id ${e.component} of ${b.parts} existing components") }
+    if !e.embedded { return }
+    let .Some(which) = at.lookup(e.model) else { b.tell(2, "ComponentsBodies6 stream tries to access model id ${e.model} which does not exist"); return }
+    let i = e.component
+    let name = b.models[which].name.clone()
+    let there = false
+    for f in b.foots[i].files { if f.0 == name { there = true } }
+    if !there { b.foots[i].files.push((name.clone(), which)) }
+    let (at, back) = (b.foots[i].at, b.foots[i].back)
+    let x = std.f64.round(e.at.x - at.x.to_f64()) / 1000000.0
+    let y = -std.f64.round(e.at.y - at.y.to_f64()) / 1000000.0
+    let z = std.f64.round(e.at.z) / 1000000.0
+    let angle = b.foots[i].angle
+    if back { y = -y; angle = -angle }
+    let turn = e.turn
+    if (e.projection == 1) != back {
+        turn.x += 180.0
+        turn.z = -turn.z
+        z = -(b.thick.to_f64() / 1000000.0) - z
+    }
+    let v = kicad_plot.spin(kicad_plot.PF { x, y }, angle)
+    let shape = Shape3 { file: name, offset: P3 { x: v.x, y: v.y, z }, turn: P3 { x: half_turned(-turn.x), y: half_turned(-turn.y), z: half_turned(-turn.z + e.angle + angle) }, opacity: e.opacity }
+    b.foots[i].shapes.push(shape)
+}

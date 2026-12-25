@@ -1,0 +1,376 @@
+namespace kicad_import
+
+// The board an Altium file describes: its layers and stack, nets, rules and dimensions.
+
+/// What went wrong or was left out on the way. `weight`: 0 worth knowing, 1 a warning, 2 an error.
+pub struct Note { weight: u64, text: str }
+
+/// Copper of a component that may become part of one of its pads.
+struct Loose { foot: u64, layer: i64, net: u64, shape: Drawn, done: bool, from: Origin }
+
+/// The record a loose shape came from, for when it stays a thing of its own.
+enum Origin { Track(TrackRecord), Arc(Arc), Fill(Fill), Region(Area, u64) }
+
+pub struct Model { id: str, name: str, stream: str }
+
+pub struct Board {
+    layers: Map<u64, i64>, given: Map<str, i64>, tiers: Vec<Tier>, stack: Vec<u64>, copper: i64 = 2, enabled: Layers, names: Map<i64, str>, kinds: Map<i64, str>
+    layer_names: Vec<(str, i64)>, spots: Map<i64, u64>
+    origin: kicad_plot.P, thick: i64 = 0, outline: Ring, cutouts: Vec<Ring>, jogs: u64 = 0, jog_most: f64 = 0.0
+    nets: Vec<str>, net_of: Vec<u64>, rules: Vec<Rule>, openings: Map<u64, Vec<Opening>>, models: Vec<Model>
+    foots: Vec<Foot>, parts: u64 = 0, drawn: Vec<Drawn>, words: Vec<Words>, dimensions: Vec<Dimension>, vias: Vec<Via>, tracks: Vec<Track>, zones: Vec<Zone>
+    polygons: Vec<i64>, highest: i64 = 0, planes: Vec<(u64, u64)>
+    loose: Vec<Loose>, loose_vias: Vec<(u64, ViaRecord)>, notes: Vec<Note>
+    mask: i64 = 0, paste: i64 = 0, tunings: Vec<Tuning>
+}
+
+fn Board.new() -> Board {
+    let usual: [i64] = [F_CU, B_CU, F_MASK, B_MASK, F_SILK, B_SILK, F_ADHES, B_ADHES, F_PASTE, B_PASTE, DWGS, CMTS, ECO1, 23, EDGE, MARGIN, B_YARD, F_YARD, B_FAB, F_FAB, 39, 41, 43, 45]
+    Board {
+        layers: Map.new(), given: Map.new(), tiers: [], stack: [], enabled: layers_of(usual), names: Map.new(), kinds: Map.new(), layer_names: [], spots: Map.new(),
+        origin: pt(0, 0), outline: Ring.new(), cutouts: [], nets: [""], net_of: [], rules: [], openings: Map.new(), models: [], foots: [], drawn: [], words: [], dimensions: []
+        vias: [], tracks: [], zones: [], polygons: [], planes: [], loose: [], loose_vias: [], notes: [], tunings: [],
+    }
+}
+
+fn Board.tell(mut b: Board, weight: u64, text: str) { b.notes.push(Note { weight, text: text.clone() }) }
+
+fn is_plane(layer: u64) -> bool { layer >= 39 && layer <= 54 }
+fn is_signal(layer: u64) -> bool { (layer >= A_TOP && layer <= A_BOTTOM) || layer == A_MULTI }
+fn is_mechanical(layer: u64) -> bool { (layer >= 57 && layer <= 72) || layer >= A_V7_MECH + 17 }
+
+/// KiCad's layer for one of Altium's, -1 for none.
+fn Board.layer(b: Board, altium: u64) -> i64 {
+    if b.layers.lookup(altium) is .Some(v) { return v }
+    if altium >= A_V7_MECH + 17 {
+        let n = (altium - A_V7_MECH).to_i64()
+        return if n > 45 { LOST } else { USER_1 + (n - 1) * 2 }
+    }
+    if altium == A_TOP { return F_CU }
+    if altium == A_BOTTOM { return B_CU }
+    if altium >= 2 && altium <= 31 { return 2 * (altium.to_i64() - 1) + 2 }
+    if altium >= 57 && altium <= 72 { return USER_1 + (altium.to_i64() - 57) * 2 }
+    match altium {
+        33 => F_SILK, 34 => B_SILK, 35 => F_PASTE, 36 => B_PASTE, 37 => F_MASK, 38 => B_MASK, 55 | 73 => DWGS, 56 => MARGIN, _ => LOST,
+    }
+}
+
+/// The layers a thing on one of Altium's goes to: all copper for those on every layer or kept out of it.
+fn Board.each_layer(b: Board, altium: u64) -> Vec<i64> {
+    if altium == A_MULTI || altium == A_KEEP_OUT { return copper_of(b.copper) }
+    let k = b.layer(altium)
+    if k < 0 { return [] }
+    [k]
+}
+
+fn Board.layer_set(b: Board, altium: u64) -> Layers { layers_of(b.each_layer(altium)) }
+
+/// A layer for a thing that must go somewhere.
+fn Board.some_layer(mut b: Board, altium: u64, what: str, weight: u64) -> i64 {
+    let k = b.layer(altium)
+    if k >= 0 { return k }
+    b.tell(weight, "$what found on an Altium layer ($altium) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.")
+    ECO1
+}
+
+fn Board.net(b: Board, id: u64) -> u64 fails { Broken } {
+    if id == NO_NET { return 0 }
+    if id >= b.net_of.len() { fail broken("Netcode with id $id does not exist. Only ${b.net_of.len()} nets are known") }
+    b.net_of[id]
+}
+
+fn Board.foot(b: Board, id: u64) -> u64 fails { Broken } {
+    if id == NO_COMPONENT || id >= b.parts { fail broken("Component creator tries to access component id $id of ${b.parts} existing components") }
+    id
+}
+
+fn all_scope(s: str) -> bool { lower(s) == "all" }
+
+fn Board.rule(b: Board, kind: Kind) -> Option<Rule> {
+    for r in b.rules { if r.kind == kind && r.enabled && all_scope(r.one) && all_scope(r.two) { return .Some(r.clone()) } }
+    .None
+}
+
+fn for_polygons(scope: str) -> bool { let s = upper(scope); s.contains("INPOLY") || s.contains("ISPOLY") }
+
+fn Board.polygon_rule(b: Board, kind: Kind) -> Option<Rule> {
+    for r in b.rules { if r.kind == kind && r.enabled && (for_polygons(r.one) || for_polygons(r.two)) { return .Some(r.clone()) } }
+    b.rule(kind)
+}
+
+/// The layer a kind of mechanical layer stands for.
+fn Board.layer_of_kind(b: Board, kind: u64) -> i64 {
+    match kind {
+        1 | 9 | 13 | 16 | 23 | 7 => F_FAB, 2 | 10 | 14 | 17 | 24 | 8 => B_FAB, 11 => F_YARD, 12 => B_YARD, 19 => F_ADHES, 20 => B_ADHES,
+        3 | 18 => CMTS, 15 => DWGS, 4 | 30 => if b.outline.points().len() >= 3 { DWGS } else { EDGE }, 25 => EDGE, _ => LOST,
+    }
+}
+
+fn has_any(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+fn of_top(name: str) -> bool {
+    let s = lower(name)
+    let pairs: [(bool, bool)] = [
+        (s.starts_with("top"), s.starts_with("bot")), (s.ends_with("_t"), s.ends_with("_b")), (s.ends_with(".t"), s.ends_with(".b")), (s.contains("top"), s.contains("bot")),
+    ]
+    for p in pairs { if p.0 != p.1 { return p.0 } }
+    true
+}
+
+fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
+    b.origin = r.origin
+    let id = A_TOP
+    while id != 0 && id < r.tiers.len() && b.stack.len() < 64 {
+        b.stack.push(id)
+        id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
+    }
+    // KiCad adds an unused layer to an odd number of them.
+    if b.stack.len() % 2 != 0 || b.stack.len() < 2 { fail broken("") }
+    b.copper = b.stack.len().to_i64()
+    let kicad = copper_of(b.copper)
+    for k in kicad { b.enabled.put(k) }
+    let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
+    if last != 0 { fail broken("") }
+    let total: i64 = 20000
+    for i in 0..b.stack.len() {
+        let t = r.tiers[b.stack[i] - 1]
+        b.layers.insert(b.stack[i], kicad[i])
+        b.names.insert(kicad[i], t.name.clone())
+        if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(b.stack[i]) { b.kinds.insert(kicad[i], "power") }
+        if b.stack[i] >= A_TOP && b.stack[i] <= A_BOTTOM { b.spots.insert(kicad[i], b.stack[i] - A_TOP) }
+        total += t.copper
+        if i + 1 < b.stack.len() { total += t.thick }
+    }
+    b.thick = total
+    b.outline = joined(r.corners)
+    for t in r.tiers {
+        if !is_mechanical(t.id) || b.layers.contains(t.id) { continue }
+        if !t.used { b.layers.insert(t.id, LOST); continue }
+        let k = b.layer_of_kind(t.kind)
+        if k >= 0 { b.layers.insert(t.id, k) }
+    }
+    b.guess_layers(r.tiers)
+    for t in r.tiers {
+        if !((t.id >= 33 && t.id <= 38) || is_mechanical(t.id)) { continue }
+        let k = b.layer(t.id)
+        if k >= 0 { b.names.insert(k, t.name.clone()) }
+    }
+    if r.lost > 0 { b.tell(2, "Board outline has ${r.lost} vertices outside the coordinate range; they were dropped.") }
+    b.tiers = r.tiers.clone()
+}
+
+/// Finds layers for the ones Altium does not say the kind of, by their names.
+fn Board.guess_layers(mut b: Board, tiers: [Tier]) {
+    let front = false
+    let back = false
+    let ids: Map<str, u64> = Map.new()
+    for t in tiers {
+        let id = t.id
+        if id >= A_MULTI && id <= 82 { continue }
+        let known = b.layers.lookup(id)
+        if known is .Some(k) { if k < 0 { continue } }
+        if ((id >= A_TOP && id <= A_BOTTOM) || is_plane(id)) && known is .None { continue }
+        let name = lower(t.name)
+        let k = if known is .Some(v) { v } else if has_any(name, ["courtyard", "court yard", "crtyd"]) {
+            let top = of_top(t.name)
+            if (top || back) && !front { front = true; F_YARD } else if !back { back = true; B_YARD } else { b.layer(id) }
+        } else if has_any(name, ["assembly", "assy"]) { if of_top(t.name) { F_FAB } else { B_FAB } } else { b.layer(id) }
+        if b.given.lookup(t.name) is .Some(asked) { k = asked }
+        b.layer_names.push((t.name.clone(), k))
+        if !ids.contains(t.name) { ids.insert(t.name.clone(), id) }
+    }
+    for row in b.layer_names.clone() {
+        let (name, k) = row
+        let id = ids.lookup(name) ?? 0
+        b.layers.insert(id, k)
+        if k < 0 { b.tell(1, "Layer '$name' could not be mapped and will be skipped.") } else { b.enabled.put(k) }
+    }
+}
+
+fn Board.name_nets(mut b: Board, mut r: Reader) fails { Broken } {
+    let known: Map<str, u64> = Map.new()
+    let unnamed: u64 = 0
+    while r.left() >= 4 {
+        let name = read_net(mut r)?
+        if name.is_empty() {
+            loop {
+                unnamed += 1
+                name = "__ALTIUM_UNNAMED_NET_$unnamed"
+                if !known.contains(name) { break }
+            }
+            b.tell(1, "Altium net ${b.net_of.len()} has no name; imported as '$name'.")
+        }
+        if known.lookup(name) is .Some(at) { b.net_of.push(at); continue }
+        b.net_of.push(b.nets.len())
+        known.insert(name.clone(), b.nets.len())
+        b.nets.push(name)
+    }
+}
+
+fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broken } {
+    while r.left() >= 4 { b.rules.push(read_rule(mut r)?) }
+    b.rules = in_priority(b.rules)
+    if b.rule(Kind.Solder) is .Some(x) { b.mask = x.solder }
+    if b.rule(Kind.Paste) is .Some(x) { b.paste = x.paste }
+    // KiCad goes through the kinds in the order Altium numbers them.
+    for kind in [Kind.Clearance, Kind.Width, Kind.Vias] {
+        for x in b.rules.clone() {
+            if x.kind != kind || !x.enabled || !all_scope(x.two) || !x.one.starts_with("InNetClass('") || !x.one.ends_with("')") || x.one.len() < 15 { continue }
+            let name = x.one[12..x.one.len() - 2].clone()
+            let there = false
+            for c in classes { if c.kind == 0 && c.name == name { there = true } }
+            if !there { b.tell(0, "Altium rule '${x.name}' applies to netclass '$name', which this board does not define. Its constraint is not imported.") }
+        }
+    }
+}
+
+/// The rules by priority, those of one priority in their own order.
+fn in_priority(rules: [Rule]) -> Vec<Rule> {
+    let keys: Vec<(i64, u64)> = []
+    for i in 0..rules.len() { keys.push((rules[i].priority, i)) }
+    keys.sort()
+    let out: Vec<Rule> = []
+    for k in keys { out.push(rules[k.1].clone()) }
+    out
+}
+
+fn plain_words(text: str, layer: i64, at: kicad_plot.P, size: i64, pen: i64) -> Words { Words { text: text.clone(), layer, at, wide: size, high: size, pen, room: pt(0, 0) } }
+
+fn unit_number(u: u64) -> i64 { match u { 2 => 1, 3 | 4 => 2, _ => 0 } }
+
+fn Board.add_dimension(mut b: Board, d: DimensionRecord) fails { Broken } {
+    match d.kind {
+        1 => b.linear(d)?,
+        2 => b.tell(0, "Ignored Angular dimension (not yet supported)."),
+        3 => b.radial(d)?,
+        4 => b.leader(d),
+        5 => b.tell(0, "Ignored Datum dimension (not yet supported)."),
+        6 => b.tell(0, "Ignored Baseline dimension (not yet supported)."),
+        7 => {
+            let layer = b.some_layer(d.layer, "Dimension", 0)
+            let v = kicad_plot.spin_about(pt(0, d.height / 2), pt(0, 0), d.angle)
+            b.dimensions.push(Dimension { kind: 2, layer, a: d.at, b: plus(d.at, v), line: d.line, words: plain_words("", layer, d.at, 0, 0) })
+        }
+        9 => b.tell(0, "Ignored Linear dimension (not yet supported)."),
+        10 => b.tell(0, "Ignored Radial dimension (not yet supported)."),
+        _ => b.tell(0, "Ignored dimension of kind ${d.kind} (not yet supported)."),
+    }
+}
+
+fn heavy(d: DimensionRecord) -> i64 { if d.bold { (d.text_line.to_f64() * 1.75).to_i64() } else { d.text_line } }
+
+fn Board.linear(mut b: Board, d: DimensionRecord) fails { Broken } {
+    if d.points.len() != 2 { fail broken("Incorrect number of reference points for linear dimension object") }
+    let layer = b.some_layer(d.layer, "Dimension", 0)
+    let (p, q) = (d.points[0], d.points[1])
+    let end = q
+    let height: i64 = 0
+    if !alike(p, d.at) {
+        // The end goes where the first arm's normal meets the line of the second.
+        let way = minus(d.at, p)
+        let normal = pt(-way.y, way.x)
+        let .Some(cross) = line_meet(p, plus(p, normal), q, plus(q, way)) else { fail broken("Invalid dimension.  This should never happen.") }
+        end = cross
+        height = length(way).to_i64()
+        let diff = minus(q, p)
+        if way.x.to_f64() * diff.y.to_f64() - way.y.to_f64() * diff.x.to_f64() > 0.0 { height = -height }
+    }
+    let bare = has_any(d.suffix, ["mm", "in", "mils", "thou", "'", "\""])
+    let words = plain_words("", layer, p, d.text_height, heavy(d))
+    words.italic = d.italic
+    b.dimensions.push(Dimension {
+        kind: 0, layer, a: p, b: end, height, prefix: d.prefix.clone(), suffix: if bare { "" } else { d.suffix.clone() }, unit: unit_number(d.unit),
+        unit_text: if bare { 1 } else { 0 }, precision: d.precision, line: d.line, inward: length(minus(end, p)).to_i64() < 3 * 1270000, words,
+    })
+}
+
+/// Where the endless lines through two pairs of points meet, rounded as KiCad's SEG does.
+fn line_meet(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> Option<kicad_plot.P> {
+    let (e, f, ac) = (minus(b, a), minus(d, c), minus(c, a))
+    let den = f.x.to_f64() * e.y.to_f64() - f.y.to_f64() * e.x.to_f64()
+    if den == 0.0 { return .None }
+    let q = (e.x.to_f64() * ac.y.to_f64() - e.y.to_f64() * ac.x.to_f64()) / den
+    .Some(pt(c.x + nearest(q * f.x.to_f64()), c.y + nearest(q * f.y.to_f64())))
+}
+
+fn Board.radial(mut b: Board, d: DimensionRecord) fails { Broken } {
+    if d.points.len() < 2 { fail broken("Not enough reference points for radial dimension object") }
+    let layer = b.some_layer(d.layer, "Dimension", 0)
+    if d.texts.is_empty() { b.tell(2, "No text position present for leader dimension object"); return }
+    let words = plain_words("", layer, d.texts[0], d.text_height, heavy(d))
+    words.italic = d.italic
+    words.across = -1
+    // KiCad moves the text by half the height of what it reads, and by the gap.
+    let f = kicad_plot.Font.new()
+    let label = kicad_plot.Label { text: "R", at: words.at, w: words.wide, h: words.high, hjust: -1, vjust: 1, italic: d.italic }
+    let box = f.text_box(label, pen_of(words), true)
+    words.at.y += box.center().y - words.at.y + d.gap
+    b.dimensions.push(Dimension {
+        kind: 1, layer, a: d.points[0], b: d.at, prefix: d.prefix.clone(), unit: unit_number(d.unit), unit_text: if d.suffix.is_empty() { 0 } else { 1 },
+        precision: d.precision, line: d.line, along: false, words,
+    })
+}
+
+fn pen_of(w: Words) -> i64 { kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0) }
+
+/// A vector in the same direction with another length, rounded as KiCad does.
+fn resized(v: kicad_plot.P, long: i64) -> kicad_plot.P {
+    if v.x == 0 && v.y == 0 { return v }
+    let size = std.f64.abs(long.to_f64())
+    let (x, y) = if v.x * v.x == v.y * v.y { (size * 0.70710678118654752440, size * 0.70710678118654752440) } else {
+        let whole = v.x.to_f64() * v.x.to_f64() + v.y.to_f64() * v.y.to_f64()
+        (std.f64.sqrt(std.f64.round(size * size * v.x.to_f64() * v.x.to_f64() / whole)), std.f64.sqrt(std.f64.round(size * size * v.y.to_f64() * v.y.to_f64() / whole)))
+    }
+    let to = pt(if v.x < 0 { -nearest(x) } else { nearest(x) }, if v.y < 0 { -nearest(y) } else { nearest(y) })
+    if long < 0 { pt(-to.x, -to.y) } else { to }
+}
+
+/// What a dimension reads, and where.
+fn Dimension.settle(mut d: Dimension) {
+    if d.kind == 2 { return }
+    let v = minus(d.b, d.a)
+    let long = nearest(length(v))
+    let size = long.to_f64()
+    let value = match d.unit { 0 => size / 25400000.0, 1 => size / 25400.0, _ => size / 1000000.0 }
+    let digits = d.precision
+    if digits >= 6 { digits = match d.unit { 0 => digits - 4, 1 => std.num.max(0, digits - 7), _ => digits - 5 } }
+    let unit = if d.unit_text == 0 { "" } else { match d.unit { 0 => " in", 1 => " mils", _ => " mm" } }
+    d.words.text = "${d.prefix}${kicad_plot.fixed_text(value, digits.to_u64())}$unit${d.suffix}"
+    if d.kind != 0 { return }
+    let out = if d.height > 0 { pt(-v.y, v.x) } else { pt(v.y, -v.x) }
+    let start = plus(d.a, resized(out, size_of(d.height)))
+    let half = pt(v.x / 2, v.y / 2)
+    let turn = if half.x == 0 { if half.y < 0 { 90.0 } else if half.y > 0 { -90.0 } else { 0.0 } } else if half.x < 0 { -90.0 } else { 90.0 }
+    let off = kicad_plot.spin_about(half, pt(0, 0), turn)
+    d.words.at = plus(start, plus(half, resized(off, pen_of(d.words) + d.words.high)))
+    let angle = turned(360.0 - bearing_of(half))
+    if angle > 90.0 && angle <= 270.0 { angle -= 180.0 }
+    d.words.angle = angle
+}
+
+fn Board.leader(mut b: Board, d: DimensionRecord) {
+    let layer = b.some_layer(d.layer, "Dimension", 2)
+    if !d.points.is_empty() {
+        let first = d.points[0]
+        for i in 1..d.points.len() { b.drawn.push(line(d.points[i - 1], d.points[i], d.line, layer)) }
+        if d.points.len() >= 2 {
+            let way = minus(d.points[1], first)
+            if way.x != 0 || way.y != 0 {
+                let scale = length(way).to_i64().to_f64() / d.arrow.to_f64()
+                let arm = pt(nearest(way.x.to_f64() / scale), nearest(way.y.to_f64() / scale))
+                arm = kicad_plot.spin_about(arm, pt(0, 0), 20.0)
+                b.drawn.push(line(first, plus(first, arm), d.line, layer))
+                arm = kicad_plot.spin_about(arm, pt(0, 0), -40.0)
+                b.drawn.push(line(first, plus(first, arm), d.line, layer))
+            }
+        }
+    }
+    if d.texts.is_empty() { b.tell(2, "No text position present for leader dimension object"); return }
+    let words = plain_words(d.format, layer, d.texts[0], d.text_height, d.text_line)
+    words.across = -1
+    words.down = 1
+    b.words.push(words)
+}

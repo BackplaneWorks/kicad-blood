@@ -1,0 +1,95 @@
+namespace kicad_import
+
+// Reads an Altium board, record by record, in the order KiCad does.
+
+/// The folders of a board file, in the order: arcs, board, board regions, classes, components, component bodies, dimensions, fills,
+/// models, nets, pads, polygons, regions, rules, shape-based regions, texts, tracks, vias, wide strings.
+const DESIGNER: [str; 19] = [
+    "Arcs6", "Board6", "BoardRegions", "Classes6", "Components6", "ComponentBodies6", "Dimensions6", "Fills6", "Models", "Nets6", "Pads6", "Polygons6",
+    "Regions6", "Rules6", "ShapeBasedRegions6", "Texts6", "Tracks6", "Vias6", "WideStrings6",
+]
+const STUDIO: [str; 19] = [
+    "00C595EB90524FFC8C3BD9670020A2", "88857D7F1DF64F7BBB61848C965636", "8957CF30F167408D9D263D23FE7C89", "847EFBF87A5149B1AA326A52AD6357",
+    "465416896A15486999A39C643935D2", "1849D9B5512D452A93EABF4E40B122", "16C81DBC13C447FF8B42A426677F3C", "4E83BDC3253747F08E9006D7F57020",
+    "C0F7599ECC6A4D648DF5BB557679AF", "D95A0DA2FE9047779A5194C127F30B", "47D69BC5107A4B8DB8DAA23E39C238", "D7038392280E4E229B9D9B5426B295",
+    "FFDDC21382BB42FE8A7D0C328D272C", "48B2FA96DB7546818752B34373D6C6", "D5F54B536E124FB89E2D51B1121508", "349ABBB211DB4F5B8AE41B1B49555A",
+    "530C20C225354B858B2578CAB8C08D", "CA5F5989BCDB404DA70A9D1D3D5758", "87FBF0C5BC194B909FF42199450A76",
+]
+const MAKER: [str; 19] = [
+    "1CEEB63FB33847F8AFC4485F64735E", "96B09F5C6CEE434FBCE0DEB3E88E70", "E3A544335C30403A991912052C936F", "4F71DD45B09143988210841EA1C28D",
+    "F9D060ACC7DD4A85BC73CB785BAC81", "44D9487C98CE4F0EB46AB6E9CDAF40", "068B9422DBB241258BA2DE9A6BA1A6", "6FFE038462A940E9B422EFC8F5D85E",
+    "0DB009C021D946C88F1B3A32DAE94B", "35D7CF51BB9B4875B3A138B32D80DC", "4F501041A9BC4A06BDBDAB67D3820E", "A1931C8B0B084A61AA45146575FDD3",
+    "F513A5885418472886D3EF18A09E46", "C27718A40C94421388FAE5BD7785D7", "BDAA2C70289849078C8EBEEC7F0848", "A34BC67C2A5F408D8F377378C5C5E2",
+    "412A754DBB864645BF01CD6A80C358", "C87A685A0EFA4A90BEEFD666198B56", "C1C6540EA23C48D3BF8F9A4ABB9D6D",
+]
+const WHAT: [str; 19] = [
+    "ARCS6", "BOARD6", "BOARDREGIONS", "CLASSES6", "COMPONENTS6", "COMPONENTBODIES6", "DIMENSIONS6", "FILLS6", "MODELS", "NETS6", "PADS6", "POLYGONS6",
+    "REGIONS6", "RULES6", "SHAPEBASEDREGIONS6", "TEXTS6", "TRACKS6", "VIAS6", "WIDESTRINGS6",
+]
+
+/// Which program wrote the file: 0 Altium Designer, 1 Circuit Studio, 2 Circuit Maker.
+fn folder_of(maker: u64, which: u64) -> str { match maker { 1 => STUDIO[which].clone(), 2 => MAKER[which].clone(), _ => DESIGNER[which].clone() } }
+
+/// The records of one folder. A folder that must be there and is not is only told of.
+fn Board.open(mut b: Board, file: Compound, maker: u64, which: u64, needed: bool) -> Option<Reader> {
+    let name = "${folder_of(maker, which)}\\Data"
+    if file.stream(name) is .Some(d) { return .Some(Reader { d }) }
+    if needed { b.tell(2, "File not found: '$name' for directory '${WHAT[which]}'.") }
+    .None
+}
+
+fn Reader.whole(r: Reader, stream: str) fails { Broken } { if r.left() != 0 { fail broken("$stream stream is not fully parsed") } }
+
+/// A board as Altium's programs keep it, on KiCad's sheet. A failure without words is something only KiCad reads.
+pub fn read_altium(file: Compound, maker: u64, mut pens: Pens) -> Board needs { std.sys.Fs } fails { Broken } {
+    let b = Board.new()
+    if !file.has("${folder_of(maker, 1)}\\Data") {
+        fail broken("This file does not appear to be in a valid PCB Binary Version 6.0 format. In Altium Designer, make sure to save as \"PCB Binary Files (*.PcbDoc)\".")
+    }
+    if !file.has("FileHeader") { b.tell(2, "File not found: 'FileHeader' for directory 'FILE_HEADER'.") }
+    if b.open(file, maker, 1, true) is .Some(r) { let whole = read_board(mut r)?; r.whole("Board6")?; b.set_layers(whole)? }
+    if maker == 0 && file.stream("ExtendedPrimitiveInformation\\Data") is .Some(d) {
+        let r = Reader { d }
+        b.add_openings(mut r)?
+        r.whole("ExtendedPrimitiveInformation")?
+    }
+    if b.open(file, maker, 4, true) is .Some(r) { while r.left() >= 4 { b.add_component(read_component(mut r)?) }; r.whole("Components6")? }
+    if b.open(file, maker, 8, false) is .Some(r) { if r.left() > 0 { b.add_models(mut r, file, folder_of(maker, 8))?; r.whole("Models")? } }
+    if b.open(file, maker, 5, true) is .Some(r) {
+        let at: Map<str, u64> = Map.new()
+        for i in 0..b.models.len() { at.insert(b.models[i].id.clone(), i) }
+        while r.left() >= 4 { b.add_body(read_body(mut r)?, at)? }
+        r.whole("ComponentsBodies6")?
+    }
+    if b.open(file, maker, 9, true) is .Some(r) { b.name_nets(mut r)?; r.whole("Nets6")? }
+    let classes: Vec<Class> = []
+    if b.open(file, maker, 3, true) is .Some(r) {
+        let seen: Set<str> = Set.new()
+        while r.left() >= 4 {
+            let c = read_class(mut r)?
+            if c.kind != 0 { continue }
+            if seen.contains(c.name) { b.tell(2, "More than one Altium netclass with name '${c.name}' found. Only the first one will be imported.") }
+            seen.insert(c.name.clone())
+            classes.push(c)
+        }
+        r.whole("Classes6")?
+    }
+    if b.open(file, maker, 13, true) is .Some(r) { b.read_rules(mut r, classes)?; r.whole("Rules6")? }
+    if b.open(file, maker, 6, true) is .Some(r) { while r.left() >= 4 { b.add_dimension(read_dimension(mut r)?)? }; r.whole("Dimensions6")? }
+    if b.open(file, maker, 11, true) is .Some(r) { while r.left() >= 4 { b.add_polygon(read_polygon(mut r)?)? }; r.whole("Polygons6")? }
+    if b.open(file, maker, 0, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_arc(read_arc(mut r)?, i)?; i += 1 }; r.whole("Arcs6")? }
+    if b.open(file, maker, 10, true) is .Some(r) { while r.left() >= 4 { b.add_pad(read_pad(mut r)?)? }; r.whole("Pads6")? }
+    if b.open(file, maker, 17, true) is .Some(r) { while r.left() >= 4 { b.take_via(read_via(mut r)?)? }; r.whole("Vias6")? }
+    if b.open(file, maker, 16, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_track(read_track(mut r)?, i)?; i += 1 }; r.whole("Tracks6")? }
+    if maker == 0 && file.stream("SmartUnions\\Data") is .Some(d) { let r = Reader { d }; b.read_tunings(mut r)? }
+    if maker == 0 && file.stream("UnionNames\\Data") is .Some(d) { let r = Reader { d }; b.name_tunings(mut r)? }
+    let words: Map<u64, str> = Map.new()
+    if b.open(file, maker, 18, false) is .Some(r) { words = r.words(); r.whole("WideStrings6")? }
+    if b.open(file, maker, 15, true) is .Some(r) { while r.left() >= 4 { b.add_text(mut pens, read_text(mut r, words)?)? }; r.whole("Texts6")? }
+    if b.open(file, maker, 7, true) is .Some(r) { while r.left() >= 4 { b.add_block(read_fill(mut r)?)? }; r.whole("Fills6")? }
+    if b.open(file, maker, 2, false) is .Some(r) { while r.left() >= 4 { let _ = read_area(mut r, false)? }; r.whole("BoardRegions")? }
+    if b.open(file, maker, 14, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_region(read_area(mut r, true)?, i)?; i += 1 }; r.whole("ShapeBasedRegions6")? }
+    if b.open(file, maker, 12, true) is .Some(r) { while r.left() >= 4 { b.add_fill(read_area(mut r, false)?)? }; r.whole("Regions6")? }
+    b.finish()?
+    b
+}

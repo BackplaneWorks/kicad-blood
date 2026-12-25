@@ -1,0 +1,226 @@
+namespace kicad_import
+
+/// Altium's `|KEY=value|` lists. KiCad keeps the first of a key given twice.
+pub struct Props { all: Map<str, str> }
+
+/// Reads one stream front to back. Reading past its end gives zeros and sets `bad`.
+pub struct Reader { d: Vec<u8>, pos: u64 = 0, sub_end: u64 = 0, bad: bool = false }
+
+pub fn Reader.left(r: Reader) -> u64 { if r.pos >= r.d.len() { 0 } else { r.d.len() - r.pos } }
+pub fn Reader.sub_left(r: Reader) -> u64 { if r.sub_end < r.pos { 0 } else { r.sub_end - r.pos } }
+
+pub fn Reader.uint(mut r: Reader, n: u64) -> u64 {
+    if r.left() < n { r.pos = std.num.max(r.pos, r.d.len()); r.bad = true; return 0 }
+    let v = little(r.d, r.pos, n)
+    r.pos += n
+    v
+}
+
+pub fn Reader.byte(mut r: Reader) -> u64 { r.uint(1) }
+pub fn Reader.word(mut r: Reader) -> u64 { r.uint(2) }
+pub fn Reader.long(mut r: Reader) -> i64 {
+    let v = r.uint(4).to_i64()
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+pub fn Reader.real(mut r: Reader) -> f64 { std.f64.from_bits(r.uint(8)) }
+pub fn Reader.unit(mut r: Reader) -> i64 { as_unit(r.long().to_f64()) }
+pub fn Reader.at(mut r: Reader) -> kicad_plot.P { let x = r.unit(); kicad_plot.P { x, y: -r.unit() } }
+pub fn Reader.size(mut r: Reader) -> kicad_plot.P { let x = r.unit(); kicad_plot.P { x, y: r.unit() } }
+pub fn Reader.skip(mut r: Reader, n: u64) { if r.left() < n { r.bad = true } else { r.pos += n } }
+pub fn Reader.sub(mut r: Reader) -> u64 { let n = r.uint(4); r.sub_end = r.pos + n; n }
+pub fn Reader.end_sub(mut r: Reader) { if r.sub_end < r.pos { r.bad = true } else { r.pos = r.sub_end } }
+
+pub fn Reader.text(mut r: Reader) -> str {
+    let n = r.byte()
+    if r.left() < n { r.bad = true; return "" }
+    let s = narrow(r.d[r.pos..r.pos + n])
+    r.pos += n
+    s
+}
+
+pub fn Reader.wide(mut r: Reader, n: u64) -> str {
+    if r.left() < n { r.bad = true; return "" }
+    let s = wide_text(r.d, r.pos, n)
+    r.pos += n
+    s
+}
+
+/// Altium's tenths of a microinch as KiCad's nanometres, to the nearest ten.
+pub fn as_unit(v: f64) -> i64 { let (at, _) = unit_checked(v); at }
+
+fn unit_checked(v: f64) -> (i64, bool) {
+    let most = 2147483637.0 / 2.54
+    let far = !(v >= -most && v <= most)
+    let near = std.f64.round(std.f64.min(std.f64.max(v, -most), most) * 2.54)
+    (std.f64.round(near / 10.0).to_i64() * 10, far)
+}
+
+fn gap(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+fn trimmed_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && gap(s.byte(n - 1)) { n -= 1 }
+    s[0..n].clone()
+}
+
+fn trimmed(s: str) -> str {
+    let t = trimmed_end(s)
+    let k: u64 = 0
+    while k < t.len() && gap(t.byte(k)) { k += 1 }
+    t[k..t.len()].clone()
+}
+
+fn find_byte(d: [u8], b: u8, from: u64) -> u64 {
+    for k in from..d.len() { if d[k] == b { return k } }
+    NO_ENTRY
+}
+
+pub fn Reader.props(mut r: Reader) -> Props {
+    let out = Props { all: Map.new() }
+    let n = r.uint(4)
+    let binary = (n & 0xff000000) != 0
+    n &= 0x00ffffff
+    if n > r.left() { r.bad = true; return out }
+    if n == 0 { return out }
+    let whole = r.d[r.pos..r.pos + n]
+    let d = if !binary && whole[n - 1] == 0 { whole[0..n - 1] } else { whole }
+    r.pos += n
+    if binary { return out }
+    read_props(d)
+}
+
+fn read_props(d: [u8]) -> Props {
+    let out = Props { all: Map.new() }
+    let end: u64 = 0
+    while end < d.len() {
+        let bar = find_byte(d, '|', end)
+        let equal = find_byte(d, '=', end)
+        let start = if bar <= equal { bar + 1 } else { end }
+        end = if start >= d.len() { NO_ENTRY } else { find_byte(d, '|', start) }
+        if equal >= end { continue }
+        if end == NO_ENTRY { end = d.len() + 1 }
+        let key = upper(trimmed(narrow(d[start..equal])))
+        let raw = d[equal + 1..std.num.min(end - 1 + 1, d.len())]
+        let value = if key.starts_with("%UTF8%") { utf8(raw) } else { narrow(raw) }
+        if key != "PATTERN" && key != "SOURCEFOOTPRINTLIBRARY" && value.contains("ÿ") { value = value.replace("ÿ", " ") }
+        if !out.all.contains(key) { out.all.insert(move key, trimmed_end(value)) }
+    }
+    if out.has("RECORD") && out.text("RECORD", "") == "4" { return out }
+    for key in ["DESIGNATOR", "NAME", "TEXT"] {
+        let .Some(v) = out.all.lookup(key) else { continue }
+        if v.contains("\\") { out.all.insert(key.clone(), overbars(v)) }
+    }
+    out
+}
+
+fn utf8(d: [u8]) -> str {
+    let n = find_byte(d, 0, 0)
+    std.text.from_utf8_slice(d[0..std.num.min(n, d.len())]) ?? ""
+}
+
+/// `A\B\` has a bar over both letters: KiCad's `~{AB}`.
+pub fn overbars(s: str) -> str {
+    let out = ""
+    let over = ""
+    let held: Option<str> = .None
+    for c in s.chars() {
+        if c == '\\' {
+            if held is .Some(h) { over.push(h) }
+            held = .None
+            continue
+        }
+        if held is .Some(h) {
+            if !over.is_empty() { out.push("~{$over}"); over = "" }
+            out.push(h)
+        }
+        let one = std.bytes.Bytes.new()
+        put_letter(mut one, c.to_u64())
+        held = .Some(one.into_str_lossy())
+    }
+    if !over.is_empty() { out.push("~{$over}") }
+    if held is .Some(h) { out.push(h) }
+    out
+}
+
+pub fn Props.has(p: Props, key: str) -> bool { p.all.contains(key) }
+pub fn Props.none(p: Props) -> bool { p.all.len() == 0 }
+
+pub fn Props.text(p: Props, key: str, other: str) -> str {
+    if p.all.lookup("%UTF8%$key") is .Some(v) { return v }
+    p.all.lookup(key) ?? other.clone()
+}
+
+/// Names in letters of other scripts, which Altium lists by number.
+pub fn Props.unicode(p: Props, key: str) -> str {
+    if p.all.lookup("UNICODE") is .Some(flag) && flag.contains("EXISTS") {
+        if p.all.lookup("UNICODE__$key") is .Some(list) {
+            let out = std.bytes.Bytes.new()
+            for part in list.split(",") { let c = whole_number(part); if c > 0 { put_letter(mut out, c.to_u64()) } }
+            return out.into_str_lossy()
+        }
+    }
+    p.text(key, "")
+}
+
+/// A number at the start of a text, as C's `atoi` reads it.
+pub fn whole_number(s: str) -> i64 {
+    let k: u64 = 0
+    while k < s.len() && gap(s.byte(k)) { k += 1 }
+    let minus = k < s.len() && s.byte(k) == '-'
+    if k < s.len() && (s.byte(k) == '-' || s.byte(k) == '+') { k += 1 }
+    let v: i64 = 0
+    while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' && v < 0x100000000 { v = v * 10 + (s.byte(k) - '0').to_i64(); k += 1 }
+    if minus { -v } else { v }
+}
+
+pub fn Props.int(p: Props, key: str, other: i64) -> i64 {
+    let .Some(v) = p.all.lookup(key) else { return other }
+    whole_number(v)
+}
+
+/// The number at the start of the text, as a C++ stream reads one; 0 when there is none.
+fn real_at_start(s: str) -> f64 {
+    let k: u64 = 0
+    while k < s.len() && gap(s.byte(k)) { k += 1 }
+    let from = k
+    if k < s.len() && (s.byte(k) == '-' || s.byte(k) == '+') { k += 1 }
+    while k < s.len() && ((s.byte(k) >= '0' && s.byte(k) <= '9') || s.byte(k) == '.') { k += 1 }
+    if k < s.len() && (s.byte(k) == 'e' || s.byte(k) == 'E') {
+        let e = k + 1
+        if e < s.len() && (s.byte(e) == '-' || s.byte(e) == '+') { e += 1 }
+        let digits = e
+        while e < s.len() && s.byte(e) >= '0' && s.byte(e) <= '9' { e += 1 }
+        if e > digits { k = e }
+    }
+    let start = if from < s.len() && s.byte(from) == '+' { from + 1 } else { from }
+    std.num.parse_f64(s[start..std.num.max(k, start)]) ?? 0.0
+}
+
+pub fn Props.real(p: Props, key: str, other: f64) -> f64 {
+    let .Some(v) = p.all.lookup(key) else { return other }
+    real_at_start(v)
+}
+
+pub fn Props.yes(p: Props, key: str, other: bool) -> bool {
+    let .Some(v) = p.all.lookup(key) else { return other }
+    v == "T" || v == "TRUE"
+}
+
+pub fn Props.unit(p: Props, key: str, other: str) -> i64 { let (v, _) = p.unit_or_far(key, other); v }
+
+fn Props.unit_or_far(p: Props, key: str, other: str) -> (i64, bool) {
+    let v = p.text(key, other)
+    if !v.ends_with("mil") { return (0, false) }
+    let from: u64 = if v.starts_with("+") { 1 } else { 0 }
+    let mils = std.num.parse_f64(v[from..std.num.max(v.len() - 3, from)]) ?? return (0, false)
+    unit_checked(mils * 10000.0)
+}
+
+test "a list's keys are upper case and its first value counts" {
+    let p = read_props("|name=A\\B\\C|X=+12.5mil|X=3mil|SA= 1.80000000000000E+0002|UNICODE=EXISTS|UNICODE__PATTERN=65,937|last=7")
+    assert p.text("NAME", "") == "~{AB}C"
+    assert p.unit("X", "0mil") == 317500
+    assert p.real("SA", 0.0) == 180.0
+    assert p.unicode("PATTERN") == "AΩ"
+    assert p.int("LAST", 0) == 7
+}
