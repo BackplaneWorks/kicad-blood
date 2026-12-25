@@ -189,6 +189,9 @@ impl Doc {
         if let Some((_, going)) = push.filter(|p| !p.1.is_empty()) {
             input["moving"] = json!(going);
         }
+        if shove {
+            input["curves"] = json!(true);
+        }
         match push.map(|p| p.0) {
             Some([(mate, path)]) if *mate != net => {
                 input["mate_net"] = json!(mate);
@@ -298,15 +301,14 @@ impl Doc {
     }
     fn pushed(&self, found: &Value) -> R<Vec<Pushed>> {
         let mut out = vec![];
-        for s in found["displaced"].as_array().ok_or("Invalid shove")? {
+        for s in found["displaced"].as_array().ok_or("Invalid shove")?.iter().chain(reshaped(found)) {
             let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
             let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
-            out.push(Pushed {
-                layer: layer.ok_or("Invalid shove layer")?.name.clone(),
-                from: point_of(&s["a"]).ok_or("Invalid shove")?,
-                to: point_of(&s["b"]).ok_or("Invalid shove")?,
-                width: mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?),
-            });
+            let layer = &layer.ok_or("Invalid shove layer")?.name;
+            let width = mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?);
+            let (a, b) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
+            let line = if s["mid"].is_object() { super::arc_drag::curve([a, point_of(&s["mid"]).ok_or("Invalid shove")?, b]) } else { vec![a, b] };
+            out.extend(line.windows(2).map(|w| Pushed { layer: layer.clone(), from: w[0], to: w[1], width }));
         }
         Ok(out)
     }
@@ -455,10 +457,28 @@ impl Doc {
             super::placement::renew(&mut track);
             put.push(track);
         }
+        // Curves with another radius and the tracks at their ends stay what they are, elsewhere.
+        for s in reshaped(&found) {
+            let id = s["uuid"].as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
+            let mut n = self.expression(self.get(*id)?)?;
+            if s["mid"].is_object() != (n.key() == "arc") {
+                return Err("Blood pushed an unknown track".into());
+            }
+            for (key, at) in [("start", "a"), ("mid", "mid"), ("end", "b")] {
+                if s[at].is_object() {
+                    n.set(place(key, point_of(&s[at]).ok_or("Invalid shove")?));
+                }
+            }
+            put.push(n);
+        }
         batch.gone = old.iter().filter(|(t, _)| !kept.contains(&(t.uuid_hi, t.uuid_lo))).map(|o| o.0).collect();
         batch.put = put;
         Ok(batch)
     }
+}
+/// What an answer to a shove says of curves, and of the tracks they run on into.
+fn reshaped(found: &Value) -> impl Iterator<Item = &Value> {
+    found["reshaped"].as_array().into_iter().flatten()
 }
 pub(super) fn place(key: &str, p: XY) -> Sexpr {
     sexpr::list(key, p.map(num))
