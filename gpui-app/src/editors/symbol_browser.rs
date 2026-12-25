@@ -216,6 +216,9 @@ pub(crate) fn global_lib_tables(
     platform: HostPlatform,
     env_get: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PathBuf> {
+    if let Some(root) = env_get("KICAD_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return collect_versioned_files(Path::new(&root), file);
+    }
     let mut tables = Vec::new();
     match platform {
         HostPlatform::Linux => {
@@ -433,32 +436,7 @@ fn resolve_sym_table_uri(
     stock_sym_dir: Option<&Path>,
     env_get: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
-    let mut resolved = raw_uri.to_string();
-    if let Some(dir) = project_dir {
-        let dir_str = dir.to_string_lossy();
-        resolved = resolved
-            .replace("${KIPRJMOD}", &dir_str)
-            .replace("$(KIPRJMOD)", &dir_str);
-    }
-    for var in ["KICAD10_SYMBOL_DIR", "KICAD9_SYMBOL_DIR", "KICAD_SYMBOL_DIR"] {
-        let replacement = env_get(var)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| stock_sym_dir.map(|d| d.to_string_lossy().into_owned()));
-        if let Some(val) = replacement {
-            resolved = resolved
-                .replace(&format!("${{{var}}}"), &val)
-                .replace(&format!("$({var})"), &val);
-        }
-    }
-    if resolved.contains("${") || resolved.contains("$(") {
-        return None;
-    }
-    let p = PathBuf::from(&resolved);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        project_dir.map(|d| d.join(&p)).or(Some(p))
-    }
+    super::lib_tables::resolve(raw_uri, project_dir, stock_sym_dir, true, env_get)
 }
 
 /// A library kept as a folder with a file for each symbol, as KiCad's own are now.
@@ -520,6 +498,7 @@ fn discover_libraries_for(
 ) -> Vec<SymbolLibrarySource> {
     let mut out = Vec::new();
     let mut seen_paths = BTreeSet::new();
+    let mut seen_nicks = BTreeSet::new();
 
     fn push_lib(
         out: &mut Vec<SymbolLibrarySource>,
@@ -528,7 +507,10 @@ fn discover_libraries_for(
         path: PathBuf,
         is_project: bool,
     ) {
-        if (path.is_file() || is_unpacked(&path)) && seen_paths.insert(path.clone()) {
+        if path.is_file() || is_unpacked(&path) {
+            // Only automatic folder discovery deduplicates by path. Explicit
+            // aliases may share a file, including disabled and enabled rows.
+            seen_paths.insert(path.clone());
             out.push(SymbolLibrarySource {
                 nickname,
                 path,
@@ -555,7 +537,12 @@ fn discover_libraries_for(
                     if let Some(full) =
                         resolve_sym_table_uri(&raw_uri, Some(dir), primary_stock_dir, env_get)
                     {
-                        push_lib(&mut out, &mut seen_paths, name, full, true);
+                        if lib.flag("disabled") {
+                            seen_paths.insert(full);
+                            seen_nicks.insert(name);
+                        } else if seen_nicks.insert(name.clone()) {
+                            push_lib(&mut out, &mut seen_paths, name, full, true);
+                        }
                     }
                 }
             }
@@ -574,13 +561,15 @@ fn discover_libraries_for(
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                push_lib(&mut out, &mut seen_paths, nick, p, true);
+                if !seen_paths.contains(&p) && seen_nicks.insert(nick.clone()) {
+                    push_lib(&mut out, &mut seen_paths, nick, p, true);
+                }
             }
         }
     }
 
     // 3. User global sym-lib-table (honoring custom global libraries & KiCad variables)
-    let mut seen_nicks: BTreeSet<String> = out.iter().map(|s| s.nickname.clone()).collect();
+
     for table_path in global_lib_tables("sym-lib-table", platform, env_get) {
         let Ok(text) = std::fs::read_to_string(&table_path) else {
             continue;
@@ -595,7 +584,12 @@ fn discover_libraries_for(
             let Some(raw_uri) = lib.get("uri").map(|u| u.arg(0)) else {
                 continue;
             };
-            if let Some(full) = resolve_sym_table_uri(&raw_uri, None, primary_stock_dir, env_get) {
+            if let Some(full) = resolve_sym_table_uri(&raw_uri, project_dir, primary_stock_dir, env_get) {
+                if lib.flag("disabled") {
+                    seen_nicks.insert(name);
+                    seen_paths.insert(full);
+                    continue;
+                }
                 if (full.is_file() || is_unpacked(&full)) && seen_nicks.insert(name.clone()) {
                     push_lib(&mut out, &mut seen_paths, name, full, false);
                 }
@@ -620,7 +614,7 @@ fn discover_libraries_for(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            if seen_nicks.insert(nick.clone()) {
+            if !seen_paths.contains(&p) && seen_nicks.insert(nick.clone()) {
                 push_lib(&mut out, &mut seen_paths, nick, p, false);
             }
         }
@@ -987,24 +981,26 @@ impl SymbolBrowserState {
     /// KiCad's. Gives the rest, for `scan` to read in the background and `add` to add.
     pub fn load_libraries(&mut self, project_dir: Option<&Path>) -> Vec<SymbolLibrarySource> {
         self.libraries = discover_libraries(project_dir);
-        let known: BTreeSet<PathBuf> = self.symbols.iter().map(|s| s.source_file.clone()).collect();
+        let known: BTreeSet<_> = self.symbols.iter().map(|s| (s.source_file.clone(), s.lib_nickname.clone())).collect();
         let (now, rest): (Vec<_>, Vec<_>) = self.libraries.iter().cloned().partition(|l| l.is_project || matches!(l.nickname.as_str(), "Device" | "power"));
-        let now: Vec<_> = now.into_iter().filter(|l| l.is_project || !known.contains(&l.path)).collect();
+        let now: Vec<_> = now.into_iter().filter(|l| l.is_project || !known.contains(&(l.path.clone(), l.nickname.clone()))).collect();
         // Also those of another project that was open before.
-        let listed: BTreeSet<_> = self.libraries.iter().filter(|l| !l.is_project).map(|l| l.path.clone()).collect();
-        self.symbols.retain(|s| listed.contains(&s.source_file));
+        let listed: BTreeSet<_> = self.libraries.iter().filter(|l| !l.is_project).map(|l| (&l.path, &l.nickname)).collect();
+        self.symbols.retain(|s| listed.contains(&(&s.source_file, &s.lib_nickname)));
         self.add(scan(&now));
         if std::mem::replace(&mut self.reading, true) {
             return vec![];
         }
-        let rest: Vec<_> = rest.into_iter().filter(|l| !known.contains(&l.path)).collect();
+        let rest: Vec<_> = rest.into_iter().filter(|l| !known.contains(&(l.path.clone(), l.nickname.clone()))).collect();
         self.reading = !rest.is_empty();
         rest
     }
     pub fn add(&mut self, symbols: Vec<SymbolSummary>) {
         // What is chosen stays chosen while the list grows.
         let chosen = self.selected_symbol().map(|s| s.lib_id.clone());
-        self.symbols.extend(symbols);
+        // A background scan can finish after a table was changed and reopened.
+        let allowed: BTreeSet<_> = self.libraries.iter().map(|l| (&l.path, &l.nickname)).collect();
+        self.symbols.extend(symbols.into_iter().filter(|s| allowed.contains(&(&s.source_file, &s.lib_nickname))));
         let again = chosen.and_then(|id| self.filtered(200).iter().position(|s| s.lib_id == id));
         self.selected_idx = again.unwrap_or(0);
         self.refresh_preview();
@@ -1671,6 +1667,19 @@ mod tests {
     )
   )
 )"##;
+
+    #[test]
+    fn disabled_alias_does_not_hide_enabled_alias_or_reappear_by_folder_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Parts.kicad_symdir");
+        std::fs::create_dir(&lib).unwrap();
+        std::fs::write(dir.path().join("sym-lib-table"), r#"(sym_lib_table
+            (lib (name "Off") (uri "${KIPRJMOD}/Parts.kicad_symdir") (disabled))
+            (lib (name "On") (uri "${KIPRJMOD}/Parts.kicad_symdir")))"#).unwrap();
+        let libs = discover_libraries_for(Some(dir.path()), HostPlatform::Linux, &|_| None, None);
+        let local: Vec<_> = libs.iter().filter(|l| l.is_project).map(|l| l.nickname.as_str()).collect();
+        assert_eq!(local, ["On"]);
+    }
 
     #[test]
     fn fast_scanner_indexes_symbols_power_and_pins() {

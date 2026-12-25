@@ -375,19 +375,13 @@ pub(super) fn unnumber(symbol: &mut Sexpr) {
 }
 
 impl Doc {
-    /// The file of a part in one of the project's own libraries, or in one the person set up in KiCad.
-    fn own_footprint(&self, group: &str, part: &str) -> Option<PathBuf> {
-        let listed = |dir: &Path| {
-            let library = crate::editors::project::table(dir, "fp-lib-table").into_iter().find(|l| l.0 == group)?;
-            Some(library.1.join(format!("{part}.kicad_mod"))).filter(|p| p.is_file())
-        };
-        listed(&self.folder).or_else(|| listed(&crate::engine::checks::home()?.0))
-    }
-    /// The file of `Library:Footprint`, from the project's own libraries or KiCad's.
+    /// Resolve the same registrations and disabled names as the chooser.
     pub(super) fn library_footprint(&self, lib: &str) -> Option<PathBuf> {
         let (group, part) = library_id(lib)?;
-        let shared = || library_file("FOOTPRINT", PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")));
-        self.own_footprint(group, part).or_else(shared)
+        if let Some((_, dir)) = registrations(&self.folder).into_iter().find(|l| l.0 == group) {
+            return dir.map(|d| d.join(format!("{part}.kicad_mod"))).filter(|p| p.is_file());
+        }
+        library_file("FOOTPRINT", PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")))
     }
     pub(super) fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
         let file = if lib.ends_with(".kicad_mod") { Some(PathBuf::from(lib)) } else { self.library_footprint(lib) };
@@ -636,18 +630,34 @@ fn library_folders(kind: &str) -> Vec<PathBuf> {
 pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {
     footprint_files(folder).into_iter().map(|f| f.0).collect()
 }
+fn registrations(folder: &Path) -> Vec<(String, Option<PathBuf>)> {
+    use crate::editors::lib_tables::{FP, globals, resolve};
+    let mut entries = Vec::new();
+    let dirs = library_folders("FOOTPRINT");
+    let stock = dirs.iter().find(|p| p.is_dir()).map(PathBuf::as_path);
+    for file in std::iter::once(folder.join(FP)).chain(globals(FP)) {
+        let Some(root) = fs::read_to_string(file).ok().and_then(|s| sexpr::parse(&s).ok()) else { continue };
+        for lib in root.all("lib") {
+            let (Some(name), Some(uri)) = (lib.get("name"), lib.get("uri")) else { continue };
+            let dir = if lib.flag("disabled") { None } else {
+                resolve(&uri.arg(0), Some(folder), stock, false, &|k| std::env::var(k).ok())
+            };
+            entries.push((name.arg(0), dir));
+        }
+    }
+    entries
+}
 /// The same with their files.
 pub(crate) fn footprint_files(folder: &Path) -> Vec<(String, PathBuf)> {
-    let table = |dir: &Path| crate::editors::project::table(dir, "fp-lib-table");
-    let mut libraries = table(folder);
-    libraries.extend(crate::engine::checks::home().into_iter().flat_map(|h| table(&h.0)));
+    let mut seen = std::collections::HashSet::new();
+    let mut libraries: Vec<_> = registrations(folder).into_iter().filter(|(name, _)| seen.insert(name.clone()))
+        .filter_map(|(name, dir)| Some((name, dir?))).collect();
     // One folder of them all, the first that is there, as looking up a footprint does.
     let stock = library_folders("FOOTPRINT").into_iter().find(|dir| dir.is_dir());
     let mut stock: Vec<PathBuf> = stock.and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     stock.sort();
-    libraries.extend(stock.into_iter().filter_map(|dir| Some((dir.file_name()?.to_str()?.strip_suffix(".pretty")?.to_owned(), dir))));
-    let mut seen = std::collections::HashSet::new();
-    libraries.retain(|l| seen.insert(l.0.clone()));
+    libraries.extend(stock.into_iter().filter_map(|dir| Some((dir.file_name()?.to_str()?.strip_suffix(".pretty")?.to_owned(), dir))).filter(|l| seen.insert(l.0.clone())));
+
     let parts = |(name, dir): (String, PathBuf)| {
         let files = fs::read_dir(dir).into_iter().flatten().flatten();
         let mut parts: Vec<(String, PathBuf)> = files.filter_map(|e| Some((format!("{name}:{}", e.file_name().to_str()?.strip_suffix(".kicad_mod")?), e.path()))).collect();
@@ -666,7 +676,7 @@ pub(crate) fn library_symbols<'a>(folder: &Path, ids: impl IntoIterator<Item = &
     let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
     let find = |lib: &str| -> R<PathBuf> {
         let file = listed.iter().find(|l| l.nickname == lib).map(|l| l.path.clone());
-        file.or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
+        file
             .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))
     };
     let mut files: BTreeMap<&str, R<Sexpr>> = BTreeMap::new();

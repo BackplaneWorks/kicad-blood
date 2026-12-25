@@ -7,6 +7,7 @@ pub mod editing;
 pub mod footprint_editor;
 pub mod gerbview;
 pub mod keymap;
+pub(crate) mod lib_tables;
 pub mod library;
 pub mod multiboard;
 pub mod multiboard_view;

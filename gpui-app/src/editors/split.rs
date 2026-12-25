@@ -149,6 +149,31 @@ impl Guest for Entity<WksEditorView> {
     fn hide(&self, _: &mut App) {}
 }
 
+impl Guest for Entity<super::lib_tables::Manager> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, cx: &App) -> PathBuf {
+        self.read(cx).path().to_owned()
+    }
+    fn unsaved(&self, cx: &App) -> bool {
+        self.read(cx).is_unsaved()
+    }
+    fn save(&self, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |v, cx| v.save(cx))
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    fn hide(&self, _: &mut App) {}
+}
+
 pub(super) fn calculator_guest(theme: Theme, cx: &mut Context<KicadBloodPane>) -> Rc<dyn Guest> {
     let view = cx.new(PcbCalculatorView::new);
     view.update(cx, |v, cx| v.set_theme(theme, cx));
@@ -158,7 +183,7 @@ pub(super) fn calculator_guest(theme: Theme, cx: &mut Context<KicadBloodPane>) -
 
 /// Whether a file is shown by a guest and not by an editor of ours.
 pub fn for_guest(path: &Path) -> bool {
-    path.extension()
+    super::lib_tables::kind(path).is_some() || path.extension()
         .is_some_and(|e| e == "kicad_mbasm" || e == "kicad_mbsch" || e == "kicad_wks")
         || is_gerber_file(path)
 }
@@ -183,6 +208,14 @@ pub fn guest_file(path: &Path) -> Option<PathBuf> {
 pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>) -> Option<Result<Rc<dyn Guest>, String>> {
     if !for_guest(path) {
         return None;
+    }
+    if super::lib_tables::kind(path).is_some() {
+        let view = match super::lib_tables::Manager::open(path, theme, cx) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        return Some(Ok(Rc::new(view)));
     }
     if path.extension().is_some_and(|e| e == "kicad_wks") {
         let view = match WksEditorView::open_entity(path.to_owned(), cx) {

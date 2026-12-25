@@ -22,6 +22,7 @@ pub enum FileKind {
     MultiBoardAssembly,
     Gerber,
     DrawingSheet,
+    LibraryTable,
     SymbolLibrary,
     Footprint,
     /// A folder of footprints or of unpacked symbols; it opens in the tree, not in an editor.
@@ -40,6 +41,7 @@ impl FileKind {
             Self::MultiBoardAssembly => Some(Icon::View3d),
             Self::Gerber => Some(Icon::Plot),
             Self::DrawingSheet => Some(Icon::Sheet),
+            Self::LibraryTable => Some(Icon::Folder),
             Self::SymbolLibrary => Some(Icon::SymbolEditor),
             Self::Footprint => Some(Icon::FootprintEditor),
             Self::Library => Some(Icon::Folder),
@@ -101,13 +103,10 @@ fn read(path: &Path) -> Result<Sexpr, String> {
 /// The libraries in a project's own `sym-lib-table` or `fp-lib-table`: name and resolved path.
 pub fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
     let Ok(root) = read(&dir.join(file)) else { return vec![] };
-    let uri = |l: &Sexpr| {
-        let raw = l.get("uri")?.arg(0);
-        let local = raw.replace("${KIPRJMOD}", &dir.to_string_lossy()).replace("$(KIPRJMOD)", &dir.to_string_lossy());
-        // Other variables point at KiCad's installed libraries, which are not the project's files.
-        (!local.contains("${") && !local.contains("$(")).then(|| dir.join(local))
-    };
-    root.all("lib").filter_map(|l| Some((l.get("name")?.arg(0), uri(l)?))).collect()
+    root.all("lib").filter(|l| !l.flag("disabled")).filter_map(|l| {
+        let uri = l.get("uri")?.arg(0);
+        Some((l.get("name")?.arg(0), super::lib_tables::resolved(&uri, dir, file == "sym-lib-table")?))
+    }).collect()
 }
 
 impl Project {
@@ -284,13 +283,21 @@ impl Project {
             }
         }
 
+        section(&mut entries, "Manage libraries");
+        for (file, label) in [("sym-lib-table", "Manage Symbol Libraries…"), ("fp-lib-table", "Manage Footprint Libraries…")] {
+            entries.push(Entry { kind: FileKind::LibraryTable, label: label.into(), note: file.into(), missing: false, path: dir.join(file), depth: 1 });
+        }
         for (label, tables, extension, folder) in [
             ("Symbol libraries", "sym-lib-table", "kicad_sym", "kicad_symdir"),
             ("Footprint libraries", "fp-lib-table", "", "pretty"),
         ] {
             let mut libs = table(&dir, tables);
+            let disabled: BTreeSet<_> = read(&dir.join(tables)).ok().into_iter().flat_map(|root| {
+                root.all("lib").filter(|l| l.flag("disabled")).filter_map(|l|
+                    super::lib_tables::resolved(&l.get("uri")?.arg(0), &dir, tables == "sym-lib-table")).collect::<Vec<_>>()
+            }).collect();
             for p in sorted(&dir, extension).into_iter().chain(sorted(&dir, folder)) {
-                if !libs.iter().any(|(_, known)| *known == p) {
+                if !disabled.contains(&p) && !libs.iter().any(|(_, known)| *known == p) {
                     libs.push((stem(&p), p));
                 }
             }
@@ -705,7 +712,7 @@ fn new_project_base(project: Option<&Project>) -> PathBuf {
         .unwrap_or_default()
 }
 
-type FolderStamp = [Option<std::time::SystemTime>; 3];
+type FolderStamp = [Option<std::time::SystemTime>; 5];
 
 fn folder_stamp(file: &Path) -> Option<FolderStamp> {
     let dir = if file.is_dir() { file } else { file.parent()? };
@@ -715,6 +722,8 @@ fn folder_stamp(file: &Path) -> Option<FolderStamp> {
         Some(root),
         mtime(&dir.join("mfg/gerbers")),
         mtime(&dir.join("gerbers")),
+        mtime(&dir.join("sym-lib-table")),
+        mtime(&dir.join("fp-lib-table")),
     ])
 }
 
