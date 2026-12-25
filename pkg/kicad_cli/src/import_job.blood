@@ -153,7 +153,7 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
     if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(a, path, map) }
     if a.format == "auto" && kicad_import.is_easy_name(a.file) { return run_easyeda(a, path, map) }
-    if (a.format == "auto" && lower(a.file).ends_with(".asc")) || a.format == "pads" { return run_pads(a, path, map) }
+    if (a.format == "auto" && (lower(a.file).ends_with(".asc") || lower(a.file).ends_with(".pcb"))) || a.format == "pads" { return run_pads(a, path, map) }
     if a.format != "auto" && a.format != "altium" { return 254 }
     let maker: u64 = 0
     let kind = "Altium Designer"
@@ -199,12 +199,21 @@ fn run_eagle(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs
     finish(a, move b, [], "Eagle", start, mut pens)
 }
 
-/// A PADS board in text. 254 for what is another program's, or only KiCad reads.
+fn pads_board(binary: bool, data: Vec<u8>, map: Vec<(str, str)>, asked: bool) -> kicad_import.Board fails { kicad_import.Broken } {
+    if binary { return kicad_import.read_binary_pads(data.clone(), map, asked)? }
+    kicad_import.read_pads(data, map, asked)?
+}
+
+/// A PADS board, in text or binary. 254 for what is another program's, or only KiCad reads.
 fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
-    if !kicad_import.is_pads(data) { return 254 }
-    let start = "Importing '${a.file}' using PADS format...\n"
-    let b = kicad_import.read_pads(data, map, a.report != "none" || !map.is_empty()) catch { kicad_import.Broken { what } => {
+    // KiCad goes by what a file holds, also when it is asked for PADS.
+    if a.format == "auto" && lower(a.file).ends_with(".pcb") && kicad_import.is_geda(data) { return run_geda(a, move data, map) }
+    let binary = lower(a.file).ends_with(".pcb") && kicad_import.is_binary_pads(data)
+    if !binary && ((a.format == "auto" && !lower(a.file).ends_with(".asc")) || !kicad_import.is_pads(data)) { return 254 }
+    let kind = if binary { "PADS Binary" } else { "PADS" }
+    let (start, asked) = ("Importing '${a.file}' using $kind format...\n", a.report != "none" || !map.is_empty())
+    let b = pads_board(binary, data, map, asked) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
         std.sys.Stdio.eprintln("Failed to load board: $what")
@@ -219,8 +228,25 @@ fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
         b.dru = ""
     }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], "PADS", start, mut pens, false)
+    finish(a, move b, [], kind, start, mut pens, false)
 }
+
+/// A board of gEDA / Lepton PCB. 254 for what only KiCad reads.
+fn run_geda(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let kind = "gEDA / Lepton EDA"
+    let start = "Importing '${a.file}' using $kind format...\n"
+    let b = kicad_import.read_geda(move data, a.file) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { return 254 }
+        say(start)
+        std.sys.Stdio.eprintln("Failed to load board: $what")
+        return 3
+    } }
+    if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    finish(a, move b, [], kind, start, mut pens, false)
+}
+
+const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
 
 fn easy_board(version: u64, name: str, data: Vec<u8>) -> kicad_import.Board fails { kicad_import.Broken } {
     if version == 2 { return kicad_import.read_easyeda_pro(name, data)? }
@@ -240,7 +266,7 @@ fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3
     } }
-    if !map.is_empty() { b.late.push("A layer map was provided, but this importer does not support layer remapping; it will be ignored") }
+    if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     if version != 0 { b.meet_fonts(mut pens) }
     finish(a, move b, [], kind, start, mut pens)

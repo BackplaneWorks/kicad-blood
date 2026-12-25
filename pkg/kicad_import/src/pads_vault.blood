@@ -1,0 +1,248 @@
+namespace kicad_import
+
+// The binary files of PADS: numbered sections one after another, the first of them a list of how long the others are.
+// This follows KiCad's reader (pcbnew/pcb_io/pads/pads_sdb.cpp).
+
+/// `rows` are those in the list and `live` those in the file, where a section is kept in pages.
+struct Shelf { rows: u64, bytes: u64, stride: u64 = 0, at: u64 = 0, room: u64 = 0, live: u64 = 0 }
+
+/// What the file says of a part besides what one in text would.
+struct VaultPart { decal: Option<u64> = .None, kind: Option<u64> = .None, other: u64 = 0, first_text: i64 = -1, cluster: i64 = 0, value: str = "" }
+
+struct VaultDecal { pins: Vec<PadsPin> = [], stacks: Map<i64, u64>, first: Option<u64> = .None, count: u64 = 0, first_stack: Option<u64> = .None, stack_count: u64 = 0 }
+
+/// Where a drawing's pieces, corners and arcs start. `row` is its place in the list of drawings.
+struct VaultRun { piece: i64, corner: i64, arc: i64, pieces: i64, kind: u64, row: u64 }
+
+/// A pin by its part and its number, and the net that says it is its own.
+@derive(Copy)
+struct VaultAnchor { net: u64, part: u64, pin: u64 }
+
+struct VaultVia { x: i64, y: i64, net: str, kind: u64, linked: bool, stack: u64 = 0, from: i64 = 1, to: i64 = 1 }
+
+struct VaultRoute { runs: Vec<PadsRun> = [], vias: Vec<VaultVia> = [] }
+
+/// A PADS file on its way from its sections to what one in text holds.
+struct Vault {
+    d: Vec<u8>, version: u64 = 0, shelves: Vec<Shelf> = [], base: u64 = 0, p: Pads
+    parts: Vec<VaultPart> = [], stacks: Vec<Vec<PadsRow>> = [], spans: Vec<(i64, i64)> = [], names: Vec<str> = [], decals: Map<str, VaultDecal>, kinds: Vec<(str, Vec<u64>)> = []
+    runs: Map<str, VaultRun>, run_names: Vec<str> = [], nets: Vec<str> = [], by_row: Map<u64, u64>, anchors: Vec<VaultAnchor> = [], ends: Vec<VaultAnchor> = [], handles: Map<u64, str>
+    tiers: Vec<PadsLayer> = [], ways: Vec<i64> = [], reached: Map<u64, Vec<u64>>, routes: Map<str, VaultRoute>
+}
+
+fn Vault.new(move d: Vec<u8>) -> Vault { Vault { d, p: Pads.new([]), decals: Map.new(), runs: Map.new(), by_row: Map.new(), handles: Map.new(), reached: Map.new(), routes: Map.new() } }
+
+fn spoilt(what: str) -> Broken { broken("Error parsing PADS binary file: $what") }
+
+fn is_vault_version(v: u64) -> bool { v == 0x2017 || v == 0x2019 || v == 0x2021 || v == 0x2022 || (v >= 0x2024 && v <= 0x2027) }
+
+/// Whether the file is one of PADS' binary ones that KiCad knows.
+pub fn is_binary_pads(d: [u8]) -> bool { d.len() >= 4 && d[0] == 0 && d[1] == 0xff && is_vault_version(d[2].to_u64() | d[3].to_u64() << 8) }
+
+fn Vault.need(v: Vault, at: u64, n: u64) fails { Broken } {
+    if at > v.d.len() || n > v.d.len() - at { fail spoilt("PADS binary read out of bounds at offset $at (file size ${v.d.len()})") }
+}
+fn Vault.holds(v: Vault, at: u64, n: u64) -> bool { at <= v.d.len() && n <= v.d.len() - at }
+fn Vault.u8(v: Vault, at: u64) -> u64 fails { Broken } { v.need(at, 1)?; v.d[at].to_u64() }
+fn Vault.u16(v: Vault, at: u64) -> u64 fails { Broken } { v.need(at, 2)?; v.d[at].to_u64() | v.d[at + 1].to_u64() << 8 }
+fn Vault.u32(v: Vault, at: u64) -> u64 fails { Broken } { v.need(at, 4)?; v.d[at].to_u64() | v.d[at + 1].to_u64() << 8 | v.d[at + 2].to_u64() << 16 | v.d[at + 3].to_u64() << 24 }
+fn Vault.i32(v: Vault, at: u64) -> i64 fails { Broken } { signed(v.u32(at)?) }
+fn Vault.f64(v: Vault, at: u64) -> f64 fails { Broken } { v.need(at, 8)?; std.f64.from_bits(v.u32(at)? | v.u32(at + 4)? << 32) }
+
+/// A real number of 32 bits; what is none is a very large one.
+fn Vault.f32(v: Vault, at: u64) -> f64 fails { Broken } {
+    let b = v.u32(at)?
+    let (power, rest) = ((b >> 23) & 0xff, b & 0x7fffff)
+    if power == 0 { return 0.0 }
+    let wide = std.f64.from_bits((power + 896) << 52 | rest << 29)
+    if b >> 31 == 1 { -wide } else { wide }
+}
+
+fn signed(n: u64) -> i64 { if n >= 0x80000000 { n.to_i64() - 0x100000000 } else { n.to_i64() } }
+
+/// Letters as KiCad takes them: UTF-8, or Windows' Western ones.
+fn vault_words(d: [u8]) -> str {
+    if (try std.text.from_utf8_slice(d)).ok() is .Some(s) { return s.clone() }
+    western(d)
+}
+
+/// A name of at most so many letters. One with a control character is none.
+fn Vault.text(v: Vault, at: u64, most: u64) -> str {
+    if at >= v.d.len() { return "" }
+    let (end, last) = (at, std.num.min(v.d.len(), at + most))
+    while end < last && v.d[end] != 0 {
+        if v.d[end] < 0x20 || v.d[end] == 0x7f { return "" }
+        end += 1
+    }
+    while end > at && v.d[end - 1] == ' ' { end -= 1 }
+    vault_words(v.d[at..end])
+}
+
+fn Vault.shelf(v: Vault, i: u64) -> Shelf fails { Broken } {
+    if i >= v.shelves.len() { fail spoilt("vector::_M_range_check: __n (which is $i) >= this->size() (which is ${v.shelves.len()})") }
+    v.shelves[i].clone()
+}
+
+/// Reads the list of sections and finds each of them.
+fn Vault.open(mut v: Vault) fails { Broken } {
+    let n = v.d.len()
+    if n < 52 { fail spoilt("File too small for PADS binary format") }
+    v.version = v.u16(2)?
+    let foot = n - 42
+    let sign: [u8] = "{2FE18320-6448-11d1-A412-000000000000}"
+    if v.d[foot..foot + 38] != sign { fail spoilt("Invalid PADS binary footer GUID") }
+    let back = v.u32(n - 4)?
+    if back > foot || foot - back < 4 { fail spoilt("Invalid PADS binary container-item back-pointer") }
+    let count = v.u32(26)?
+    if 10 + count * 16 > n { fail spoilt("File too small for the PADS section directory") }
+    for i in 0..count {
+        let s = Shelf { rows: v.u32(10 + i * 16)?, bytes: v.u32(14 + i * 16)? }
+        if s.rows > 0 { s.stride = s.bytes / s.rows }
+        v.shelves.push(s)
+    }
+    v.lay_out(back)?
+    v.set_up()?
+}
+
+/// The size of a row where the file does not say it.
+fn Vault.page_row(v: Vault, tag: u64) -> u64 {
+    match tag {
+        41 => if v.version == 0x2017 { 180 } else { 188 }, 42 => 80, 45 => if v.version == 0x2017 { 116 } else { 124 }, 46 => if v.version <= 0x2019 { 32 } else { 40 }, 47 => 24
+        48 => if v.version <= 0x2019 { 48 } else if v.version <= 0x2022 { 856 } else { 864 }, 65 => 28, 66 => if v.version <= 0x2022 { 28 } else { 280 }, 74 => 276, _ => 0,
+    }
+}
+
+/// The next section, whole.
+fn Vault.take(mut v: Vault, tag: u64, mut at: u64, limit: u64, what: str) fails { Broken } {
+    let s = v.shelf(tag)?
+    if at + s.bytes > limit { fail spoilt("Invalid PADS $what extent") }
+    v.shelves[tag].at = at
+    v.shelves[tag].room = s.bytes
+    v.shelves[tag].live = s.rows
+    at += s.bytes
+}
+
+/// The next section, one kept in pages.
+fn Vault.take_pages(mut v: Vault, tag: u64, mut at: u64, limit: u64) fails { Broken } {
+    let size = v.shelf(tag)?.live * v.page_row(tag)
+    if at + size > limit || size > 0xffffffff { fail spoilt("Invalid PADS paged-controller extent") }
+    v.shelves[tag].at = at
+    v.shelves[tag].room = size
+    at += size
+}
+
+fn Vault.lay_out(mut v: Vault, back: u64) fails { Broken } {
+    let (at, all, foot) = (6 + v.shelves.len() * 16, v.d.len(), v.d.len() - 42)
+    let any: u64 = 1 << 62
+    for tag in 2..26u64 {
+        let s = v.shelf(tag)?
+        let row: u64 = match tag { 10 => if v.version <= 0x2022 { 100 } else { 112 }, 11 => if v.version <= 0x2024 { 16 } else { 20 }, 12 => 12, 24 => 68, _ => 0 }
+        if row != 0 && s.rows * row != s.bytes { fail spoilt("Invalid PADS flat-controller extent") }
+        if tag == 15 && s.rows * (if v.version <= 0x2019 { 20 } else { 36 }) != s.bytes { fail spoilt("Invalid PADS terminal-controller extent") }
+        v.take(tag, mut at, any, "")?
+    }
+    v.take(26, mut at, any, "")?
+    v.take(27, mut at, any, "")?
+    let list = v.shelf(26)?
+    let paged: [u64; 9] = [65, 66, 45, 46, 47, 48, 41, 42, 74]
+    let pages: u64 = 0
+    for tag in paged { if tag < v.shelves.len() { pages += v.shelves[tag].bytes } }
+    if list.bytes != list.rows * 12 || pages > list.rows { fail spoilt("Invalid PADS page-controller directory") }
+    let page = list.at + (list.rows - pages) * 12
+    for tag in paged {
+        if tag >= v.shelves.len() { continue }
+        let rows: u64 = 0
+        for _ in 0..v.shelves[tag].bytes {
+            if page + 12 > all { fail spoilt("Truncated PADS page-controller directory") }
+            rows += v.u32(page + 8)?
+            page += 12
+        }
+        if rows > 0xffffffff { fail spoilt("Invalid PADS page-controller record count") }
+        v.shelves[tag].live = rows
+    }
+    v.take(29, mut at, any, "")?
+    for tag in [41u64, 42, 45, 46, 47, 48] { v.take_pages(tag, mut at, all)? }
+    let (rules, row, live) = (v.shelf(46)?, v.page_row(46), 0u64)
+    for i in 0..rules.live { if v.u32(rules.at + i * row)? < 0x80000000 && v.u32(rules.at + i * row + 4)? != 0 { live += 1 } }
+    v.take(49, mut at, foot, "relationship-controller")?
+    if at + live * 4 > foot { fail spoilt("Invalid PADS route-rule state extent") }
+    at += live * 4
+    for tag in [51u64, 50, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64] { v.take(tag, mut at, foot, "flat-controller")? }
+    v.take_pages(65, mut at, foot)?
+    v.take_pages(66, mut at, foot)?
+    v.take(67, mut at, foot, "flat-controller")?
+    v.take(68, mut at, foot, "flat-controller")?
+    let tiers = v.shelf(69)?
+    if at + 12 + tiers.bytes > foot { fail spoilt("Invalid PADS layer-controller extent") }
+    v.shelves[69].at = at
+    v.shelves[69].live = tiers.rows
+    at += 12 + tiers.bytes
+    let _ = v.shelf(70)?
+    if at + 4 > foot { fail spoilt("Invalid PADS layer-state extent") }
+    at += 4
+    let shown = v.shelf(71)?
+    if shown.bytes < 4 || at + shown.bytes - 4 > foot { fail spoilt("Invalid PADS display-preferences extent") }
+    at += shown.bytes - 4
+    for tag in [72u64, 73] { if tag < v.shelves.len() { v.take(tag, mut at, foot, "flat-controller")? } }
+    if v.shelves.len() > 74 { v.take_pages(74, mut at, foot)? }
+    if at > back || back - at < 15 { fail spoilt("Invalid PADS post-layer database extent") }
+    let sign: [u8] = "PowerSYS"
+    if v.d[at + 4] != 8 || v.d[at + 5..at + 13] != sign { fail spoilt("Invalid PADS post-layer database header") }
+}
+
+/// The board's settings: where its zero is, and how many layers it has.
+fn Vault.set_up(mut v: Vault) fails { Broken } {
+    let (first, views) = (v.shelf(1)?, v.shelf(2)?)
+    if first.rows == 0 { fail spoilt("Invalid PADS board-setup controllers") }
+    let at = 10 + (first.rows - 1) * 16 + views.rows * 48
+    if at + 100 > v.d.len() { fail spoilt("Invalid PADS board-setup extent") }
+    let scale = v.f32(at + 56)?
+    if scale <= 0.01f32.to_f64() || scale >= 1000000.0 { fail spoilt("Invalid PADS board-setup scale") }
+    let saved = v.i32(at + 76)?
+    if saved < 0 || saved > 100000 { fail spoilt("Invalid PADS board-setup backup interval") }
+    let wide = v.i32(at + 80)?
+    if wide < 0 || wide >= 100000000 { fail spoilt("Invalid PADS board-setup display width") }
+    if v.u32(at + 84)? > 1 { fail spoilt("Invalid PADS board-setup signal-display flag") }
+    let (high, across) = (v.i32(at + 92)?, v.i32(at + 96)?)
+    if across <= 100000 || across > high || high >= 100000000 { fail spoilt("Invalid PADS board-setup reference-text size") }
+    v.base = at
+    v.p.basic = true
+    v.p.x0 = v.i32(at + 60)?.to_f64()
+    v.p.y0 = v.i32(at + 64)?.to_f64()
+    let layers = v.u32(at + 16)?
+    if layers < 1 || layers > 64 { fail spoilt("Invalid PADS maximum-layer field") }
+    v.p.layers = layers.to_i64()
+}
+
+/// The place of a byte in a section that is written from its middle on, `turn` bytes from the start.
+fn Shelf.ring(s: Shelf, turn: u64, stride: u64, row: u64, field: u64) -> u64 fails { Broken } {
+    if s.bytes == 0 || row >= s.rows || field >= stride { fail spoilt("Invalid PADS circular-controller record access") }
+    s.at + (turn + row * stride + field) % s.bytes
+}
+
+fn Vault.ring_u32(v: Vault, s: Shelf, turn: u64, stride: u64, row: u64, field: u64) -> u64 fails { Broken } {
+    let out: u64 = 0
+    for i in 0..4u64 { out |= v.u8(s.ring(turn, stride, row, field + i)?)? << (8 * i) }
+    out
+}
+fn Vault.ring_i32(v: Vault, s: Shelf, turn: u64, stride: u64, row: u64, field: u64) -> i64 fails { Broken } { signed(v.ring_u32(s, turn, stride, row, field)?) }
+
+fn Vault.ring_text(v: Vault, s: Shelf, turn: u64, stride: u64, row: u64, field: u64, most: u64) -> str fails { Broken } {
+    let out: Vec<u8> = []
+    for i in 0..most {
+        let c = v.d[s.ring(turn, stride, row, field + i)?]
+        if c == 0 { break }
+        out.push(c)
+    }
+    vault_words(out)
+}
+
+test "what a binary PADS file is" {
+    assert is_binary_pads([0, 0xff, 0x27, 0x20]) && !is_binary_pads([0, 0xff, 0x23, 0x20]) && !is_binary_pads([0, 0xff])
+    let v = Vault.new([0, 0, 0x80, 0x3f, 0xff, 0xff, 0xff, 0xff, 'a', ' ', 0])
+    assert v.f32(0)? == 1.0 && v.i32(4)? == -1 && v.text(8, 9) == "a" && (try v.u32(8)).ok().is_none()
+    let short = Vault.new([0, 0xff, 0x27, 0x20])
+    let said = ""
+    short.open() catch { Broken { what } => { said = what.clone() } }
+    assert said == "Error parsing PADS binary file: File too small for PADS binary format"
+}

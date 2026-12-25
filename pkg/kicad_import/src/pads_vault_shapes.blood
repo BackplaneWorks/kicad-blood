@@ -1,0 +1,296 @@
+namespace kicad_import
+
+// Outlines, drawings, copper, keepouts, dimensions, texts and layers of a binary PADS file.
+
+const RUN_TURN: u64 = 68
+
+fn Vault.run_row(v: Vault) -> u64 { if v.version <= 0x2022 { 100 } else { 112 } }
+fn Vault.run_spot(v: Vault) -> u64 { if v.version <= 0x2022 { 72 } else { 88 } }
+fn Vault.piece_row(v: Vault) -> u64 { if v.version <= 0x2024 { 16 } else { 20 } }
+
+/// Finds the drawings. What belongs to one stands in the row after its name.
+fn Vault.read_runs(mut v: Vault) fails { Broken } {
+    let s = v.shelf(10)?
+    let (row, name_at): (u64, u64) = (v.run_row(), if v.version <= 0x2022 { 32 } else { 44 })
+    if s.rows * row != s.bytes { fail spoilt("Invalid PADS drawing-controller extent") }
+    for i in 0..s.rows {
+        let name = v.ring_text(s, RUN_TURN, row, i, name_at, row - name_at)?
+        if name.is_empty() || v.runs.contains(name) { continue }
+        let next = (i + 1) % s.rows
+        v.runs.insert(name.clone(), VaultRun {
+            piece: v.ring_i32(s, RUN_TURN, row, next, 8)?, corner: v.ring_i32(s, RUN_TURN, row, next, 12)?, arc: v.ring_i32(s, RUN_TURN, row, next, 16)?
+            pieces: v.ring_i32(s, RUN_TURN, row, next, 24)?, kind: v.ring_u32(s, RUN_TURN, row, next, 28)? & 0xffff, row: i
+        })
+        v.run_names.push(name)
+    }
+    v.run_names.sort()
+}
+
+/// Where a drawing's own zero is.
+fn Vault.run_origin(v: Vault, r: VaultRun) -> (i64, i64) fails { Broken } {
+    let s = v.shelf(10)?
+    (v.ring_i32(s, RUN_TURN, v.run_row(), r.row, v.run_spot())?, v.ring_i32(s, RUN_TURN, v.run_row(), r.row, v.run_spot() + 4)?)
+}
+
+/// A piece's width, corners, kind and layer. The last two stand in the row after it.
+fn Vault.piece_at(v: Vault, i: u64) -> (i64, i64, u64, i64) fails { Broken } {
+    let (s, row) = (v.shelf(11)?, v.piece_row())
+    let turn = s.bytes + 8 - row
+    if s.rows == 0 || s.bytes == 0 { fail spoilt("Invalid PADS circular-controller record access") }
+    let next = (i + 1) % s.rows
+    (v.ring_i32(s, turn, row, i, row - 8)?, v.ring_i32(s, turn, row, i, row - 4)?, v.u8(s.ring(turn, row, next, 0)?)?, v.u8(s.ring(turn, row, next, 1)?)?.to_i64())
+}
+
+/// A corner and its arc's number, -1 without one.
+fn Vault.corner_at(v: Vault, i: u64) -> (i64, i64, i64) fails { Broken } {
+    let at = v.shelf(12)?.at + i * 12
+    (v.i32(at)?, v.i32(at + 4)?, v.i32(at + 8)?)
+}
+
+/// The corners of a piece, from the drawing's zero on.
+fn Vault.corners_of(v: Vault, r: VaultRun, first: u64, count: u64, zero: (i64, i64), what: str) -> Vec<PadsPoint> fails { Broken } {
+    let arcs = v.shelf(13)?
+    let out: Vec<PadsPoint> = []
+    let was: (i64, i64, i64) = (0, 0, -1)
+    for i in 0..count {
+        let c = v.corner_at(first + i)?
+        let q = PadsPoint { x: (c.0 + zero.0).to_f64(), y: (c.1 + zero.1).to_f64() }
+        if i > 0 && was.2 >= 0 {
+            // An arc is kept as the box round its whole circle.
+            if r.arc < 0 || r.arc + was.2 >= arcs.rows.to_i64() || arcs.rows * 20 != arcs.bytes { fail spoilt("Invalid PADS $what arc range") }
+            let at = arcs.at + (r.arc + was.2).to_u64() * 20
+            let (x0, y0, x1, y1) = (v.i32(at)?.to_f64(), v.i32(at + 4)?.to_f64(), v.i32(at + 8)?.to_f64(), v.i32(at + 12)?.to_f64())
+            let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+            q.arc = true
+            q.cx = x + zero.0.to_f64()
+            q.cy = y + zero.1.to_f64()
+            q.radius = (x1 - x0) / 2.0
+            q.sweep = std.f64.atan2(c.1.to_f64() - y, c.0.to_f64() - x) * 180.0 / PI - std.f64.atan2(was.1.to_f64() - y, was.0.to_f64() - x) * 180.0 / PI
+            while q.sweep <= -180.0 { q.sweep += 360.0 }
+            while q.sweep > 180.0 { q.sweep -= 360.0 }
+        }
+        out.push(q)
+        was = c
+    }
+    out
+}
+
+/// The outline of the board and the free drawings.
+fn Vault.read_drawings(mut v: Vault) fails { Broken } {
+    let (pieces, corners, arcs) = (v.shelf(11)?, v.shelf(12)?, v.shelf(13)?)
+    for edge in [true, false] {
+        if !edge && arcs.bytes != arcs.rows * 20 { fail spoilt("Invalid PADS graphic-controller framing") }
+        let what = if edge { "board-outline" } else { "graphic" }
+        for name in v.run_names.clone() {
+            let r = v.runs.lookup(name) ?? continue
+            if r.kind != (if edge { 1 } else { 0 }) || (!edge && !name.starts_with("DRW")) || r.pieces <= 0 || r.piece < 0 || r.corner < 0 { continue }
+            if (r.piece + r.pieces).to_u64() > pieces.rows { fail spoilt("Invalid PADS $what piece range") }
+            let zero = v.run_origin(r)?
+            let at = r.corner.to_u64()
+            for i in 0..r.pieces {
+                let (wide, count, kind, layer) = v.piece_at((r.piece + i).to_u64())?
+                if count < 1 || at + count.to_u64() > corners.rows {
+                    fail spoilt(if edge { "Invalid PADS board-outline vertex range" } else { "Invalid PADS graphic vertex range ($name piece $i, start $at, corners $count, count ${corners.rows})" })
+                }
+                let d = PadsShape { layer, width: wide.to_f64(), points: [] }
+                if !edge && kind == 2 && count == 2 {
+                    let (a, b) = (v.corner_at(at)?, v.corner_at(at + 1)?)
+                    d.points.push(whole_circle((a.0 + b.0).to_f64() / 2.0 + zero.0.to_f64(), (a.1 + b.1).to_f64() / 2.0 + zero.1.to_f64(), std.f64.hypot((b.0 - a.0).to_f64(), (b.1 - a.1).to_f64()) / 2.0))
+                } else { d.points = v.corners_of(r, at, count.to_u64(), zero, what)? }
+                at += count.to_u64()
+                if edge { v.p.edges.push(d) } else { v.p.drawings.push(d) }
+            }
+        }
+    }
+}
+
+/// The corners of a drawing's first piece when it closes, or the ends of a circle's width.
+fn Vault.loop_of(v: Vault, r: VaultRun) -> (Vec<(i64, i64)>, bool) fails { Broken } {
+    let none: Vec<(i64, i64)> = []
+    if r.pieces < 1 || r.piece < 0 { return (none, false) }
+    let count = v.piece_at(r.piece.to_u64())?.1
+    let rows = v.shelf(12)?.rows.to_i64()
+    if count == 2 {
+        if r.corner < 0 || r.corner + 1 >= rows { return (none, false) }
+        let (a, b) = (v.corner_at(r.corner.to_u64())?, v.corner_at(r.corner.to_u64() + 1)?)
+        return (if a.0 == b.0 && a.1 == b.1 { none } else { [(a.0, a.1), (b.0, b.1)] }, false)
+    }
+    if count < 4 || count > 81 || r.corner < 0 || r.corner + count > rows { return (none, false) }
+    let out: Vec<(i64, i64)> = []
+    for i in 0..count { let c = v.corner_at((r.corner + i).to_u64())?; out.push((c.0, c.1)) }
+    let last = out[out.len() - 1]
+    if last != out[0] { return (none, false) }
+    (out[0..out.len() - 1].to_vec(), true)
+}
+
+/// A circle as so many corners.
+fn many_corners(cx: f64, cy: f64, radius: f64, n: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for i in 0..n { let a = 2.0 * PI * i.to_f64() / n.to_f64(); out.push((nearest(cx + radius * std.f64.cos(a)), nearest(cy + radius * std.f64.sin(a)))) }
+    out
+}
+fn circle_over(a: (i64, i64), b: (i64, i64), n: i64) -> Vec<(i64, i64)> {
+    many_corners((a.0 + b.0).to_f64() / 2.0, (a.1 + b.1).to_f64() / 2.0, std.f64.hypot((b.0 - a.0).to_f64(), (b.1 - a.1).to_f64()) / 2.0, n)
+}
+fn pads_points(some: [(i64, i64)], zero: (i64, i64)) -> Vec<PadsPoint> {
+    let out: Vec<PadsPoint> = []
+    for q in some { out.push(PadsPoint { x: (q.0 + zero.0).to_f64(), y: (q.1 + zero.1).to_f64() }) }
+    out
+}
+
+fn Vault.read_copper(mut v: Vault) fails { Broken } {
+    if v.version <= 0x2022 { return }
+    let (drawn, pieces, corners) = (v.shelf(10)?, v.shelf(11)?, v.shelf(12)?)
+    if drawn.stride != 112 || pieces.stride != v.piece_row() || corners.stride != 12 { fail spoilt("Invalid PADS copper-shape controller framing") }
+    for name in v.run_names.clone() {
+        let r = v.runs.lookup(name) ?? continue
+        if name.len() < 4 || !name.starts_with("DRW") || r.kind != 3 || r.piece < 0 || r.piece.to_u64() >= pieces.rows { continue }
+        let zero = v.run_origin(r)?
+        let some = v.loop_of(r)?
+        if some.0.is_empty() { continue }
+        let (wide, _, _, layer) = v.piece_at(r.piece.to_u64())?
+        v.p.copper.push(PadsShape { layer, width: wide.to_f64(), closed: true, filled: true, points: pads_points(if some.1 { some.0.clone() } else { circle_over(some.0[0], some.0[1], 32) }, zero) })
+    }
+}
+
+fn Vault.read_keepouts(mut v: Vault) fails { Broken } {
+    if v.version <= 0x2022 { return }
+    let (s, corners) = (v.shelf(10)?, v.shelf(12)?)
+    if s.stride < 112 || corners.stride < 12 { fail spoilt("Invalid PADS keepout-controller framing") }
+    for name in v.run_names.clone() {
+        let r = v.runs.lookup(name) ?? continue
+        if r.kind != 10 { continue }
+        let zero = v.run_origin(r)?
+        let k = PadsKeepout { name: "Keepout", points: [], layers: [], no_tracks: true, no_vias: true, no_copper: true }
+        let some = v.loop_of(r)?
+        if some.1 { k.points = pads_points(some.0, zero) } else {
+            // A circle only by the box round it.
+            let (x0, y0) = (v.ring_i32(s, RUN_TURN, 112, r.row, 96)? - zero.0, v.ring_i32(s, RUN_TURN, 112, r.row, 100)? - zero.1)
+            let (x1, y1) = (v.ring_i32(s, RUN_TURN, 112, r.row, 104)? - zero.0, v.ring_i32(s, RUN_TURN, 112, r.row, 108)? - zero.1)
+            if x1 <= x0 || x1 - x0 != y1 - y0 { continue }
+            k.points = pads_points(many_corners((x0 + x1).to_f64() / 2.0, (y0 + y1).to_f64() / 2.0, (x1 - x0).to_f64() / 2.0, 32), zero)
+        }
+        v.p.keepouts.push(k)
+    }
+}
+
+fn Vault.read_pours(mut v: Vault) fails { Broken } {
+    let (s, pieces, corners) = (v.shelf(52)?, v.shelf(53)?, v.shelf(54)?)
+    if s.bytes != s.rows * 88 || pieces.bytes != pieces.rows * 16 || corners.bytes != corners.rows * 8 { fail spoilt("Invalid PADS copper-pour controller framing") }
+    for i in 0..s.rows {
+        let at = s.at + i * 88
+        let name = v.text(at + 70, 14)
+        if v.u8(at + 87)? != 0x32 || !name.starts_with("POR") { continue }
+        let zero = (v.i32(at + 24)?, v.i32(at + 28)?)
+        let net = if v.by_row.lookup(v.u32(at + 12)?) is .Some(n) { v.nets[n].clone() } else { "" }
+        let (first, corner) = (v.u32(at)?, v.u32(at + 4)?)
+        for k in 0..v.u32(at + 64)? {
+            if first + k >= pieces.rows { fail spoilt("Invalid PADS copper-pour piece range") }
+            let q = pieces.at + (first + k) * 16
+            let count = v.u32(q)?
+            if count == 0 || corner > corners.rows || count > corners.rows - corner { fail spoilt("Invalid PADS copper-pour vertex range") }
+            let some: Vec<(i64, i64)> = []
+            for c in corner..corner + count { some.push((v.i32(corners.at + c * 8)?, v.i32(corners.at + c * 8 + 4)?)) }
+            corner += count
+            if v.u8(q + 12)? == 0x33 && count == 2 { some = circle_over((some[0].0 + zero.0, some[0].1 + zero.1), (some[1].0 + zero.0, some[1].1 + zero.1), 48); v.p.pours.push(vault_pour(name, net, pads_points(some, (0, 0)), v.i32(q + 8)?, v.u8(q + 13)?)); continue }
+            v.p.pours.push(vault_pour(name, net, pads_points(some, zero), v.i32(q + 8)?, v.u8(q + 13)?))
+        }
+    }
+}
+
+fn vault_pour(owner: str, net: str, move points: Vec<PadsPoint>, wide: i64, layer: u64) -> PadsPour {
+    PadsPour { name: "", net: net.clone(), layer: layer.to_i64(), priority: 0, width: wide.to_f64(), points, cutout: false, owner: owner.clone() }
+}
+
+fn Vault.read_dimensions(mut v: Vault) fails { Broken } {
+    if v.version <= 0x2022 { return }
+    let (s, rows) = (v.shelf(10)?, v.shelf(12)?.rows.to_i64())
+    for i in 0..s.rows {
+        let name = v.ring_text(s, RUN_TURN, 112, i, 44, 24)?
+        if name.len() < 4 || !name.starts_with("DIM") { continue }
+        let r = v.runs.lookup(name) ?? continue
+        if r.corner < 0 || r.corner + 4 >= rows { continue }
+        let (a, b, bar) = (v.corner_at(r.corner.to_u64())?, v.corner_at(r.corner.to_u64() + 2)?, v.corner_at(r.corner.to_u64() + 4)?)
+        let flat = std.f64.abs((b.0 - a.0).to_f64()) > std.f64.abs((b.1 - a.1).to_f64())
+        v.p.dimensions.push(PadsDimension { a: (a.0.to_f64(), a.1.to_f64()), b: (b.0.to_f64(), b.1.to_f64()), bar: (if flat { bar.1 } else { bar.0 }).to_f64(), flat })
+    }
+}
+
+fn Vault.read_texts(mut v: Vault) fails { Broken } {
+    let (s, words) = (v.shelf(8)?, v.shelf(9)?)
+    if s.rows == 0 { return }
+    let good = (words.bytes == 0 && words.rows == 0) || (words.stride == 1 && words.bytes == words.rows)
+    if (s.stride != 64 && s.stride != 72) || s.at + 36 < s.stride || !good || words.at != s.at + s.bytes { fail spoilt("Invalid PADS text-controller framing") }
+    let turn = s.stride - 36
+    let base = s.at - turn
+    if !v.holds(base, s.bytes + turn) || !v.holds(words.at, words.bytes) { fail spoilt("Invalid PADS text-controller extent") }
+    for i in 0..v.parts.len() { if v.parts[i].first_text >= 0 { v.read_labels(i, s, base)? } }
+    let end = words.at + words.bytes
+    for i in 0..s.rows {
+        let (at, more) = (base + i * s.stride + turn, base + (i + 1) * s.stride)
+        if v.u16(more + 4)? != 0xfffe || v.u32(more + 12)? != 0 { continue }
+        if s.stride == 72 { if v.u32(more + 28)? != 0x49000000 { continue } }
+        let on = v.u32(more + 24)?
+        let (high, pen) = (v.i32(at)?, v.i32(at + 4)?)
+        if on >> 16 != 0x20 || high <= 0 || pen <= 0 { continue }
+        let first = words.at + v.u32(more + 8)?
+        if first >= end { continue }
+        if first != words.at { if v.d[first - 1] != 0 { continue } }
+        let stop = first
+        while stop < end && v.d[stop] >= 0x20 && v.d[stop] < 0x7f { stop += 1 }
+        if stop == first { continue }
+        if stop < end { if v.d[stop] != 0 { continue } }
+        let text = v.text(first, end - first)
+        if text.is_empty() { continue }
+        v.p.texts.push(PadsText {
+            text, x: v.i32(at + 8)?.to_f64(), y: v.i32(at + 12)?.to_f64(), high: high.to_f64(), pen: pen.to_f64(), layer: (on & 0xff).to_i64(), turn: vault_angle(v.i32(at + 16)?), mirror: v.u32(at + 20)? != 0, across: "", down: ""
+        })
+    }
+}
+
+/// The part's texts, each of which says where the next one is.
+fn Vault.read_labels(mut v: Vault, part: u64, s: Shelf, base: u64) fails { Broken } {
+    let n = v.parts[part].first_text.to_u64()
+    if n >= s.rows { fail spoilt("Invalid PADS placement field-presentation link") }
+    let met: Set<u64> = Set.new()
+    while true {
+        if !met.insert(n) { fail spoilt("Cyclic PADS placement field-list link") }
+        if n >= s.rows { fail spoilt("Invalid PADS placement field-list link") }
+        let (at, more) = (base + n * s.stride + s.stride - 36, base + (n + 1) * s.stride)
+        let looks = v.u32(more + 24)?
+        let kind = (looks >> 16) & 0xff
+        let l = PadsLabel { shown: kind & 0x20 != 0, x: v.i32(at + 8)?.to_f64(), y: v.i32(at + 12)?.to_f64(), turn: vault_angle(v.i32(at + 16)?), high: v.i32(at)?.to_f64(), pen: v.i32(at + 4)?.to_f64() }
+        if looks & 0x11000000 != 0x11000000 { l.across = "LEFT"; l.down = if looks & 0x20000000 != 0 { "UP" } else { "DOWN" } }
+        l.name = if kind & 0x1f == 3 { "Part Type" } else if kind & 0x1f == 2 { "Ref.Des." } else { "" }
+        if !l.name.is_empty() { v.p.parts[part].labels.push(l) }
+        let to = v.u32(more + 12)?
+        if to >> 24 == 0x16 {
+            if to & 0xffffff != part { fail spoilt("Mismatched PADS placement field-list owner") }
+            return
+        }
+        if to >> 24 != 8 { fail spoilt("Invalid PADS placement field-list terminator") }
+        n = to & 0xffffff
+    }
+}
+
+/// The layers. What each is for stands at the end of the row before it.
+fn Vault.read_tiers(mut v: Vault) fails { Broken } {
+    let s = v.shelf(69)?
+    if s.stride != 128 && s.stride != 136 && s.stride != 152 { fail spoilt("Invalid PADS layer-stackup stride") }
+    let base = v.tiers_at()?
+    if base == 0 { fail spoilt("Missing PADS layer-stackup framing") }
+    for i in 0..s.live {
+        let at = base + i * s.stride
+        let code = if i > 0 { v.u32(at - 4)? } else { 0 }
+        if code > 6 { fail spoilt("Invalid PADS serialized layer type") }
+        let job = match code { 0 => Job.Unassigned, 1 => Job.Copper, 2 => Job.Drill, 3 => Job.Silk, 4 => Job.Paste, 5 => Job.Mask, _ => Job.Assembly }
+        v.ways.push(v.i32(at + 32)?)
+        v.tiers.push(PadsLayer { number: i.to_i64(), name: v.text(at, 24), job, copper: code == 1, thick: v.i32(at + 52)?.to_f64(), foil: v.i32(at + 56)?.to_f64(), constant: v.f32(at + 60)? })
+    }
+}
+
+test "a circle over two points" {
+    let some = circle_over((0, 0), (200, 0), 32)
+    assert some.len() == 32 && some[0] == (200, 0) && some[8] == (100, 100) && some[16] == (0, 0)
+    assert pads_points([(1, 2)], (10, 20))[0].y == 22.0
+}
