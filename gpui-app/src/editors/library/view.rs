@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     canvas::{Marker, Scene, Viewport},
-    editors::{footprint_editor::{self, FootprintKind}, symbol_editor::{self, OWN_FIELDS, SymbolKind}},
+    editors::{footprint_editor::{self, FootprintKind}, pad_shapes, symbol_editor::{self, OWN_FIELDS, SymbolKind}},
     theme::{Theme, layer_color},
     ui::icons::{icon, icon_button, tooltip},
 };
@@ -76,6 +76,8 @@ pub struct LibraryEditor {
     unit: Unit,
     selected: BTreeSet<u64>,
     tool: Tool,
+    /// The pad whose shapes are being drawn.
+    pad: Option<pad_shapes::Apart>,
     /// Where new footprint drawings go.
     layer: &'static str,
     /// What the numbering tool gives next.
@@ -138,6 +140,7 @@ impl LibraryEditor {
             unit: Unit { number: 1, style: 1 },
             selected: BTreeSet::new(),
             tool: Tool::Select,
+            pad: None,
             layer: "F.SilkS",
             next: "1".into(),
             points: vec![],
@@ -532,6 +535,10 @@ impl LibraryEditor {
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         self.commit_field(cx);
+        // As in KiCad, what is saved is the finished pad.
+        if self.pad.is_some() {
+            self.finish_pad(cx);
+        }
         let r = self.doc.save(self.conflict);
         self.conflict = r.is_err() && !self.conflict && self.doc.path.exists();
         let r = r.map_err(|e| if self.conflict { format!("{e}. Save again to overwrite it.") } else { e });
@@ -556,8 +563,49 @@ impl LibraryEditor {
         self.still_there(cx);
     }
 
+    /// The selected pad comes apart into drawings, or the one that did takes them back.
+    pub fn edit_pad(&mut self, cx: &mut Context<Self>) {
+        if self.pad.is_some() {
+            return self.finish_pad(cx);
+        }
+        let pad = self.selected.first().filter(|_| self.selected.len() == 1).copied();
+        let made = self.edit(cx, |cell| pad_shapes::take_apart(cell, pad.ok_or("Select one pad first")? as usize));
+        if let Some(apart) = made {
+            self.selected.clear();
+            self.set_tool(Tool::Select, cx);
+            if let Some(pad) = self.pad_of(&apart.pad) {
+                self.layer = pad_shapes::layer(pad);
+            }
+            self.pad = Some(apart);
+            self.sync(cx);
+        }
+    }
+    fn finish_pad(&mut self, cx: &mut Context<Self>) {
+        let Some(apart) = self.pad.take() else { return };
+        self.set_tool(Tool::Select, cx);
+        let made = self.edit(cx, |cell| pad_shapes::put_together(cell, &apart));
+        if let Some(count) = made {
+            let at = self.cell().and_then(|c| c.items().iter().position(|n| n.key() == "pad" && pad_shapes::identity(n).as_ref() == Some(&apart.pad)));
+            self.selected = at.map(|i| id(0, i)).into_iter().collect();
+            self.message = Some(match count {
+                0 => format!("Nothing on {} touches the pad, so it stays as it is", self.layer),
+                1 => "The pad has taken in one drawing".into(),
+                n => format!("The pad has taken in {n} drawings"),
+            });
+            self.sync(cx);
+        }
+    }
+    fn pad_of(&self, name: &str) -> Option<&Sexpr> {
+        self.cell()?.all("pad").find(|p| pad_shapes::identity(p).as_deref() == Some(name))
+    }
+
     /// Undo can take away the symbol or the unit on screen.
     fn still_there(&mut self, cx: &mut Context<Self>) {
+        // Or put the shapes back into the pad.
+        if let Some(apart) = self.pad.take() {
+            let still = |p: &&Sexpr| p.get("primitives").is_none_or(|p| p.items()[1..].iter().all(|g| matches!(g.key(), "gr_bbox" | "gr_vector")));
+            self.pad = self.pad_of(&apart.pad).filter(still).is_some().then_some(apart);
+        }
         let parts = self.doc.parts();
         if !parts.iter().any(|p| p.0 == self.current) {
             self.show(parts.last().map_or(0, |p| p.0), cx);
@@ -859,6 +907,11 @@ impl LibraryEditor {
         let at = format!("X {:.3}   Y {:.3}   Grid {} mm (N)", x + 0., y * self.kind.y() + 0., self.view.grid_mm);
         let hint = self.tool.hint(self.points.len());
         let next = if self.tool == Tool::Number { format!(". Next: {}", self.next) } else { String::new() };
+        if let Some(pad) = self.pad.as_ref().filter(|_| self.tool == Tool::Select) {
+            let pad = &pad.pad;
+            let number = self.pad_of(pad).map(|p| p.arg(0)).unwrap_or_default();
+            return format!("{at}   Drawing pad {number}: shapes on {} that touch it become part of it. Ctrl+E when done", pad_shapes::layer(self.pad_of(pad).unwrap_or(&Sexpr::List(vec![]))));
+        }
         if hint.is_empty() { at } else { format!("{at}   {hint}{next}") }
     }
 
@@ -1096,6 +1149,7 @@ impl LibraryEditor {
             }
             (true, "v") => self.paste(cx),
             (true, "t") => self.open_array(cx),
+            (true, "e") if !self.doc.symbols => self.edit_pad(cx),
             (true, "f") if shift => self.open_import(cx),
             (true, "a") => {
                 self.selected = self.scene.items().iter().map(|i| i.id).filter(|i| *i != 0).collect();
@@ -1643,6 +1697,18 @@ impl LibraryEditor {
             .child(button("array", Icon::Array, "Repeat in a grid", "Ctrl+T", some, |e, _, cx| e.open_array(cx)))
             .child(button("delete", Icon::Delete, "Delete", "Del", some, |e, _, cx| e.delete_selected(cx)))
             .child(button("import", Icon::Import, "Import graphics (DXF or SVG)", "Ctrl+Shift+F", true, |e, _, cx| e.open_import(cx)))
+            .when(!symbols, |d| {
+                let one = self.selected.len() == 1 && self.selected.first().and_then(|i| node(self.cell()?, *i)).is_some_and(|n| n.key() == "pad");
+                let on = self.pad.is_some();
+                let tip = if on { "Finish the pad: take in what touches it" } else { "Draw the pad's own shape" };
+                d.child(icon_button("pad-shape", Icon::Polygon, tip, "Ctrl+E", on, t).when(!on && !one, |b| b.opacity(0.35)).when(on || one, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window);
+                        this.commit_field(cx);
+                        this.edit_pad(cx);
+                    }))
+                }))
+            })
             .child(gap())
             .child(button("fit", Icon::ZoomFit, "Zoom to fit", "Home", true, |e, _, cx| e.fit(cx)))
             .child(

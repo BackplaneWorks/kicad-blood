@@ -50,7 +50,11 @@ def run(server, board):
             status, msg, kind, result = local.ask("kiapi.backplane.plan.RoutePlan", doc)
             assert status == "AS_OK" and kind == "kiapi.backplane.plan.RoutePlanResponse", msg
             assert one(result, 1) == 1 and not one(result, 7)  # Empty plan is complete.
-            assert local.ask("kiapi.backplane.openems.RunOpenEmsSim", doc)[0] == "AS_UNIMPLEMENTED"
+            # Exercise solver validation independently of available OpenCL devices.
+            for name, body in (("SetOpenEmsSettings", doc), ("RunOpenEmsSim", doc + ld(2, ld(1, "invalid")))):
+                op = "kiapi.backplane.openems." + name
+                expected = ref.ask(op, body)
+                assert expected[0] == "AS_BAD_REQUEST" and local.ask(op, body) == expected
             for name in ("SaveFootprintToLibrary", "ReplicateLayout"):
                 assert local.ask("kiapi.backplane." + name, doc)[0] != "AS_UNHANDLED"
             check(GET)

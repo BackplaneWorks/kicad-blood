@@ -1,0 +1,283 @@
+/// `kicad-cli pcb assembly`: a manifest of boards, STEP parts and further manifests as one STEP file, or which of them touch
+/// (`pcbnew/assembly`, `PCBNEW_JOBS_HANDLER::JobBoardAssembly`).
+namespace kicad_cli.assembly_job
+
+const BAD_ARGS: u8 = 1
+const BAD_INPUT: u8 = 3
+const NO_OUTPUT: u8 = 4
+const VIOLATIONS: u8 = 5
+const DEEPEST: u64 = 32
+
+/// What KiCad throws.
+struct Thrown { why: str }
+/// KiCad may do something here that this file does not know.
+struct Unknown {}
+
+struct Part { id: str, source: str, kind: str, at: pcbnew.assembly.Pose }
+struct Mate {
+    id: str, kind: str, first: str, second: str, clearance: f64, opposing: bool
+    at: [pcbnew.assembly.Vec3; 2], axes: [pcbnew.assembly.Vec3; 2]
+}
+struct Manifest { name: str, anchor: str, base: str, parts: Vec<Part>, mates: Vec<Mate>, bad: bool }
+struct Flat { name: str, parts: Vec<Part>, apart: Vec<(str, str, f64)> }
+
+/// Runs the command. None where only KiCad can answer; nothing is printed or written then.
+pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (input, output, check) = ("", "", false)
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if !name.starts_with("-") { input = name; continue }
+        if name == "--check" { check = true; continue }
+        if name.starts_with("--output=") { output = name[9..name.len()].clone(); continue }
+        if name != "-o" && name != "--output" { return .None }
+        if i < args.len() && !args[i].starts_with("-") { output = args[i].clone(); i += 1 }
+    }
+    let there = (try std.sys.Fs.stat(input)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
+    if !there || (!check && output.is_empty()) { return .Some(BAD_ARGS) }
+    let flat = flatten(input) catch {
+        Thrown { why } => {
+            std.sys.Stdio.eprintln(why)
+            return .Some(BAD_INPUT)
+        }
+        Unknown {} => return .None
+    }
+    if amiss(flat.parts) is .Some(why) {
+        if !check { return .Some(NO_OUTPUT) }
+        std.sys.Stdio.eprintln(why)
+        return .Some(BAD_INPUT)
+    }
+    if flat.parts.is_empty() { return if check { .Some(0) } else { .None } }
+    let steps: Vec<str> = []
+    let ids: Vec<str> = []
+    let places: Vec<pcbnew.assembly.Pose> = []
+    for p in flat.parts {
+        steps.push((if p.kind == "board" { kicad_cli.multiboard.board_step(p.source, p.id) } else { part_step(p.source) }) ?? return .None)
+        ids.push(p.id.clone())
+        places.push(p.at)
+    }
+    if !check { return .Some(if kicad_cli.multiboard.write_step(flat.name, ids, steps, places, output) { 0u8 } else { NO_OUTPUT }) }
+    let solids: Vec<kicad_cli.step.Solid> = []
+    for k in 0..steps.len() { solids.push(kicad_cli.multiboard.placed_solid(steps[k], places[k])) }
+    let said = ""
+    for a in 0..solids.len() {
+        for b in a + 1..solids.len() {
+            let least = 0.0
+            for (x, y, mm) in flat.apart { if (x == ids[a] && y == ids[b]) || (x == ids[b] && y == ids[a]) { least = std.f64.max(least, mm) } }
+            let hit = kicad_cli.step.touching(solids[a], solids[b])
+            // How far they are apart is only known to be nothing or more than allowed.
+            if hit == .Yes { said.push("Assembly collision: ${ids[a]} / ${ids[b]} (0.000000 mm)\n") } else if hit == .Unsure || kicad_cli.step.touching(solids[a], solids[b], least) != .No { return .None }
+        }
+    }
+    if said.is_empty() { return .Some(0) }
+    std.sys.Stdio.eprintln(said[0..said.len() - 1].clone())
+    .Some(VIOLATIONS)
+}
+
+/// A STEP file in millimetres.
+fn part_step(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let flat = text.replace(" ", "").replace("\r", "").replace("\n", "").upper()
+    if !flat.contains("SI_UNIT(.MILLI.,.METRE.)") || flat.contains("SI_UNIT($,.METRE.)") || flat.contains("SI_UNIT(.CENTI.,.METRE.)") || flat.contains("'INCH'") || flat.contains("'FOOT'") { return .None }
+    .Some(text)
+}
+
+/// `ASSEMBLY_MANIFEST::Validate( true )` on what is left of the instances.
+fn amiss(parts: [Part]) -> Option<str> needs { std.sys.Fs } {
+    let ids: Set<str> = Set.new()
+    for p in parts {
+        if !ids.insert(p.id.clone()) { return .Some("duplicate or empty instance id: ${p.id}") }
+        if !(std.sys.Fs.exists(p.source) ?? false) { return .Some("missing source: ${p.source}") }
+    }
+    .None
+}
+
+fn flatten(input: str) -> Flat needs { std.sys.Fs } fails { Thrown, Unknown } {
+    let top = std.path.resolve(input) catch { _ => fail Unknown {} }
+    let m = load(top)?
+    let out = Flat { name: m.name.clone(), parts: [], apart: [] }
+    let active: Set<str> = Set.new()
+    flatten_into(m, "", pcbnew.assembly.Pose {}, mut out, mut active, 0)?
+    out
+}
+
+fn flatten_into(m: Manifest, prefix: str, parent: pcbnew.assembly.Pose, mut out: Flat, mut active: Set<str>, depth: u64) needs { std.sys.Fs } fails { Thrown, Unknown } {
+    if depth > DEEPEST { fail Thrown { why: "nested assembly depth exceeds 32" } }
+    let parts = mated(m)?
+    for p in parts {
+        let at = pcbnew.assembly.compose_pose(parent, p.at)
+        let id = if prefix.is_empty() { p.id.clone() } else { "$prefix/${p.id}" }
+        let source = std.path.resolve(if std.path.is_abs_in(std.path.host_flavor(), p.source) { p.source.clone() } else { kicad_cli.paths.join(m.base, p.source) }) catch { _ => fail Unknown {} }
+        if p.kind != "assembly" {
+            out.parts.push(Part { id, source, kind: p.kind.clone(), at })
+            continue
+        }
+        if !active.insert(source.clone()) { fail Thrown { why: "nested assembly cycle at: ${p.source}" } }
+        flatten_into(load(source)?, id, at, mut out, mut active, depth + 1)?
+        let _ = active.remove(source)
+    }
+    // A clearance between two assemblies holds for all that is in them.
+    for x in m.mates {
+        if x.clearance <= 0.0 { continue }
+        let one = if prefix.is_empty() { x.first.clone() } else { "$prefix/${x.first}" }
+        let two = if prefix.is_empty() { x.second.clone() } else { "$prefix/${x.second}" }
+        for a in out.parts {
+            if a.id != one && !a.id.starts_with("$one/") { continue }
+            for b in out.parts { if b.id == two || b.id.starts_with("$two/") { out.apart.push((a.id.clone(), b.id.clone(), x.clearance)) } }
+        }
+    }
+}
+
+/// `ApplyAssemblyMates`
+fn mated(m: Manifest) -> Vec<Part> fails { Thrown } {
+    let never = "nested assembly mates could not be applied"
+    if m.bad { fail Thrown { why: never } }
+    let parts: Vec<Part> = []
+    let where: Map<str, u64> = Map.new()
+    for p in m.parts {
+        where.insert(p.id.clone(), parts.len())
+        parts.push(p.clone())
+    }
+    let pending: Set<str> = Set.new()
+    for x in m.mates { if !pending.insert(x.second.clone()) { fail Thrown { why: never } } }
+    while !pending.is_empty() {
+        let more = false
+        for x in m.mates {
+            if !pending.contains(x.second) || pending.contains(x.first) { continue }
+            let one = parts[where.lookup(x.first) ?? 0].at
+            let k = where.lookup(x.second) ?? 0
+            let two = parts[k].at
+            if x.kind == "axis" {
+                let goal = unit(pcbnew.assembly.rotate_vec(x.axes[0], one.rot))?
+                if x.opposing { goal = pcbnew.assembly.vec3(-goal.x, -goal.y, -goal.z) }
+                let turn = aligned(pcbnew.assembly.rotate_vec(x.axes[1], two.rot), goal)?
+                two.rot = pcbnew.assembly.compose_pose(pcbnew.assembly.Pose { rot: turn }, pcbnew.assembly.Pose { rot: two.rot }).rot
+            }
+            two.pos = pcbnew.assembly.sub3(pcbnew.assembly.add3(one.pos, pcbnew.assembly.rotate_vec(x.at[0], one.rot)), pcbnew.assembly.rotate_vec(x.at[1], two.rot))
+            parts[k].at = two
+            let _ = pending.remove(x.second)
+            more = true
+        }
+        if !more { fail Thrown { why: never } }
+    }
+    parts
+}
+
+fn dot(a: pcbnew.assembly.Vec3, b: pcbnew.assembly.Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn cross(a: pcbnew.assembly.Vec3, b: pcbnew.assembly.Vec3) -> pcbnew.assembly.Vec3 { pcbnew.assembly.vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn size(a: pcbnew.assembly.Vec3) -> f64 { std.f64.sqrt(dot(a, a)) }
+fn unit(a: pcbnew.assembly.Vec3) -> pcbnew.assembly.Vec3 fails { Thrown } {
+    let n = size(a)
+    if n <= 1.0e-12 { fail Thrown { why: "mate axis must be nonzero" } }
+    pcbnew.assembly.vec3(a.x / n, a.y / n, a.z / n)
+}
+
+/// The turn, in degrees, that takes one direction to another.
+fn aligned(from: pcbnew.assembly.Vec3, to: pcbnew.assembly.Vec3) -> pcbnew.assembly.Vec3 fails { Thrown } {
+    let (a, b) = (unit(from)?, unit(to)?)
+    let u = cross(a, b)
+    let c = std.f64.max(-1.0, std.f64.min(1.0, dot(a, b)))
+    let angle = std.f64.acos(c)
+    if size(u) <= 1.0e-12 {
+        if c > 0.0 { return pcbnew.assembly.vec3(0.0, 0.0, 0.0) }
+        u = cross(a, if std.f64.abs(a.x) < 0.8 { pcbnew.assembly.vec3(1.0, 0.0, 0.0) } else { pcbnew.assembly.vec3(0.0, 1.0, 0.0) })
+        angle = 3.14159265358979323846
+    }
+    u = unit(u)?
+    let (s, k) = (std.f64.sin(angle), std.f64.cos(angle))
+    let t = 1.0 - k
+    pcbnew.assembly.euler_from_basis(
+        pcbnew.assembly.vec3(t * u.x * u.x + k, t * u.x * u.y + s * u.z, t * u.x * u.z - s * u.y),
+        pcbnew.assembly.vec3(t * u.x * u.y - s * u.z, t * u.y * u.y + k, t * u.y * u.z + s * u.x),
+        pcbnew.assembly.vec3(t * u.x * u.z + s * u.y, t * u.y * u.z - s * u.x, t * u.z * u.z + k))
+}
+
+// ---- The manifest. What nlohmann::json would refuse has its own words there, so that is left to KiCad.
+
+fn load(path: str) -> Manifest needs { std.sys.Fs } fails { Thrown, Unknown } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Thrown { why: "cannot open assembly manifest: $path" } }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail Unknown {} }
+    let m = read(std.json.Value.parse(raw) catch { _ => fail Unknown {} })?
+    m.base = kicad_cli.paths.parent(path)
+    m
+}
+
+fn word(v: std.json.Value, key: str, other: Option<str>) -> str fails { Unknown } {
+    let .Some(x) = v.get_view(key) else { return if other is .Some(o) { o.clone() } else { fail Unknown {} } }
+    if x is .Str { value } { return value.clone() }
+    fail Unknown {}
+}
+
+fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Unknown } {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if !x.is_array() { fail Unknown {} }
+    for i in 0..x.len() { out.push(x.at(i) ?? fail Unknown {}) }
+    out
+}
+
+fn vector(v: std.json.Value, key: str, other: pcbnew.assembly.Vec3) -> pcbnew.assembly.Vec3 fails { Thrown, Unknown } {
+    let .Some(x) = v.get_view(key) else { return other }
+    if !x.is_array() || x.len() != 3 { fail Thrown { why: "$key must contain three values" } }
+    let n: Vec<f64> = []
+    for i in 0..3u64 { n.push((x.at_view(i) ?? fail Unknown {}).as_f64() ?? fail Unknown {}) }
+    pcbnew.assembly.vec3(n[0], n[1], n[2])
+}
+
+fn flag(v: std.json.Value, key: str) -> bool fails { Unknown } {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? fail Unknown {}
+}
+
+fn read(v: std.json.Value) -> Manifest fails { Thrown, Unknown } {
+    if !v.is_object() { fail Thrown { why: "assembly manifest must be an object" } }
+    if v.get_view("schema") is .Some(n) {
+        let k = n.as_f64() ?? fail Unknown {}
+        if k != 1.0 {
+            if k != std.f64.round(k) { fail Unknown {} }
+            fail Thrown { why: "unsupported assembly schema" }
+        }
+    }
+    let m = Manifest { name: word(v, "name", .Some(""))?, anchor: word(v, "anchor", .Some(""))?, base: "", parts: [], mates: [], bad: false }
+    let ids: Set<str> = Set.new()
+    let zero = pcbnew.assembly.vec3(0.0, 0.0, 0.0)
+    for x in list(v, "instances")? {
+        let p = Part { id: word(x, "id", .None)?, source: word(x, "source", .None)?, kind: word(x, "kind", .Some("board"))?, at: pcbnew.assembly.Pose {} }
+        if x.get_view("transform") is .Some(t) {
+            if !t.is_object() { fail Unknown {} }
+            p.at = pcbnew.assembly.Pose { pos: vector(t, "translation", zero)?, rot: vector(t, "rotation", zero)? }
+        }
+        if x.get_view("bounds") is .Some(b) {
+            if !b.is_object() { fail Unknown {} }
+            let (lo, hi) = (vector(b, "minimum", zero)?, vector(b, "maximum", zero)?)
+            if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { m.bad = true }
+        }
+        if x.get_view("connector_pins") is .Some(pins) {
+            if pins is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if values[i] is .Str { value } { if keys[i].is_empty() || value.is_empty() { m.bad = true } } else { fail Unknown {} }
+                }
+            } else { fail Unknown {} }
+        }
+        let _ = flag(x, "folded")?
+        if p.id.is_empty() || !ids.insert(p.id.clone()) || p.source.is_empty() || !(p.kind == "board" || p.kind == "part" || p.kind == "assembly") { m.bad = true }
+        m.parts.push(p)
+    }
+    if !m.anchor.is_empty() && !ids.contains(m.anchor) { m.bad = true }
+    let names: Set<str> = Set.new()
+    let up = pcbnew.assembly.vec3(0.0, 0.0, 1.0)
+    for x in list(v, "mates")? {
+        let gap = if x.get_view("clearance_mm") is .Some(n) { n.as_f64() ?? fail Unknown {} } else { 0.0 }
+        let t = Mate {
+            id: word(x, "id", .None)?, kind: word(x, "type", .Some("point"))?, first: word(x, "first_instance", .None)?, second: word(x, "second_instance", .None)?,
+            clearance: gap, opposing: flag(x, "opposing")?, at: [vector(x, "first", zero)?, vector(x, "second", zero)?],
+            axes: [vector(x, "first_axis", up)?, vector(x, "second_axis", up)?]
+        }
+        if t.id.is_empty() || !names.insert(t.id.clone()) || !ids.contains(t.first) || !ids.contains(t.second) || gap < 0.0 || t.first == t.second || t.second == m.anchor { m.bad = true }
+        if t.kind == "axis" { if size(t.axes[0]) <= 1.0e-12 || size(t.axes[1]) <= 1.0e-12 { m.bad = true } } else if t.kind != "point" { m.bad = true }
+        m.mates.push(t)
+    }
+    m
+}
