@@ -1,0 +1,183 @@
+namespace kicad_import
+
+// The nets of a binary PADS file. A net knows one of its pins; the others hang on that one by the connections.
+
+/// Things that belong together: each points at another of its kind, or at itself.
+struct Sets { up: Vec<u64> = [], ids: Map<(u64, u64), u64>, pins: Vec<(u64, u64)> = [] }
+
+fn Sets.id(mut s: Sets, pin: (u64, u64)) -> u64 {
+    if s.ids.lookup(pin) is .Some(n) { return n }
+    let n = s.up.len()
+    s.ids.insert(pin, n)
+    s.pins.push(pin)
+    s.up.push(n)
+    n
+}
+fn Sets.root(mut s: Sets, n: u64) -> u64 {
+    let at = n
+    while s.up[at] != at { s.up[at] = s.up[s.up[at]]; at = s.up[at] }
+    at
+}
+fn Sets.join(mut s: Sets, a: (u64, u64), b: (u64, u64)) {
+    let (i, j) = (s.id(a), s.id(b))
+    let (x, y) = (s.root(i), s.root(j))
+    if x != y { s.up[x] = y }
+}
+
+fn is_real_net(name: str) -> bool { !name.is_empty() && name != "___Unassigned_Obstacles_" }
+fn is_alias(name: str) -> bool { name.starts_with("$$$$$$") }
+
+fn Vault.read_nets(mut v: Vault) fails { Broken } { if v.version <= 0x2022 { v.old_nets()? } else { v.new_nets()? } }
+
+fn Vault.new_nets(mut v: Vault) fails { Broken } {
+    let s = v.shelf(23)?
+    if s.rows == 0 { return }
+    let size: u64 = if v.version == 0x2024 { 416 } else { 424 }
+    if s.stride != size || s.at < 44 { fail spoilt("Invalid PADS net-controller framing") }
+    if !v.holds(s.at - 44, s.bytes) { fail spoilt("Invalid PADS net-controller framing") }
+    let met: Set<str> = Set.new()
+    for i in 0..s.rows {
+        let at = s.at - 44 + i * size
+        let name = v.text(at + 76, 48)
+        if !is_real_net(name) || !met.insert(name.clone()) { continue }
+        let n = v.nets.len()
+        v.nets.push(name.clone())
+        v.by_row.insert(i, n)
+        v.anchors.push(VaultAnchor { net: n, part: v.u32(at + 64)?, pin: v.u32(at + 68)? })
+        let own = v.u32(at + 144)?
+        if own != 0 { v.handles.insert(own, name) }
+    }
+    v.new_links()?
+}
+
+fn Vault.new_links(mut v: Vault) fails { Broken } {
+    let s = v.shelf(24)?
+    if s.rows == 0 { return }
+    if s.at < 36 || !v.holds(s.at - 36, s.bytes + 36) { fail spoilt("Invalid PADS net-connection ring extent") }
+    let base = s.at - 36
+    // The first is the root of all, so there is one more than the list says.
+    for i in 0..s.rows + 1 {
+        let at = base + i * 68
+        if i > 0 && v.u32(at + 20)? & 0xffffffc0 != 0xfe000000 { fail spoilt("Invalid PADS net-connection ring framing") }
+        if i < s.rows && v.u32(at + 52)? & 0xffff != 0xfffe { fail spoilt("Invalid PADS net-connection ring framing") }
+    }
+    let all = Sets { ids: Map.new() }
+    for i in 0..s.rows {
+        let at = base + i * 68
+        all.join((v.u32(at + 60)?, v.u32(at + 68)?), (v.u32(at + 64)?, v.u32(at + 72)?))
+    }
+    let owner: Map<u64, u64> = Map.new()
+    for a in v.anchors {
+        if a.pin == 0 { continue }
+        let id = all.id((a.part, a.pin))
+        let root = all.root(id)
+        let had = owner.lookup(root) ?? a.net
+        if had == a.net { owner.insert(root, a.net); continue }
+        // A net of no name of its own stays on file beside the one it was joined to.
+        let (old, new) = (is_alias(v.nets[had]), is_alias(v.nets[a.net]))
+        if old && !new { owner.insert(root, a.net) }
+        if !old && !new { fail spoilt("Conflicting PADS net anchors '${v.nets[had]}' and '${v.nets[a.net]}'") }
+    }
+    for i in 0..all.pins.len() {
+        let net = owner.lookup(all.root(i)) ?? continue
+        v.ends.push(VaultAnchor { net, part: all.pins[i].0, pin: all.pins[i].1 })
+    }
+}
+
+fn Vault.old_nets(mut v: Vault) fails { Broken } {
+    let s = v.shelf(23)?
+    if s.stride != 144 { fail spoilt("Invalid PADS legacy net-controller framing") }
+    let base = s.at + 20
+    if base + s.rows * 144 > v.d.len() { fail spoilt("Invalid PADS legacy net-controller extent") }
+    let met: Map<str, u64> = Map.new()
+    for i in 0..s.rows {
+        let name = v.text(base + i * 144 + 12, 48)
+        if !is_real_net(name) { continue }
+        if !met.contains(name) { met.insert(name.clone(), v.nets.len()); v.nets.push(name.clone()) }
+        v.by_row.insert(i, met.lookup(name) ?? 0)
+    }
+    let links = v.shelf(24)?
+    if links.rows == 0 { return }
+    let first = links.at + 16
+    if first + links.rows * 68 > v.d.len() { fail spoilt("Invalid PADS legacy net-connection extent") }
+    let all = Sets { ids: Map.new() }
+    let ends: Vec<((u64, u64), (u64, u64))> = []
+    for i in 0..links.rows {
+        let at = first + i * 68
+        if v.u32(at)? & 0xffff != 0xfffe || v.u32(at + 36)? & 0xffffffc0 != 0xfe000000 { fail spoilt("Invalid PADS legacy net-connection ring framing") }
+        let (a, b) = ((v.u32(at + 8)?, v.u32(at + 16)?), (v.u32(at + 12)?, v.u32(at + 20)?))
+        all.join(a, b)
+        ends.push((a, b))
+    }
+    let of: Map<u64, Vec<u64>> = Map.new()
+    let roots: Vec<u64> = []
+    for i in 0..ends.len() {
+        let id = all.id(ends[i].0)
+        let root = all.root(id)
+        roots.push(root)
+        let some = of.lookup(root) ?? []
+        some.push(i)
+        of.insert(root, some)
+    }
+    let taken: Set<u64> = Set.new()
+    for i in 0..s.rows {
+        let at = base + i * 144
+        let (name, count, edge, pin) = (v.text(at + 12, 48), v.u32(at + 92)?, v.u32(at + 8)?, (v.u32(at)?, v.u32(at + 4)?))
+        if !is_real_net(name) || count == 0 || count > links.rows { continue }
+        if edge >= ends.len() { fail spoilt("Invalid PADS legacy net edge reference") }
+        let id = all.ids.lookup(pin) ?? fail spoilt("Invalid PADS legacy net pin anchor")
+        let root = all.root(id)
+        if roots[edge] != root { fail spoilt("Conflicting PADS legacy net anchors") }
+        let own = of.lookup(root) ?? []
+        if count != own.len() { fail spoilt("Invalid PADS legacy net component size") }
+        if !taken.insert(root) { fail spoilt("Conflicting PADS legacy net component owners") }
+        let net = met.lookup(name) ?? fail spoilt("Missing PADS legacy net record")
+        for k in own { for e in [ends[k].0, ends[k].1] { v.ends.push(VaultAnchor { net, part: e.0, pin: e.1 }) } }
+    }
+}
+
+/// Which net each pin has, once the parts have their decals.
+fn Vault.settle_pins(v: Vault) -> Map<(str, str), u64> fails { Broken } {
+    let out: Map<(str, str), u64> = Map.new()
+    for all in [v.ends.clone(), v.anchors.clone()] { for a in all {
+        if a.pin == 0 || a.part >= v.p.parts.len() { continue }
+        let d = v.decals.lookup(v.p.parts[a.part].decal) ?? continue
+        if a.pin > d.pins.len() { continue }
+        let key = (v.p.parts[a.part].name.clone(), d.pins[a.pin - 1].name.clone())
+        let had = out.lookup(key) ?? a.net
+        if had == a.net { out.insert(key, a.net); continue }
+        let (old, new) = (is_alias(v.nets[had]), is_alias(v.nets[a.net]))
+        if old && !new { out.insert(key.clone(), a.net) }
+        if !old && !new { fail spoilt("Conflicting PADS net ownership for pin '${key.0}.${key.1}'") }
+    } }
+    out
+}
+
+fn Vault.read_pairs(mut v: Vault) fails { Broken } {
+    let s = v.shelf(48)?
+    if s.live == 0 || v.handles.len() == 0 { return }
+    if s.room != s.live * 864 || s.at < 8 { fail spoilt("Invalid PADS differential-pair framing") }
+    let base = s.at - 8
+    if base + s.live * 864 > v.d.len() { fail spoilt("Invalid PADS differential-pair extent") }
+    let met: Set<(str, str)> = Set.new()
+    for i in 0..s.live {
+        let at = base + i * 864
+        let a = v.handles.lookup(v.u32(at + 12)?) ?? continue
+        let b = v.handles.lookup(v.u32(at + 16)?) ?? continue
+        if !met.insert((a.clone(), b.clone())) { continue }
+        let gap = v.f64(at + 56)?
+        if gap == -1.0 { gap = v.f64(at + 40)? }
+        if gap == -1.0 { gap = 0.0 }
+        v.p.pairs.push(PadsPair { name: "${a}_$b", plus: a, minus: b, gap })
+    }
+}
+
+test "pins that hang together" {
+    let s = Sets { ids: Map.new() }
+    s.join((1, 1), (2, 1))
+    s.join((3, 1), (4, 1))
+    s.join((2, 1), (3, 1))
+    let (a, b, c) = (s.id((1, 1)), s.id((4, 1)), s.id((5, 1)))
+    assert s.root(a) == s.root(b) && s.root(a) != s.root(c)
+    assert is_alias("$$$$$$1") && !is_alias("$$1") && !is_real_net("___Unassigned_Obstacles_")
+}
