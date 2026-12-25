@@ -239,6 +239,44 @@ fn pads_keep_to_custom_rules_and_keepouts() {
     assert_eq!([clear("", "allowed", [41., 20.]), clear("", "not_allowed", [41., 20.])], [true, false]);
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_curve_goes_round_what_is_in_its_way() {
+    // A quarter circle of radius 6 between two straight tracks, and a via of another net inside of it.
+    let k = 6. - 6. / 2f64.sqrt();
+    let items = [
+        track(1, "A", [45., 5.], [36., 5.]),
+        format!(r#"(arc (start 36 5) (mid {:.6} {:.6}) (end 30 11) (width 0.2) (layer "F.Cu") (net "A") (uuid "{}"))"#, 30. + k, 5. + k, id(2)),
+        track(3, "A", [30., 11.], [30., 16.]),
+        format!(r#"(via (at 33.1 8.1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "{}"))"#, id(4)),
+    ].concat();
+    let mut doc = open("round", &items);
+    let was = doc.text().unwrap();
+    let arc = doc.find(&id(2)).unwrap();
+    let from = [30. + k, 5. + k];
+    let held = doc.hold_track(&[arc], from, false, false).unwrap().unwrap();
+    let to = [33.1, 8.1];
+    let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+    assert!(lead.clear && lead.round, "{lead:?}");
+    doc.apply(&Edit::DragTrack { ids: vec![arc], from, to, way: Way::Walk, free: false, alone: false }).unwrap();
+    let all = tracks(&mut doc, "A");
+    println!("note: {all:?}");
+    // From one far end to the other without a gap, and still partly a curve.
+    let mut at = [45., 5.];
+    let mut left = all.clone();
+    while let Some(i) = left.iter().position(|t| [t.1[0], t.1[t.1.len() - 1]].iter().any(|p| away(*p, at) < 1e-6)) {
+        let t = left.remove(i).1;
+        at = if away(t[0], at) < 1e-6 { t[t.len() - 1] } else { t[0] };
+    }
+    assert!(left.is_empty() && away(at, [30., 16.]) < 1e-6, "{left:?} {at:?}");
+    assert!(all.iter().any(|t| t.1.len() == 3 && t.0 == id(2)), "nothing is left of the curve");
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        doc.save_as(&PathBuf::from(out).join("round.kicad_pcb")).unwrap();
+    }
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was);
+}
+
 /// Grouped tracks of a real board broken and deleted; KiCad has to find the same groups in what is saved.
 #[test]
 #[ignore = "requires KICAD_TEST_GROUP_BOARD, KICAD_TEST_OUT and the real Blood library"]
@@ -268,6 +306,37 @@ fn grouped_tracks_on_a_real_board() {
     doc.save_as(&out).unwrap();
     for _ in 0..broken + gone { doc.undo().unwrap(); }
     assert!(doc.text().unwrap() == was);
+}
+
+/// How long the largest parts of a real board take to pick up and to move.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn largest_parts_take_so_long() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let mut parts: Vec<(usize, String)> = tree.all("footprint").filter_map(|n| Some((n.all("pad").count(), n.get("uuid")?.arg(0)))).collect();
+    parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+    for (pads, uuid) in &parts[..parts.len().min(6)] {
+        let part = doc.find(uuid).unwrap();
+        let ms = |c: std::time::Instant| c.elapsed().as_secs_f64() * 1e3;
+        let clock = std::time::Instant::now();
+        let held = doc.hold_block(&[part], [0.; 2]).unwrap().unwrap();
+        let hold = ms(clock);
+        let before = held_before(&held);
+        let mut all: Vec<(f64, bool)> = (0..24).map(|i| {
+            let (s, c) = (f64::from(i) * 0.7).sin_cos();
+            let far = 0.02 * f64::from(i % 8 + 1);
+            let clock = std::time::Instant::now();
+            let clear = doc.drag_lead(&held, [far * c, far * s], Way::Walk).unwrap().clear;
+            (ms(clock), clear)
+        }).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("time: {pads} pads, {before} pairs too close before; hold {hold:.0} ms, moves {:.1} middle, {:.1} most, {} clear", all[12].0, all[23].0, all.iter().filter(|a| a.1).count());
+    }
+}
+fn held_before(held: &Held) -> usize {
+    let Grip::Block(b) = &held.grip else { return 0 };
+    b.rigid.as_ref().map_or(0, |r| r.before.len())
 }
 
 /// Parts of a real board, each a little aside where it has room.
