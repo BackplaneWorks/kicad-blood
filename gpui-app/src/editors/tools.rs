@@ -1,7 +1,7 @@
 //! Interactive tools as a state machine. Pointer and key input goes in, `Edit`s for the engine
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
-use super::corners::{Figure, Grip, Left, Oval};
+use super::corners::{Figure, Grip, Left, Oval, spread};
 use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
@@ -925,6 +925,15 @@ impl Default for Tools {
 
 fn sub(a: XY, b: XY) -> XY {
     [a[0] - b[0], a[1] - b[1]]
+}
+/// The points to take hold of: discs at the corners, smaller ones on the sides.
+pub fn discs(grips: &[(Grip, XY)], picked: Option<Grip>, reach: f64) -> Vec<Item> {
+    let disc = |at, r, color| Item { id: 0, layer: i32::MAX, color, shape: Shape::Circle(at, r, 0.) };
+    let one = |&(grip, at): &(Grip, XY)| {
+        let r = reach * if matches!(grip, Grip::Side(..)) { 0.6 } else { 0.9 };
+        [disc(at, r, 0x10161eff), disc(at, r * 0.7, if picked == Some(grip) { 0xffe14dff } else { 0xffffffff })]
+    };
+    grips.iter().flat_map(one).collect()
 }
 fn dist(a: XY, b: XY) -> f64 {
     let [x, y] = sub(a, b);
@@ -2344,18 +2353,7 @@ impl Tools {
     /// Its points that are far enough apart, at this scale, to tell them from the item itself.
     fn grips(&self, reach: f64) -> Vec<(Grip, XY)> {
         let Some((_, drawn)) = self.shaped() else { return vec![] };
-        let all = drawn.figure.grips();
-        let least = 6. * reach;
-        let far = |a: XY, b: XY| dist(a, b) >= least;
-        if !all.iter().any(|g| far(g.1, all[0].1)) {
-            return vec![];
-        }
-        let corner = |g: Grip| all.iter().find(|a| a.0 == g).map(|a| a.1);
-        let wide = |g: &(Grip, XY)| match g.0 {
-            Grip::Side(c, i) => corner(Grip::Corner(c, i)).is_some_and(|a| far(a, g.1) || dist(a, g.1) * 2. >= least),
-            _ => true,
-        };
-        all.iter().filter(|g| wide(g)).copied().collect()
+        spread(drawn.figure.grips(), reach)
     }
     pub fn on_grip(&self, at: XY, reach: f64) -> bool {
         self.grip_at(at, reach).is_some()
@@ -2545,17 +2543,8 @@ impl Tools {
         Some((dx.hypot(dy), (-dy).atan2(dx).to_degrees()))
     }
 
-    /// The points to take hold of: discs at the corners, smaller ones on the sides.
     fn handles(&self, held: Option<(Grip, XY)>, reach: f64) -> Vec<Item> {
-        let mut out = vec![];
-        let shown = self.grips(reach);
-        let disc = |at, r, color| Item { id: 0, layer: i32::MAX, color, shape: Shape::Circle(at, r, 0.) };
-        for (grip, at) in held.map_or(shown, |h| vec![h]) {
-            let r = reach * if matches!(grip, Grip::Side(..)) { 0.6 } else { 0.9 };
-            out.push(disc(at, r, 0x10161eff));
-            out.push(disc(at, r * 0.7, if self.grip == Some(grip) { 0xffe14dff } else { 0xffffffff }));
-        }
-        out
+        discs(&held.map_or_else(|| self.grips(reach), |h| vec![h]), self.grip, reach)
     }
 
     /// Preview for `Scene::overlay`. `scene` is for ghosts of what is being moved;

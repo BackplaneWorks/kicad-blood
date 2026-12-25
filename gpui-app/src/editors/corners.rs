@@ -261,6 +261,42 @@ pub enum Left {
     Nothing,
 }
 
+/// The points that are far enough apart, at this scale, to tell them from the item itself.
+pub fn spread(all: Vec<(Grip, XY)>, reach: f64) -> Vec<(Grip, XY)> {
+    let least = 6. * reach;
+    let far = |a: XY, b: XY| dist(a, b) >= least;
+    if !all.iter().any(|g| far(g.1, all[0].1)) {
+        return vec![];
+    }
+    let corner = |g: Grip| all.iter().find(|a| a.0 == g).map(|a| a.1);
+    let wide = |g: &(Grip, XY)| match g.0 {
+        Grip::Side(c, i) => corner(Grip::Corner(c, i)).is_some_and(|a| far(a, g.1) || dist(a, g.1) * 2. >= least),
+        _ => true,
+    };
+    all.iter().filter(|g| wide(g)).copied().collect()
+}
+/// The one nearest to `at` within `reach`. A corner comes before a side beside it,
+/// while point grips (centre, radius, table dividers) compete with both by distance.
+pub fn nearest_grip(grips: &[(Grip, XY)], at: XY, reach: f64) -> Option<Grip> {
+    let best = |pred: fn(&Grip) -> bool| {
+        grips
+            .iter()
+            .filter(|(g, _)| pred(g))
+            .map(|&(g, p)| (dist(p, at), g))
+            .filter(|&(d, _)| d <= reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let corner = best(|g| matches!(g, Grip::Corner(..)));
+    let point = best(|g| matches!(g, Grip::Point(..)));
+    let side = best(|g| matches!(g, Grip::Side(..)));
+    let base = corner.or(side);
+    match (point, base) {
+        (Some(p), Some(b)) => Some(if p.0 < b.0 { p.1 } else { b.1 }),
+        (Some(p), None) => Some(p.1),
+        (None, Some(b)) => Some(b.1),
+        (None, None) => None,
+    }
+}
 fn sub(a: XY, b: XY) -> XY {
     [a[0] - b[0], a[1] - b[1]]
 }
@@ -373,28 +409,8 @@ impl Figure {
             Self::Poly(all) => all.iter().enumerate().flat_map(|(c, v)| ring(c, v)).collect(),
         }
     }
-    /// The grip nearest to `at` within `reach`. A corner comes before a side beside it,
-    /// while point grips (centre, radius, table dividers) compete with both by distance.
     pub fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
-        let grips = self.grips();
-        let best = |pred: fn(&Grip) -> bool| {
-            grips
-                .iter()
-                .filter(|(g, _)| pred(g))
-                .map(|&(g, p)| (dist(p, at), g))
-                .filter(|&(d, _)| d <= reach)
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-        };
-        let corner = best(|g| matches!(g, Grip::Corner(..)));
-        let point = best(|g| matches!(g, Grip::Point(..)));
-        let side = best(|g| matches!(g, Grip::Side(..)));
-        let base = corner.or(side);
-        match (point, base) {
-            (Some(p), Some(b)) => Some(if p.0 < b.0 { p.1 } else { b.1 }),
-            (Some(p), None) => Some(p.1),
-            (None, Some(b)) => Some(b.1),
-            (None, None) => None,
-        }
+        nearest_grip(&self.grips(), at, reach)
     }
 
     /// What it becomes with that grip at `to`.
