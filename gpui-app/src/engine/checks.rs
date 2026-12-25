@@ -95,6 +95,9 @@ fn a_sheet_is_in_the_project_that_has_it() {
     let both = parse(r#"(kicad_sch (uuid "s") (symbol (instances (project "main" (path "/m/in")) (project "other" (path "/o/in2")))))"#).unwrap();
     assert_eq!(root_from_tree(&sheet, &both, None), main);
     assert_eq!(root_from_tree(&sheet, &both, Some(("other".into(), "/o/in2".into()))), Ok(dir.join("other.kicad_sch")));
+    let whose = |name: &str, place: &str| project_of(Some((name.into(), place.into())));
+    assert_eq!(whose("main", "/m/in"), whose("main", "/m/again"));
+    assert_ne!(whose("main", "/m/in"), whose("other", "/o/in2"));
     // Nothing better is known.
     assert_eq!(used(&[("main", "/m/old")]), main);
     assert_eq!(used(&[("sub", "/s"), ("main", "/m/old")]), Ok(sheet.clone()));
@@ -155,6 +158,8 @@ pub struct Check {
     text: String,
     path: PathBuf,
     revision: u64,
+    /// The project and place of the copy that was open.
+    shown: Option<(String, String)>,
 }
 
 pub struct Report {
@@ -166,6 +171,12 @@ pub struct Report {
     schematic: bool,
     exclusions: ProjectExclusions,
     pub revision: u64,
+    within: Option<(String, String)>,
+}
+
+/// The project of a copy, by its name and the UUID of its root.
+fn project_of(shown: Option<(String, String)>) -> Option<(String, String)> {
+    shown.map(|(name, place)| (name, place.split('/').nth(1).unwrap_or_default().to_owned()))
 }
 
 impl Report {
@@ -393,6 +404,7 @@ impl Document {
             text: self.text()?,
             path: self.path().to_owned(),
             revision: self.engine.revision(),
+            shown: self.shown_copy(),
         })
     }
     /// Whether the document has changed since the check began.
@@ -613,12 +625,14 @@ fn run(check: Check) -> Result<Report, String> {
         text,
         path,
         revision,
+        shown,
     } = check;
+    let within = project_of(shown.clone());
     let live = super::agents::strip_verbatim_prefix(
         path.canonicalize().map_err(|e| e.to_string())?,
     );
     let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
-        root_sheet(&live, &text)?
+        root_from_tree(&live, &parse(&text).map_err(|e| e.to_string())?, shown)?
     } else {
         live.clone()
     };
@@ -637,6 +651,7 @@ fn run(check: Check) -> Result<Report, String> {
             schematic,
             exclusions,
             revision,
+            within,
         });
     }
     let root_text = if root == live {
@@ -727,10 +742,15 @@ fn run(check: Check) -> Result<Report, String> {
         schematic,
         exclusions,
         revision,
+        within,
     })
 }
 
 fn markers_filtered(doc: &mut Document, report: &Report, want_excluded: bool) -> Result<Vec<Marker>, String> {
+    // A sheet has no copy until its hierarchy is read, which may be after the check began.
+    if report.within.as_ref().zip(project_of(doc.shown_copy())).is_some_and(|(then, now)| *then != now) {
+        return Err("The sheet was opened in another project during the check; run it again".into());
+    }
     let data = &report.data;
     let mut markers = Vec::new();
     let mut append = |list: &Value, group: &str| -> Result<(), String> {
