@@ -104,8 +104,8 @@ test "v1 ReplicateLayout replicates sheet channel placement and remaps track net
 }
 
 test "v1 SaveFootprintToLibrary strips board state and writes .kicad_mod" {
-    provide { std.sys.SystemFs, std.sys.Random.Live } {
-        let dir = "/home/user/.cache/bp-tmp/test-fplib-${fresh_id()}"
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let dir = "/project"
         let lib_dir = "$dir/MyLib.pretty"
         let .Some(d) = open_rep_mini("$dir/board.kicad_pcb") else { assert(false); return }
 
@@ -127,6 +127,7 @@ test "v1 SaveFootprintToLibrary strips board state and writes .kicad_mod" {
         let content = std.sys.Fs.read_text(mod_path) catch { _ => "" }
         assert(content.contains("(footprint \"R_0603_Custom\""))
         assert(content.contains("\"REF**\""))
+        assert(content.contains("(property \"Value\" \"R_0603_Custom\""))
         assert(!content.contains("CH1_IN"))
         assert(!content.contains("00000000-0000-4000-8000-000000001001"))
 
@@ -165,5 +166,48 @@ test "ReplicateLayout reads the actor's staged board and keeps its result in the
         assert((seen_by(d, c.actor, target) ?? "").contains("(at 30 10"))
         assert((seen_by(d, "other", target) ?? "").contains("(at 50 50"))
         assert(seen_by(d, "other", track).is_some())
+    }
+}
+
+test "SaveFootprintToLibrary resolves project nicknames and relinks explicit paths" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let .Some(d) = open_rep_mini("/project/board.kicad_pcb") else { assert(false); return }
+        let table = r#"(fp_lib_table
+            (lib (name "Local") (type "KiCad") (uri "${KIPRJMOD}/Local.pretty"))
+            (lib (name "Off") (type "KiCad") (uri "Other.pretty") (disabled)))"#
+        std.sys.Fs.make_dir_all("/project") ?? ()
+        std.sys.write_text("/project/fp-lib-table", table) ?? ()
+        let call = test_call("kiapi.backplane.SaveFootprintToLibrary")
+        let id = "00000000-0000-4000-8000-000000001001"
+        for (lib, name) in [("Unknown", "R"), ("Off", "R"), ("Local", "."), ("Local", "A:B"),
+                            ("Local", "A/B"), ("Local", "A\\B"), ("./old.mod", "R")] {
+            let bad = std.bytes.Bytes.new()
+            put_id(mut bad, 2, id)
+            put_text(mut bad, 3, lib)
+            put_text(mut bad, 4, name)
+            put_bool(mut bad, 6, true)
+            assert save_footprint_to_library(mut d, call, bad.view_of()).code == BAD
+        }
+        assert !(std.sys.Fs.exists("/project/Unknown") ?? true)
+        assert !(std.sys.Fs.exists("/project/Local.pretty") ?? true)
+        let staged = (sexpr(d, id) ?? "").replace("R_0603", "Staged")
+        let e = edit(d, id, .Some(move staged))
+        d.txs.push(Tx { actor: call.actor.clone(), id: fresh_id(), base: kicad_doc.sequence(d.src.doc), edits: [move e] })
+        for (lib, name, expected) in [(" Local ", " ", "Staged"), ("./Local.pretty", " Custom ", "Custom")] {
+            let req = std.bytes.Bytes.new()
+            put_id(mut req, 2, id)
+            put_text(mut req, 3, lib)
+            put_text(mut req, 4, name)
+            put_bool(mut req, 6, true)
+            put_bool(mut req, 7, true)
+            let r = save_footprint_to_library(mut d, call, req.view_of())
+            assert r.code == OK
+            let b = r.body.view_of()
+            assert text(part(b, 3), 1) == "Local"
+            assert text(part(b, 3), 2) == expected
+            assert text(b, 4) == "/project/Local.pretty/$expected.kicad_mod"
+            assert (seen_by(d, call.actor, id) ?? "").contains("Local:$expected")
+            assert (sexpr(d, id) ?? "").contains("Resistor_SMD:R_0603")
+        }
     }
 }
