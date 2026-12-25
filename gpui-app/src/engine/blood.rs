@@ -704,8 +704,8 @@ impl Doc {
                 .flatten();
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
-                    // The cross over a part that is not to be fitted.
-                    KB_LAYER_NOTES if kind == KB_ITEM_SYMBOL => 6,
+                    // The cross over a part or sheet that is not to be fitted.
+                    KB_LAYER_NOTES if matches!(kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET) => 6,
                     KB_LAYER_NOTES | KB_LAYER_SHEET => 0,
                     KB_LAYER_WIRE | KB_LAYER_BUS => 1,
                     KB_LAYER_SYMBOL if p.flags & KB_FLAG_BACKGROUND != 0 => 2,

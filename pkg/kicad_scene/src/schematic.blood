@@ -383,6 +383,17 @@ priv fn sheet(mut b: B, j: u64) {
         k = next
     }
     fields(mut b, j, it, HERE, false, "", Pt { x: 0, y: 0 })
+    if flag(b, j, "dnp") {
+        let first = b.out.items[it.to_u64()].first_prim.to_u64()
+        if prim_box(b.out, b.out.prims[first]) is .Some(core) {
+            let whole = core
+            for q in first + 1..b.out.prims.len() {
+                let x = b.out.prims[q]
+                if x.kind == TEXT { whole = kicad_geom.merge(whole, words_box(b, x, b.out.items[x.item.to_u64()].kind == SHEET_PIN)) }
+            }
+            crossed(mut b, it, core, whole)
+        }
+    }
     finish(mut b, it)
 }
 
@@ -458,34 +469,157 @@ priv fn symbol(mut b: B, j: u64, lib: Map<str, u64>) {
     }
     fields(mut b, j, it, f, false, suffix, Pt { x: 0, y: 0 })
     if flag(b, j, "dnp") {
-        // KiCad grows the symbol body box by a margin derived from its pins.
-        let body_box: Option<kicad_geom.Box> = .None
-        let whole_box: Option<kicad_geom.Box> = .None
-        for q in b.out.items[it.to_u64()].first_prim.to_u64()..b.out.prims.len() {
-            let r = b.out.prims[q]
-            if r.layer != L_SYMBOL && r.layer != L_PIN { continue }
-            if prim_box(b.out, r) is .Some(x) {
-                whole_box = .Some(if whole_box is .Some(y) { kicad_geom.merge(x, y) } else { x })
-                if r.layer == L_SYMBOL {
-                    body_box = .Some(if body_box is .Some(y) { kicad_geom.merge(x, y) } else { x })
-                }
-            }
+        // KiCad grows the box of the body by a share of how far the pins stand out of it.
+        let core: Option<kicad_geom.Box> = .None
+        let whole: Option<kicad_geom.Box> = .None
+        if lib.lookup(key) is .Some(l) {
+            let r = reaches(mut b, l, unit, style, Frame { sy: -1.0, ..f })
+            core = r.0
+            whole = r.1
         }
-        let target = if body_box is .Some(_) { body_box } else { whole_box }
-        if target is .Some(bb) {
-            let wb = whole_box ?? bb
-            let mx = std.num.max(bb.lo.x - wb.lo.x, wb.hi.x - bb.hi.x).to_f64()
-            let my = std.num.max(bb.lo.y - wb.lo.y, wb.hi.y - bb.hi.y).to_f64()
-            mx = std.f64.max(mx * 0.6, my * 0.3)
-            my = std.f64.max(my * 0.6, mx * 0.3)
-            let gx = round(mx)
-            let gy = round(my)
-            b.item = it
-            line(mut b, L_NOTES, Pt { x: bb.lo.x - gx, y: bb.lo.y - gy }, Pt { x: bb.hi.x + gx, y: bb.hi.y + gy }, 3 * THIN, 0)
-            line(mut b, L_NOTES, Pt { x: bb.lo.x - gx, y: bb.hi.y + gy }, Pt { x: bb.hi.x + gx, y: bb.lo.y - gy }, 3 * THIN, 0)
-        }
+        if core is .Some(bb) { crossed(mut b, it, bb, whole ?? bb) }
     }
     finish(mut b, it)
+}
+
+/// The box KiCad has for one line of text, with room for its pen, or for the pin of a sheet that it names.
+priv fn words_box(b: B, p: Prim, pin: bool) -> kicad_geom.Box {
+    let w = text_line_width(std.text.from_utf8_lossy(b.out.strings.view_of()[p.first.to_u64()..(p.first + p.count).to_u64()]), p.x1) + 3 * p.width
+    let h = p.y1 + 3 * p.width
+    let f = frame(p.x0, p.y0, p.x2)
+    if pin {
+        // It stands 0.3048 mm out of the edge, and its text runs inwards.
+        let tall = p.y1 + p.width + round(p.y1.to_f64() * 0.15)
+        let far = w + tall - 304_800
+        let back: i64 = -304_800
+        if p.flags & RIGHT != 0 { far = 0 - far; back = 0 - back }
+        return spanned(map(f, back, 0 - tall / 2), map(f, far, tall / 2))
+    }
+    let spare = round(h.to_f64() * 0.17)
+    let lean = if p.flags & ITALIC != 0 { p.y1 / 8 } else { 0 }
+    let x = if p.flags & LEFT != 0 { 0 } else if p.flags & RIGHT != 0 { lean - w } else { (lean - w) / 2 }
+    let y = if p.flags & TOP != 0 { 0 - spare } else if p.flags & BOTTOM != 0 { 0 - h } else { 0 - (h + spare) / 2 }
+    if p.flags & MIRROR != 0 { x = 0 - x - w }
+    spanned(map(f, x, y), map(f, x + w, y + h + spare))
+}
+
+/// The cross over something that is not to be fitted. KiCad grows the box of its body by a share of
+/// how far the rest stands out of it.
+priv fn crossed(mut b: B, it: u32, core: kicad_geom.Box, whole: kicad_geom.Box) {
+    let mx = std.num.max(core.lo.x - whole.lo.x, whole.hi.x - core.hi.x).to_f64()
+    let my = std.num.max(core.lo.y - whole.lo.y, whole.hi.y - core.hi.y).to_f64()
+    mx = std.f64.max(mx * 0.6, my * 0.3)
+    my = std.f64.max(my * 0.6, mx * 0.3)
+    // A sheet of KiCad counts in tenths of a micrometre.
+    let gx = round(mx / 100.0) * 100
+    let gy = round(my / 100.0) * 100
+    b.item = it
+    line(mut b, L_NOTES, Pt { x: core.lo.x - gx, y: core.lo.y - gy }, Pt { x: core.hi.x + gx, y: core.hi.y + gy }, 3 * THIN, 0)
+    line(mut b, L_NOTES, Pt { x: core.lo.x - gx, y: core.hi.y + gy }, Pt { x: core.hi.x + gx, y: core.lo.y - gy }, 3 * THIN, 0)
+}
+
+priv fn joined(a: Option<kicad_geom.Box>, b: Option<kicad_geom.Box>) -> Option<kicad_geom.Box> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(kicad_geom.merge(x, y))
+}
+
+priv fn spanned(p: Pt, q: Pt) -> kicad_geom.Box {
+    kicad_geom.Box {
+        lo: kicad_geom.Point { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y) }
+        hi: kicad_geom.Point { x: std.num.max(p.x, q.x), y: std.num.max(p.y, q.y) }
+    }
+}
+
+/// What the body of a symbol covers for KiCad: with only the roots of its pins, and with all of them.
+/// Lines count with the width the file gives them, and hidden pins do not count.
+priv fn reaches(mut b: B, l: u64, unit: i64, style: i64, f: Frame) -> (Option<kicad_geom.Box>, Option<kicad_geom.Box>) {
+    let core: Option<kicad_geom.Box> = .None
+    let whole: Option<kicad_geom.Box> = .None
+    let (prims, dots) = (b.out.prims.len(), b.out.points.len())
+    let j = l + 2
+    while j < b.nodes[l].after {
+        let (u, s) = if tag(b, j, "symbol") { part_of(string(b, j + 2)) } else { (-1i64, -1i64) }
+        if (u == 0 || u == unit) && (s == 0 || s == style) {
+            let k = j + 3
+            while k < b.nodes[j].after {
+                if tag(b, k, "pin") {
+                    if !flag(b, k, "hide") {
+                        let (root, all) = pin_reach(b, k, f)
+                        core = joined(core, .Some(root))
+                        whole = joined(whole, .Some(all))
+                    }
+                } else if tag(b, k, "text") {
+                    posed(mut b, k, expand(b, string(b, k + 2)), L_SYMBOL, xy(b, k, "at", f), child_num(b, k, "at", 3) / 10, f, 1.0)
+                } else if b.nodes[k].list { let _ = graphic(mut b, k, L_SYMBOL, f, 0) }
+                // Drawn only to be measured.
+                for q in prims..b.out.prims.len() {
+                    let r = b.out.prims[q]
+                    if r.kind == BEZIER && r.count == 4 { core = joined(core, .Some(bent_box(b, r))) }
+                    else { core = joined(core, prim_box(b.out, r)) }
+                }
+                b.out.prims.truncate(prims)
+                b.out.points.truncate(dots)
+                k = b.nodes[k].after
+            }
+        }
+        j = b.nodes[j].after
+    }
+    (core, joined(core, whole))
+}
+
+/// A curve reaches less far than the points that bend it.
+priv fn bent_box(b: B, r: Prim) -> kicad_geom.Box {
+    let p = b.out.points[r.first.to_u64()..r.first.to_u64() + 4]
+    let out = spanned(p[0], p[3])
+    for i in 1..64 {
+        let t = i.to_f64() / 64.0
+        let u = 1.0 - t
+        let (c0, c1, c2, c3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        let at = Pt {
+            x: round(c0 * p[0].x.to_f64() + c1 * p[1].x.to_f64() + c2 * p[2].x.to_f64() + c3 * p[3].x.to_f64())
+            y: round(c0 * p[0].y.to_f64() + c1 * p[1].y.to_f64() + c2 * p[2].y.to_f64() + c3 * p[3].y.to_f64())
+        }
+        out = kicad_geom.merge(out, spanned(at, at))
+    }
+    let half = r.width / 2
+    spanned(Pt { x: out.lo.x - half, y: out.lo.y - half }, Pt { x: out.hi.x + half, y: out.hi.y + half })
+}
+
+/// The height of the letters of a pin's name or number.
+priv fn letter_height(b: B, pin: u64, of: str) -> i64 {
+    if find(b, pin, of) is .Some(n) { if find(b, n, "effects") is .Some(e) { if find(b, e, "font") is .Some(o) {
+        if find(b, o, "size") is .Some(_) { return child_num(b, o, "size", 1) }
+    } } }
+    1_270_000
+}
+
+/// Where a pin meets the body, and the box KiCad has for the pin: its line, its marks and the ring of
+/// an open end, which a symbol in a library always has.
+priv fn pin_reach(b: B, j: u64, f: Frame) -> (kicad_geom.Box, kicad_geom.Box) {
+    let (x, y) = (child_num(b, j, "at", 1), child_num(b, j, "at", 2))
+    let way = (child_num(b, j, "at", 3) / 90_000_000 % 4 + 4) % 4
+    let len = child_num(b, j, "length", 1)
+    let (c, s) = turn(child_num(b, j, "at", 3))
+    let root = map(f, x + round(c) * len, y + round(s) * len)
+    // As if the pin pointed right from the origin, with y down.
+    let n = letter_height(b, j, "name")
+    let o = letter_height(b, j, "number") / 2
+    n = if n != 0 { n / 2 } else { o }
+    let r = spanned(Pt { x: 0, y: 0 }, Pt { x: len, y: 0 })
+    let shape = b.src[b.nodes[j + 3].start..b.nodes[j + 3].end]
+    if shape == "inverted" || shape == "inverted_clock" { r = kicad_geom.merge(r, spanned(Pt { x: len - o * 2, y: 0 - o }, Pt { x: len, y: o })) }
+    if shape == "clock" || shape == "inverted_clock" || shape == "clock_low" || shape == "edge_clock_high" { r = kicad_geom.merge(r, spanned(Pt { x: len, y: 0 - n }, Pt { x: len + n, y: n })) }
+    if shape == "input_low" || shape == "clock_low" || shape == "edge_clock_high" { r = kicad_geom.merge(r, spanned(Pt { x: len - o * 2, y: 0 - o * 2 }, Pt { x: len, y: 0 })) }
+    if shape == "non_logic" { r = kicad_geom.merge(r, spanned(Pt { x: len - o, y: 0 - o }, Pt { x: len + o, y: o })) }
+    let (lo, hi) = if way == 1 { (Pt { x: r.lo.y, y: 0 - r.lo.x }, Pt { x: r.hi.y, y: 0 - r.hi.x }) }
+        else if way == 3 { (Pt { x: r.lo.y, y: r.lo.x }, Pt { x: r.hi.y, y: r.hi.x }) }
+        else if way == 2 { (Pt { x: 0 - r.hi.x, y: r.lo.y }, Pt { x: 0 - r.lo.x, y: r.hi.y }) }
+        else { (Pt { x: r.lo.x, y: r.lo.y }, Pt { x: r.hi.x, y: r.hi.y }) }
+    r = spanned(lo, hi)
+    if !word(b, j + 2, "no_connect") && !word(b, j + 2, "free") { r = kicad_geom.merge(r, spanned(Pt { x: -381_000, y: -381_000 }, Pt { x: 381_000, y: 381_000 })) }
+    // The library's y axis points up.
+    (spanned(root, root), spanned(map(f, x + r.lo.x - 100, y - r.lo.y + 100), map(f, x + r.hi.x + 100, y - r.hi.y - 100)))
 }
 
 /// `NAME_<unit>_<style>`, 0 meaning every one.
