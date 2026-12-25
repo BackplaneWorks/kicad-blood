@@ -364,7 +364,7 @@ impl Doc {
         Ok(&self.sheet_nets)
     }
     pub(super) fn class_net(&mut self, id: u64) -> R<Option<String>> {
-        let t = self.get(id)?;
+        let t = if pieces::is_pad(id) { self.raw(id)? } else { self.get(id)? };
         if self.kind != KB_DOC_SCHEMATIC {
             let net = matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE | KB_ITEM_GRAPHIC).then(|| self.text_at(t.net_off, t.net_len)).transpose()?;
             return Ok(net.filter(|n| !n.is_empty()).map(str::to_owned));

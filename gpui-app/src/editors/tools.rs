@@ -698,6 +698,10 @@ pub trait Picker {
     fn workable(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
     }
+    /// What a command takes that changes nothing, for the net or the settings of these: a pad is itself.
+    fn as_chosen(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        self.workable(ids)
+    }
     /// These with what is only selected together with them.
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
@@ -716,6 +720,7 @@ pub trait Picker {
 }
 
 const PAIR_BLOCKED: &str = "The pair cannot get here within the rules";
+const PADS_WIDENED: &str = "A pad goes only with its footprint, which is selected now. Delete once more to remove it";
 const BLOCK_BLOCKED: &str = "There is no room for it there. Ctrl+click puts it down anyway";
 const TRACKS_ALONG: &str = "What takes its tracks along cannot turn or flip on the way";
 const NO_ROOM: &str = "There is no room for this stack here";
@@ -1245,11 +1250,14 @@ impl Tools {
     }
     /// The selection, first chosen first. What one marquee took in is in no special order.
     pub fn in_order(&mut self) -> Vec<u64> {
+        self.chosen_in = self.ordered();
+        self.chosen_in.clone()
+    }
+    /// The same, without remembering what is new in it.
+    pub fn ordered(&self) -> Vec<u64> {
         let Self { chosen_in, selection, .. } = self;
-        chosen_in.retain(|id| selection.contains(id));
-        let new: Vec<_> = selection.iter().filter(|id| !chosen_in.contains(id)).copied().collect();
-        chosen_in.extend(new);
-        chosen_in.clone()
+        let was: std::collections::HashSet<u64> = chosen_in.iter().copied().collect();
+        chosen_in.iter().filter(|id| selection.contains(id)).chain(selection.iter().filter(|id| !was.contains(id))).copied().collect()
     }
     /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
@@ -1293,6 +1301,13 @@ impl Tools {
     /// The selection, or what is under the cursor.
     pub fn chosen(&mut self, doc: &mut dyn Picker) -> Vec<u64> {
         self.ensure_selection(doc);
+        self.ids()
+    }
+    /// The same for a command that only asks about them.
+    pub fn asked(&mut self, doc: &mut dyn Picker) -> Vec<u64> {
+        let ids = if self.selection.is_empty() { doc.hit(self.cursor).into_iter().collect() } else { self.ids() };
+        let ids = doc.as_chosen(ids);
+        self.selection = if self.selection.is_empty() { doc.whole(ids) } else { ids }.into_iter().collect();
         self.ids()
     }
     /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor). What stands
@@ -1455,12 +1470,26 @@ impl Tools {
             self.step_back();
             return vec![];
         }
-        if !self.ensure_selection(doc) {
+        if self.widen_pads(doc) || !self.ensure_selection(doc) {
             return vec![];
         }
         let ids = self.ids();
         self.selection.clear();
         vec![Edit::Delete { ids }]
+    }
+    /// As in KiCad chosen pads are not deleted at once with all of their footprints: these are selected, to be seen
+    /// and deleted by the next press. Whether that was so.
+    pub fn widen_pads(&mut self, doc: &mut dyn Picker) -> bool {
+        if !self.selection.iter().any(|id| crate::engine::is_pad(*id)) {
+            return false;
+        }
+        let whole = doc.workable(self.ordered());
+        let more = whole.iter().any(|id| !self.selection.contains(id));
+        self.choose(&whole);
+        if more {
+            doc.refuse(PADS_WIDENED);
+        }
+        more
     }
     /// Backspace while drawing: undo the last vertex.
     pub fn step_back(&mut self) {
@@ -1927,9 +1956,10 @@ impl Tools {
                 self.free = false;
                 self.phase = match pulls.first() {
                     Some(id) => {
-                        if !self.selection.contains(id) {
-                            // A pin is pulled with its symbol.
+                        if !self.selection.contains(id) || self.selection.iter().any(|id| crate::engine::is_pad(*id)) {
+                            // A pin is pulled with its symbol, and a pad with its footprint.
                             self.select(if with.contains(id) { with } else { pulls }, mods);
+                            self.selection.retain(|id| !crate::engine::is_pad(*id));
                         }
                         if self.keeps_wires && !self.holds_pins() {
                             self.selection.retain(|id| !crate::engine::is_piece(*id) || crate::engine::is_sheet_field(*id));
@@ -2011,7 +2041,11 @@ impl Tools {
                     }
                     None => {
                         let hit = doc.hit(raw);
-                        Phase::Pressed { at, hit, with: doc.whole(hit.into_iter().collect()), pulls: doc.workable(hit.into_iter().collect()), mods }
+                        // With pads among them the selection goes as their footprints.
+                        let pads = self.selection.iter().any(|id| crate::engine::is_pad(*id));
+                        let all = hit.is_some_and(|id| pads && self.selection.contains(&id));
+                        let pulls = doc.workable(if all { self.ids() } else { hit.into_iter().collect() });
+                        Phase::Pressed { at, hit, with: doc.whole(hit.into_iter().collect()), pulls, mods }
                     }
                 };
                 vec![]
@@ -2930,6 +2964,55 @@ mod tests {
         t.turning_mut().unwrap().key("-", false, false, Some("-"));
         assert_eq!(by(t.end_turn()), None);
         assert!(t.turning().is_some());
+    }
+    /// Pads of the parts 1 and 2 at 0 and 10, and a track 3 at 20.
+    #[test]
+    fn pads_go_with_their_parts_and_are_not_deleted_at_once() {
+        const PADS: [u64; 2] = [5 << 49, 5 << 49 | 1];
+        #[derive(Default)]
+        struct Board(String);
+        impl Picker for Board {
+            fn hit(&mut self, at: XY) -> Option<u64> {
+                [(PADS[0], 0.), (PADS[1], 10.), (3, 20.)].into_iter().find(|p| (p.1 - at[0]).abs() < 1.).map(|p| p.0)
+            }
+            fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+            fn as_chosen(&mut self, ids: Vec<u64>) -> Vec<u64> { ids }
+            fn workable(&mut self, ids: Vec<u64>) -> Vec<u64> {
+                ids.into_iter().map(|id| PADS.iter().position(|p| *p == id).map_or(id, |i| i as u64 + 1)).collect()
+            }
+            fn refuse(&mut self, why: &str) { self.0 = why.into(); }
+        }
+        let (mut t, mut doc) = (Tools::default(), Board::default());
+        let click = |t: &mut Tools, doc: &mut Board, x: f64, shift: bool| {
+            let mods = Mods { shift, ..Mods::default() };
+            t.down([x, 0.], [x, 0.], 1, mods, doc);
+            t.up([x, 0.], doc);
+        };
+        let drag = |t: &mut Tools, doc: &mut Board, x: f64| {
+            t.down([x, 0.], [x, 0.], 1, Mods::default(), doc);
+            t.moved([x + 5., 0.], 0.1);
+            let edits = t.up([x + 5., 0.], doc);
+            edits.iter().flat_map(|e| crate::editors::shared::touches(e).0).collect::<Vec<_>>()
+        };
+        click(&mut t, &mut doc, 0., false);
+        click(&mut t, &mut doc, 20., true);
+        assert_eq!((t.ids(), t.asked(&mut doc)), (vec![3, PADS[0]], vec![3, PADS[0]]));
+        assert!(t.delete(&mut doc).is_empty() && doc.0 == PADS_WIDENED);
+        assert_eq!(t.ids(), [1, 3]);
+        assert!(matches!(&t.delete(&mut doc)[..], [Edit::Delete { ids }] if ids[..] == [1, 3]));
+        // Over a pad with nothing chosen it is the part at once.
+        t.point([0., 0.]);
+        assert!(matches!(&t.delete(&mut doc)[..], [Edit::Delete { ids }] if ids[..] == [1]));
+        // Dragged at one of them, both parts and the track go.
+        click(&mut t, &mut doc, 0., false);
+        click(&mut t, &mut doc, 10., true);
+        click(&mut t, &mut doc, 20., true);
+        assert_eq!(drag(&mut t, &mut doc, 10.), [1, 2, 3]);
+        // At something else, only that.
+        click(&mut t, &mut doc, 0., false);
+        assert_eq!(drag(&mut t, &mut doc, 20.), [3]);
+        assert_eq!(drag(&mut t, &mut doc, 0.), [1]);
     }
     #[test]
     fn wires_come_apart_and_labels_count_on() {

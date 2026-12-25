@@ -615,6 +615,9 @@ impl Doc {
     /// The items as KiCad copies them. `from` is the place on a board they will be held by.
     /// A text of a footprint as one of the board's own, looking as it did: those know no upright.
     fn copied_piece(&self, id: u64) -> R<Sexpr> {
+        if pieces::is_pad(id) {
+            return self.copied_pad(id);
+        }
         let mut n = self.node_of(id)?;
         plates::words::disown(&mut n);
         if !text_style::is_free(&n)
@@ -651,6 +654,9 @@ impl Doc {
         let mut out = vec![];
         for &id in ids {
             let t = self.raw(id)?;
+            if t.kind == KB_ITEM_PAD {
+                continue;
+            }
             let text = if matches!(t.kind, KB_ITEM_PIN | KB_ITEM_SHEET_PIN) {
                 Session::properties(self, id)?.into_iter().find(|p| p.0 == "Name").map(|p| p.1).filter(|n| n != "~").unwrap_or_default()
             } else if pieces::is_piece(id) {

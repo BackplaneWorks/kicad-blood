@@ -69,7 +69,7 @@ impl KicadBloodPane {
         if tools.busy() {
             return Err("Finish or cancel the drawing first".into());
         }
-        let ids = tools.chosen(&mut pick);
+        let ids = tools.asked(&mut pick);
         match pick.error.take() {
             Some(e) => Err(e),
             None if ids.is_empty() => Err("Select a track, a via or a footprint first".into()),
@@ -165,6 +165,7 @@ impl KicadBloodPane {
     /// Ctrl+M: the selected items one after another.
     pub(super) fn move_each(&mut self) -> Result<(), String> {
         self.at_hand()?;
+        self.sheet()?.for_pads_their_parts()?;
         self.leave_locked()?;
         let ids = self.sheet()?.tools.in_order();
         self.carry(ids)
@@ -241,8 +242,14 @@ impl KicadBloodPane {
     }
     /// Shift+Delete: the selected tracks with all of their connection to the next junction.
     pub(super) fn delete_full(&mut self) -> Result<(), String> {
+        let (sheet, filter) = self.board()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        if tools.widen_pads(&mut pick) {
+            return Err(pick.error.take().unwrap_or_default());
+        }
         self.leave_locked()?;
-        let mut ids = self.at_hand()?;
+        let ids = self.at_hand()?;
+        let mut ids = self.sheet()?.doc.in_place_of_pins(&ids)?;
         if ids.iter().any(|id| self.is_track(*id)) {
             ids.extend(self.reached(&ids.clone(), None)?);
             ids.sort_unstable();
@@ -272,6 +279,8 @@ impl KicadBloodPane {
             let at = sheet.view.cursor.ok_or("Select what to lock")?;
             ids.extend(sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?);
         }
+        // A pad has no lock of its own.
+        ids = sheet.doc.in_place_of_pins(&ids)?;
         // A complete group gets a single group lock. Leave individual member
         // locks intact, including when the group itself is unlocked later.
         if let Some((owner, members)) = sheet.doc.parent_group(&ids, false)?

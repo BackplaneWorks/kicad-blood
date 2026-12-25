@@ -1,5 +1,5 @@
-//! What can be picked by itself though it belongs to something else: the texts of a footprint on a board, and the
-//! pins and the fields of what is on a schematic. Pins of symbols are only chosen, for what is done on them.
+//! What can be picked by itself though it belongs to something else: the texts and pads of a footprint on a board, and the
+//! pins and the fields of what is on a schematic. Pins of symbols, and pads, are only chosen, for what is done on them.
 //! A piece has a number of its own beside that of its owner. What a scene draws keeps the owner's, so that a
 //! whole part is still one item. `Doc::get` knows no pieces, so an edit that was not made for them refuses them.
 use super::board_edits::{self, identity};
@@ -19,6 +19,12 @@ pub fn is_piece(id: u64) -> bool {
 const FIELD: u64 = 1 << 50;
 pub fn is_sheet_field(id: u64) -> bool {
     is_piece(id) && id & FIELD != 0
+}
+
+/// In the number of a pad on a board beside `FIRST`.
+const PAD: u64 = 1 << 49;
+pub fn is_pad(id: u64) -> bool {
+    is_piece(id) && id & (FIELD | PAD) == PAD
 }
 
 fn is_piece_ref(id: &u64) -> bool {
@@ -56,7 +62,8 @@ impl Doc {
             let fields = matches!(owner.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET | KB_ITEM_LABEL) && (owner.uuid_hi, owner.uuid_lo) != (0, 0);
             return fields && t.kind == KB_ITEM_FIELD || matches!((owner.kind, t.kind), (KB_ITEM_SYMBOL, KB_ITEM_PIN) | (KB_ITEM_SHEET, KB_ITEM_SHEET_PIN));
         }
-        self.kind == KB_DOC_BOARD && owner.kind == KB_ITEM_FOOTPRINT && matches!(t.kind, KB_ITEM_TEXT | KB_ITEM_FIELD) && (t.uuid_hi, t.uuid_lo) != (0, 0)
+        let known = t.kind == KB_ITEM_PAD || matches!(t.kind, KB_ITEM_TEXT | KB_ITEM_FIELD) && (t.uuid_hi, t.uuid_lo) != (0, 0);
+        self.kind == KB_DOC_BOARD && owner.kind == KB_ITEM_FOOTPRINT && known
     }
     /// Which children of a footprint are texts. Boxes and tables are drawn alike, but have no single place,
     /// and in KiCad they are not picked by themselves either.
@@ -83,7 +90,7 @@ impl Doc {
             let nth = seen.entry(name).or_default();
             name.3 = *nth;
             *nth += 1;
-            let next = FIRST + pieces.numbers.len() as u64 + if field { FIELD } else { 0 };
+            let next = FIRST + pieces.numbers.len() as u64 + if field { FIELD } else if t.kind == KB_ITEM_PAD { PAD } else { 0 };
             let id = *pieces.numbers.entry(name).or_insert_with(|| {
                 let real = t.kind != KB_ITEM_TEXT || match texts.entry(t.parent).or_insert_with(|| self.texts_of(self.items[t.parent as usize])) {
                     Texts::All => true,
@@ -104,12 +111,12 @@ impl Doc {
         let of = |(i, owner): (usize, &u32)| self.pieces.of.get(*owner as usize).filter(|p| **p != 0).map(|p| (i as u32, *p));
         self.owners.iter().enumerate().filter_map(of).collect()
     }
-    fn piece_at(&self, id: u64) -> R<usize> {
+    pub(super) fn piece_at(&self, id: u64) -> R<usize> {
         self.pieces.places.get(&id).copied().ok_or_else(|| format!("Unknown item {id}"))
     }
-    /// The piece with this UUID, if there is one and only one.
+    /// The piece with this UUID, if there is one and only one. Pads are pointed out by `find_child`.
     pub(super) fn piece_named(&self, uuid: (u64, u64)) -> Option<u64> {
-        let mut all = self.pieces.places.iter().filter(|(_, i)| (self.items[**i].uuid_hi, self.items[**i].uuid_lo) == uuid);
+        let mut all = self.pieces.places.iter().filter(|(id, _)| !is_pad(**id)).filter(|(_, i)| (self.items[**i].uuid_hi, self.items[**i].uuid_lo) == uuid);
         all.next().filter(|_| all.next().is_none()).map(|(id, _)| *id)
     }
     /// An item, or a piece of one.
@@ -136,10 +143,10 @@ impl Doc {
         Ok(near)
     }
     /// What an edit of whole items takes when these are chosen: one pin stands for its symbol, several for nothing.
-    /// Fields stand for themselves.
+    /// Fields stand for themselves, and so do texts on a board, where a pad stands for its footprint.
     pub(super) fn in_place_of_pins(&self, ids: &[u64]) -> R<Vec<u64>> {
         if self.kind != KB_DOC_SCHEMATIC {
-            return Ok(ids.to_vec());
+            return self.in_place_of_pads(ids);
         }
         let (pins, whole): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_piece(**id) && !is_sheet_field(**id));
         match pins[..] {

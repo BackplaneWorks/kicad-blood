@@ -193,9 +193,9 @@ impl Doc {
             return Err("Only a board has tracks".into());
         }
         let ids: HashSet<u64> = ids.iter().copied().collect();
-        // A footprint's pads go by its own id.
+        // A footprint stands for all of its pads.
         let mut nets: HashMap<&str, (Vec<u32>, Net)> = HashMap::new();
-        for i in (0..self.items.len() as u32).filter(|&i| ids.contains(&self.ids[i as usize])) {
+        for i in (0..self.items.len() as u32).filter(|&i| self.means(&ids, i as usize)) {
             let t = self.items[i as usize];
             if t.net_len > 0 && matches!(t.kind, KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_PAD) {
                 nets.entry(self.text_at(t.net_off, t.net_len)?).or_insert_with(|| (vec![], Net::new(near))).0.push(i);

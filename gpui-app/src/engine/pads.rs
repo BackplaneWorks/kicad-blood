@@ -394,7 +394,7 @@ impl Place {
 }
 
 impl Look {
-    fn read(n: &Sexpr, place: &Place, copper: &[String]) -> Self {
+    pub(super) fn read(n: &Sexpr, place: &Place, copper: &[String]) -> Self {
         let of = |key: &str| n.get(key).and_then(|v| v.num(0));
         let layers = names(n);
         let outer = ["F.Cu", "B.Cu"].map(|l| covers(&layers, l));
@@ -790,7 +790,7 @@ fn like(from: &Sexpr, to: &Sexpr, turn: f64, flip: Option<usize>) -> Sexpr {
 }
 
 impl Doc {
-    fn pad_part(&self, id: u64) -> R<(Raw, Sexpr)> {
+    pub(super) fn pad_part(&self, id: u64) -> R<(Raw, Sexpr)> {
         let t = self.get(id)?;
         if self.kind != KB_DOC_BOARD || t.kind != KB_ITEM_FOOTPRINT {
             return Err("Only a footprint on a board has pads".into());
@@ -818,13 +818,10 @@ impl Doc {
     pub(super) fn pad_at(&mut self, at: XY, t: f64, layer: &str) -> R<Option<(u64, usize)>> {
         let mut first = None;
         for i in self.hits(at, t)? {
-            let Some(raw) = self.items.get(i as usize).copied().filter(|r| r.kind == KB_ITEM_PAD) else { continue };
-            let Some(&id) = self.ids.get(raw.parent as usize) else { continue };
-            let before = self.items.iter().take(i as usize).filter(|r| r.kind == KB_ITEM_PAD && r.parent == raw.parent).count();
-            let (_, fp) = self.pad_part(id)?;
-            // By its name when it has one. Otherwise the engine lists them as the file does.
-            let own = |p: &Sexpr| p.get("uuid").and_then(|u| uuid_words(&u.arg(0))) == Some((raw.uuid_hi, raw.uuid_lo));
-            let place = if raw.uuid_hi | raw.uuid_lo == 0 { None } else { fp.all("pad").position(own) }.unwrap_or(before);
+            if self.items.get(i as usize).is_none_or(|r| r.kind != KB_ITEM_PAD || r.parent == KB_NONE) {
+                continue;
+            }
+            let (id, place, fp) = self.pad_in_file(i as usize)?;
             if fp.all("pad").nth(place).is_some_and(|p| covers(&names(p), layer)) {
                 return Ok(Some((id, place)));
             }
