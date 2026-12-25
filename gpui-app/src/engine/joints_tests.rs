@@ -146,6 +146,13 @@ fn labels_stay_on_a_wire_that_breaks() {
     assert_eq!(after(&[[54., 50.]], false), [[50., 50.], [54., 50.], [64., 50.], [64., 50.]]);
     assert_eq!(after(&[[60., 60.]], false), [[50., 50.], [53., 53.], [67., 53.], [64., 50.]]);
     assert_eq!(after(&[[54., 50.]], true), [[50., 50.], [56., 50.], [64., 50.], [64., 50.]], "slicing moves none");
+
+    // On a slanted piece a label is up to a step of the sheet beside it, and goes along with the next break.
+    let mut doc = sheet("labels-again", &(wire(1, [100., 50.], [110., 50.]) + &label(2, 102., "")));
+    let ids = vec![id(&mut doc, 1)];
+    let halves = doc.apply(&Edit::BreakWires { ids: ids.clone(), at: [105., 50.], to: [103., 52.], more: vec![], slice: false }).unwrap();
+    let on: Vec<_> = ids.iter().chain(&halves).filter_map(|id| Some(doc.wire_labels(&[*id]).ok()?.first()?.2)).collect();
+    assert!(on.contains(&[101.3846, 50.9231]), "{on:?}");
 }
 
 /// All of a sheet moved keeps its dots; each wire deleted, or put a grid step aside, comes back.
