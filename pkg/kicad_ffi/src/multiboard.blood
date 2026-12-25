@@ -1,0 +1,134 @@
+namespace kicad_ffi
+
+@derive(std.Json)
+priv struct MbPreview {
+    path: str
+    source: str = ""
+    edits: Vec<pcbnew.mb.Edit> = []
+    expected_source: str = ""
+    expected_diff_json: str = ""
+    action_ids: Vec<str> = []
+    min_clearance_mm: f64 = 0.0
+    save: bool = false
+}
+
+// Both calls of the output sizing protocol are read-only. A document preview
+// owns its snapshot before reading referenced files outside the session lease.
+priv fn mb_preview(op: str, input: str, source: str, seq: u64) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if op != "multiboard.get" && op != "multiboard.validate" && op != "multiboard.edit" && op != "multiboard.import" { return .None }
+    let q = std.json.decode<MbPreview>(input)?
+    if q.save || (!source.is_empty() && !q.source.is_empty()) {
+        return .Some(r#"{"error":"Use the open source and commit separately"}"#)
+    }
+    let req = pcbnew.mb.Request {
+        op: op["multiboard.".len()..op.len()].clone(), path: q.path.clone(),
+        source: if source.is_empty() { q.source.clone() } else { source.clone() },
+        edits: q.edits.clone(), expected_source: q.expected_source.clone(),
+        expected_diff_json: q.expected_diff_json.clone(), action_ids: q.action_ids.clone(),
+        min_clearance_mm: q.min_clearance_mm,
+    }
+    let a = pcbnew.mb.answer(req) catch { pcbnew.mb.Bad { why } => return .Some("{\"error\":${std.json.encode(why)}}") }
+    .Some("{\"base_seq\":$seq,\"answer\":${std.json.encode(a)}}")
+}
+
+@derive(std.Json)
+priv struct MbCommit { tx: u64, base_seq: u64, source: str }
+
+priv fn mb_commit(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock } {
+    let q = std.json.decode<MbCommit>(input) catch { _ => return E_PARSE }
+    if q.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
+    let .Some(i) = find_tx(s, q.tx) else { return E_NO_TX }
+    if s.txs[i].base != q.base_seq || !s.txs[i].edits.is_empty() { return E_INVALID }
+    let sch = s.scene.kind == kicad_scene.MBSCH
+    if sch {
+        let a = pcbnew.mb.read_schematic(q.source) catch { _ => return E_PARSE }
+        pcbnew.mb.verify_schematic(a) catch { _ => return E_INVALID }
+    } else {
+        let a = pcbnew.mb.read_assembly(q.source) catch { _ => return E_PARSE }
+        pcbnew.mb.verify_assembly(a) catch { _ => return E_INVALID }
+    }
+    let payload = r#"{"ok":true}"#
+    if out.len() < payload.len() { return copy_bytes(payload, mut out, mut needed) }
+    let key = kicad_doc.section_id(if sch { "kicad_mbsch" } else { "kicad_mbasm" })
+    stage(mut s, i, key, q.source.clone())
+    let revision: u64 = 0
+    let code = commit(mut s, q.tx, mut revision)
+    if code != OK { return code }
+    copy_bytes(payload, mut out, mut needed)
+}
+
+priv fn mb_live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let kind = s.scene.kind
+    if kind != kicad_scene.MBSCH && kind != kicad_scene.MBASM || op == "multiboard.commit" {
+        let code = if kind == kicad_scene.MBSCH || kind == kicad_scene.MBASM {
+            mb_commit(mut s, input, mut out, mut needed)
+        } else { E_FORMAT }
+        std.hot.box_restore(move lease, move s)
+        return code
+    }
+    let seq = kicad_doc.sequence(s.source.doc)
+    let snapshot = text_of(s)
+    std.hot.box_restore(move lease, move s)
+    let .Some(src) = snapshot else { return E_PARSE }
+    let reply = mb_preview(op, input, src, seq) catch { _ => return E_PARSE }
+    let .Some(payload) = reply else { return E_NOT_FOUND }
+    copy_bytes(payload, mut out, mut needed)
+}
+
+test "multiboard handles isolate edits and size probes, reject stale commits and undo exactly" {
+    let sch: u64 = 0
+    let asm_doc: u64 = 0
+    let tx: u64 = 0
+    let size: u64 = 0
+    let buf = [0u8; 4096]
+    let small = [0u8; 1]
+    let original = "(kicad_mbsch (title A))\n"
+    let assembly = "(kicad_mbasm (name B))"
+    assert c_open_bytes(original, mut sch) == OK
+    assert c_open_bytes(assembly, mut asm_doc) == OK
+    let op: [u8] = "multiboard.edit"
+    let ask = r#"{"path":"demo.kicad_mbsch","edits":[{"kind":"module","id":"M","action":"create","record":"(module M)"}]}"#
+    assert c_doc_engine_dispatch(sch, op, ask, mut buf, mut size) == OK
+    assert (utf8(buf[0..size]) ?? "").contains("module")
+    let actor: [u8] = "editor"
+    let label: [u8] = "Change title"
+    assert c_begin(sch, actor, label, mut tx) == OK
+    let apply: [u8] = "multiboard.commit"
+    let req = std.json.encode(MbCommit { tx, base_seq: 0, source: "(kicad_mbsch (title C))" })
+    assert c_doc_engine_dispatch(sch, apply, req, mut small, mut size) == E_SMALL
+    assert c_serialize(sch, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some(original.clone())
+    assert c_doc_engine_dispatch(sch, apply, req, mut buf, mut size) == OK
+    assert c_doc_engine_dispatch(sch, apply, req, mut buf, mut size) == E_STALE
+    assert c_serialize(asm_doc, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some(assembly.clone())
+    assert c_undo(sch, actor) == OK
+    assert c_serialize(sch, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some(original.clone())
+    assert c_redo(sch, actor) == OK
+    assert c_serialize(sch, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some("(kicad_mbsch (title C))")
+    let get: [u8] = "multiboard.get"
+    let path = r#"{"path":"demo.kicad_mbasm"}"#
+    assert c_doc_engine_dispatch(asm_doc, get, path, mut buf, mut size) == OK
+    assert (utf8(buf[0..size]) ?? "").contains("manifest_json")
+    assert c_begin(asm_doc, actor, label, mut tx) == OK
+    let bad = std.json.encode(MbCommit { tx, base_seq: 0, source: original.clone() })
+    assert c_doc_engine_dispatch(asm_doc, apply, bad, mut buf, mut size) == E_PARSE
+    let changed = std.json.encode(MbCommit { tx, base_seq: 0, source: "(kicad_mbasm (name D))" })
+    assert c_doc_engine_dispatch(asm_doc, apply, changed, mut buf, mut size) == OK
+    assert c_undo(asm_doc, actor) == OK
+    assert c_serialize(asm_doc, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some(assembly.clone())
+    let caps: [u8] = "multiboard.capabilities"
+    let empty: [u8] = "{}"
+    assert c_engine_dispatch(caps, empty, mut buf, mut size) == OK
+    assert (utf8(buf[0..size]) ?? "").contains("multiboard-v1")
+    let bounds: [u8] = "assembly.check_bounds"
+    let query = r#"{"manifest":{"schema":1,"instances":[]}}"#
+    assert c_engine_dispatch(bounds, query, mut buf, mut size) == OK && utf8(buf[0..size]) == .Some("[]")
+    assert c_close(sch) == OK
+    assert c_doc_engine_dispatch(sch, op, ask, mut buf, mut size) == E_HANDLE
+    assert c_close(asm_doc) == OK
+}

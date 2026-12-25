@@ -81,11 +81,11 @@ priv fn duplicate_sheets(m: Model, mut o: Out) {
     }
 }
 
-priv struct Mark { symbol: u64, base: str, digits: str, number: i64, open: bool }
+priv struct Mark { symbol: u64, suffix: str, base: str, digits: str, number: i64, open: bool }
 
 priv fn split_reference(m: Model, i: u64) -> Mark {
-    let r = m.symbols[i].reference.clone()
-    let out = Mark { symbol: i, base: r.clone(), digits: "", number: -1, open: true }
+    let r = m.symbols[i].base.clone()
+    let out = Mark { symbol: i, suffix: "", base: r.clone(), digits: "", number: -1, open: true }
     if r.ends_with("?") { out.base = r[0..(r.len() - 1)].clone(); return out }
     if r.is_empty() || !is_digit(r.byte(r.len() - 1)) { return out }
     out.open = false
@@ -95,6 +95,7 @@ priv fn split_reference(m: Model, i: u64) -> Mark {
     out.base = r[0..k].clone()
     out.digits = r[k..r.len()].clone()
     out.number = std.text.parse_i64(out.digits) ?? 0
+    out.suffix = m.symbols[i].suffix.clone()
     out
 }
 
@@ -107,10 +108,15 @@ priv fn unit_after(s: Settings, y: SymbolInfo, unit: u64) -> str {
     if s.unit_separator == 0 { y.units[unit - 1].name.clone() } else { "${std.text.from_scalar(s.unit_separator.to_u32())}${y.units[unit - 1].name}" }
 }
 
+priv fn numbered_suffix(y: SymbolInfo) -> str { if y.base.is_empty() || !is_digit(y.base.byte(y.base.len() - 1)) { "" } else { y.suffix.clone() } }
+
 priv fn mark_cmp(m: Model, a: Mark, b: Mark) -> Ordering {
     let x = m.symbols[a.symbol]
     let y = m.symbols[b.symbol]
-    let o = natural_cmp(x.reference, y.reference)
+    let o = natural_cmp(x.base, y.base)
+    if o != Ordering.Equal { return o }
+    // Those of each instance of a reused sheet stay together.
+    o = std.text.cmp(numbered_suffix(x), numbered_suffix(y))
     if o != Ordering.Equal { return o }
     o = natural_cmp(mark_value(x), mark_value(y))
     if o != Ordering.Equal { return o }
@@ -162,24 +168,45 @@ priv fn annotation(m: Model, s: Settings, mut o: Out) {
             break
         }
     }
-    for i in 1..marks.len() {
-        let a = marks[i - 1]
-        let b = marks[i]
-        if a.base != b.base || a.number != b.number { continue }
-        let x = m.symbols[a.symbol]
-        let y = m.symbols[b.symbol]
-        let digits = if a.number >= 0 { a.digits.clone() } else { "?" }
-        if x.unit == y.unit {
-            let sub = if x.units.len() > 1 { unit_after(s, x, x.unit) } else { "" }
-            o.mark(m, .DuplicateReference, a.symbol, b.symbol, "Duplicate items ${a.base}$digits$sub\n")
-        } else if x.embedded && y.embedded && x.units.len() != y.units.len() {
-            let other = if b.number >= 0 { b.digits.clone() } else { "?" }
-            o.mark(m, .DuplicateReference, a.symbol, b.symbol,
-                "Differing unit counts for item ${a.base}$digits${unit_after(s, x, x.unit)} and ${b.base}$other${unit_after(s, x, y.unit)}\n")
-        } else if x.value != y.value {
-            o.mark(m, .DifferentUnitValue, a.symbol, b.symbol,
-                "Different values for ${a.base}${a.number}${unit_after(s, x, x.unit)} (${mark_value(x)}) and ${b.base}${b.number}${unit_after(s, x, y.unit)} (${mark_value(y)})")
+    for i in 1..marks.len() { if one_package(marks[i - 1], marks[i]) { package_faults(m, s, marks[i - 1], marks[i], mut o) } }
+    // Another base with another suffix can make the same reference.
+    let whole: Map<str, Vec<u64>> = Map.new()
+    for i in 0..marks.len() {
+        if marks[i].open { continue }
+        let y = m.symbols[marks[i].symbol]
+        let key = "${marks[i].base}${marks[i].digits}${marks[i].suffix}"
+        let seen = whole.lookup(key) ?? []
+        let first = NONE
+        let low = NONE
+        for k in seen {
+            let u = m.symbols[marks[k].symbol].unit
+            if u == y.unit { first = k }
+            if low == NONE || u < m.symbols[marks[low].symbol].unit { low = k }
         }
+        let new = first == NONE
+        if new { first = low }
+        if first != NONE && !one_package(marks[first], marks[i]) { package_faults(m, s, marks[first], marks[i], mut o) }
+        if new { seen.push(i); whole.insert(key, seen) }
+    }
+}
+
+priv fn one_package(a: Mark, b: Mark) -> bool { a.base == b.base && a.number == b.number && a.suffix == b.suffix }
+
+/// Two symbols with one reference that cannot be units of one part.
+priv fn package_faults(m: Model, s: Settings, a: Mark, b: Mark, mut o: Out) {
+    let x = m.symbols[a.symbol]
+    let y = m.symbols[b.symbol]
+    let digits = if a.number >= 0 { a.digits.clone() } else { "?" }
+    if x.unit == y.unit {
+        let sub = if x.units.len() > 1 { unit_after(s, x, x.unit) } else { "" }
+        o.mark(m, .DuplicateReference, a.symbol, b.symbol, "Duplicate items ${a.base}$digits$sub${a.suffix}\n")
+    } else if x.embedded && y.embedded && x.units.len() != y.units.len() {
+        let other = if b.number >= 0 { b.digits.clone() } else { "?" }
+        o.mark(m, .DuplicateReference, a.symbol, b.symbol,
+            "Differing unit counts for item ${a.base}$digits${unit_after(s, x, x.unit)}${a.suffix} and ${b.base}$other${unit_after(s, x, y.unit)}${b.suffix}\n")
+    } else if x.value != y.value {
+        o.mark(m, .DifferentUnitValue, a.symbol, b.symbol,
+            "Different values for ${a.base}${a.number}${unit_after(s, x, x.unit)}${a.suffix} (${mark_value(x)}) and ${b.base}${b.number}${unit_after(s, x, y.unit)}${b.suffix} (${mark_value(y)})")
     }
 }
 
@@ -211,6 +238,11 @@ priv fn unit_checks(m: Model, s: Settings, mut o: Out) {
         let first = NONE
         for i in g { if first == NONE && !m.symbols[i].footprint.is_empty() { first = i } }
         if first != NONE {
+            for i in g {
+                let x = m.symbols[i]
+                let y = m.symbols[first]
+                if x.id == y.id && x.footprint == y.footprint && x.with_unit == y.with_unit && path_cmp(m.sheets[x.sheet].uuid_path, m.sheets[y.sheet].uuid_path) == Ordering.Less { first = i }
+            }
             let a = m.symbols[first]
             for i in g {
                 let b = m.symbols[i]
@@ -1362,7 +1394,7 @@ priv fn reused_sheet_suffixes(m: Model, s: Settings, mut o: Out) {
         Map.push_entry(mut by_screen, m.sheets[i].screen, i)
     }
     let sheet_sym_by_id: Map<str, u64> = Map.new()
-    for i in 0..m.sheet_symbols.len() { sheet_sym_by_id.insert(m.sheet_symbols[i].id.clone(), i) }
+    for i in 0..m.sheet_symbols.len() { sheet_sym_by_id.insert("${m.sheet_symbols[i].sheet} ${m.sheet_symbols[i].id}", i) }
     for sc_sheets in by_screen.values_view() {
         if sc_sheets.len() < 2 { continue }
         let first_by_suf: Map<str, u64> = Map.new()
@@ -1372,8 +1404,8 @@ priv fn reused_sheet_suffixes(m: Model, s: Settings, mut o: Out) {
             if first_by_suf.lookup(suf) is .Some(prev) {
                 let a = m.sheets[si]
                 let b = m.sheets[prev]
-                if sheet_sym_by_id.lookup(a.id) is .Some(ai) {
-                    if sheet_sym_by_id.lookup(b.id) is .Some(bi) {
+                if sheet_sym_by_id.lookup("${a.parent} ${a.id}") is .Some(ai) {
+                    if sheet_sym_by_id.lookup("${b.parent} ${b.id}") is .Some(bi) {
                         let sa = m.sheet_symbols[ai]
                         let sb = m.sheet_symbols[bi]
                         o.add_pair(.DuplicateSheetSuffix, sa.sheet, sa.at, sa.id, sb.id, sb.sheet, "")
@@ -1386,29 +1418,24 @@ priv fn reused_sheet_suffixes(m: Model, s: Settings, mut o: Out) {
     }
     // Check RefSuffixMismatch when reused_sheet_suffixes mode is enabled.
     if !s.reused_sheet_suffixes { return }
-    let first_ref_by_screen_sym: Map<(u64, str), (str, str)> = Map.new()
-    for y in m.symbols {
-        if y.reference.starts_with("#") || y.power || y.reference.ends_with("?") { continue }
-        let sh = m.sheets[y.sheet]
-        if !sh.ref_suffix.is_empty() && !y.reference.ends_with(sh.ref_suffix) {
-            o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true,
-                "Reference ${y.reference} was saved without the suffix ${sh.ref_suffix}")
+    // The first instance of a sheet gives the references, and the others share them.
+    let first: Map<u64, u64> = Map.new()
+    let there: Map<str, u64> = Map.new()
+    for i in 0..m.symbols.len() { there.insert("${m.symbols[i].sheet} ${m.symbols[i].id}", i) }
+    for i in 0..m.symbols.len() {
+        let y = m.symbols[i]
+        let screen = m.sheets[y.sheet].screen
+        if !first.contains(screen) { first.insert(screen, y.sheet) }
+        if y.lacks_suffix {
+            o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true, "Reference ${y.base} was saved without the suffix ${m.sheets[y.sheet].ref_suffix}")
             continue
         }
-        let base = if !sh.ref_suffix.is_empty() && y.reference.len() > sh.ref_suffix.len() {
-            y.reference[0..(y.reference.len() - sh.ref_suffix.len())].clone()
-        } else {
-            y.reference.clone()
-        }
-        let key = (sh.screen, y.id.clone())
-        if first_ref_by_screen_sym.lookup(key) is .Some(first) {
-            if first.0 != base {
-                o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true,
-                    "Reference ${y.reference} does not share the base of ${first.1}")
-            }
-        } else {
-            first_ref_by_screen_sym.insert(key, (base, y.reference.clone()))
-        }
+        let use = first.lookup(screen) ?? y.sheet
+        if use == y.sheet || y.split || y.base.starts_with("#") || y.base.ends_with("?") { continue }
+        let .Some(k) = there.lookup("$use ${y.id}") else { continue }
+        let one = m.symbols[k]
+        if one.base.ends_with("?") || one.base == y.base { continue }
+        o.add(.RefSuffixMismatch, y.sheet, y.at, [y.id.clone()], true, "Reference ${y.reference} does not share the base of ${one.reference}")
     }
 }
 

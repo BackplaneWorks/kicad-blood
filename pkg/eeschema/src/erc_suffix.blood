@@ -1,0 +1,279 @@
+namespace eeschema.erc
+
+// The reference suffixes of reused sheets. Every instance of a sheet shares the references of its symbols, and the
+// "Reference Suffix" fields of the sheets above tell them apart: R1 on a sheet with `_A` is R1_A. Files hold the
+// references with their suffixes, and KiCad takes those off as it loads them, whether or not the project uses suffixes.
+
+priv const FIELD: str = "Reference Suffix"
+
+/// A reference as KiCad keeps it: without the suffix of its sheet, or as the file has it where that suffix is missing.
+struct Kept { base: str, lacks: bool }
+
+struct Suffixes {
+    /// The suffix of each sheet with those above it.
+    sheets: Vec<str> = []
+    /// Whether the project uses them and there are any.
+    on: bool = false
+    /// The sheets by their paths.
+    places: Map<str, u64> = Map.new()
+    /// By `suffix_key`, where a reference is not what the file has.
+    kept: Map<str, Kept> = Map.new()
+    /// By `suffix_key`: the suffix of a part whose units stand on sheets with several.
+    packages: Map<str, str> = Map.new()
+    /// The suffix of each unit of such a part, by `package_key`.
+    units: Map<str, Map<u64, str>> = Map.new()
+    /// Symbols that are different units on different instances of their sheet.
+    split: Set<str> = Set.new()
+}
+
+priv fn suffix_key(sheet: u64, symbol: u64) -> str { "$sheet $symbol" }
+
+priv fn package_key(base: str, lib_id: str, suffix: str) -> str { "$base\n$lib_id\n$suffix" }
+
+/// The reference without the suffix, if it ends in it and is more than that.
+priv fn without_suffix(reference: str, suffix: str) -> Option<str> {
+    if suffix.is_empty() || reference.len() <= suffix.len() || !reference.ends_with(suffix) || reference.ends_with("?") { return .None }
+    .Some(reference[0..reference.len() - suffix.len()].clone())
+}
+
+priv fn file_text(f: Field) -> str { if f.own is .Some(t) { t.clone() } else { f.text.clone() } }
+
+/// What a variable in a suffix stands for: a field that somebody added to the sheet or to one above it.
+fn World.suffix_word(w: World, sheet: u64, name: str, level: u64) -> Option<str> {
+    let at = sheet
+    while at != NONE {
+        for f in w.sheet_fields[at] {
+            if f.name != name { continue }
+            if name is "Sheetname" | "Sheetfile" | "Sheet name" | "Sheet file" || name == FIELD && at == sheet { return .None }
+            let text = unescape(file_text(f))
+            if !text.contains("$${") || level > kicad_doc.text_vars.ROUNDS { return .Some(text) }
+            return .Some(kicad_doc.text_vars.once_in(text, level, 0, w.settings.world) { key, deep => w.suffix_word(sheet, key, deep) })
+        }
+        at = w.sheets[at].parent
+    }
+    .None
+}
+
+fn World.own_suffix(w: World, sheet: u64) -> str {
+    for f in w.sheet_fields[sheet] {
+        if f.name != FIELD { continue }
+        let text = file_text(f)
+        if text.is_empty() { return "" }
+        let out = kicad_doc.text_vars.once_in(unescape(text), 0, 0, w.settings.world) { key, level => w.suffix_word(sheet, key, level) }
+        return kicad_doc.text_vars.opened(out, "\\$${", "\\@{")
+    }
+    ""
+}
+
+priv struct Spanning { sheet: u64, symbol: u64, lib_id: str, stored: str, suffix: str, unit: u64, own: Option<str> }
+
+/// The base of a package on a sheet with a lower suffix that still lacks this unit. Older files have the lowest suffix
+/// of a package on every unit.
+priv fn claim_unit(mut packages: Map<str, Set<u64>>, suffixes: [str], s: Spanning) -> Option<str> {
+    for suffix in suffixes {
+        if std.text.cmp(suffix, s.suffix) != Ordering.Less { break }
+        let base = if suffix.is_empty() { s.stored.clone() } else { without_suffix(s.stored, suffix) ?? continue }
+        let key = package_key(base, s.lib_id, suffix)
+        let units = packages.lookup(key) ?? continue
+        if units.insert(s.unit) { packages.insert(key, units); return .Some(base) }
+    }
+    .None
+}
+
+priv fn add_unit(mut packages: Map<str, Set<u64>>, key: str, unit: u64) {
+    let units = packages.lookup(key) ?? Set.new()
+    let _ = units.insert(unit)
+    packages.insert(key.clone(), units)
+}
+
+priv fn instance_on(y: RawSymbol, path: str) -> Option<(str, u64)> {
+    for i in y.instances { if i.path == path { return .Some((i.reference.clone(), i.unit)) } }
+    .None
+}
+
+fn World.unit_count(w: World, sheet: u64, symbol: u64) -> u64 {
+    let s = w.screens[w.sheets[sheet].screen]
+    if s.parts.get_view(s.symbols[symbol].part) is .Some(p) { p.units } else { 0 }
+}
+
+/// Takes the suffixes off the references of one top sheet and those below it (SCH_SHEET_LIST::StripRefSuffixes).
+fn World.strip_suffixes(w: World, mut x: Suffixes, sheets: [u64]) {
+    let spanning: Vec<Spanning> = []
+    let packages: Map<str, Set<u64>> = Map.new()
+    let all: Vec<str> = []
+    for i in sheets {
+        let suffix = x.sheets[i].clone()
+        if !all.contains(suffix) { all.push(suffix.clone()) }
+        let sc = w.screens[w.sheets[i].screen]
+        for n in 0..sc.symbols.len() {
+            let y = sc.symbols[n]
+            let .Some(at) = instance_on(y, w.sheets[i].uuid_path) else { continue }
+            let bare = without_suffix(at.0, suffix)
+            if w.unit_count(i, n) > 1 {
+                let own: Option<str> = if suffix.is_empty() { .Some(at.0.clone()) } else { bare }
+                if own is .Some(b) { add_unit(mut packages, package_key(b, y.lib_id, suffix), at.1) }
+                if !suffix.is_empty() {
+                    spanning.push(Spanning { sheet: i, symbol: n, lib_id: y.lib_id.clone(), stored: at.0.clone(), suffix: suffix.clone(), unit: at.1, own })
+                }
+            } else if bare is .Some(b) {
+                x.kept.insert(suffix_key(i, n), Kept { base: b.clone(), lacks: false })
+            } else if !suffix.is_empty() && !at.0.ends_with("?") {
+                x.kept.insert(suffix_key(i, n), Kept { base: at.0.clone(), lacks: true })
+            }
+        }
+    }
+    all.sort_by { a, b => std.text.cmp(a, b) }
+    for s in spanning {
+        let key = suffix_key(s.sheet, s.symbol)
+        if claim_unit(mut packages, all, s) is .Some(b) { x.kept.insert(key, Kept { base: b, lacks: false }) }
+        else if s.own is .Some(b) { x.kept.insert(key, Kept { base: b.clone(), lacks: false }) }
+        else if !s.stored.ends_with("?") { x.kept.insert(key, Kept { base: s.stored.clone(), lacks: true }) }
+    }
+}
+
+/// Finds the package of a unit in another top sheet (SCH_SHEET_LIST::RecoverPackageRefs).
+fn World.recover_packages(w: World, mut x: Suffixes) {
+    let spanning: Vec<Spanning> = []
+    let packages: Map<str, Set<u64>> = Map.new()
+    let all: Vec<str> = []
+    for i in 0..w.sheets.len() {
+        let suffix = x.sheets[i].clone()
+        if !all.contains(suffix) { all.push(suffix.clone()) }
+        let sc = w.screens[w.sheets[i].screen]
+        for n in 0..sc.symbols.len() {
+            let y = sc.symbols[n]
+            if w.unit_count(i, n) < 2 { continue }
+            let .Some(at) = instance_on(y, w.sheets[i].uuid_path) else { continue }
+            let k = x.kept.lookup(suffix_key(i, n)) ?? Kept { base: at.0.clone(), lacks: false }
+            if k.base.ends_with("?") { continue }
+            if !k.lacks { add_unit(mut packages, package_key(k.base, y.lib_id, suffix), at.1) }
+            if !suffix.is_empty() {
+                let stored = if k.lacks { k.base.clone() } else { "${k.base}$suffix" }
+                spanning.push(Spanning { sheet: i, symbol: n, lib_id: y.lib_id.clone(), stored, suffix: suffix.clone(), unit: at.1, own: .None })
+            }
+        }
+    }
+    all.sort_by { a, b => std.text.cmp(a, b) }
+    for s in spanning {
+        if claim_unit(mut packages, all, s) is .Some(b) { x.kept.insert(suffix_key(s.sheet, s.symbol), Kept { base: b, lacks: false }) }
+    }
+}
+
+priv struct Member { place: str, unit: u64, suffix: str }
+
+/// Finds the parts whose units stand on sheets with different suffixes: the lowest goes for the part
+/// (SCHEMATIC::updatePackageSuffixes).
+fn World.span_packages(w: World, mut x: Suffixes, old: Map<str, u64>) {
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<(str, Vec<Member>)> = []
+    let first: Map<str, u64> = Map.new()
+    for i in 0..w.sheets.len() {
+        let sc = w.screens[w.sheets[i].screen]
+        for n in 0..sc.symbols.len() {
+            let y = sc.symbols[n]
+            if w.unit_count(i, n) < 2 { continue }
+            let on = w.placed(y, n, sc.parts.get_view(y.part), i, old)
+            if first.lookup(y.id) is .Some(u) { if u != on.unit { let _ = x.split.insert(y.id.clone()) } } else { first.insert(y.id.clone(), on.unit) }
+            let place = suffix_key(i, n)
+            let base = on.base.clone()
+            if base.is_empty() || base.ends_with("?") { continue }
+            let key = package_key(base, y.lib_id, "")
+            let g = at.lookup(key) ?? groups.len()
+            if g == groups.len() { at.insert(key.clone(), g); groups.push((key, [])) }
+            groups[g].1.push(Member { place, unit: on.unit, suffix: if x.on { x.sheets[i].clone() } else { "" } })
+        }
+    }
+    for g in groups {
+        let units: Map<u64, str> = Map.new()
+        let lowest = g.1[0].suffix.clone()
+        for m in g.1 {
+            units.insert(m.unit, m.suffix.clone())
+            if std.text.cmp(m.suffix, lowest) == Ordering.Less { lowest = m.suffix.clone() }
+        }
+        // A unit that is there twice makes it several parts.
+        if units.len() != g.1.len() || !g.1.any({ m => m.suffix != lowest }) { continue }
+        for m in g.1 { if m.suffix != lowest { x.packages.insert(m.place.clone(), lowest.clone()) } }
+        x.units.insert(g.0.clone(), units)
+    }
+}
+
+fn World.find_suffixes(mut w: World, old: Map<str, u64>) {
+    let x = Suffixes {}
+    let any = false
+    for i in 0..w.sheets.len() {
+        let out = ""
+        let line: Vec<u64> = []
+        let at = i
+        while at != NONE { line.push(at); at = w.sheets[at].parent }
+        for k in line { out = "${w.own_suffix(k)}$out" }
+        if !out.is_empty() { any = true }
+        x.sheets.push(out)
+    }
+    for i in 0..w.sheets.len() { x.places.insert(w.sheets[i].uuid_path.clone(), i) }
+    let on = any && w.settings.reused_sheet_suffixes
+    for i in 0..w.sheets.len() { w.sheets[i].ref_suffix = if on { x.sheets[i].clone() } else { "" } }
+    if any {
+        let tops: Vec<u64> = []
+        for i in 0..w.sheets.len() { if w.sheets[i].parent == NONE { tops.push(i) } }
+        for t in tops {
+            let below: Vec<u64> = []
+            for i in 0..w.sheets.len() {
+                let at = i
+                while w.sheets[at].parent != NONE { at = w.sheets[at].parent }
+                if at == t { below.push(i) }
+            }
+            w.strip_suffixes(mut x, below)
+        }
+        if tops.len() > 1 { w.recover_packages(mut x) }
+    }
+    // Now each symbol has its reference without a suffix.
+    w.suffixes = x.clone()
+    x.on = on
+    if w.settings.reused_sheet_suffixes { w.span_packages(mut x, old) }
+    w.suffixes = x
+}
+
+/// Puts the suffixes on a reference as the file has it for the sheet at the path `from`, whose unit is `unit` as it is
+/// written after it. Where a sheet has none it takes that of another, which has lost its suffix by then.
+fn World.with_suffixes(w: World, mut p: Placed, sheet: u64, symbol: u64, from: str, unit: str) {
+    let place = suffix_key(sheet, symbol)
+    if w.suffixes.places.lookup(from) is .Some(at) {
+        if w.suffixes.kept.lookup(suffix_key(at, symbol)) is .Some(k) { p.reference = k.base.clone(); p.lacks = k.lacks && at == sheet }
+    }
+    p.base = p.reference.clone()
+    p.with_unit = "${p.base}$unit"
+    if !w.suffixes.on { return }
+    p.suffix = w.suffixes.packages.lookup(place) ?? w.suffixes.sheets[sheet].clone()
+    if !p.found || p.base.ends_with("?") { return }
+    p.reference.push(p.suffix)
+    p.with_unit.push(w.suffixes.sheets[sheet])
+}
+
+/// Whether KiCad fills in variables in the reference of a symbol: it asks the text of the field, which has what the
+/// last sheet with that file says.
+fn World.reference_varies(w: World, scope: Scope) -> bool {
+    let last = scope.who.base.clone()
+    for s in w.spots { if s.symbol == scope.symbol && w.sheets[s.sheet].screen == w.sheets[scope.sheet].screen { last = s.who.base.clone() } }
+    last.contains("$${") || last.contains("@{")
+}
+
+/// The reference of a unit of the part, whether or not it is this symbol (SCH_SYMBOL::GetUnitRef).
+fn World.unit_reference(w: World, scope: Scope, y: RawSymbol, part: Option<view LibPart>, unit: u64) -> str {
+    let out = "${scope.who.base}${w.unit_said(part, unit, false)}"
+    if !w.suffixes.on || !scope.who.found || scope.who.base.ends_with("?") { return out }
+    if unit == scope.who.unit { return "$out${w.suffixes.sheets[scope.sheet]}" }
+    if w.suffixes.units.lookup(package_key(scope.who.base, y.lib_id, "")) is .Some(units) { if units.lookup(unit) is .Some(s) { return "$out$s" } }
+    "$out${scope.who.suffix}"
+}
+
+/// Whether a part whose units stand on sheets with several reference suffixes belongs to a sheet with its own one
+/// (NETLIST_EXPORTER_BASE::packageOwnedElsewhere).
+pub fn owned_elsewhere(model: Model, symbol: u64, gone: Set<u64>) -> bool {
+    let y = model.symbols[symbol]
+    if y.suffix == model.sheets[y.sheet].ref_suffix { return false }
+    for i in 0..model.symbols.len() {
+        let z = model.symbols[i]
+        if model.sheets[z.sheet].ref_suffix == y.suffix && z.lib_id == y.lib_id && z.base == y.base && z.suffix == y.suffix && !gone.contains(i) { return true }
+    }
+    false
+}

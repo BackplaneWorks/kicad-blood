@@ -1,5 +1,5 @@
 //! The footprints that suit the symbol in the chooser, drawn, and the one it will be placed with.
-use super::symbol_fields::assign::{Print, picture, read_prints, suits};
+use super::symbol_fields::assign::{Print, picture, print_of, read_prints, suits};
 use super::*;
 use crate::editors::symbol_browser::SymbolSummary;
 use crate::editors::tools::Part;
@@ -59,6 +59,47 @@ impl Footprints {
     /// The footprint chosen instead of the library's own.
     fn other(&self) -> String {
         if self.at == 0 { String::new() } else { self.ids.get(self.at).cloned().unwrap_or_default() }
+    }
+}
+
+/// The footprint that is looked at in the list that a board places from, drawn beside it.
+#[derive(Default)]
+pub(super) struct Pictured {
+    files: HashMap<String, PathBuf>,
+    /// The one under the pointer, until a key is pressed.
+    pub over: Option<String>,
+    /// The last one that was asked for, and its drawing if there is one.
+    drawn: Option<(String, Option<(canvas::Scene, Print)>)>,
+    view: canvas::Viewport,
+}
+impl Pictured {
+    pub fn of(files: Vec<(String, PathBuf)>) -> Self {
+        Self { files: files.into_iter().collect(), ..Default::default() }
+    }
+    /// Reads its file, unless it is the one that is shown.
+    pub fn show(&mut self, chosen: Option<&String>) {
+        let Some(id) = self.over.as_ref().or(chosen).cloned() else { return self.drawn = None };
+        if self.drawn.as_ref().is_some_and(|d| d.0 == id) {
+            return;
+        }
+        let file = self.files.get(&id).cloned();
+        let drawn = file.and_then(|file| Some((picture(&file, &mut self.view)?, print_of((id.clone(), file)))));
+        self.drawn = Some((id, drawn));
+    }
+    pub fn view(&self, t: &Theme) -> Div {
+        let (scene, says) = match &self.drawn {
+            None => (None, ["Point at a footprint to see it".to_owned(), String::new()]),
+            Some((_, None)) => (None, ["Only on this board, not in the libraries".to_owned(), String::new()]),
+            Some((_, Some((scene, print)))) => (Some(scene), [format!("{} pin{}", print.pads, if print.pads == 1 { "" } else { "s" }), print.says.clone()]),
+        };
+        let name = self.drawn.as_ref().map(|d| d.0.clone()).unwrap_or_default();
+        let line = |text: String, color| div().w_full().text_size(px(11.)).text_color(color).child(SharedString::from(text));
+        div().w(px(300.)).flex_shrink_0().flex().flex_col().bg(t.raise()).border_1().border_color(t.line())
+            .child(div().h(px(220.)).w_full().relative().overflow_hidden().bg(t.canvas_bg())
+                .when_some(scene, |d, scene| d.child(canvas::render_themed(&self.view, scene, t))))
+            .child(div().p_2().flex().flex_col().gap_1()
+                .when(!name.is_empty(), |d| d.child(line(name, t.text())))
+                .children(says.into_iter().filter(|s| !s.is_empty()).map(|s| line(s, t.dim()))))
     }
 }
 
@@ -136,6 +177,26 @@ impl KicadBloodPane {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn the_footprint_looked_at_is_drawn() {
+        let file = std::env::temp_dir().join(format!("kb-pictured-{}.kicad_mod", std::process::id()));
+        std::fs::write(&file, r#"(footprint "R" (layer "F.Cu") (descr "Two pads")
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu")) (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu")))"#).unwrap();
+        let mut p = Pictured::of(vec![("L:R".into(), file.clone())]);
+        let (own, other) = ("L:R".to_owned(), "L:Gone".to_owned());
+        p.show(None);
+        assert!(p.drawn.is_none());
+        p.show(Some(&own));
+        let (scene, print) = p.drawn.as_ref().unwrap().1.as_ref().unwrap();
+        assert!(!scene.items().is_empty());
+        assert_eq!((print.pads, print.says.as_str()), (2, "Two pads"));
+        // The pointer goes before the arrow keys, and what is in no library has no drawing.
+        p.over = Some(other);
+        p.show(Some(&own));
+        assert!(matches!(&p.drawn, Some((id, None)) if id == "L:Gone"));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn the_fitting_footprints_are_offered() {

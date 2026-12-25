@@ -782,9 +782,21 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             }
         }
     }
+    let held = scene.held(&scene.selected);
+    // Draw transient probes below local selection. Skip overlaps so translucent pours
+    // are only highlighted once, and leave the cached board geometry alone.
+    if let Some(probe) = &scene.probe {
+        let items = probe.indices.iter().copied().filter_map(|i| {
+            let item = scene.items.get(i)?;
+            if scene.veils(i) || held.has(i, item) || scene.stands_out(i) {
+                return None;
+            }
+            Some((item, scene.boxes[i]))
+        });
+        shapes(batch, scene, t, [x, y, x + width, y + height], (true, false), items);
+    }
     // Selection and highlight changes must not invalidate board geometry.
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
-        let held = scene.held(&scene.selected);
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
             let (lit, chosen) = (scene.stands_out(i), held.has(i, item));
             if (lit || chosen) && !scene.veils(i) {
@@ -1162,6 +1174,34 @@ fn highlighted_pad_keeps_a_contrasting_number() {
 }
 
 #[test]
+fn probe_paints_only_the_named_pad_and_yields_to_selection() {
+    let pad = (1 << 51) | (1 << 49) | 1;
+    let item = |x| super::Item {
+        id: 7,
+        layer: 0,
+        color: 0xff0000ff,
+        shape: Shape::Rect([x, 0.], [x + 1., 1.], 0., 0.),
+    };
+    let mut scene = Scene::new(vec![item(0.), item(2.)]);
+    scene.pieces = [(0, pad), (1, pad + 1)].into();
+    let colors = |scene: &Scene| {
+        let mut batch = Batch::default();
+        let t = Transform { offset: [2., 2.], scale: 10. };
+        overlays(&mut batch, scene, t, [0., 0., 40., 40.], false, false);
+        batch.flush();
+        batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>()
+    };
+    scene.set_probe(&[pad], &[]);
+    assert_eq!(colors(&scene), [0x48fff3ff]);
+    scene.selected.insert(pad);
+    assert_eq!(colors(&scene), [0xffe26aff]);
+    scene.set_probe(&[pad + 1], &[]);
+    assert_eq!(colors(&scene), [0x48fff3ff, 0xffe26aff]);
+    scene.set_probe(&[], &[]);
+    assert_eq!(colors(&scene), [0xffe26aff]);
+}
+
+#[test]
 fn geometry_culls_and_batches_while_preserving_layer_order() {
     use super::Item;
     let item = |id, layer, color, shape| Item {
@@ -1245,6 +1285,7 @@ pub fn capture_png(
     base.selected.clear();
     base.highlighted.clear();
     base.lit_nets.clear();
+    base.probe = None;
     geometry(&mut batch, &base, t, frame, false, scene.worksheet.iter().map(|i| (i, i.bounds())));
     if let Some(surface) = &mut batch.capture {
         for picture in scene.prints() { picture.raster(surface, t); }
