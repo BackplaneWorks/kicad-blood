@@ -49,7 +49,10 @@ fn thieving_has_no_net_and_one_layer() {
     done(&mut n, &[("Layers", "B.Cu, F.Cu")]).unwrap();
     assert_eq!(n.get("layer").unwrap().arg(0), "F.Cu");
     assert!(done(&mut n, &[("Thieving gap", "0")]).is_err() && done(&mut n, &[("Layer", "F.SilkS")]).is_err());
+    let mut hatched = n.clone();
+    done(&mut hatched, &[("Fill mode", "hatch")]).unwrap();
     done(&mut n, &[("Fill mode", "solid")]).unwrap();
+    assert_eq!(hatched.get("connect_pads"), n.get("connect_pads"));
     assert!(has_net(&n) && n.at(&["fill", "thieving"]).is_none() && n.get("connect_pads").unwrap().arg(0) != "no");
 }
 
@@ -102,6 +105,17 @@ fn every_way_to_fill_is_filled() {
             assert_eq!(shown.iter().find(|p| p.0 == *key).unwrap().1, *value, "{key}");
         }
     }
+    // Thieving goes neither off the copper nor into an older file.
+    let dots = doc.find("11111111-0000-4000-8000-000000000005").unwrap();
+    let clip = doc.copy_out(&[dots], [0.; 2]).unwrap();
+    let paste = Edit::Paste { text: clip, from: [0.; 2], to: [0.; 2], numbers: None };
+    assert!(doc.apply(&Edit::CopyZone { id: dots, delta: [0.; 2], points: None, layer: Some("F.SilkS".into()) }).is_err());
+    let old = folder.join("old.kicad_pcb");
+    std::fs::write(&old, before.replacen("20260826", "20260206", 1)).unwrap();
+    let mut older = Document::open(&old).unwrap();
+    assert!(older.apply(&paste).unwrap_err().contains("newest KiCad"));
+    doc.apply(&paste).unwrap();
+    doc.undo().unwrap();
     doc.apply(&Edit::FillZones).unwrap();
     let text = doc.text().unwrap();
     let areas: Vec<usize> = parse(&text).unwrap().all("zone").map(|z| z.all("filled_polygon").count()).collect();

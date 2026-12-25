@@ -769,6 +769,8 @@ impl Doc {
                     fill::unstroked(n);
                 }
             }
+            let version = self.file_version()?;
+            clip.items.iter().try_for_each(|n| zone_settings::fits(n, version))?;
             self.fit_board(&mut clip.items)?;
         } else {
             for (name, def) in self.fit_sheet(&mut clip, numbers, &original_sheets)? {

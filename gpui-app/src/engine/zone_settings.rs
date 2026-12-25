@@ -161,8 +161,15 @@ fn thieve(n: &mut Sexpr, key: &str, value: Sexpr) -> R<()> {
     Ok(())
 }
 
+/// Refuses what KiCad could not open in a board of this version.
+pub(super) fn fits(n: &Sexpr, version: i64) -> R<()> {
+    let thieving = n.key() == "zone" && (mode(n) == THIEVING || n.at(&["fill", "thieving"]).is_some());
+    if thieving && version < THIEVING_SINCE { Err(OLDER.into()) } else { Ok(()) }
+}
+const OLDER: &str = "This board's file is from before copper thieving. Save it in the newest KiCad first";
+
 /// Puts the zone on these layers. `all` are those of the board, in the order in which KiCad lists them.
-fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
+pub(super) fn lay(n: &mut Sexpr, mut on: Vec<String>, all: &[String]) -> R<()> {
     let copper = |l: &String| l.ends_with(".Cu");
     let place = |l: &String| all.iter().position(|a| a == l);
     if let Some(l) = on.iter().find(|l| place(l).is_none()) {
@@ -289,11 +296,16 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, all: &[String], version
             if new == THIEVING {
                 only(is_poured(n), "copper layers")?;
                 if version < THIEVING_SINCE {
-                    return Err("This board's file is from before copper thieving. Save it in the newest KiCad first".into());
+                    return Err(OLDER.into());
                 }
             }
             let min = least(n);
             fill(n).items_mut().retain(|c| c.key() != "mode" && c.key() != "thieving" && !c.key().starts_with("hatch_"));
+            if let Some(pads) = n.get_mut("connect_pads").filter(|_| had == THIEVING) {
+                // Pads were left alone only because it had no net.
+                pads.items_mut().retain(|c| !matches!(c, Sexpr::Atom(_)));
+                pads.items_mut().insert(0, atom("connect_pads"));
+            }
             match new {
                 HATCH => {
                     fill_with(n, "mode", atom("hatch"));
@@ -313,13 +325,6 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str, all: &[String], version
                         pads.items_mut().splice(..0, [atom("connect_pads"), atom("no")]);
                     }
                     lay(n, named(&layers(n).join(","), all), all)?;
-                }
-                _ if had == THIEVING => {
-                    // Its pads were left alone only because it had no net.
-                    if let Some(pads) = n.get_mut("connect_pads") {
-                        pads.items_mut().retain(|c| !matches!(c, Sexpr::Atom(_)));
-                        pads.items_mut().insert(0, atom("connect_pads"));
-                    }
                 }
                 _ => {}
             }
