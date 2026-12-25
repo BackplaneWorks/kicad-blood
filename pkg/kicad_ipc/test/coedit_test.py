@@ -268,7 +268,7 @@ def board(server, root, path):
         ok("export " + f, files[f] and all(x["contents"] for x in files[f]), f)
     ok("exports hold the edit", any("X500000000Y-610000000" in x["contents"] for x in files["gerbers"]))
     dxf = a.ask("Export", format="dxf", layers=["F.Cu", "Edge.Cuts"])["files"][0]["contents"]
-    a.ask("QueryStackupImpedance", want="AS_BUSY")
+    ok("stackup of the unsaved board", a.ask("QueryStackupImpedance"))
 
     st, words, *_ = a.send("kiapi.common.commands.SaveDocument", ld(1, b"\x08\x03"))
     ok("save", st == "AS_OK", (st, words))
@@ -299,7 +299,9 @@ def sheet(server, root, path):
     r = b.ask("SchRunErc")
     ok("ERC sees unsaved work", "V2TEST" in json.dumps(r), str(r)[:300])
     r = b.ask("SchExportNetlist")
-    ok("netlist sees unsaved work", "V2TEST" in json.dumps(r) or r["components"] == 0, str(r)[:300])
+    # The new net has no pins, so a netlist leaves it out.
+    ok("netlist beside unsaved work", r["netlist"].startswith("(export"), str(r)[:300])
+    ok("connectivity sees unsaved work", "V2TEST" in json.dumps(a.ask("SchQueryConnectivity")))
     for f in ("bom", "svg", "pdf"):
         ok("export " + f, a.ask("Export", format=f)["files"][0]["contents"])
     st, words, *_ = a.send("kiapi.common.commands.SaveDocument", ld(1, b"\x08\x01"))
