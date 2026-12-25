@@ -180,7 +180,9 @@ def main(server, boards):
             both("selection string", C + "SaveSelectionToString", b"")
             both("parse clipboard", C + "ParseAndCreateItemsFromString", ld(1, doc) + ld(2, "bogus"))
             both("parse unchanged", C + "GetDocumentModifiedState", ld(1, doc))
-            both("markers headless", "kiapi.backplane.embed.GetMarkers", b"")
+            both("markers no frame", "kiapi.backplane.embed.GetMarkers", b"")
+            both("markers headless", "kiapi.backplane.embed.GetMarkers", varint(8) + varint(1))
+            both("markers absent schematic", "kiapi.backplane.embed.GetMarkers", varint(8) + varint(2))
 
             # One edit of each kind, then the errors around them.
             def item(kind, body):
