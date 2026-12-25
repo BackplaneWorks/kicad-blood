@@ -184,7 +184,27 @@ priv fn allegro_of(l: Loaded, path: str, source: str, texts: Map<str, str>, home
 /// `texts` holds sheet files that are not on disk as given, by path.
 pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     if format == "allegro" { return export_allegro(path, path, texts, home)?.text }
-    netlist_of(load_plain(path, texts, home)?, path, format, texts, home)?
+    netlist_of(load_plain(path, texts, home)?, path, format, texts, home, mut Talk {})?
+}
+
+/// What is said while a netlist is made, and the path variables a SPICE netlist asks for.
+priv struct Talk {
+    vars: Map<str, str> = Map.new()
+    /// What KiCad warns of in any format.
+    warnings: Vec<str> = []
+    /// What is wrong with simulation models.
+    notes: Vec<eeschema.sim.Note> = []
+}
+
+priv fn Talk.deck(mut s: Talk, l: Loaded, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let (deck, notes) = eeschema.sim.netlist(path, texts, s.vars, eeschema.sim.Options { known: .Some(l.known.clone()), spice_dir: s.vars.lookup("SPICE_LIB_DIR") ?? "" })?
+    s.notes = notes
+    deck
+}
+
+/// `export_netlist` of the files on disk, with what is said about simulation models.
+priv fn export_for(path: str, format: str, home: Option<eeschema.erc.LibraryHome>, mut talk: Talk) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    netlist_of(load_plain(path, Map.new(), home)?, path, format, Map.new(), home, mut talk)?
 }
 
 /// KiCad's own netlist as an s-expression or as XML. `gone` has the symbols that are off the board where that is not
@@ -205,21 +225,16 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
     o.to_str() ?? ""
 }
 
-priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, mut talk: Talk) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
     if format == "kicadsexpr" || format == "kicadxml" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None)? }
     if format == "pads" || format == "cadstar" { return legacy_text(l.model, timestamp(),format == "pads") }
     if format == "orcadpcb2" {
         let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
         return orcad_text(l.model, more, l.known.drawn, timestamp())
     }
-    if format == "spice" {
-        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options { known: .Some(l.known.clone()) })?
-        return deck
-    }
-    if format == "spicemodel" {
-        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options { known: .Some(l.known.clone()) })?
-        return spicemodel_text(l.model, l.name, deck)
-    }
+    if format == "spice" { return talk.deck(l, path, texts)? }
+    if format == "spicemodel" { return spicemodel_text(l.model, l.name, talk.deck(l, path, texts)?) }
     ""
 }
 
@@ -505,7 +520,7 @@ priv fn whole_path(p: str) -> str needs { std.sys.Fs } {
     kicad_cli.paths.normalize(out)
 }
 
-priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>, mut told: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     // KiCad names the file as it was asked for, also when it is a link.
     let source = whole_path(input)
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
@@ -522,6 +537,7 @@ priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>)
         }
     }
     let l = { if named.0.is_empty() { load_plain(input, texts, home)? } else { load(input, texts, named, Map.new(), today(), varied)? } } catch { _ => return 1 }
+    for w in kicad_cli.bom_table.warnings_of(l.model, l.settings) { told.push(w.clone()) }
     let files = allegro_of(l, input, source, texts, home) catch { _ => return 1 }
     for w in files.warnings { said.push(w.clone()) }
     let folder = kicad_cli.paths.join(kicad_cli.paths.parent(output), "devices")
@@ -536,13 +552,16 @@ priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>)
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let said: Vec<str> = []
-    let code = export_as_asked(args, mut said)
+    let told: Vec<str> = []
+    let code = export_as_asked(args, mut said, mut told)
+    // KiCad's command says what is not an error on its standard output.
+    for w in told { std.sys.Stdio.write_out(std.bytes.of_str("$w\n")) ?? () }
     for w in said { std.sys.Stdio.eprintln(w) }
     code
 }
 
-/// Writes the netlist. `said` takes what the person should hear.
-priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+/// Writes the netlist. `said` takes the errors the person should hear, and `told` the rest.
+priv fn export_as_asked(args: [str], mut said: Vec<str>, mut told: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let input = ""
     let output = ""
     let format = "kicadsexpr"
@@ -591,16 +610,26 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
     else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
         output = std.path.join(output,name)
     }
-    if format == "allegro" { return write_allegro(input, output, variant, mut said) }
+    if format == "allegro" { return write_allegro(input, output, variant, mut said, mut told) }
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
     input = whole_path(input)
     let text = ""
-    if variant.is_empty() { text = export_netlist(input, format, Map.new(), home) catch { _ => return 1 } }
-    else { text = (export_variant(input, format, variant, home) catch { _ => return 1 }) ?? "" }
+    let talk = Talk {}
+    if format == "spice" || format == "spicemodel" { talk.vars = kicad_cli.plot.environment(kicad_cli.paths.parent(input)) }
+    if variant.is_empty() { text = export_for(input, format, home, mut talk) catch { _ => return 1 } }
+    else { text = (export_variant(input, format, variant, home, mut talk) catch { _ => return 1 }) ?? "" }
     if text.is_empty() { return 254 }
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }
     }
     kicad_cli.paths.put_bytes(output, std.bytes.of_str(text)) catch { _ => return 1 }
-    0
+    for w in talk.warnings { told.push(w.clone()) }
+    // The deck is written all the same, but a model that can't be used makes the command fail.
+    let bad = false
+    for n in talk.notes {
+        let line = n.text.trim_end().clone()
+        if n.error && !n.unrated { said.push(line) } else { told.push(line) }
+        if n.error { bad = true }
+    }
+    if bad { 2 } else { 0 }
 }

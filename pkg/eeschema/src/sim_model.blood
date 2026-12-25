@@ -44,7 +44,12 @@ struct Repeat { base: str, name: str, calls: Vec<Vec<str>> }
 struct Library { path: str, names: Vec<str> = [], models: Vec<u64> = [], ibis: bool = false, file: Option<IbisFile> = .None }
 
 /// One message, as KiCad's reporter has it.
-pub struct Note { pub error: bool, pub text: str }
+pub struct Note {
+    pub error: bool
+    pub text: str
+    /// KiCad gives it no severity: it counts as an error, and the command line prints it with what is not one.
+    pub unrated: bool = false
+}
 
 struct Shelf {
     types: Vec<Type>, tables: Vec<Vec<Info>>, table_at: Map<str, u64>, models: Vec<Model>,
@@ -79,6 +84,8 @@ fn Shelf.new(folder: str, vars: Map<str, str>) -> Shelf {
 }
 
 fn Shelf.error(mut s: Shelf, text: str) { s.notes.push(Note { error: true, text: text.clone() }) }
+
+fn Shelf.unrated(mut s: Shelf, text: str) { s.notes.push(Note { error: true, text: text.clone(), unrated: true }) }
 
 fn Shelf.type_at(s: Shelf, name: str) -> u64 {
     for i in 0..s.types.len() { if s.types[i].name == name { return i } }
@@ -684,6 +691,21 @@ fn put_field(mut fields: Vec<(str, str)>, name: str, value: str) {
 
 // ---- Libraries ----
 
+/// A path variable. The folders of an older KiCad stand for today's where they are not set themselves.
+fn Shelf.variable(s: Shelf, name: str) -> Option<str> {
+    if s.vars.lookup(name) is .Some(v) { return .Some(v.clone()) }
+    for kind in ["3DMODEL_DIR", "SYMBOL_DIR", "FOOTPRINT_DIR", "3RD_PARTY"] {
+        let tail = "_$kind"
+        let old = name == "KICAD_SYMBOL_DIR" && kind == "SYMBOL_DIR" || name.contains("KISYS3DMOD") && kind == "3DMODEL_DIR"
+        if !old && name.starts_with("KICAD") && name.ends_with(tail) && name.len() > 5 + tail.len() {
+            old = true
+            for i in 5..name.len() - tail.len() { if !is_digit(name.byte(i)) { old = false } }
+        }
+        if old { return s.vars.lookup("KICAD10$tail") }
+    }
+    .None
+}
+
 /// Fills in `${NAME}`, `$(NAME)` and `$NAME`. What isn't known stays.
 fn Shelf.expand(s: Shelf, path: str) -> str {
     let out = path.clone()
@@ -705,7 +727,7 @@ fn Shelf.expand(s: Shelf, path: str) -> str {
                 if byte_at(out, e) != close { i = a; continue }
                 end = e + 1
             }
-            if s.vars.lookup(out[a..e].clone()) is .Some(v) {
+            if s.variable(out[a..e]) is .Some(v) {
                 next.push(out[from..i])
                 next.push(v)
                 from = end
@@ -783,8 +805,8 @@ fn Shelf.resolve(mut s: Shelf, path: str) -> str needs { std.sys.Fs } {
     if is_there(here) { return here }
     let there = if s.spice_dir.is_empty() { here.clone() } else if whole { tidy_folder(p) } else { tidy_folder("${s.spice_dir}/$p") }
     if is_there(there) { return there }
-    if there == here { s.error("Simulation model library not found at '$here'") }
-    else { s.error("Simulation model library not found at '$here' or '$there'") }
+    if there == here { s.unrated("Simulation model library not found at '$here'") }
+    else { s.unrated("Simulation model library not found at '$here' or '$there'") }
     path.clone()
 }
 
@@ -817,7 +839,7 @@ fn decode(bytes: Vec<u8>) -> str {
 fn Shelf.read_units(mut s: Shelf, path: str, depth: u64, mut out: Vec<Unit>) needs { std.sys.Fs } {
     let .Some(bytes) = s.bytes_of(path) else { s.error("File '$path' does not exist."); return }
     if bytes.is_empty() { s.error("Unable to read file '$path'."); return }
-    let pieces = read_deck(decode(bytes)) catch { Unreadable { why } => { s.error("$path:$why"); return } }
+    let pieces = read_deck(decode(bytes)) catch { Unreadable { why } => { s.unrated("$path:$why"); return } }
     for p in pieces {
         match p {
             .Model { unit } => { out.push(unit.clone()) }
@@ -1285,4 +1307,14 @@ test "model lines" {
     assert s.item_line(it) == "V1 a 0 PULSE( 0 5 1u 1n 0 1 ) \n"
     assert rewrite_braces("{t0 + 1M*x2}") == "{t0 + 1Meg*x2}"
     assert pwl_text("0 0  1M {a+1}") == "0 0 1Meg {a+1} "
+}
+
+test "the folder variables of an older KiCad stand for today's" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("KICAD10_SYMBOL_DIR", "/s")
+    vars.insert("KICAD8_SYMBOL_DIR", "/eight")
+    let s = Shelf.new("/p", vars)
+    assert s.expand(r"${KICAD7_SYMBOL_DIR}/a.sp") == "/s/a.sp" && s.expand(r"${KICAD_SYMBOL_DIR}/a.sp") == "/s/a.sp"
+    assert s.expand(r"${KICAD8_SYMBOL_DIR}/a.sp") == "/eight/a.sp"
+    assert s.expand(r"${KICADX_SYMBOL_DIR}/a.sp") == r"${KICADX_SYMBOL_DIR}/a.sp"
 }
