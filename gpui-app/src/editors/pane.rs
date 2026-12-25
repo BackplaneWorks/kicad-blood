@@ -2623,8 +2623,24 @@ impl KicadBloodPane {
         let task = cx.background_executor().spawn(async move {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             if verb == "render" {
-                let board = viewer3d::Board3dSummary::from_kicad_pcb(&path).map_err(|e| e.to_string())?;
-                return viewer3d::Viewer3dView::new(board).capture_png(&out, 1920, 1200).map(|_| ());
+                let sexy_err = match viewer3d::Board3dSummary::from_kicad_pcb(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|board| {
+                        viewer3d::Viewer3dView::new(board)
+                            .capture_png(&out, 1920, 1200)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => e,
+                };
+                let cli = find_blood_cli().ok_or_else(|| {
+                    format!(
+                        "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
+                    )
+                })?;
+                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200).map_err(|cli_err| {
+                    format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
+                });
             }
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
@@ -4874,6 +4890,46 @@ fn fresh_export_written(
     })
 }
 
+fn run_blood_pcb_render(
+    cli: &Path,
+    board: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    let before = export_snapshot(out, false, ui::ExportFormat::Render3dPng);
+    let mut cmd = std::process::Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let w = width.to_string();
+    let h = height.to_string();
+    let run = cmd
+        .args(["pcb", "render", "-o"])
+        .arg(out)
+        .args(["--width", &w, "--height", &h])
+        .arg(board)
+        .env("BLOOD_KICAD_NO_BRIDGE", "1")
+        .output()
+        .map_err(|e| format!("{}: {e}", cli.display()))?;
+    let said = String::from_utf8_lossy(&run.stderr);
+    let written = fresh_export_written(out, false, ui::ExportFormat::Render3dPng, &before, began);
+    let valid_png = std::fs::read(out)
+        .ok()
+        .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"));
+    if run.status.success() && !said.contains("exited with status") && written && valid_png {
+        Ok(())
+    } else {
+        Err(format!(
+            "pcb render failed: {}",
+            said.lines().next().unwrap_or("no valid PNG was written")
+        ))
+    }
+}
+
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
     use ui::ExportFormat::*;
     Some(match name {
@@ -6167,6 +6223,49 @@ mod tests {
             &before_drill,
             began
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blood_pcb_render_fallback_validates_png_and_rejects_empty_runs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::Builder::new().prefix("kb-render-fb-").tempdir().unwrap();
+        let board = tmp.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)\n").unwrap();
+        let out_png = tmp.path().join("board.png");
+
+        // 1. Zero-exit CLI that writes nothing must be rejected
+        let noop_cli = tmp.path().join("noop-cli.sh");
+        std::fs::write(&noop_cli, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&noop_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&noop_cli, perms).unwrap();
+        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 320, 240).is_err());
+
+        // 2. CLI that writes non-PNG garbage must be rejected
+        let bad_cli = tmp.path().join("bad-cli.sh");
+        std::fs::write(
+            &bad_cli,
+            "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf 'not a png' > \"$out\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bad_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bad_cli, perms).unwrap();
+        assert!(run_blood_pcb_render(&bad_cli, &board, &out_png, 320, 240).is_err());
+
+        // 3. CLI that verifies args (`pcb render -o ... --width 320 --height 240`) and writes PNG header passes
+        let good_cli = tmp.path().join("good-cli.sh");
+        std::fs::write(
+            &good_cli,
+            "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&good_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&good_cli, perms).unwrap();
+        run_blood_pcb_render(&good_cli, &board, &out_png, 320, 240).unwrap();
     }
 }
 
