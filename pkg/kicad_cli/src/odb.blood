@@ -293,7 +293,7 @@ priv fn is_smd_like(pad: kicad_cli.model.Pad) -> bool {
 // also need a contour because an ODB++ chamfer symbol has only straight edges.
 priv fn pad_surface(pad: kicad_cli.model.Pad, expansion: i64) -> bool {
     pad.shape == "custom" || pad.shape == "trapezoid" ||
-        (pad.shape == "roundrect" && !pad.chamfers.is_empty() &&
+        (pad.shape == "roundrect" && kicad_cli.model.has_cuts(pad) &&
          (expansion > 0 || kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }) > 0))
 }
 
@@ -304,7 +304,7 @@ priv fn pad_symbol_name(pad: kicad_cli.model.Pad, extra: kicad_cli.model.Pt) -> 
     if pad.shape == "oval" { return "oval${fmt_um(sx)}x${fmt_um(sy)}" }
     if pad.shape == "roundrect" || (pad.shape == "rect" && extra.x > 0) {
         let mn = std.num.min(sx, sy)
-        if !pad.chamfers.is_empty() {
+        if kicad_cli.model.has_cuts(pad) {
             let cut = std.num.max(0, (mn * pad.chamfer_ppb + 500000000) / 1000000000)
             let corners = ""
             for c in [("top_right","1"),("top_left","2"),("bottom_left","3"),("bottom_right","4")] {
@@ -1080,15 +1080,17 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     emit_tracks(mut body, mut syms, mut feat_count, board, lay_name, false)
     for via in board.vias {
         if !via_ring(board, via, lay_name) { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
-        let gidx = sym_intern(mut strings, "VIA_ROUNDD${via.size_nm}")
+        let ring = kicad_cli.model.via_size_on(via, lay_name)
+        let sym = sym_intern(mut syms, "r${fmt_um(ring)}")
+        let gidx = sym_intern(mut strings, "VIA_ROUNDD$ring")
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=1,2="); body.push_u64(gidx); body.push_str("\n")
         feat_count += 1
     }
     for fp in board.footprints {
-        for pad in fp.pads {
-            if bare_npth(pad) || !pad_on_layer(pad, lay_name) || pad.bare.contains(lay_name) { continue }
+        for whole in fp.pads {
+            if bare_npth(whole) || !pad_on_layer(whole, lay_name) || whole.bare.contains(lay_name) { continue }
+            let pad = kicad_cli.model.pad_on(whole, lay_name)
             if pad_surface(pad, 0) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, kicad_cli.model.Pt { x: 0, y: 0 }, error, attr)
@@ -1203,8 +1205,9 @@ priv fn build_technical_features(board: kicad_cli.model.BoardModel, lay_name: st
         }
     }
     for fp in board.footprints {
-        for pad in fp.pads {
-            if !pad_on_layer(pad, lay_name) { continue }
+        for whole in fp.pads {
+            if !pad_on_layer(whole, lay_name) { continue }
+            let pad = kicad_cli.model.pad_on(whole, lay_name)
             let extra = kicad_cli.model.land_margin(pad, lay_name)
             // FAB_PAD_GEOMETRY suppresses a fully eroded aperture. A
             // custom pad may still have material beyond its anchor.
@@ -1596,11 +1599,14 @@ priv fn via_lands(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> Vec<V
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" { continue }
-            if !(layer.first == 1 && pad_on_layer(pad, "F.Cu")) &&
-               !(layer.last == board.copper_layers && pad_on_layer(pad, "B.Cu")) { continue }
-            let paths = if pad.shape == "custom" { kicad_cli.ipc2581.custom_pad_paths(pad, 0) } else { [] }
-            out.push(ViaLand { center:kicad_cli.model.land_center(pad), angle_mdeg:pad.angle_mdeg,
-                sx:pad.sx, sy:pad.sy, shape:pad.shape.clone(), rratio_ppb:pad.rratio_ppb, paths:move paths })
+            for side in ["F.Cu", "B.Cu"] {
+                let reached = if side == "F.Cu" { layer.first == 1 } else { layer.last == board.copper_layers }
+                if !reached || !pad_on_layer(pad, side) { continue }
+                let own = kicad_cli.model.pad_on(pad, side)
+                let paths = if own.shape == "custom" { kicad_cli.ipc2581.custom_pad_paths(own, 0) } else { [] }
+                out.push(ViaLand { center:kicad_cli.model.land_center(own), angle_mdeg:own.angle_mdeg,
+                    sx:own.sx, sy:own.sy, shape:own.shape.clone(), rratio_ppb:own.rratio_ppb, paths:move paths })
+            }
         }
     }
     move out
@@ -1672,6 +1678,10 @@ priv fn via_protection(via: kicad_cli.model.Via, front: bool, exposed: bool) -> 
     if tent { "1" } else { "" }
 }
 
+/// The ring KiCad names beside a via's hole: a drill belongs to no layer, for
+/// which a stack of three answers with its middle and any other with its front.
+priv fn drilled_ring(via: kicad_cli.model.Via) -> i64 { kicad_cli.model.via_size_on(via, "Inner") }
+
 priv fn build_treatment(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> str {
     let syms = sym_new()
     let geoms = sym_new()
@@ -1682,7 +1692,7 @@ priv fn build_treatment(board: kicad_cli.model.BoardModel, layer: DrillLayer) ->
         let (lo, hi) = kicad_cli.model.via_span(via, board.copper_layers)
         if lo != layer.first || hi != layer.last { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
-        let geom = sym_intern(mut geoms, "VIA_ROUNDD${via.size_nm}")
+        let geom = sym_intern(mut geoms, "VIA_ROUNDD${drilled_ring(via)}")
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" $sym P 0 8 0.0 ;0=2,1=$geom\n")
         count += 1
@@ -1769,7 +1779,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
         if !top_type.is_empty() { body.push_str(",1="); body.push_u64(sym_intern(mut via_geoms, top_type)) }
         if !bottom_type.is_empty() { body.push_str(",2="); body.push_u64(sym_intern(mut via_geoms, bottom_type)) }
-        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}")
+        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${drilled_ring(via)}")
         if laser { body.push_str(",5=1") }
         body.push_str(",3="); body.push_u64(gidx)
         if vip { body.push_str(",4") }
@@ -1824,7 +1834,7 @@ priv fn write_passes(board: kicad_cli.model.BoardModel, dir: str, mut matrix: st
                      mut row: u64, mut stack: Vec<DrillLayer>) -> bool needs { std.sys.Fs } {
     let passes: Vec<Redrill> = []
     let count = board.copper_layers
-    for via in board.vias { add_passes(mut passes, count, via.redrills, via.x, via.y, via.size_nm) }
+    for via in board.vias { add_passes(mut passes, count, via.redrills, via.x, via.y, drilled_ring(via)) }
     for fp in board.footprints {
         for pad in fp.pads { add_passes(mut passes, count, pad.redrills, pad.x, pad.y, 0) }
     }
@@ -2237,8 +2247,9 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
                 if is_tp { b.push_str(" t") }
                 b.push_str("\n")
             } else {
-                let w_nm = pad.sx
-                let h_nm = if pad.shape == "circle" { pad.sx } else { pad.sy }
+                let land = kicad_cli.model.pad_on(pad, if on_top { "F.Cu" } else { "B.Cu" })
+                let w_nm = land.sx
+                let h_nm = if land.shape == "circle" { land.sx } else { land.sy }
                 b.push_u64(nid); b.push_str(" 0.002 ")
                 push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
                 b.push_str(" "); b.push_str(side); b.push_str(" "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
@@ -2495,7 +2506,9 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
         kbuf.push_i64(lp.x); kbuf.push_str(","); kbuf.push_i64(lp.y)
         // Different library names can share a physical package. Include
         // the land and drill geometry so unrelated pin shapes stay apart.
-        kbuf.push_str(",${pad.kind},${pad.shape},${pad.sx},${pad.sy},${pad.drill_nm},${pad.drill_y_nm},${pad.offset_x},${pad.offset_y},${pad.rratio_ppb}")
+        kbuf.push_str(",${pad.kind},${pad.shape},${pad.sx},${pad.sy},${pad.drill_nm},${pad.drill_y_nm},${pad.offset_x},${pad.offset_y},${pad.rratio_ppb},${pad.delta_x},${pad.delta_y}")
+        if kicad_cli.model.has_cuts(pad) { kbuf.push_str(",cut ${pad.chamfer_ppb}"); for c in pad.chamfers { kbuf.push_str(c) } }
+        for l in pad.lands { kbuf.push_str(";${l.layer},${l.shape},${l.sx},${l.sy},${l.offset_x},${l.offset_y},${l.rratio_ppb},${l.chamfer_ppb},${l.delta_x},${l.delta_y}"); for c in l.chamfers { kbuf.push_str(c) } }
     }
     // Graphic order in the source is independent of package identity.
     let art: Vec<str> = []
@@ -2718,6 +2731,37 @@ priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i
     move boxes
 }
 
+priv fn slot_reach(box: kicad_cli.model.BBox, at: kicad_cli.model.Pt, w: i64, h: i64, turn: i64) -> kicad_cli.model.BBox {
+    if w <= 0 || h <= 0 { return box }
+    let r = std.num.min(w/2, h/2)
+    let d = xform_rot(0, 0, turn, w/2-r, h/2-r)
+    let far = kicad_cli.model.Pt { x: abs_i64(d.x)+r, y: abs_i64(d.y)+r }
+    kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(box, at.x-far.x, at.y-far.y), at.x+far.x, at.y+far.y)
+}
+
+/// How far a land reaches, turned and moved off its hole, added to `box`.
+priv fn land_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, turn: i64, error: i64) -> kicad_cli.model.BBox {
+    let at = xform_rot(lp.x, lp.y, turn, pad.offset_x, pad.offset_y)
+    if pad.shape == "circle" { return slot_reach(box, at, pad.sx, pad.sx, turn) }
+    if pad.shape == "oval" { return slot_reach(box, at, pad.sx, pad.sy, turn) }
+    let out = box
+    let r: i64 = 0
+    if pad.shape == "custom" || pad.shape == "roundrect" && kicad_cli.model.has_cuts(pad) {
+        for q in pin_outline(pad, at, turn, error) { out = kicad_cli.model.bbox_include(out, q.x, q.y) }
+        return out
+    }
+    if pad.shape == "roundrect" { r = kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }) }
+    let x = pad.sx/2 - r
+    let y = pad.sy/2 - r
+    let tx = if pad.shape == "trapezoid" { pad.delta_x/2 } else { 0 }
+    let ty = if pad.shape == "trapezoid" { pad.delta_y/2 } else { 0 }
+    for c in [(-x-ty, y+tx), (x+ty, y-tx), (x-ty, -y+tx), (-x+ty, -y-tx)] {
+        let q = xform_rot(at.x, at.y, turn, c.0, c.1)
+        out = kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(out, q.x-r, q.y-r), q.x+r, q.y+r)
+    }
+    out
+}
+
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
     let font = kicad_plot.Font.new()
@@ -2788,13 +2832,12 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         }
         for pad in fp.pads {
             let lp = fp_local_pt(fp, pad.x, pad.y)
-            let quarter = norm_mdeg(pad.angle_mdeg - fp.angle_mdeg) % 180000 == 90000
-            let hx = if quarter { pad.sy/2 } else { pad.sx/2 }
-            let hy = if quarter { pad.sx/2 } else { pad.sy/2 }
-            if lp.x - hx < min_x { min_x = lp.x - hx }
-            if lp.x + hx > max_x { max_x = lp.x + hx }
-            if lp.y - hy < min_y { min_y = lp.y - hy }
-            if lp.y + hy > max_y { max_y = lp.y + hy }
+            let turn = pad.angle_mdeg - fp.angle_mdeg
+            let box = land_reach(kicad_cli.model.bbox_empty(), pad, lp, turn, error)
+            for l in pad.lands { box = land_reach(box, kicad_cli.model.pad_on(pad, l.layer), lp, turn, error) }
+            box = slot_reach(box, lp, pad.drill_nm, if pad.drill_y_nm > 0 { pad.drill_y_nm } else { pad.drill_nm }, turn)
+            min_x = std.num.min(min_x, box.min_x); max_x = std.num.max(max_x, box.max_x)
+            min_y = std.num.min(min_y, box.min_y); max_y = std.num.max(max_y, box.max_y)
         }
         for l in fp.lines {
             let p1 = fp_local_pt(fp, l.x1, l.y1)
@@ -2925,11 +2968,13 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             b.push_str(" "); b.push_str(mtype); b.push_str("\n")
             // PIN names the drill datum. Its outline follows the offset land.
             let angle = pad.angle_mdeg-fp.angle_mdeg
-            let center = xform_rot(lp.x, lp.y, angle, pad.offset_x, pad.offset_y)
-            let path = pin_outline(pad, center, angle, error)
+            // A part on the back is turned over twice, which leaves its front the front.
+            let land = kicad_cli.model.pad_on(pad, "F.Cu")
+            let center = xform_rot(lp.x, lp.y, angle, land.offset_x, land.offset_y)
+            let path = pin_outline(land, center, angle, error)
             // Fully rounded corners coincide on the short axis. Keep both
             // vertices at the contour seam instead of backing up a step.
-            contour(mut b, path, [], pad.shape == "roundrect" && pad.rratio_ppb == 500000000)
+            contour(mut b, path, [], land.shape == "roundrect" && land.rratio_ppb == 500000000)
         }
     }
 }
@@ -3232,7 +3277,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, rot * 1000, 3)
         cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
         // Component names must be unique even for unannotated logos.
-        let name = fp.refdes.clone()
+        let name = if fp.refdes.is_empty() { "UNNAMED${count + 1}" } else { fp.refdes.clone() }
         if used.lookup(name) is .Some(n) {
             let i = n
             while used.lookup("${name}_$i") is .Some(_) { i += 1 }
@@ -3395,6 +3440,7 @@ pub fn board_physical_bbox(board: kicad_cli.model.BoardModel) -> kicad_cli.model
     }
     for v in board.vias {
         let r = v.size_nm / 2
+        for l in v.lands { r = std.num.max(r, l.sx / 2) }
         bb = kicad_cli.model.bbox_include(bb, v.x - r, v.y - r)
         bb = kicad_cli.model.bbox_include(bb, v.x + r, v.y + r)
     }
@@ -3437,7 +3483,10 @@ pub fn board_physical_bbox(board: kicad_cli.model.BoardModel) -> kicad_cli.model
         }
     }
     for fp in board.footprints {
-        for p in fp.pads { bb = bbox_include_pad(bb, p) }
+        for p in fp.pads {
+            bb = bbox_include_pad(bb, p)
+            for l in p.lands { bb = bbox_include_pad(bb, kicad_cli.model.pad_on(p, l.layer)) }
+        }
         for l in fp.lines { bb = bbox_include_line(bb, l.x1, l.y1, l.x2, l.y2, l.width_nm) }
         for r in fp.rects { bb = bbox_include_line(bb, r.x1, r.y1, r.x2, r.y2, r.width_nm) }
         for c in fp.circles {
@@ -4977,6 +5026,25 @@ test "odb shared shape mask pens and closed-shape contraction" {
     assert front.contains(" r300.0\n") && front.contains(" r160.0\n") && front.contains(" r360.0\n")
     assert back.contains(" r1800.0\n") && back.contains(" rect1800.0x2800.0\n")
     assert build_technical_features(board, "F.Paste", 5000).contains("\nF 0\n")
+}
+
+test "odb copper takes each layer's own pad and ring" {
+    let pcb = r#"(kicad_pcb (version 20260410) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (footprint "Lib:N" (layer "F.Cu") (at 5 5)
+            (pad "1" thru_hole rect (at 0 0) (size 1.7 1.7) (drill 0.9) (layers "*.Cu") (net "A")
+                (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2)) (layer "B.Cu" (shape circle) (size 1.9 1.9)))))
+        (via (at 9 9) (size 0.4) (drill 0.3) (layers "F.Cu" "B.Cu") (padstack (mode front_inner_back) (layer "Inner" (size 0.5)) (layer "B.Cu" (size 0.6))) (net "A"))
+    )"#
+    let board = kicad_cli.model.parse_board(pcb, "t")
+    let ties: Vec<Tie> = []
+    let front = build_copper_features(board, "F.Cu", mut ties, 5000)
+    let inner = build_copper_features(board, "In1.Cu", mut ties, 5000)
+    let back = build_copper_features(board, "B.Cu", mut ties, 5000)
+    assert front.contains("r400.0") && front.contains("VIA_ROUNDD400000")
+    assert inner.contains("r1200.0") && inner.contains("VIA_ROUNDD500000")
+    assert back.contains("r1900.0") && back.contains("VIA_ROUNDD600000")
+    assert drilled_ring(board.vias[0]) == 500000
 }
 
 test "odb via treatment layers follow the individual surfaces and drill span" {
