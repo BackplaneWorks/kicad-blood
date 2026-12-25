@@ -49,7 +49,9 @@ priv fn field_text(fields: [eeschema.erc.Field], name: str) -> Option<str> {
 }
 
 /// The look of a new field, which is that of the old one it was made from.
-priv fn look_of(name: str, props: [Property], before: [eeschema.erc.Field], after: [eeschema.erc.Field]) -> str fails { Unsupported } {
+priv fn look_of(
+    name: str, props: [Property], before: [eeschema.erc.Field], after: [eeschema.erc.Field], turned: bool, version: u64, mut font: Font
+) -> str fails { Unsupported } {
     let model = if named(props, "Spice_Model").is_some() { "Spice_Model" } else { "Value" }
     let library = field_text(after, "Sim.Library").is_some()
     let source = if name == "Sim.Device" { "Spice_Primitive" } else if name == "Sim.Library" { "Spice_Lib_File" } else if name == "Sim.Pins" { "Spice_Node_Sequence" } else if name == "Sim.Name" {
@@ -62,13 +64,28 @@ priv fn look_of(name: str, props: [Property], before: [eeschema.erc.Field], afte
         if raw { "" } else { model }
     } else { "" }
     let .Some(i) = named(props, source) else { return UNSEEN.clone() }
-    // KiCad puts these behind the model's name, as wide as that is.
-    if name == "Sim.Params" && library && !props[i].look.contains("hide") { fail Unsupported { what: "parameters behind a model name" } }
-    props[i].look.clone()
+    if name != "Sim.Params" || !library { return props[i].look.clone() }
+    let x = kicad_sexpr.tree("(property \"\" \"\"${props[i].look})") catch { _ => fail Unsupported { what: "field of a model" } }
+    let fx = effects_of(x, version, font)?
+    if fx.hide || has_word(x, "hide") { return props[i].look.clone() }
+    // KiCad puts what is seen of these behind the model's name: its width away, and again its width and a space.
+    let b = font.text_box(fx.label(field_text(after, "Sim.Name") ?? "", P { x: 0, y: 0 }, 0.0), fx.pen(0), false)
+    let across = turned != (x.value("at", 2) == "90" || x.value("at", 2) == "270")
+    let wide = if across { b.h } else { b.w }
+    let space = wide + near((if across { b.w } else { b.h }).to_f64() * 1.25)
+    let to = iu(x.value("at", 0)) + wide + (if fx.hjust == HIGH { -space } else { space })
+    // A place in the file has a ten-thousandth of a millimetre at most, which is KiCad's own unit.
+    let moved = x.with("at", kicad_sexpr.atoms("at", [kicad_sexpr.unfixed(to, 4), x.value("at", 1), x.value("at", 2)]))
+    let out = ""
+    for k in moved.items() { if k is .List(_) { out.push(" ${k.pretty()}") } }
+    out
 }
 
-/// The text of a sheet with its symbols' simulation fields as KiCad has them once the file is loaded.
-fn with_new_models(text: str, file: str, folder: str, vars: Map<str, str>, model: eeschema.erc.Model) -> str needs { std.sys.Fs } fails { Unsupported } {
+/// The text of a sheet with its symbols' simulation fields as KiCad has them once the file is loaded. `values`
+/// gets the values this changes, by symbol.
+fn with_new_models(
+    text: str, file: str, folder: str, vars: Map<str, str>, model: eeschema.erc.Model, mut values: Map<str, str>, mut font: Font
+) -> str needs { std.sys.Fs } fails { Unsupported } {
     let .Ok(nodes) = try kicad_sexpr.parse(text) else { return text.clone() }
     let placed: Map<str, u64> = Map.new()
     for i in 0..model.symbols.len() {
@@ -76,20 +93,29 @@ fn with_new_models(text: str, file: str, folder: str, vars: Map<str, str>, model
         if model.sheets[y.sheet].file == file && placed.lookup(y.id).is_none() { placed.insert(y.id.clone(), i) }
     }
     let changes: Vec<Change> = []
+    let version: u64 = 0
     let i: u64 = 2
     while i < nodes.len() {
         let at = i
         let x = nodes[at]
         i = x.after
-        if !x.list || at + 1 >= x.after || text[nodes[at + 1].start..nodes[at + 1].end] != "symbol" { continue }
+        if !x.list || at + 1 >= x.after { continue }
+        let kind = text[nodes[at + 1].start..nodes[at + 1].end].clone()
+        if kind == "version" && at + 2 < x.after { version = number(text[nodes[at + 2].start..nodes[at + 2].end].clone()).to_u64() }
+        if kind != "symbol" { continue }
         let props: Vec<Property> = []
         let id = ""
+        let turned = false
         let k = at + 2
         while k < x.after {
             let n = nodes[k]
             if n.list && k + 2 < n.after {
                 let head = text[nodes[k + 1].start..nodes[k + 1].end].clone()
                 if head == "uuid" { id = kicad_sexpr.unquote(text[nodes[k + 2].start..nodes[k + 2].end].clone()) }
+                if head == "at" && k + 4 < n.after {
+                    let angle = text[nodes[k + 4].start..nodes[k + 4].end].clone()
+                    turned = angle == "90" || angle == "270"
+                }
                 if head == "property" && k + 3 < n.after { props.push(property(text, nodes, k)) }
             }
             k = n.after
@@ -108,7 +134,10 @@ fn with_new_models(text: str, file: str, folder: str, vars: Map<str, str>, model
                 changes.push(Change { start: props[p].name_at, end: props[p].name_end, put: kicad_sexpr.quote(kept) })
             }
             match field_text(now, kept) {
-                .Some(t) => { if t != y.fields[f].text { changes.push(Change { start: props[p].text_at, end: props[p].text_end, put: kicad_sexpr.quote(t) }) } }
+                .Some(t) => { if t != y.fields[f].text {
+                    if kept == "Value" { values.insert(eeschema.erc.lower(id), t.clone()) }
+                    changes.push(Change { start: props[p].text_at, end: props[p].text_end, put: kicad_sexpr.quote(t) })
+                } }
                 .None => { changes.push(Change { start: props[p].start, end: props[p].end, put: "" }) }
             }
         }
@@ -116,13 +145,49 @@ fn with_new_models(text: str, file: str, folder: str, vars: Map<str, str>, model
         for f in now {
             if named(props, f.name).is_some() || (f.name.starts_with("Sim.") && named(props, std.text.replace(f.name, "Sim.", "Sim_")).is_some()) { continue }
             if !f.name.starts_with("Sim.") { continue }
-            more.push(" (property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} ${look_of(f.name, props, y.fields, now)?})")
+            more.push(" (property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} ${look_of(f.name, props, y.fields, now, turned, version, mut font)?})")
         }
         if !more.is_empty() {
             let end = props[props.len() - 1].end
             changes.push(Change { start: end, end, put: more })
         }
     }
+    changed_text(text, move changes)
+}
+
+/// The top sheet's text with the values that changed in the list of all symbols older files have there, which
+/// counts more than the symbols' own.
+fn with_values(text: str, values: Map<str, str>) -> str {
+    if !text.contains("(symbol_instances") { return text.clone() }
+    let .Ok(nodes) = try kicad_sexpr.parse(text) else { return text.clone() }
+    let changes: Vec<Change> = []
+    let i: u64 = 2
+    while i < nodes.len() {
+        let at = i
+        i = nodes[at].after
+        if !nodes[at].list || at + 1 >= i || text[nodes[at + 1].start..nodes[at + 1].end] != "symbol_instances" { continue }
+        let k = at + 2
+        while k < i {
+            let x = nodes[k]
+            if x.list && k + 2 < x.after {
+                let path = kicad_sexpr.unquote(text[nodes[k + 2].start..nodes[k + 2].end].clone())
+                let steps = path.split("/")
+                let now = values.lookup(eeschema.erc.lower(steps[steps.len() - 1]))
+                let n = k + 3
+                while n < x.after {
+                    if nodes[n].list && n + 2 < nodes[n].after && text[nodes[n + 1].start..nodes[n + 1].end] == "value" {
+                        if now is .Some(v) { changes.push(Change { start: nodes[n + 2].start, end: nodes[n + 2].end, put: kicad_sexpr.quote(v) }) }
+                    }
+                    n = nodes[n].after
+                }
+            }
+            k = x.after
+        }
+    }
+    changed_text(text, move changes)
+}
+
+priv fn changed_text(text: str, move changes: Vec<Change>) -> str {
     if changes.is_empty() { return text.clone() }
     changes.sort_by { a, b => a.start.cmp(b.start) }
     let out = std.bytes.Bytes.new()
@@ -144,7 +209,9 @@ priv fn changed(props: str) -> str needs { std.sys.Fs } fails { Unsupported } {
     std.sys.write_text("/p/a.kicad_sch", text) catch { _ => fail Unsupported { what: "write" } }
     let screens = eeschema.erc.load_screens_with_settings("/p/a.kicad_sch", Map.new(), eeschema.erc.Settings.new()) catch { _ => fail Unsupported { what: "load" } }
     let model = eeschema.erc.Model.build(move screens, eeschema.erc.Settings.new(), "a")
-    let out = with_new_models(text, model.sheets[0].file, "/p", Map.new(), model)?
+    let values: Map<str, str> = Map.new()
+    let font = Font.new()
+    let out = with_new_models(text, model.sheets[0].file, "/p", Map.new(), model, mut values, mut font)?
     out[head.len()..out.len() - tail.len()].clone()
 }
 
@@ -158,4 +225,11 @@ test "a model of an old schematic gets today's fields, with the look of the old 
         assert changed(" (property \"Value\" \"VDC\" (id 1) (at 2 2 0)) (property \"Spice_Primitive\" \"V\" (id 5) (at 3 3 0)) (property \"Spice_Model\" \"dc 15\" (id 6) (at 4 4 0))")?.contains("(property \"Value\" \"15\" (id 1) (at 2 2 0))")
         assert changed(" (property \"Value\" \"X\" (id 1) (at 2 2 0)) (property \"Spice_Primitive\" \"X\" (id 5) (at 3 3 0)) (property \"Spice_Model\" \"amp\" (id 6) (at 4 4 0))")?.contains("model=\\\"amp\\\" lib=\\\"\\\"\" $UNSEEN)")
     }
+}
+
+test "a changed value also changes in the list of all symbols" {
+    let values: Map<str, str> = Map.new()
+    values.insert("ab", "15")
+    let text = "(kicad_sch (symbol_instances (path \"/x/ab\" (reference \"V1\") (value \"VDC\")) (path \"/cd\" (reference \"V2\") (value \"VDC\"))))"
+    assert with_values(text, values) == "(kicad_sch (symbol_instances (path \"/x/ab\" (reference \"V1\") (value \"15\")) (path \"/cd\" (reference \"V2\") (value \"VDC\"))))"
 }
