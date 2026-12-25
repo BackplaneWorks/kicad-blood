@@ -1,0 +1,279 @@
+/// Names of buses, which KiCad 10.0 and 9.0 do not always read the way KiCad does today.
+namespace kicad_cli.downgrade;
+
+priv const PADDED: str = "Zero-padded bus vectors"
+priv const OTHER: str = "Incompatible bus-vector parsing"
+/// Not a rule of KiCad: labels whose variables decide what they name.
+priv const BY_NAME: str = "labels with variables"
+
+priv fn bus_rules() -> Vec<Rule> {
+    [
+        Rule { since: "20260830", fate: .Block, what: PADDED, note: "The target removes the leading zeros from bus members and would change their net names." },
+        Rule { since: "20260830", fate: .Block, what: OTHER, note: "The target would reinterpret a literal as a bus, rename formatted bus members or overflow while expanding the range." },
+    ]
+}
+
+/// A row for `count` findings, or as many more on the row there is.
+priv fn count_loss(mut losses: Vec<Loss>, move r: Rule, count: u64) {
+    if count == 0 { return }
+    for i in 0..losses.len() { if losses[i].what == r.what { losses[i].count += count; return } }
+    losses.push(Loss { fate: r.fate, what: r.what.clone(), note: r.note.clone(), count: count })
+}
+
+/// A bus such as `D[0..7]`: the name before its numbers, and those as they are written.
+struct BusRange { name: Vec<u8>, first: Vec<u8>, last: Vec<u8> }
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// The letters that make a raised, lowered or barred text of the braces behind them.
+priv fn is_markup(c: u8) -> bool { c == '_' || c == '^' || c == '~' }
+
+priv fn is_escaped(s: [u8], at: u64) -> bool {
+    let n: u64 = 0
+    while n < at && s[at - 1 - n] == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The value of a run of digits. None has more than 18 here, see `other_bus`.
+priv fn value_of(s: [u8]) -> u64 {
+    let v: u64 = 0
+    for c in s { v = v * 10 + (c - '0').to_u64() }
+    v
+}
+
+/// `s` as today's KiCad reads it.
+priv fn bus_range(s: [u8]) -> Option<BusRange> {
+    let n = s.len()
+    let name: Vec<u8> = []
+    let depth: i64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c == '"' && !is_escaped(s, i) { quoted = !quoted; i += 1; continue }
+        if quoted {
+            if c == '\\' && i + 1 < n { i += 1 }
+            name.push(s[i])
+            i += 1
+            continue
+        }
+        if c == '{' {
+            if i == 0 || !is_markup(s[i - 1]) { return .None }
+            depth += 1
+        } else if c == '}' { depth -= 1 }
+        else if c == '\\' && i + 1 < n && s[i + 1] == ' ' { i += 1 }
+        else if c == ' ' || c == ']' { return .None }
+        else if c == '[' {
+            // In `D_{[1..2]}` only the numbers are lowered.
+            let k = name.len()
+            if depth > 0 && k > 1 && name[k - 1] == '{' && is_markup(name[k - 2]) { name = name[0..k - 2].to_vec() }
+            break
+        }
+        name.push(s[i])
+        i += 1
+    }
+    i += 1
+    let first: Vec<u8> = []
+    while i < n && is_digit(s[i]) { first.push(s[i]); i += 1 }
+    if first.is_empty() || i + 1 >= n || s[i] != '.' || s[i + 1] != '.' { return .None }
+    i += 2
+    let last: Vec<u8> = []
+    while i < n && is_digit(s[i]) { last.push(s[i]); i += 1 }
+    if last.is_empty() || i >= n || s[i] != ']' { return .None }
+    i += 1
+    while i < n {
+        if s[i] == '}' { depth -= 1 } else if s[i] != '+' && s[i] != '-' && s[i] != 'P' && s[i] != 'N' { return .None }
+        i += 1
+    }
+    if depth != 0 || value_of(first) == value_of(last) { return .None }
+    .Some(BusRange { name: move name, first: move first, last: move last })
+}
+
+/// `s` as KiCad 10.0 reads it, or with `v9` the versions before. They took missing numbers for 0.
+priv fn old_bus_range(s: [u8], v9: bool) -> Option<Vec<u8>> {
+    let n = s.len()
+    let name: Vec<u8> = []
+    let depth: i64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if !v9 && c == '"' && !is_escaped(s, i) { quoted = !quoted; i += 1; continue }
+        if quoted {
+            if c == '\\' && i + 1 < n { i += 1 }
+            name.push(s[i])
+            i += 1
+            continue
+        }
+        if c == '{' {
+            if i == 0 || !is_markup(s[i - 1]) { return .None }
+            depth += 1
+            if !v9 { name.truncate(if name.is_empty() { 0 } else { name.len() - 1 }); i += 1; continue }
+        } else if c == '}' {
+            depth -= 1
+            if !v9 { i += 1; continue }
+        }
+        if !v9 && c == '\\' && i + 1 < n && s[i + 1] == ' ' { name.push(' '); i += 2; continue }
+        if c == ' ' || c == ']' { return .None }
+        if c == '[' { break }
+        name.push(c)
+        i += 1
+    }
+    i += 1
+    if i >= n { return .None }
+    let first: Vec<u8> = []
+    let begin: u64 = 0
+    while i < n {
+        if s[i] == '.' && i + 1 < n && s[i + 1] == '.' { begin = value_of(first); i += 2; break }
+        if !is_digit(s[i]) { return .None }
+        first.push(s[i])
+        i += 1
+    }
+    if i >= n { return .None }
+    let last: Vec<u8> = []
+    let end: u64 = 0
+    while i < n {
+        if s[i] == ']' { end = value_of(last); i += 1; break }
+        if !is_digit(s[i]) { return .None }
+        last.push(s[i])
+        i += 1
+    }
+    while i < n {
+        if s[i] == '}' { depth -= 1 } else if v9 || (s[i] != '+' && s[i] != '-' && s[i] != 'P' && s[i] != 'N') { return .None }
+        i += 1
+    }
+    if depth != 0 || begin == end { return .None }
+    .Some(move name)
+}
+
+/// The members of a group such as `USB{D_P D_N}`; none for any other text.
+priv fn bus_members(s: [u8]) -> Vec<Vec<u8>> {
+    let n = s.len()
+    let depth: i64 = 0
+    let quoted = false
+    let inside = false
+    let out: Vec<Vec<u8>> = []
+    let one: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c == '"' && !is_escaped(s, i) { quoted = !quoted; i += 1; continue }
+        if quoted {
+            if c == '\\' && i + 1 < n { i += 1 }
+            one.push(s[i])
+            i += 1
+            continue
+        }
+        if c == '{' {
+            if i > 0 && is_markup(s[i - 1]) { depth += 1 }
+            else if inside || depth != 0 { return [] }
+            else { inside = true; one = []; i += 1; continue }
+        } else if c == '}' {
+            if inside && depth == 0 {
+                if !one.is_empty() { out.push(net_name(one)) }
+                return out
+            }
+            depth -= 1
+        } else if c == '\\' && i + 1 < n && s[i + 1] == ' ' { i += 1 }
+        else if inside && (c == ' ' || c == ',') {
+            if !one.is_empty() { out.push(net_name(one)) }
+            one = []
+            i += 1
+            continue
+        } else if !inside && (c == ' ' || c == '[' || c == ']') { return [] }
+        one.push(s[i])
+        i += 1
+    }
+    []
+}
+
+/// A member the way it is read again: its spaces and slashes written so that they part nothing.
+priv fn net_name(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s {
+        if c == '\n' || c == '\r' { continue }
+        if c == '/' { for b in bytes_of("{slash}") { out.push(b) }; continue }
+        if c == ' ' { out.push('\\') }
+        out.push(c)
+    }
+    out
+}
+
+/// Whether the numbers of a bus start with zeros, which older versions leave out.
+priv fn padded_bus(s: [u8]) -> bool {
+    if bus_range(s) is .Some(r) { return (r.first.len() > 1 && r.first[0] == '0') || (r.last.len() > 1 && r.last[0] == '0') }
+    for m in bus_members(s) { if padded_bus(m) { return true } }
+    false
+}
+
+/// Whether the older version takes `s` for another bus than today's.
+priv fn other_bus(s: [u8], v9: bool) -> bool fails { kicad_cli.upgrade.NoUpgrade } {
+    let run: u64 = 0
+    for c in s { run = if is_digit(c) { run + 1 } else { 0 }; if run > 18 { fail refuse("a bus with very large numbers") } }
+    let old = old_bus_range(s, v9)
+    if bus_range(s) is .Some(r) {
+        let .Some(name) = old else { return true }
+        if !same_bytes(name, r.name) { return true }
+    } else if old is .Some(_) { return true }
+    for m in bus_members(s) { if other_bus(m, v9)? { return true } }
+    false
+}
+
+/// Counts what is wrong with the bus a label names.
+priv fn bus_tally(s: str, mut n: Map<str, u64>, v9: bool) fails { kicad_cli.upgrade.NoUpgrade } {
+    let text = bytes_of(s)
+    let padded = padded_bus(text)
+    // Only numbers in brackets can make a difference, so a variable matters when its value may have some.
+    if s.contains("$${") || s.contains("@{") {
+        if s.contains("[") || s.contains("]") || s.contains(":") { fail refuse("a bus named by a variable") }
+        add(mut n, BY_NAME)
+    }
+    if padded { add(mut n, PADDED) }
+    if padded || other_bus(text, v9)? { add(mut n, OTHER) }
+}
+
+/// Whether a field or the title of a sheet has a bracket, which a variable could bring into a label.
+priv fn bracket_values(t: kicad_sexpr.Tree) -> bool {
+    for x in t.items() {
+        if x is .Atom(_) || is(x, "lib_symbols") || is(x, "data") { continue }
+        if is(x, "property") { if x.arg(1).contains("[") { return true }; continue }
+        if is(x, "title_block") { if x.pretty().contains("[") { return true }; continue }
+        if bracket_values(x) { return true }
+    }
+    false
+}
+
+priv fn reads_alike(s: str, v9: bool) -> bool { !padded_bus(bytes_of(s)) && !(other_bus(bytes_of(s), v9) catch { _ => true }) }
+
+test "buses the older versions read alike" {
+    for s in ["CLK", "D[0..7]", "NET[3]", "USB{D_P D_N}", "M{A[0..3] CLK}", "~{RESET}", "D[3..3]", "A B[0..3]", "$${NAME}"] {
+        assert reads_alike(s, true)
+        assert reads_alike(s, false)
+    }
+    for s in ["D[00..07]", "M{A[01..3]}", "D[..3]", "D[3..5"] {
+        assert !reads_alike(s, true)
+        assert !reads_alike(s, false)
+    }
+}
+
+test "marked up buses changed twice" {
+    assert reads_alike("bus_~{label}[0..5]", true)
+    assert !reads_alike("bus_~{label}[0..5]", false)
+    assert !reads_alike("D_{[1..2]}", true)
+    assert reads_alike("D_{[1..2]}", false)
+    assert !reads_alike("D[0..3]P", true)
+    assert reads_alike("D[0..3]P", false)
+    assert !reads_alike("A\\ B[0..3]", true)
+    assert reads_alike("A\\ B[0..3]", false)
+}

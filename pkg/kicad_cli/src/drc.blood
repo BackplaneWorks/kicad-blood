@@ -25,6 +25,9 @@ priv fn fmt_coord(nm: i64, unit: str) -> str {
     kicad_cli.model.nm_to_mm_fixed(scaled, digits)
 }
 
+/// What KiCad exits with for a file it cannot use.
+priv const BAD_FILE: u8 = 3
+
 priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(msg)
     1
@@ -153,7 +156,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if path.is_empty() { return error("Missing input file") }
     if fmt != "json" && fmt != "report" { return error("Invalid report format") }
     if unit != "mm" && unit != "mils" && unit != "in" { return error("Invalid units specified") }
-    if sch_parity && !variant.is_empty() { return 254 }
     if !inc_err && !inc_warn && !inc_excl { inc_err = true; inc_warn = true }
 
     let source = kicad_cli.paths.leaf(path)
@@ -166,15 +168,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             .Ok(s) => move s
             .Err(msg) => return error("Failed to refill zones in $path: $msg")
         }
-        if save_board {
-            std.sys.write_text(path, pcb_text) catch { _ => return error("Failed to save refilled board $path") }
-        }
     }
+    let refilled = if save_board { pcb_text.clone() } else { "" }
     if kicad_cli.plot.lettered(path, pcb_text, variant) is .Some(full) { pcb_text = move full }
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let rules = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
-    let b = pcbnew.board.parse_variant(pcb_text, variant) catch { pcbnew.board.Bad { why } => return error("DRC error: $why") }
+    let b = pcbnew.board.parse_variant(pcb_text, variant) catch { pcbnew.board.Bad { why } => return error(if why.starts_with("The board has no variant") { why } else { "DRC error: $why" }) }
     if !project.is_empty() {
         pcbnew.board.read_project(mut b, project) catch { _ => return error("DRC error: malformed project") }
     } else if (try std.sys.Fs.read_text("$base.pro")).ok() is .Some(legacy) {
@@ -183,6 +183,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let _ = pcbnew.drc.load_drawing_sheet(mut b, pcb_text, path)
     if pcbnew.drc.asks_region(rules) { pcbnew.drc.load_structure(mut b, pcbnew.drc.structure_source(path, .None)) }
     let state = pcbnew.drc.prepare(mut b, project, rules)
+    if state.rules.fault is .Some(f) {
+        // KiCad runs nothing at all then, and leaves the board and the report alone.
+        let file = "$base.kicad_dru"
+        if !kicad_cli.paths.absolute(file) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { file = kicad_cli.paths.join(here, file) } }
+        std.sys.Stdio.eprintln("DRC incomplete: could not compile custom design rules.\n${pcbnew.rules.told(f, kicad_cli.paths.normalize(file))}")
+        return BAD_FILE
+    }
+    if refill_zones && save_board { std.sys.write_text(path, refilled) catch { _ => return error("Failed to save refilled board $path") } }
     kicad_plot.drc_fonts(mut state, b, kicad_cli.plot.places_here())
     let result = if all_tracks { pcbnew.drc.check(state, b, .None) } else { pcbnew.drc.check_default(state, b) }
     pcbnew.drc.check_structure(mut result, b, pcb_text, path, .None)

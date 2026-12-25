@@ -1,0 +1,97 @@
+/// The size of pictures: their scale counts from the dots per inch KiCad takes them to have, which changed twice.
+namespace kicad_cli.upgrade
+
+/// Schematics up to this version count from 300 dots per inch, whatever the picture says.
+priv const DOTS_300: str = "20230121"
+/// Before this one KiCad cut the dots per centimetre to a whole number.
+priv const DOTS_EXACT: str = "20260623"
+
+/// The dots per inch of a picture for KiCad now, and as it was before DOTS_EXACT.
+priv struct Dots { now: f64, old: f64 }
+
+priv fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = (v << 8) | b[i].to_u64() }
+    v
+}
+
+priv fn picture_dots(b: [u8]) -> Dots {
+    let none = Dots { now: 300.0, old: 300.0 }
+    if b.len() > 33 && big(b, 0, 4) == 0x89504e47 {
+        let i: u64 = 8
+        while i + 17 <= b.len() {
+            let kind = big(b, i + 4, 4)
+            if kind == 0x49444154 { break }
+            if kind == 0x70485973 {
+                let dots = big(b, i + 8, 4)
+                if b[i + 16] != 1 { return if dots > 1 { Dots { now: dots.to_f64(), old: dots.to_f64() } } else { none } }
+                if dots <= 100 { return none }
+                let now = nearest(dots.to_f64() / 100.0 * 2.54).to_f64()
+                return Dots { now: now, old: if dots < 200 { now } else { nearest((dots / 100).to_f64() * 2.54).to_f64() } }
+            }
+            i += 12 + big(b, i, 4)
+        }
+        return none
+    }
+    // A JPEG says it in its first part.
+    if b.len() > 18 && big(b, 0, 4) == 0xffd8ffe0 && big(b, 6, 4) == 0x4a464946 {
+        let dots = big(b, 14, 2)
+        if dots < 2 { return none }
+        let v = if b[13] == 2 { nearest(dots.to_f64() * 2.54).to_f64() } else { dots.to_f64() }
+        return Dots { now: v, old: v }
+    }
+    none
+}
+
+/// The picture `t` of a file of `version` in the size it had: for today's KiCad, or with `lower` for KiCad 10 and before.
+priv fn picture(t: kicad_sexpr.Tree, version: str, board: bool, lower: bool) -> kicad_sexpr.Tree {
+    let d = t.find("data") ?? return t.clone()
+    let text = std.bytes.Bytes.new()
+    let rows = d.items()
+    for i in 1..rows.len() {
+        let part: [u8] = kicad_sexpr.unquote(rows[i].raw())
+        for c in part { if c > ' ' && c != '|' { text.push_byte(c) } }
+    }
+    let raw = std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard) catch { _ => return t.clone() }
+    let dots = picture_dots(raw)
+    let scale = if t.find("scale") is .Some(_) { number(t.value("scale", 0)) } else { 1.0 }
+    if scale == 0.0 { scale = 1.0 }
+    if !board && version <= DOTS_300 { scale = scale * dots.now / 300.0 }
+    else if version < DOTS_EXACT && dots.now != dots.old { scale = scale * dots.now / dots.old }
+    if lower && dots.now != dots.old { scale = scale * dots.old / dots.now }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let told = scale == 1.0
+    for x in t.items() {
+        if is_list(x, "scale") { continue }
+        if !told && (is_list(x, "uuid") || is_list(x, "data") || is_list(x, "locked")) { out.push(node("scale", eeschema.sim.general(scale))); told = true }
+        out.push(x.clone())
+    }
+    .List(move out)
+}
+
+/// `t` with every picture on the board and in its footprints as `picture` has it.
+priv fn pictures(t: kicad_sexpr.Tree, version: str, lower: bool) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { out.push(if is_list(x, "image") { picture(x, version, true, lower) } else if is_list(x, "footprint") { pictures(x, version, lower) } else { x.clone() }) }
+    .List(move out)
+}
+
+priv fn sample(dots: u64, unit: u8) -> Vec<u8> {
+    let b: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+    for _ in 0..17 { b.push(0) }
+    for c in [0u8, 0, 0, 9, 0x70, 0x48, 0x59, 0x73] { b.push(c) }
+    for _ in 0..2 { for k in 0..4 { b.push(((dots >> (24 - 8 * k)) & 255).to_u8()) } }
+    b.push(unit)
+    for _ in 0..4 { b.push(0) }
+    b
+}
+
+test "dots per inch of a picture" {
+    let a = picture_dots(sample(3780, 1))
+    assert a.now == 96.0 && a.old == 94.0
+    let b = picture_dots(sample(5906, 1))
+    assert b.now == 150.0 && b.old == 150.0
+    let c = picture_dots(sample(72, 0))
+    assert c.now == 72.0 && c.old == 72.0
+    assert picture_dots(sample(50, 1)).now == 300.0
+}

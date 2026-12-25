@@ -61,17 +61,24 @@ priv fn center_by_angle(a: Whole, b: Whole, deg: f64) -> Whole {
 
 priv fn spot(name: str, p: Whole) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [from_steps(p.x), from_steps(-p.y)]) }
 
+/// An arc and its centre, by which KiCad sorts it; a straight one has none.
+priv struct Bent { tree: kicad_sexpr.Tree, center: Option<Whole> }
+
 /// An arc in the one direction KiCad keeps. `old` is one from a file KiCad mends arcs of.
-priv fn library_arc(t: kicad_sexpr.Tree, old: bool) -> kicad_sexpr.Tree {
-    let start = t.find("start") ?? return t.clone()
-    let mid = t.find("mid") ?? return t.clone()
-    let end = t.find("end") ?? return t.clone()
+priv fn library_arc(t: kicad_sexpr.Tree, old: bool) -> Bent {
+    let start = t.find("start") ?? return Bent { tree: t.clone(), center: .None }
+    let mid = t.find("mid") ?? return Bent { tree: t.clone(), center: .None }
+    let end = t.find("end") ?? return Bent { tree: t.clone(), center: .None }
     // KiCad's library has up as positive, its arcs do not.
     let first = Whole { x: steps(start.arg(0)), y: -steps(start.arg(1)) }
     let via = Whole { x: steps(mid.arg(0)), y: -steps(mid.arg(1)) }
     let last = Whole { x: steps(end.arg(0)), y: -steps(end.arg(1)) }
     let bend = (via.x - first.x) * (last.y - first.y) - (via.y - first.y) * (last.x - first.x)
-    if bend == 0 { return t.clone() }
+    if bend == 0 {
+        // One that is only a point has its centre there.
+        let point = first.x == via.x && first.y == via.y && first.x == last.x && first.y == last.y
+        return Bent { tree: t.clone(), center: if point { .Some(first) } else { .None } }
+    }
     let real = kicad_plot.whole_center(kicad_plot.P { x: first.x, y: first.y }, kicad_plot.P { x: via.x, y: via.y }, kicad_plot.P { x: last.x, y: last.y })
     let c = Whole { x: nearest(real.x), y: nearest(real.y) }
     let (a, b) = if bend < 0 { (last.clone(), first.clone()) } else { (first.clone(), last.clone()) }
@@ -80,20 +87,52 @@ priv fn library_arc(t: kicad_sexpr.Tree, old: bool) -> kicad_sexpr.Tree {
     if old && sweep > 180.0 {
         a = last
         b = first
-        m = middle(center_by_angle(a, b, 360.0 - sweep), a, b)
-    } else if old && sweep == 180.0 { m = middle(center_by_angle(a, b, 179.5), a, b) }
-    t.with("start", spot("start", a)).with("mid", spot("mid", m)).with("end", spot("end", b))
+        c = center_by_angle(a, b, 360.0 - sweep)
+        m = middle(c, a, b)
+    } else if old && sweep == 180.0 {
+        c = center_by_angle(a, b, 179.5)
+        m = middle(c, a, b)
+    }
+    Bent { tree: t.with("start", spot("start", a)).with("mid", spot("mid", m)).with("end", spot("end", b)), center: .Some(c) }
+}
+
+/// An arc of the first schematics with an S-expression form: ends and a centre, turning the other way.
+priv fn radius_arc(t: kicad_sexpr.Tree) -> Bent fails { NoUpgrade } {
+    let start = t.find("start") ?? fail NoUpgrade { what: "an arc without ends" }
+    let end = t.find("end") ?? fail NoUpgrade { what: "an arc without ends" }
+    let radius = t.find("radius") ?? fail NoUpgrade { what: "an arc without a middle" }
+    let at = radius.find("at") ?? fail NoUpgrade { what: "an arc without a middle" }
+    let a = Whole { x: steps(end.arg(0)), y: -steps(end.arg(1)) }
+    let b = Whole { x: steps(start.arg(0)), y: -steps(start.arg(1)) }
+    let c = Whole { x: steps(at.arg(0)), y: -steps(at.arg(1)) }
+    if covered(c, a, b) > 180.0 { let k = a; a = b; b = k }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        match x.head() {
+            "start" => { out.push(spot("start", a)); out.push(spot("mid", middle(c, a, b))) }
+            "end" => out.push(spot("end", b)),
+            "radius" => {}
+            _ => out.push(x.clone()),
+        }
+    }
+    Bent { tree: .List(move out), center: .Some(c) }
 }
 
 priv fn read_arc(s: str) -> kicad_sexpr.Tree { kicad_sexpr.tree(s) catch { _ => kicad_sexpr.atom("") } }
 
 test "half circles of old files become a little less than half, whichever way they were drawn" {
-    let up = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), true)
+    let up = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), true).tree
     assert up.value("start", 1) == "2.54" && up.value("mid", 0) == "2.529" && up.value("end", 1) == "-2.54"
-    let down = library_arc(read_arc("(arc (start 0.635 0) (mid 0 -0.635) (end -0.635 0))"), true)
+    let down = library_arc(read_arc("(arc (start 0.635 0) (mid 0 -0.635) (end -0.635 0))"), true).tree
     assert down.value("start", 0) == "0.635" && down.value("mid", 1) == "-0.6323"
-    let slant = library_arc(read_arc("(arc (start 0.449 0.449) (mid -0.449 0.449) (end -0.449 -0.449))"), true)
+    let slant = library_arc(read_arc("(arc (start 0.449 0.449) (mid -0.449 0.449) (end -0.449 -0.449))"), true).tree
     assert slant.value("mid", 0) == "-0.4471" && slant.value("mid", 1) == "0.4471"
-    let new = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), false)
+    let new = library_arc(read_arc("(arc (start 0 -2.54) (mid 2.54 0) (end 0 2.54))"), false).tree
     assert new.value("start", 1) == "2.54" && new.value("mid", 0) == "2.54"
+}
+
+test "arcs given by their radius" {
+    let t = radius_arc(read_arc("(arc (start 0.0254 -5.0546) (end 0.0254 -2.54) (radius (at 0 -3.81) (length 1.27) (angles -88.9 88.9)) (stroke (width 0)))"))?
+    assert t.tree.value("start", 1) == "-2.54" && t.tree.value("end", 1) == "-5.0546" && t.tree.find("radius") is .None
+    assert number(t.tree.value("mid", 0)) > 1.0
 }
