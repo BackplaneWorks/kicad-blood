@@ -1785,6 +1785,15 @@ pub fn combined_bounds(layers: &[GerbLayer]) -> Option<Rect> {
     acc
 }
 
+/// Returns true when at least one visible layer has a highlightable net, component, or D-code.
+pub fn has_visible_highlight_attrs(layers: &[GerbLayer]) -> bool {
+    layers.iter().filter(|l| l.visible).any(|l| {
+        l.meta
+            .iter()
+            .any(|m| m.net.is_some() || m.component.is_some() || m.dcode >= 10)
+    })
+}
+
 /// Collects highlightable X2 nets, components, and D-codes from visible layers, filtered
 /// case-insensitively by `query` (all whitespace-separated terms must match), and returns
 /// `(visible_chips, total_matching, any_attributes_exist)`.
@@ -2096,6 +2105,9 @@ impl GerbView {
         }
         match e.keystroke.key.as_str() {
             "/" => {
+                if !has_visible_highlight_attrs(&self.layers) {
+                    return;
+                }
                 self.searching_highlight = true;
                 cx.notify();
             }
@@ -2420,7 +2432,11 @@ impl Render for GerbView {
                                     .flex_col()
                                     .children(layer_rows),
                             )
-                            .when(has_attrs, |d| {
+                            .when(
+                                has_attrs
+                                    || self.searching_highlight
+                                    || !self.highlight_query.is_empty(),
+                                |d| {
                                 d.child(
                                     div()
                                         .flex_shrink()
@@ -3100,5 +3116,11 @@ M02*
         let (top_gnd, gnd_all, _) = collect_highlight_targets(std::slice::from_ref(&cross), "gnd", 1);
         assert_eq!(gnd_all, 2);
         assert_eq!(top_gnd, vec![("Net:GND".to_owned(), GerbHighlight::Net("GND".into()))]);
+
+        // Hidden layers report no visible highlight attributes so '/' will not trap keystrokes.
+        assert!(has_visible_highlight_attrs(std::slice::from_ref(&cross)));
+        let mut hidden = cross;
+        hidden.visible = false;
+        assert!(!has_visible_highlight_attrs(std::slice::from_ref(&hidden)));
     }
 }
