@@ -111,6 +111,19 @@ impl Doc {
         let of = |(i, owner): (usize, &u32)| self.pieces.of.get(*owner as usize).filter(|p| **p != 0).map(|p| (i as u32, *p));
         self.owners.iter().enumerate().filter_map(of).collect()
     }
+    /// The texts among what a scene draws that belong to a footprint.
+    pub(super) fn drawn_tethers(&self) -> std::sync::Arc<[crate::canvas::Tether]> {
+        let (mut out, mut last) = (vec![], KB_NONE);
+        for (shape, &i) in self.owners.iter().enumerate() {
+            if std::mem::replace(&mut last, i) == i || self.pieces.of.get(i as usize).is_none_or(|p| *p == 0 || is_pad(*p)) {
+                continue;
+            }
+            let t = &self.items[i as usize];
+            let Some(home) = self.items.get(t.parent as usize) else { continue };
+            out.push(crate::canvas::Tether { shape: shape as u32, text: [mm(t.at_x), mm(t.at_y)], home: [mm(home.at_x), mm(home.at_y)] });
+        }
+        out.into()
+    }
     pub(super) fn piece_at(&self, id: u64) -> R<usize> {
         self.pieces.places.get(&id).copied().ok_or_else(|| format!("Unknown item {id}"))
     }

@@ -927,6 +927,8 @@ impl Default for Tools {
     }
 }
 
+/// The colour of KiCad's anchors.
+const TETHER: u32 = 0xff26e2ff;
 fn sub(a: XY, b: XY) -> XY {
     [a[0] - b[0], a[1] - b[1]]
 }
@@ -2565,6 +2567,40 @@ impl Tools {
     /// Preview for `Scene::overlay`. `scene` is for ghosts of what is being moved;
     /// `color` gives a layer's RRGGBBAA.
     pub fn preview(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+        let mut out = self.tethers(scene, px_per_mm);
+        out.extend(self.sketch(scene, px_per_mm, color));
+        out
+    }
+    /// A line from each selected text of a footprint to where the footprint stands, as in KiCad also from all those of a
+    /// selected footprint. It follows what is moved or turned.
+    fn tethers(&self, scene: &Scene, px_per_mm: f64) -> Vec<Item> {
+        if self.selection.is_empty() || scene.tethers.is_empty() {
+            return vec![];
+        }
+        let goes = |p: XY| match &self.phase {
+            Phase::Carry { from, .. } if self.has_hold().is_some() => {
+                let d = self.dragged.as_ref().map_or([0.; 2], |lead| sub(lead.to, *from));
+                [p[0] + d[0], p[1] + d[1]]
+            }
+            Phase::Carry { from, to, .. } => {
+                let (p, d) = (self.twist.map_or(p, |t| t.point(p)), sub(*to, *from));
+                [p[0] + d[0], p[1] + d[1]]
+            }
+            Phase::Turning(turn) => super::library::spin(p, turn.pivot, turn.delta()),
+            _ => p,
+        };
+        let held = scene.held(&self.selection.iter().copied().collect());
+        let items = scene.items();
+        scene.tethers.iter().filter_map(|t| {
+            let (i, item) = (t.shape as usize, items.get(t.shape as usize)?);
+            if !held.has(i, item) || !scene.shows(i) {
+                return None;
+            }
+            let ends = [goes(t.text), if self.selection.contains(&item.id) { goes(t.home) } else { t.home }];
+            (ends[0] != ends[1]).then(|| Item { id: 0, layer: i32::MAX, color: TETHER, shape: Shape::Line(ends[0], ends[1], 1. / px_per_mm.max(1e-6)) })
+        }).collect()
+    }
+    fn sketch(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
         let items = scene.items();
         let chosen = || scene.among(&self.selection.iter().copied().collect()).map(|(_, i)| i).collect::<Vec<_>>();
         const HINT: u32 = 0x8ab4f8ff;
@@ -3695,6 +3731,35 @@ mod tests {
         assert_eq!((t.mode(), t.selection.len()), (&Mode::Select, 1));
         t.cancel();
         assert!(t.selection.is_empty());
+    }
+    #[test]
+    fn a_chosen_text_is_tied_to_its_footprint() {
+        use crate::canvas::Tether;
+        let text = 1 << 51;
+        let item = |id, layer, x| Item { id, layer, color: 0xff, shape: Shape::Circle([x, 0.], 1., 0.) };
+        // A part with two texts and a pad, and another with one text.
+        let mut scene = Scene::new(vec![item(1, 0, 0.), item(1, 5, 4.), item(1, 6, 8.), item(2, 5, 30.)]);
+        scene.pieces = [(1, text), (2, text + 1), (3, text + 2)].into();
+        scene.tethers = [(1, [4., 0.], [0., 0.]), (2, [8., 0.], [0., 0.]), (3, [30., 0.], [30., 0.])].map(|(shape, text, home)| Tether { shape, text, home }).into();
+        let lines = |t: &Tools, scene: &Scene| -> Vec<[XY; 2]> {
+            t.tethers(scene, 10.).iter().map(|i| match i.shape { Shape::Line(a, b, _) => [a, b], _ => panic!("{i:?}") }).collect()
+        };
+        let mut t = Tools::default();
+        assert!(lines(&t, &scene).is_empty());
+        t.selection = [text].into();
+        assert_eq!(lines(&t, &scene), [[[4., 0.], [0., 0.]]]);
+        // Only the text goes when it is carried by itself, both do with the footprint.
+        let carry = || Phase::Carry { from: [1., 1.], to: [3., 6.], drag: false, copy: false, picked: false };
+        t.phase = carry();
+        assert_eq!(lines(&t, &scene), [[[6., 5.], [0., 0.]]]);
+        t.selection = [1].into();
+        assert_eq!(lines(&t, &scene), [[[6., 5.], [2., 5.]], [[10., 5.], [2., 5.]]]);
+        t.phase = Phase::Idle;
+        scene.hidden.insert(6);
+        assert_eq!(lines(&t, &scene), [[[4., 0.], [0., 0.]]]);
+        // One that stands where its footprint does has nothing to show.
+        t.selection = [2].into();
+        assert!(lines(&t, &scene).is_empty());
     }
     #[test]
     fn tables_are_cut_as_in_kicad() {

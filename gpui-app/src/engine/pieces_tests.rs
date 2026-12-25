@@ -54,6 +54,15 @@ fn a_text_is_picked_moved_turned_and_deleted_by_itself() {
         let (s, c) = 30f64.to_radians().sin_cos();
         near(was, [40. + 9. * c, 50. - 9. * s, 30.]);
         assert_eq!(doc.kind(words).unwrap(), ("text".to_owned(), false));
+        // Three texts are drawn, each once, where they and their footprint stand.
+        assert_eq!(scene.tethers.len(), 3);
+        for id in [name, note, words] {
+            let first = scene.pieces.iter().find(|p| p.1 == id).unwrap().0;
+            let tie = scene.tethers.iter().find(|t| t.shape == first).unwrap();
+            let [x, y, _] = at(&mut doc, id);
+            near([tie.text[0], tie.text[1], 0.], [x, y, 0.]);
+            assert_eq!(tie.home, [40., 50.]);
+        }
         // The text under the pointer comes before its part, which is what is under a pad.
         let on = scene.bounds_of(&[words]).unwrap();
         let hits: Vec<Vec<u64>> = [[on[0], on[1]], [on[0], on[3]], [on[2], on[1]], [on[2], on[3]], [(on[0] + on[2]) / 2., (on[1] + on[3]) / 2.]].map(|p| doc.hits_seen(p, 0.6, &scene).unwrap()).into();

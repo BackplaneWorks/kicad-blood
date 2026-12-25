@@ -31,6 +31,7 @@ fn same(doc: &mut Doc, what: &str) {
     assert!(scene.boxes() == whole.boxes() && scene.bounds() == whole.bounds(), "{what}: bounds");
     assert!(scene.nets == whole.nets && scene.classes == whole.classes, "{what}: nets and classes");
     assert!(pieces == doc.pieces.of && scene.pieces == whole.pieces, "{what}: pieces");
+    assert!(scene.tethers == whole.tethers, "{what}: tethers");
 }
 
 #[test]

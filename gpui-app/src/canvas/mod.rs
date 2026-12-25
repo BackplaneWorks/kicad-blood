@@ -219,6 +219,8 @@ pub struct Scene {
     pub guides: Vec<[XY; 2]>,
     /// Shapes of what can be picked by itself though it is drawn as a part of something: by place, its own number.
     pub(crate) pieces: Arc<[(u32, u64)]>,
+    /// The texts of footprints on a board that are drawn.
+    pub(crate) tethers: Arc<[Tether]>,
     pub selected: HashSet<u64>,
     pub highlighted: HashSet<u64>,
     /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
@@ -233,6 +235,13 @@ pub struct Scene {
     /// The routing plan, over the board and under what is selected.
     pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
+}
+/// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Tether {
+    pub shape: u32,
+    pub text: XY,
+    pub home: XY,
 }
 #[derive(Clone, Debug, Default)]
 struct Probe {
@@ -374,6 +383,7 @@ impl Scene {
         };
         self.nets = next.nets.clone();
         self.pieces = next.pieces.clone();
+        self.tethers = next.tethers.clone();
         if let Some(probe) = &mut self.probe {
             Arc::make_mut(probe).resolve(&next);
         }

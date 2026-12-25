@@ -1015,6 +1015,7 @@ impl Doc {
     /// What a scene has apart from the shapes of the items.
     fn finish(&mut self, mut scene: Scene) -> R<()> {
         if self.kind == KB_DOC_BOARD {
+            scene.tethers = self.drawn_tethers();
             scene.hidden.extend(
                 self.layers
                     .iter()
