@@ -1,0 +1,206 @@
+namespace eeschema.workflow
+
+// Annotating a design whose reused sheets have reference suffixes. All instances of such a sheet share the references of
+// its symbols, so one instance speaks for them all, and a number has to be free wherever they show.
+
+/// The reference before it is split, with the suffix of the part.
+fn Ref.whole_name(r: Ref) -> str { if r.prefix.ends_with("?") { r.prefix.clone() } else { "${r.prefix}${r.suffix}" } }
+
+/// Whether the instances of a symbol share its reference. Those that are different units each keep their own.
+fn Book.shares(b: Book, r: Ref) -> bool { r.units < 2 || !b.suffixes.split.contains(r.id) }
+
+priv fn Book.member(b: Book, r: Ref) -> str { if b.shares(r) { "${r.symbol}" } else { "${r.symbol}/${r.place}" } }
+
+/// Two uses of one sheet file that show the same references (FindRefSuffixCollision).
+fn Book.same_suffix(b: Book, refs: [Ref]) -> Option<str> {
+    let files: Set<u64> = Set.new()
+    for r in refs { files.insert(b.places[r.place].file) }
+    let first: Map<str, u64> = Map.new()
+    for p in 0..b.places.len() {
+        let at = b.places[p]
+        let key = "${at.file} ${b.suffix(at.path)}"
+        let .Some(q) = first.lookup(key) else { first.insert(key, p); continue }
+        if !files.contains(at.file) { continue }
+        return .Some("sheets '${b.places[q].human}' and '${at.human}' use '${b.files[at.file].path}' with the same reference suffix; give each sheet a distinct suffix before annotating")
+    }
+    .None
+}
+
+/// One reference for all instances of a symbol, that on the first sheet with its file.
+fn Book.representatives(b: Book, refs: [Ref]) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let seen: Set<u64> = Set.new()
+    for r in refs {
+        if !b.shares(r) { out.push(r.clone()); continue }
+        if !seen.insert(r.symbol) { continue }
+        let first = r.place
+        for p in 0..b.places.len() { if b.places[p].file == b.places[r.place].file { first = p; break } }
+        if first == r.place { out.push(r.clone()) } else if b.ref_of(r.symbol, first) is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+/// The packages of all instances, as packages of the references that speak for them.
+fn Book.merged(b: Book, refs: [Ref], packages: [Vec<Ref>]) -> Vec<Vec<Ref>> {
+    let at: Map<str, u64> = Map.new()
+    let group: Vec<u64> = []
+    for i in 0..refs.len() { at.insert(b.member(refs[i]), i); group.push(i) }
+    let held: Vec<bool> = Vec.filled(refs.len(), false)
+    for p in packages {
+        let first: Option<u64> = .None
+        for r in p {
+            let .Some(i) = at.lookup(b.member(r)) else { continue }
+            held[i] = true
+            let .Some(f) = first else { first = .Some(i); continue }
+            let (to, from) = (group[f], group[i])
+            if to != from { for k in 0..group.len() { if group[k] == from { group[k] = to } } }
+        }
+    }
+    let out: Vec<Vec<Ref>> = []
+    let place: Map<u64, u64> = Map.new()
+    for i in 0..refs.len() {
+        if !held[i] { continue }
+        if place.lookup(group[i]) is .Some(k) { out[k].push(refs[i].clone()) } else {
+            place.insert(group[i], out.len())
+            out.push([refs[i].clone()])
+        }
+    }
+    out
+}
+
+/// Without the packages that have a unit twice.
+fn without_doubles(packages: [Vec<Ref>]) -> Vec<Vec<Ref>> {
+    let out: Vec<Vec<Ref>> = []
+    for p in packages {
+        let units: Set<i64> = Set.new()
+        for r in p { units.insert(r.unit) }
+        if units.len() == p.len() { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The suffixes a reference shows with: those of all instances of its sheet, or its own.
+priv fn Book.shown_with(b: Book, r: Ref) -> Vec<str> {
+    if !b.shares(r) { return [r.suffix.clone()] }
+    let out: Vec<str> = []
+    for p in b.places { if p.file == b.places[r.place].file { out.push(b.package_suffix(b.symbols[r.symbol], p.path)) } }
+    out
+}
+
+/// Marks the references as new whose base somebody else has, on any sheet it shows on
+/// (SCH_REFERENCE_LIST::RenumberBasesUsedBy).
+fn Book.renumber_clashes(b: Book, mut refs: Vec<Ref>, others: [Ref], packages: [Vec<Ref>]) {
+    let package_of: Map<str, u64> = Map.new()
+    let units: Vec<Set<i64>> = []
+    let again: Set<u64> = Set.new()
+    for g in 0..packages.len() {
+        let has: Set<i64> = Set.new()
+        for r in packages[g] {
+            package_of.insert(b.member(r), g)
+            has.insert(r.unit)
+            if r.prefix != packages[g][0].prefix { again.insert(g) }
+        }
+        units.push(has)
+    }
+    let by_base: Map<str, Vec<u64>> = Map.new()
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..others.len() {
+        Map.push_entry(mut by_base, others[i].prefix.clone(), i)
+        Map.push_entry(mut by_name, others[i].whole_name(), i)
+    }
+    let holders: Map<str, Vec<u64>> = Map.new()
+    let name_holders: Map<str, Vec<u64>> = Map.new()
+    let new: Vec<u64> = []
+    for i in 0..refs.len() {
+        let r = refs[i].clone()
+        let own = package_of.lookup(b.member(r))
+        let names: Vec<str> = []
+        for s in b.shown_with(r) { names.push("${r.prefix}$s") }
+        let clash = false
+        let near: Vec<u64> = by_base.lookup(r.prefix) ?? []
+        for n in names { for k in by_name.lookup(n) ?? [] { near.push(k) } }
+        for k in near {
+            // A unit of another part may join where the package has none.
+            let o = others[k]
+            let joins = o.same_part(r) && (if own is .Some(g) { !units[g].contains(o.unit) } else { o.unit != r.unit })
+            if !joins { clash = true }
+        }
+        let held: Vec<u64> = holders.lookup(r.prefix) ?? []
+        for n in names { for k in name_holders.lookup(n) ?? [] { held.push(k) } }
+        for k in held {
+            let o = refs[k]
+            let theirs = package_of.lookup(b.member(o))
+            let same = if own.is_some() && theirs.is_some() { own == theirs } else { o.unit != r.unit && o.same_part(r) }
+            if !same { clash = true }
+        }
+        if !clash {
+            Map.push_entry(mut holders, r.prefix.clone(), i)
+            for n in names { Map.push_entry(mut name_holders, n.clone(), i) }
+        } else if own is .Some(g) { again.insert(g) } else { new.push(i) }
+    }
+    for i in new { refs[i].fresh = true }
+    for i in 0..refs.len() { if package_of.lookup(b.member(refs[i])) is .Some(g) { if again.contains(g) { refs[i].fresh = true } } }
+}
+
+/// Who has a reference somewhere, as it shows there.
+struct Holder { unit: i64, lib_id: str, value: str }
+
+/// Where references show when the instances of a sheet share them.
+struct Shared {
+    on: bool = false
+    /// The suffixes each reference shows with, by symbol and place.
+    goals: Map<str, Vec<str>> = Map.new()
+    occupied: Map<str, Vec<Holder>> = Map.new()
+}
+
+/// Only the first `own` references are shared; the others stand for one sheet each.
+fn Book.goals(b: Book, refs: [Ref], own: u64) -> Shared {
+    let out = Shared { on: true }
+    for i in 0..refs.len() { out.goals.insert("${refs[i].symbol}/${refs[i].place}", if i < own { b.shown_with(refs[i]) } else { [refs[i].suffix.clone()] }) }
+    out
+}
+
+fn Shared.occupy(mut s: Shared, r: Ref) {
+    if !s.on || r.number < 0 { return }
+    for suffix in s.goals.lookup("${r.symbol}/${r.place}") ?? [] {
+        let key = "${r.prefix}${r.digits}$suffix"
+        let list = s.occupied.lookup(key) ?? []
+        list.push(Holder { unit: r.unit, lib_id: r.lib_id.clone(), value: r.value.clone() })
+        s.occupied.insert(key, list)
+    }
+}
+
+/// Whether a number is free for a reference and the rest of its package wherever they show.
+fn Shared.accepts(s: Shared, refs: [Ref], r: Ref, mates: [u64], number: i64) -> bool {
+    let base = if r.power { "${r.prefix}0$number" } else { "${r.prefix}$number" }
+    for m in mates {
+        for suffix in s.goals.lookup("${refs[m].symbol}/${refs[m].place}") ?? [] {
+            for h in s.occupied.lookup("$base$suffix") ?? [] {
+                if h.unit == refs[m].unit || h.lib_id != refs[m].lib_id || h.value != refs[m].value { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the instances of a sheet share their numbers, so that annotating asks for `AnnotateRequest.symbol_order`.
+/// `texts` are unsaved files by path.
+pub fn shares_numbers(root: str, texts: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let top = std.path.normalize(root)
+    let dir = std.path.parent(top) catch { _ => "." }
+    let .Some(text) = text_of("$dir/${stem(top)}.kicad_pro", texts) else { return false }
+    let settings = eeschema.erc.Settings.parse(text) catch { std.json.Bad { .. } => { return false } }
+    settings.reused_sheet_suffixes
+}
+
+/// Puts the symbols of each file in a given order; those it doesn't name come last.
+fn Book.order_symbols(mut b: Book, ids: [str]) {
+    let rank: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { if !rank.contains(ids[i]) { rank.insert(ids[i].clone(), i) } }
+    let all: Vec<(u64, u64, u64)> = []
+    for i in 0..b.symbols.len() { all.push((b.symbols[i].file, rank.lookup(b.symbols[i].id) ?? ids.len(), i)) }
+    all.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)).then(x.2.cmp(y.2)) }
+    let out: Vec<Symbol> = []
+    for x in all { out.push(b.symbols[x.2].clone()) }
+    b.symbols = out
+}
