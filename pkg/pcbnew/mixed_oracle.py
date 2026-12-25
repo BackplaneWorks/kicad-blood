@@ -3,7 +3,8 @@
 mixed_oracle.py KICAD_CLI PROBE BOARDS SEED. PROBE is drc_probe.check. DUMP=dir keeps the boards, SHOW=n limits the rows printed.
 WITHOUT=pad,track,via,zone,shape,text,cut,flip,rule leaves those things out. Findings match by type, severity, items, place to the
 nanometre and distance. A type at KiCad's limit of reports is left out on that board.
-IGNORE=0.3 switches that share of the checks off in every project."""
+IGNORE=0.3 switches that share of the checks off in every project. MASKS=1 adds rules that set the solder mask expansion.
+FIELDS=1 gives the footprints fields on all kinds of layers, half of them hidden, and hides some of their text."""
 import collections, json, math, os, random, re, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
 K, P, N, S = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); ROOT = os.environ.get('DUMP') or tempfile.mkdtemp()
@@ -17,6 +18,18 @@ def quiet(pro, r):
     share = float(os.environ.get('IGNORE', 0))
     if not share: return pro
     p = json.loads(pro); p['board']['design_settings']['rule_severities'].update({k: 'ignore' for k in KINDS if r.random() < share}); return json.dumps(p)
+def masks(r, dru):
+    if not os.environ.get('MASKS'): return dru
+    one = r.choice; when = lambda: one(['', '', ' (condition "%s")' % one(["A.Type == 'Pad'", "A.Type == 'Via'", "A.Type == 'Footprint'", "A.NetName == 'A'", "A.Type == 'Track' || A.Type == 'Graphic'", "A.Reference == 'X*'", "A.Pad_Type == 'SMD'", "L.Layer == 'F.Mask'", "A.insideCourtyard('*')"])])
+    return (dru or '(version 1)') + ''.join('(rule m%d%s%s (constraint solder_mask_expansion (%s %smm)))' % (i, one(['', '', '', ' (layer "F.Mask")', ' (layer "B.Mask")', ' (layer "F.Cu")', ' (layer "*.Mask")']), when(), one(['opt', 'opt', 'opt', 'opt', 'min']), one([-.1, -.03, 0, .05, .1, .2])) for i in range(r.randint(1, 3)))
+def fields(r, side):
+    if not os.environ.get('FIELDS'): return '', {}
+    one = r.choice; ids = {}; out = []
+    for name in ['Reference', 'Value', 'Extra', 'More'][:r.randint(1, 4)]:
+        u = str(uuid.UUID(int=r.getrandbits(128), version=4)); l = one([side + '.SilkS', side + '.Cu', side + '.Mask', side + '.Mask', side + '.Fab', 'F.Mask', 'B.Cu']); hide = r.random() < .5; ids[u] = ('hidden ' if hide else '') + 'field ' + l
+        a, b = round(r.uniform(.6, 1.6), 2), round(r.uniform(.6, 1.6), 2); form = '%s "%s"' % ('property', name) if hide or r.random() < .6 else 'fp_text user'
+        out.append('(%s "%s" (at %.3f %.3f %s) (layer "%s"%s) %s (uuid "%s") (effects (font (size %s %s) (thickness %s))))' % (form, one(['R12', 'ab', '10k', 'I I']), r.uniform(-2.5, 2.5), r.uniform(-2.5, 2.5), one([0, 0, 90, 30, 180]), l, one(['', '', ' knockout']), '(hide yes)' if hide else '', u, a, b, one([.08, .15, .25])))
+    return ''.join(out), ids
 def board(r):
     ids = {}; out = []; one = r.choice; hit = lambda p: r.random() < p
     def U(k): u = str(uuid.UUID(int=r.getrandbits(128), version=4)); ids[u] = k; return '(uuid "%s")' % u
@@ -63,6 +76,7 @@ def board(r):
             if 'pad' not in OFF: body += ''.join(pad(i + 1, side) for i in range(r.randint(1, 3)))
             if 'shape' not in OFF: body += ''.join(shape('fp_', r.uniform(-2, 2), r.uniform(-2, 2), side + one(['.SilkS', '.SilkS', '.Cu', '.CrtYd', '.Fab', '.Mask'])) for _ in range(r.randint(0, 3)))
             if 'text' not in OFF and hit(.6): body += text('fp_', r.uniform(-2, 2), r.uniform(-2, 2), side + one(['.SilkS', '.SilkS', '.Cu', '.Fab']))
+            more, named = fields(random.Random(str(x) + side), side); body = more + body; ids.update(named)
             out.append('(footprint "t:X" (layer "%s.Cu") %s (transform (translate %.3f %.3f) (rotate %s) (scale 1 1)) (attr %s) %s)' % (side, U('footprint'), x, y, deg(), one(['smd', 'through_hole', 'smd allow_soldermask_bridges', 'smd board_only allow_missing_courtyard']), body))
         for _ in range(r.randint(0, 3) if 'track' not in OFF else 0):
             a, b = near(4), near(4); m = ((a[0] + b[0]) / 2 - (b[1] - a[1]) * .3, (a[1] + b[1]) / 2 + (b[0] - a[0]) * .3); w = one([.1, .15, .2, .25, .4])
@@ -77,7 +91,7 @@ def board(r):
     pro = {'board': {'design_settings': {'rules': rules, 'meta': {'version': one([2, 3, 4])}, 'rule_severities': {t: 'warning' for t in ('courtyards_overlap', 'missing_courtyard', 'malformed_courtyard', 'pth_inside_courtyard', 'npth_inside_courtyard', 'track_dangling', 'via_dangling')}}}, 'net_settings': {'classes': [{'name': 'Default', 'clearance': one([.1, .2]), 'track_width': .2, 'via_diameter': .6, 'via_drill': .3, 'priority': 2147483647}], 'meta': {'version': 5}}}
     return ids, '(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A2") (layers %s) %s\n%s)' % (LAYERS, setup, '\n'.join(out)), json.dumps(pro), '(version 1)' + dru if dru else ''
 def one(k):
-    d = '%s/%d_%d' % (ROOT, S, k); os.makedirs(d, exist_ok=True); f = d + '/x.kicad_pcb'; ids, text, pro, dru = board(random.Random(S * 100003 + k)); pro = quiet(pro, random.Random(S * 7919 + k)); open(f, 'w').write(text); open(d + '/x.kicad_pro', 'w').write(pro)
+    d = '%s/%d_%d' % (ROOT, S, k); os.makedirs(d, exist_ok=True); f = d + '/x.kicad_pcb'; ids, text, pro, dru = board(random.Random(S * 100003 + k)); pro = quiet(pro, random.Random(S * 7919 + k)); dru = masks(random.Random(S * 7907 + k), dru); open(f, 'w').write(text); open(d + '/x.kicad_pro', 'w').write(pro)
     if dru: open(d + '/x.kicad_dru', 'w').write(dru)
     p = subprocess.run([K, 'pcb', 'drc', '--severity-all', '--format', 'json', '--all-track-errors', '-o', d + '/drc.json', f], capture_output=True, text=True)
     if not os.path.exists(d + '/drc.json'): return k, None, None, (p.stdout + p.stderr)[-300:], ids

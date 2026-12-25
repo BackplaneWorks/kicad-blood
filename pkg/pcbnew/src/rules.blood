@@ -120,7 +120,7 @@ pub struct NetRule {
 }
 
 @derive(Copy, Eq)
-priv enum Op { Num, Str, Null, Bare, Prop, Call, Not, And, Or, Eq, Ne, Lt, Gt, Le, Ge, Add, Sub, Mul, Div }
+priv enum Op { Num, Str, Null, Bare, Prop, Call, Not, And, Or, Eq, Ne, Lt, Gt, Le, Ge, Add, Sub, Mul, Div, List, Ref }
 
 /// `who` is 0 for A, 1 for B, 2 for AB, 3 for L. `up` steps to the parent first.
 priv struct Node {
@@ -159,6 +159,8 @@ pub struct Rules {
     pub index: Vec<Vec<(u64, u64)>>
     /// Problems found while reading the rule file.
     pub notes: Vec<str>
+    /// Why KiCad refuses the rule file and runs no DRC.
+    pub fault: Option<Fault> = .None
     priv nodes: Vec<Node>
     /// Per property that a rule names: its value for every item.
     priv columns: Vec<Vec<Val>> = []
@@ -207,294 +209,6 @@ pub fn spatial(r: Rules) -> bool {
     false
 }
 
-// ---- expressions ----
-
-struct Lex {
-    s: str
-    at: u64
-    /// Why the text is no expression at all.
-    bad: str
-    /// What KiCad reports about an expression that it can still work out.
-    odd: str = ""
-    /// Numbers in it, and one without a unit.
-    numbers: u64 = 0
-    unitless: str = ""
-    /// Asks about the second item, as `AB` or by its name.
-    pair: bool = false
-    second: bool = false
-    /// Read as strictly as KiCad reads conditions.
-    strict: bool = false
-}
-
-priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
-priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
-
-priv fn skip(mut x: Lex) {
-    while x.at < x.s.len() {
-        let c = x.s.byte(x.at)
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
-        x.at += 1
-    }
-}
-
-priv fn take(mut x: Lex, t: str) -> bool {
-    skip(mut x)
-    if x.at + t.len() > x.s.len() { return false }
-    if x.s[x.at..x.at + t.len()] != t { return false }
-    x.at += t.len()
-    true
-}
-
-priv fn name_at(mut x: Lex) -> str {
-    skip(mut x)
-    let from = x.at
-    while x.at < x.s.len() && (letter(x.s.byte(x.at)) || (x.at > from && digit(x.s.byte(x.at)))) { x.at += 1 }
-    x.s[from..x.at].clone()
-}
-
-priv fn put(mut r: Rules, move n: Node) -> u64 {
-    r.nodes.push(move n)
-    r.nodes.len() - 1
-}
-
-priv fn two(mut r: Rules, op: Op, a: u64, b: u64) -> u64 { put(mut r, Node { op, a, b, args: [] }) }
-
-/// In KiCad `||` binds tighter than `&&`.
-priv fn parse_all(mut r: Rules, mut x: Lex) -> u64 {
-    let a = parse_any(mut r, mut x)
-    while take(mut x, "&&") {
-        let b = parse_any(mut r, mut x)
-        a = two(mut r, .And, a, b)
-    }
-    a
-}
-
-priv fn parse_any(mut r: Rules, mut x: Lex) -> u64 {
-    let a = parse_cmp(mut r, mut x)
-    while take(mut x, "||") {
-        let b = parse_cmp(mut r, mut x)
-        a = two(mut r, .Or, a, b)
-    }
-    a
-}
-
-priv fn parse_cmp(mut r: Rules, mut x: Lex) -> u64 {
-    let a = parse_sum(mut r, mut x)
-    let op = Op.Null
-    if take(mut x, "==") {
-        op = .Eq
-    } else if take(mut x, "!=") {
-        op = .Ne
-    } else if take(mut x, "<=") {
-        op = .Le
-    } else if take(mut x, ">=") {
-        op = .Ge
-    } else if take(mut x, "<") {
-        op = .Lt
-    } else if take(mut x, ">") {
-        op = .Gt
-    }
-    if op == .Null { return a }
-    let b = parse_sum(mut r, mut x)
-    two(mut r, op, a, b)
-}
-
-priv fn parse_sum(mut r: Rules, mut x: Lex) -> u64 {
-    let a = parse_product(mut r, mut x)
-    loop {
-        if take(mut x, "+") {
-            let b = parse_product(mut r, mut x)
-            a = two(mut r, .Add, a, b)
-        } else if take(mut x, "-") {
-            let b = parse_product(mut r, mut x)
-            a = two(mut r, .Sub, a, b)
-        } else {
-            return a
-        }
-    }
-}
-
-priv fn parse_product(mut r: Rules, mut x: Lex) -> u64 {
-    let a = parse_unit(mut r, mut x)
-    loop {
-        if take(mut x, "*") {
-            let b = parse_unit(mut r, mut x)
-            a = two(mut r, .Mul, a, b)
-        } else if take(mut x, "/") {
-            let b = parse_unit(mut r, mut x)
-            a = two(mut r, .Div, a, b)
-        } else {
-            return a
-        }
-    }
-}
-
-priv fn fail_at(mut x: Lex, why: str) -> u64 {
-    if x.bad.is_empty() { x.bad = "$why at character ${x.at}" }
-    x.at = x.s.len()
-    NONE
-}
-
-/// Notes an error that leaves an expression to work out.
-priv fn odd(mut x: Lex, why: str) {
-    if x.odd.is_empty() { x.odd = "$why at character ${x.at}" }
-}
-
-/// Reads a whole condition or assertion.
-priv fn whole(mut r: Rules, mut x: Lex) -> u64 {
-    x.strict = true
-    skip(mut x)
-    // KiCad takes an empty expression for true.
-    if x.at == x.s.len() { return put(mut r, Node { op: .Num, num: 1.0, args: [] }) }
-    let root = parse_all(mut r, mut x)
-    skip(mut x)
-    if x.bad.is_empty() && x.at < x.s.len() { x.bad = "unexpected text at character ${x.at}" }
-    if x.numbers == 1 && !x.unitless.is_empty() { odd(mut x, "missing units for ${x.unitless}") }
-    root
-}
-
-priv fn parse_unit(mut r: Rules, mut x: Lex) -> u64 {
-    skip(mut x)
-    if x.at >= x.s.len() { return fail_at(mut x, "missing operand") }
-    let c = x.s.byte(x.at)
-    if c == '!' {
-        x.at += 1
-        let a = parse_sum(mut r, mut x)
-        return put(mut r, Node { op: .Not, a, args: [] })
-    }
-    if c == '-' {
-        x.at += 1
-        let zero = put(mut r, Node { op: .Num, args: [] })
-        x.numbers += 1
-        let a = parse_unit(mut r, mut x)
-        return two(mut r, .Sub, zero, a)
-    }
-    if c == '+' {
-        x.at += 1
-        return parse_unit(mut r, mut x)
-    }
-    if c == '(' {
-        x.at += 1
-        let a = parse_all(mut r, mut x)
-        if !take(mut x, ")") { return fail_at(mut x, "missing )") }
-        return a
-    }
-    if c == '\'' {
-        let out = std.bytes.Bytes.new()
-        x.at += 1
-        while x.at < x.s.len() && x.s.byte(x.at) != '\'' {
-            if x.s.byte(x.at) == '\\' && x.at + 1 < x.s.len() && x.s.byte(x.at + 1) == '\'' { x.at += 1 }
-            out.push_byte(x.s.byte(x.at))
-            x.at += 1
-        }
-        // KiCad lets the end of the text close a string.
-        if x.at < x.s.len() { x.at += 1 }
-        return put(mut r, Node { op: .Str, text: out.to_str() ?? "", args: [] })
-    }
-    if digit(c) || (c == '.' && !x.strict) {
-        let from = x.at
-        let point = false
-        while x.at < x.s.len() {
-            let q = x.s.byte(x.at)
-            if q == '.' || q == ',' {
-                if point { break }
-                point = true
-            } else if !digit(q) { break }
-            x.at += 1
-        }
-        let digits = x.s[from..x.at].clone().replace(",", ".")
-        let v = std.num.parse_f64(digits) ?? 0.0
-        let back = x.at
-        let unit = name_at(mut x)
-        let num = match unit {
-            "mm" => v * 1000000.0
-            "mil" => v * 25400.0
-            "in" => v * 25400000.0
-            "deg" => v
-            "fs" => v * 1000.0
-            "ps" => v * 1000000.0
-            "ns" if !x.strict => v * 1000000000.0
-            _ => {
-                if x.strict && !unit.is_empty() { return fail_at(mut x, "unknown unit '$unit'") }
-                x.at = back
-                x.unitless = x.s[from..x.at].trim()
-                v
-            }
-        }
-        x.numbers += 1
-        return put(mut r, Node { op: .Num, num, args: [] })
-    }
-    if !letter(c) { return fail_at(mut x, "unexpected character") }
-    let base = name_at(mut x)
-    if base.lower() == "null" { return put(mut r, Node { op: .Null, args: [] }) }
-    let who: u8 = match base {
-        "B" => 1
-        "AB" => 2
-        "L" => 3
-        _ => 0
-    }
-    // Set once the name leads nowhere.
-    let lost = false
-    if who == 0 && base != "A" {
-        odd(mut x, "unknown name '$base'")
-        lost = true
-    }
-    let up = false
-    loop {
-        if !take(mut x, ".") {
-            if who == 1 || who == 2 { x.pair = true }
-            if who == 1 { x.second = true }
-            return put(mut r, if lost { Node { op: .Num, args: [] } } else { Node { op: .Bare, who, up, args: [] } })
-        }
-        let field = name_at(mut x)
-        if take(mut x, "(") {
-            let args: Vec<u64> = []
-            if !take(mut x, ")") {
-                loop {
-                    args.push(parse_all(mut r, mut x))
-                    if take(mut x, ",") { continue }
-                    if take(mut x, ")") { break }
-                    return fail_at(mut x, "missing )")
-                }
-            }
-            let f = field.lower()
-            if arity(f).is_none() { odd(mut x, "unknown function '$field'") }
-            if who == 1 || who == 2 { x.pair = true }
-            if who == 1 { x.second = true }
-            if lost || arity(f).is_none() {
-                if args.len() > (arity(f) ?? 1) { r.crowded = true }
-                return put(mut r, Node { op: .Call, text: if arity(f).is_none() { "?" } else { "lost $f" }, args })
-            }
-            let why = refused(r, f, args)
-            if !why.is_empty() { odd(mut x, why) }
-            if args.len() > (arity(f) ?? 0) { r.crowded = true }
-            return put(mut r, Node { op: .Call, who, up, text: f, args })
-        }
-        let next = x.at
-        if take(mut x, ".") {
-            x.at = next
-            if field.lower() == "parent" { up = true } else {
-                odd(mut x, "unknown name '$field'")
-                lost = true
-            }
-            continue
-        }
-        let prop = match field.lower().replace("_", " ") { "origin x" => "start x", "origin y" => "start y", n => n }
-        if !has_property(prop) && prop != "componentclass" { odd(mut x, "unknown property '$field'")
-            lost = true }
-        // Only the layer under test has a name behind `L`, and `AB` has none.
-        if who == 2 || (who == 3 && prop != "layer") {
-            odd(mut x, "unknown name '$base'")
-            lost = true
-        }
-        if !lost && who == 1 {
-            x.pair = true
-            x.second = true
-        }
-        return put(mut r, if lost { Node { op: .Bare, args: [] } } else { Node { op: .Prop, who, up, text: prop, args: [] } })
-    }
-}
-
 /// A sheet path without its last slash.
 priv fn bare_sheet(path: str) -> str {
     if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
@@ -522,8 +236,6 @@ priv fn group_at(b: pcbnew.board.Board, uuid: str) -> u64 {
 /// `*` and `?` wildcards over the whole text.
 pub fn wild(p: str, t: str) -> bool { kicad_doc.netclass.wild(p, t) }
 
-// ---- rule file ----
-
 priv fn word(s: str, n: Vec<kicad_sexpr.Node>, i: u64) -> str {
     let t: view str = s[n[i].start..n[i].end]
     if t.len() >= 2 && t.byte(0) == '"' {
@@ -531,163 +243,6 @@ priv fn word(s: str, n: Vec<kicad_sexpr.Node>, i: u64) -> str {
         return inner.replace("\\\"", "\"")
     }
     t.to_owned()
-}
-
-/// Blanks comment lines and gives quoted strings KiCad's own rules a plain form.
-priv fn strip(src: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for line in src.lines() {
-        if !line.trim().starts_with("#") { out.push_str(line) }
-        out.push_byte('\n')
-    }
-    out.to_str() ?? ""
-}
-
-/// Reads a `.kicad_dru`. Problems land in `notes`; a rule with one is left out.
-pub fn load(mut r: Rules, b: pcbnew.board.Board, src: str) {
-    let body = strip(src)
-    let text = "(rules $body)"
-    let n = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
-        r.notes.push("rule file: syntax error at byte $at")
-        return
-    } }
-    let i: u64 = 2
-    while i < n[0].after {
-        if n[i].list && i + 1 < n[i].after && word(text, n, i + 1) == "rule" { read_rule(mut r, b, text, n, i) }
-        i = n[i].after
-    }
-    fill(mut r, b)
-    fill_custom(mut r, b)
-    fill_stacked(mut r, b)
-}
-
-/// Constraints that KiCad looks up for one item at a time.
-priv fn unary(k: Ct) -> bool {
-    k is .HoleSize | .TextHeight | .LineWidth | .TrackLength | .Annular | .MaskExpansion | .PasteAbs | .PasteRel | .Disallow | .ViaDiameter | .Length | .ChainLength | .StubLength | .ReturnPath | .Skew | .ViaCount | .Assertion | .ViaDangling | .BridgedMask | .StackDepth | .AspectRatio
-}
-
-priv fn read_rule(mut r: Rules, b: pcbnew.board.Board, s: str, n: Vec<kicad_sexpr.Node>, at: u64) {
-    if at + 2 >= n[at].after { return }
-    let rule = Rule { name: word(s, n, at + 2), limits: [] }
-    let i = n[at + 2].after
-    while i < n[at].after {
-        if !n[i].list || i + 1 >= n[i].after {
-            i = n[i].after
-            continue
-        }
-        let h = word(s, n, i + 1)
-        let v = if i + 2 < n[i].after { word(s, n, i + 2) } else { "" }
-        if h == "condition" {
-            rule.source = v.clone()
-            let x = Lex { s: v, at: 0, bad: "" }
-            let root = whole(mut r, mut x)
-            if !x.bad.is_empty() || !x.odd.is_empty() {
-                r.notes.push("rule '${rule.name}': ${if x.bad.is_empty() { x.odd } else { x.bad }}")
-                return
-            }
-            rule.when = root
-            rule.pair = x.pair
-            rule.second = x.second
-        } else if h == "layer" {
-            rule.layers = layer_match(b, v)
-            if v == "outer" { rule.layers = 5 }
-            if v == "inner" { rule.layers = pcbnew.board.ALL_CU & ~5u64 }
-        } else if h == "severity" {
-            rule.severity = match v {
-                "ignore" => Severity.Ignore
-                "warning" => Severity.Warning
-                "error" => Severity.Error
-                "exclusion" => Severity.Exclusion
-                _ => Severity.Unset
-            }
-        } else if h == "constraint" {
-            let .Some(kind) = kind_of(v) else {
-                r.notes.push("rule '${rule.name}': unknown constraint '$v'")
-                return
-            }
-            let l = Limit { kind }
-            let j = i + 3
-            while j < n[i].after {
-                if n[j].list && j + 1 < n[j].after {
-                    let what = word(s, n, j + 1)
-                    let expr: view str = s[n[j + 1].end..n[j].end - 1]
-                    let x = Lex { s: expr.to_owned(), at: 0, bad: "" }
-                    if kind == .ReturnPath && j + 2 < n[j].after {
-                        if what == "layer" { rule.reference_layer = word(s, n, j + 2) }
-                        if what == "net" { rule.reference_net = word(s, n, j + 2) }
-                    }
-                    if kind == .Skew && what == "within_diff_pairs" { l.flags |= 1 }
-                    if what == "min" || what == "max" || what == "opt" {
-                        if (kind is .Skew | .Length | .ChainLength | .StubLength) && (expr.contains("ps") || expr.contains("ns") || expr.contains("fs")) { l.flags |= 2 }
-                        let root = parse_all(mut r, mut x)
-                        if !x.bad.is_empty() {
-                            r.notes.push("rule '${rule.name}': ${x.bad}")
-                            return
-                        }
-                        let num = number(value(r, b, root, Case { kind, a: NONE, b: NONE, layer: ANY_LAYER }))
-                        let q = pcbnew.geom.round(if kind == .AspectRatio { num * 1000.0 } else { num })
-                        if what == "min" { l.min = .Some(q) }
-                        if what == "max" { l.max = .Some(q) }
-                        if what == "opt" { l.opt = .Some(q) }
-                    }
-                } else {
-                    let w = word(s, n, j)
-                    if kind == .Disallow {
-                        l.flags |= match w {
-                            "track" => NO_TRACK
-                            "via" => NO_THROUGH | NO_BLIND | NO_BURIED | NO_MICRO
-                            "through_via" => NO_THROUGH
-                            "blind_via" => NO_BLIND
-                            "buried_via" => NO_BURIED
-                            "micro_via" => NO_MICRO
-                            "pad" => NO_PAD
-                            "zone" => NO_ZONE
-                            "text" => NO_TEXT
-                            "graphic" => NO_GRAPHIC
-                            "hole" => NO_HOLE
-                            "footprint" => NO_FOOTPRINT
-                            _ => 0
-                        }
-                    } else if kind == .ZoneConnect {
-                        l.flags = if w == "solid" { 2 } else if w == "none" { 0 } else { 1 }
-                    } else if kind == .Spokes {
-                        l.min = .Some(std.num.parse_i64(w) ?? 0)
-                    } else if kind == .Assertion {
-                        let x = Lex { s: w, at: 0, bad: "" }
-                        let root = whole(mut r, mut x)
-                        if x.pair {
-                            r.notes.push("rule '${rule.name}': an assertion has no item 'B'")
-                            return
-                        }
-                        // KiCad keeps an assertion it finds fault with. Every item fails one that it cannot read.
-                        if !x.bad.is_empty() {
-                            r.notes.push("assertion of rule '${rule.name}' never holds: ${x.bad}")
-                            root = put(mut r, Node { op: .Num, args: [] })
-                        } else if !x.odd.is_empty() { r.notes.push("assertion of rule '${rule.name}': ${x.odd}") }
-                        l.check = root
-                    }
-                }
-                j = n[j].after
-            }
-            rule.limits.push(l)
-        }
-        i = n[i].after
-    }
-    if rule.pair {
-        for l in rule.limits {
-            if !rule.second && (l.kind is .Length | .ChainLength | .Skew) { continue }
-            if unary(l.kind) {
-                r.notes.push("rule '${rule.name}': a check of single items has no item 'B'")
-                return
-            }
-        }
-    }
-    let id = r.rules.len()
-    for k in 0..rule.limits.len() {
-        let slot = slot_of(rule.limits[k].kind)
-        r.index[slot].push((id, k))
-    }
-    r.rules.push(move rule)
 }
 
 pub fn slot_of(k: Ct) -> u64 {
@@ -918,13 +473,12 @@ priv fn assignment_text(v: view std.json.Value, key: str) -> str {
 priv fn assignment_term(mut r: Rules, key: str, a: str, b: str) -> u64 {
     if a.is_empty() { return NONE }
     if key == "CUSTOM" {
-        let x = Lex { s: a.clone(), at: 0, bad: "" }
-        let node = whole(mut r, mut x)
-        if !x.bad.is_empty() || !x.odd.is_empty() {
+        let m = whole(mut r, a)
+        if !m.bad.is_empty() || !m.odd.is_empty() {
             r.notes.push("invalid component class expression: $a")
             return put(mut r, Node { op: .Num, num: 0.0, args: [] })
         }
-        return node
+        return m.root
     }
     if key == "REFERENCE" {
         let prop = put(mut r, Node { op: .Prop, text: "reference", args: [] })
@@ -1185,6 +739,7 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
     match n.op {
         .Num => Val.Num { n: n.num }
         .Str => Val.Text { s: n.text.clone() }
+        .List | .Ref => .Undef
         .Null => .Nothing
         .Bare => .Undef
         .Not => yes(!truth(r, b, n.a, c))
@@ -1203,7 +758,11 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
         .Prop => {
             if n.who == 3 { return if n.text == "layer" { Val.Layer { id: c.layer } } else { Val.Undef } }
             let it = subject(b, n, c)
-            if it == NONE { return .Undef }
+            if it == NONE {
+                // The parent of what stands on the board is the board, which has a type KiCad does not name.
+                let own = if n.who == 1 { c.b } else { c.a }
+                return if n.up && own != NONE && n.text == "type" { txt("undefined") } else { .Undef }
+            }
             if n.column != NONE {
                 // Targets and barcodes need a source-backed width column.
                 // A retained route can change width after that column was built.
@@ -1760,7 +1319,11 @@ pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
             if k == .Clearance && (!pair || !coupled(r, b, x, y)) { continue }
         }
         if rule.when != NONE && !holds(r, b, rule.when, c) { continue }
-        if l.min.is_some() { out.min = l.min }
+        if l.min is .Some(v) {
+            // KiCad caps these at half a metre.
+            let capped = k is .Clearance | .Courtyard | .Silk | .HoleClearance | .Edge | .Physical | .PhysicalHole
+            out.min = .Some(if capped { std.num.min(v, 500000000) } else { v })
+        }
         if l.opt.is_some() { out.opt = l.opt }
         if l.max.is_some() { out.max = l.max }
         out.flags = l.flags

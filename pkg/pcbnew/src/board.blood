@@ -263,6 +263,8 @@ pub struct Text {
     pub pour_ink: Option<pcbnew.geom.Span> = .None
     /// The frame of a text box.
     pub frame: pcbnew.geom.Span = pcbnew.geom.Span {}
+    /// What a hidden field would look like, on mask and outer copper only. DRC still counts it as a mask opening.
+    pub ghost: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub cell: bool = false
     // Its number in the table, along the rows.
     pub cell_no: u64 = 0
@@ -482,6 +484,8 @@ pub struct Board {
     pub version: u64 = 0
     pub thickness: i64 = 1600000
     pub mask_expansion: i64 = 0
+    /// Per item the expansion a design rule gives it, front and back. Empty without such rules.
+    pub ruled_masks: Vec<(i64, i64)> = []
     pub mask_min_width: i64 = 0
     /// Mask layers where vias are open unless they say otherwise.
     pub vias_open: u64 = 0
@@ -2177,6 +2181,27 @@ priv fn text_grid(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     place(f,pcbnew.geom.rotate(pcbnew.geom.sub(p,f.at),-f.deg))
 }
 
+priv fn full_turn(a: f64) -> f64 {
+    let v = a
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    v
+}
+
+priv fn half_turn(a: f64) -> f64 {
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
+}
+
+/// The angle of a footprint's text as KiCad has it after loading. It keeps the angle against the footprint; added up
+/// again, 90 degrees may come out a hair larger, which turns the text around.
+pub fn kept_angle(deg: f64, footprint: f64) -> f64 {
+    let own = half_turn(footprint)
+    full_turn(full_turn(deg - own) + own)
+}
+
 priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str, name: str) {
     let it = listed(kind, d, i)
     let at = kid(d, i, "at")
@@ -2270,6 +2295,9 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
             if flag(d, j, "top") { t.style.v = .Top }
             if flag(d, j, "bottom") { t.style.v = .Bottom }
         }
+    }
+    if f.fp != NONE && at != NONE {
+        t.style.deg = kept_angle(t.style.deg, f.deg)
     }
     if t.upright {
         while t.style.deg > 90.0 { t.style.deg -= 180.0 }
@@ -3282,15 +3310,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             c = d.n[c].after
         }
     }
-    // The drawing sheet sees the title block and project variables,
-    // but not board properties used by PCB text.
+    // A board's own copy of the variables is out of date: KiCad drops it for the project's, even without a project.
     b.sheet_vars = b.vars.clone()
-    let pj: u64 = 2
-    while pj < d.n[0].after {
-        // The project's own variables are read later and win over these.
-        if d.n[pj].list && head(d, pj) == "property" && !title_field(word(d, pj, 0)) { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
-        pj = d.n[pj].after
-    }
     letter(mut b, false)
     // Chains join nets that something earlier in the file is on or declares.
     let chains = kid(d, 0, "net_chains")
@@ -3586,7 +3607,8 @@ priv fn letter_range(mut b: Board, again: bool, start_item: u64, end_item: u64) 
             b.texts[sub].resolved_text = .None
         }
         let framed = kind is .TextBox | .Dimension
-        if !framed && (!b.texts[sub].visible || b.texts[sub].height == 0) { continue }
+        let hidden = !framed && !b.texts[sub].visible
+        if !framed && (b.texts[sub].height == 0 || (hidden && b.items[i].layers & 15 == 0)) { continue }
         let at = b.texts[sub].anchor ?? b.items[i].at
         let first = b.geo.prims.len()
         let st = b.texts[sub].style
@@ -3599,7 +3621,7 @@ priv fn letter_range(mut b: Board, again: bool, start_item: u64, end_item: u64) 
             span = pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
             // BRDITEMS_PLOTTER aligns copper strokes with the effective pen.
             // GetEffectiveTextShape uses the stored base for layout in DRC.
-            if !framed && (b.items[i].layers & ALL_CU) != 0 && !b.texts[sub].outline_font &&
+            if !framed && !hidden && (b.items[i].layers & ALL_CU) != 0 && !b.texts[sub].outline_font &&
                 !b.texts[sub].knockout && st.thick != b.texts[sub].thick {
                 let plotted = st
                 plotted.thick = b.texts[sub].thick
@@ -3628,6 +3650,7 @@ priv fn letter_range(mut b: Board, again: bool, start_item: u64, end_item: u64) 
             b.texts[sub].ink = span
             span = slab(mut b, span, at, st, b.texts[sub].thick)
         }
+        if hidden { b.texts[sub].ghost = span; continue }
         b.items[i].shapes = []
         if span.len == 0 { continue }
         let mask = b.items[i].layers
