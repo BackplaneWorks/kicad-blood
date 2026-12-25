@@ -586,6 +586,9 @@ pub struct IpcBridge {
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
     ready_ms: f64,
+    /// Closing it, as dropping the bridge does, ends the listener's wait.
+    #[cfg(unix)]
+    _listening: Option<std::os::unix::net::UnixStream>,
 }
 
 impl IpcBridge {
@@ -601,6 +604,8 @@ impl IpcBridge {
             tx_count: Arc::new(AtomicU64::new(0)),
             waker: Arc::new(Mutex::new(None)),
             ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            #[cfg(unix)]
+            _listening: None,
         }
     }
 
@@ -608,7 +613,7 @@ impl IpcBridge {
     /// Returns immediately without blocking the UI thread.
     #[cfg(unix)]
     pub fn start(socket_path: Option<PathBuf>) -> Result<Self, String> {
-        use std::os::unix::net::UnixListener;
+        use std::os::unix::net::{UnixListener, UnixStream};
 
         let t0 = Instant::now();
         let (tx, rx) = mpsc::channel::<IpcEnvelope>();
@@ -616,6 +621,7 @@ impl IpcBridge {
         let tx_count = Arc::new(AtomicU64::new(0));
         let waker: WakerSlot = Arc::new(Mutex::new(None));
 
+        let mut listening = None;
         if let Some(ref path) = socket_path {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
@@ -635,6 +641,9 @@ impl IpcBridge {
             listener
                 .set_nonblocking(true)
                 .map_err(|e| format!("nonblocking ipc socket: {e}"))?;
+            let (open, closed) =
+                UnixStream::pair().map_err(|e| format!("ipc shutdown socket: {e}"))?;
+            listening = Some(open);
 
             let stop_bg = Arc::clone(&stop);
             let tx_bg = tx.clone();
@@ -665,9 +674,11 @@ impl IpcBridge {
                                     });
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5));
+                                wait_for_client(&listener, &closed);
                             }
-                            Err(_) => break,
+                            // A client that left before it was accepted, or
+                            // no descriptor free just now.
+                            Err(_) => thread::sleep(Duration::from_millis(50)),
                         }
                     }
                 })
@@ -682,6 +693,7 @@ impl IpcBridge {
             tx_count,
             waker,
             ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            _listening: listening,
         })
     }
 
@@ -866,7 +878,10 @@ impl Drop for IpcBridge {
 pub fn normalize_windows_pipe_name(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = raw.strip_prefix("ipc://").unwrap_or(&raw);
-    if stripped.len() >= 9 && stripped[..9].eq_ignore_ascii_case(r"\\.\pipe\") {
+    if stripped
+        .get(..9)
+        .is_some_and(|start| start.eq_ignore_ascii_case(r"\\.\pipe\"))
+    {
         stripped.to_string()
     } else {
         let cleaned = stripped.trim_start_matches(['/', '\\']).replace('/', "\\");
@@ -951,6 +966,24 @@ impl std::io::Write for WinPipeStream {
         }
         Ok(())
     }
+}
+
+/// Sleep until a client connects or the bridge is dropped. No timer: macOS
+/// stretches those to 25 ms for a window nobody sees, and each one wakes an
+/// idle machine.
+#[cfg(unix)]
+fn wait_for_client(
+    listener: &std::os::unix::net::UnixListener,
+    closed: &std::os::unix::net::UnixStream,
+) {
+    use std::os::fd::AsRawFd;
+    let mut fds = [listener.as_raw_fd(), closed.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `fds` outlives the call and both descriptors are borrowed open.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
 }
 
 #[cfg(unix)]
@@ -1549,6 +1582,40 @@ fn windows_pipe_name_normalization_handles_uris_and_paths() {
         normalize_windows_pipe_name(Path::new("/tmp/kicad/api.sock")),
         r"\\.\pipe\tmp\kicad\api.sock"
     );
+    // A letter of two bytes where the prefix would end.
+    assert_eq!(
+        normalize_windows_pipe_name(Path::new("/tmp/abc\u{e9}.sock")),
+        "\\\\.\\pipe\\tmp\\abc\u{e9}.sock"
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_dropped_bridge_ends_its_listener_and_an_idle_one_answers_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("c");
+    let bridge = IpcBridge::start(Some(path.clone())).unwrap();
+    let (tx, rx) = mpsc::channel();
+    bridge.set_waker(Arc::new(move || drop(tx.send(Instant::now()))));
+    let mut waits = Vec::new();
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(7));
+        let t = Instant::now();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client.write_all(b"{\"id\":1,\"cmd\":\"ping\"}\n").unwrap();
+        waits.push(rx.recv_timeout(Duration::from_secs(5)).unwrap() - t);
+        drop(bridge.drain_requests());
+    }
+    waits.sort();
+    eprintln!("connect to wake: median {:?}, worst {:?}", waits[10], waits[19]);
+
+    let stop = Arc::downgrade(&bridge.stop);
+    drop(bridge);
+    let t = Instant::now();
+    while stop.upgrade().is_some() {
+        assert!(t.elapsed() < Duration::from_secs(5), "the listener outlived its bridge");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

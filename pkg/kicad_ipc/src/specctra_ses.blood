@@ -133,6 +133,7 @@ priv fn ses_parse_padstacks(raw: str, nodes: [kicad_sexpr.Node], lib_idx: u64, r
 
 priv fn ses_parse_and_build(
     d: Open,
+    actor: str,
     ses_text: str,
     project_text: str,
 ) -> (Vec<kicad_doc.Edit>, u64) needs { std.sys.Random } fails { Failed } {
@@ -177,9 +178,14 @@ priv fn ses_parse_and_build(
         let name = if id < b.names.len() && !b.names[id].is_empty() { b.names[id].clone() } else { pcbnew.board.layer_name(id) }
         valid_layers.insert(name, id)
     }
-    let fp_refs: Set<str> = Set.new()
+    let fp_by_ref: Map<str, (str, bool)> = Map.new()
     for fp in b.fps {
-        if !fp.reference.is_empty() { let _ = fp_refs.insert(fp.reference.clone()) }
+        if !fp.reference.is_empty() && fp.item < b.items.len() {
+            let uid = b.items[fp.item].uuid
+            if !uid.is_empty() {
+                fp_by_ref.insert(fp.reference.clone(), (uid.clone(), pcbnew.board.has(b.items[fp.item].layers, 2)))
+            }
+        }
     }
     let default_drill_nm = (pcbnew.stackup.parse_kicad_pro_net_settings(project_text) catch { _ => pcbnew.stackup.NetSettings.new() }).resolve("").via_drill_nm
 
@@ -193,9 +199,9 @@ priv fn ses_parse_and_build(
         }
     }
 
-    // Count unresolved placement references (repositioning footprints with unknown refs increments skipped_count).
+    // Reposition, orient, and flip footprints per (placement (component ... (place REF x y side rot))).
     if placement_idx is .Some(p_idx) {
-        let _p_res = ses_parse_res(ses_text, nodes.view_of(), p_idx, SesRes {})
+        let p_res = ses_parse_res(ses_text, nodes.view_of(), p_idx, SesRes {})
         for comp in ses_children(nodes.view_of(), p_idx) {
             if ses_list_head(ses_text, nodes.view_of(), comp) != "component" { continue }
             for pl in ses_children(nodes.view_of(), comp) {
@@ -203,7 +209,31 @@ priv fn ses_parse_and_build(
                 let parts = ses_children(nodes.view_of(), pl)
                 if parts.len() < 2 { continue }
                 let ref_name = ses_atom(ses_text, nodes.view_of(), parts[1])
-                if !fp_refs.contains(ref_name) { skipped += 1 }
+                let .Some((fp_uuid, on_back)) = fp_by_ref.lookup(ref_name) else {
+                    skipped += 1
+                    continue
+                }
+                if parts.len() < 6 { continue }
+                let .Some(px) = ses_f64(ses_text, nodes.view_of(), parts[2]) else { continue }
+                let .Some(py) = ses_f64(ses_text, nodes.view_of(), parts[3]) else { continue }
+                let side = ses_atom(ses_text, nodes.view_of(), parts[4]).lower()
+                let rot = ses_f64(ses_text, nodes.view_of(), parts[5]) ?? 0.0
+                if side != "front" && side != "back" { continue }
+                let .Some(cur_text) = seen_by(d, actor, fp_uuid) else { continue }
+                let pt = ses_map_pt(px, py, p_res)
+                let updated = cur_text.clone()
+                if side == "front" {
+                    if on_back {
+                        if fp_flip_sexpr(updated, 2) is .Some(flipped) { updated = move flipped }
+                    }
+                    if set_fp_pose_sexpr(updated, pt.x, pt.y, norm180(rot)) is .Some(posed) { updated = move posed }
+                } else {
+                    if !on_back {
+                        if fp_flip_sexpr(updated, 2) is .Some(flipped) { updated = move flipped }
+                    }
+                    if set_fp_pose_sexpr(updated, pt.x, pt.y, norm180(rot + 180.0)) is .Some(posed) { updated = move posed }
+                }
+                edits.push(edit(d, fp_uuid, .Some(move updated)))
             }
         }
     }
@@ -362,7 +392,7 @@ priv fn handle_import_specctra_session(mut d: Open, c: Call, body: [u8]) -> Repl
     let pro_path = if d.path.ends_with(".kicad_pcb") { "${d.path[0..d.path.len() - 10]}.kicad_pro" } else { "" }
     let pro_text = if !pro_path.is_empty() { std.sys.Fs.read_text(pro_path) catch { _ => "" } } else { "" }
 
-    let (edits, skipped) = ses_parse_and_build(d, ses_text, pro_text) catch {
+    let (edits, skipped) = ses_parse_and_build(d, c.actor, ses_text, pro_text) catch {
         Failed { why } => return refuse(BAD, "failed to import session '$full_path': $why")
     }
     if apply_edits(mut d, c, "Imported Specctra session via API", move edits) is .Some(err) { return err }

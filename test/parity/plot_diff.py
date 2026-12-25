@@ -61,6 +61,9 @@ CASES = {
                                        "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers", "--scale", "1.5", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-svg-fab": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,B.Fab", "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers",
                                    "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-svg-variant": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,F.Silkscreen,F.Mask", "--variant", "B", "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-pdf-variant": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Fab,F.Silkscreen,Edge.Cuts", "--crossout-DNP-footprints-on-fab-layers", "--variant", "B",
+                                       "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
@@ -202,6 +205,15 @@ def pdf_words(line, fonts):
         return f"{m[2]} Tf {[g[0] for g in glyphs]} {hashlib.sha1(repr(glyphs).encode()).hexdigest()[:12]}"
     line = re.sub(r"/(KiCadOutline\d+) (\S+) Tf <(\w+)> Tj", whole, line)
     return re.sub(r"/(KiCadStroke\d+) (\S+) Tf \(((?:\\.|[^\\)])*)\) Tj", shown, line)
+
+
+def without_drive_colons(shapes):
+    """Our links to a file on a Windows drive as KiCad 17.4 writes them. It leaves the colon out, file:///C/a, and
+    ours has it on purpose. Only our side is changed, so a colon that only KiCad has still differs."""
+    out = collections.Counter()
+    for item, n in shapes.items():
+        out[re.sub(r"(?<=file:///)([A-Za-z]):/", r"\1/", item) if re.match(r"\d+ note ", item) else item] += n
+    return out
 
 
 def pdf_shapes(path):
@@ -358,7 +370,7 @@ def compare(name, ref, got, work):
         x, y = svg_shapes(ref.read_text()), svg_shapes(got.read_text())
         y = pair_rings(x, y)
     else:
-        x, y = pdf_shapes(ref), pdf_shapes(got)
+        x, y = pdf_shapes(ref), without_drive_colons(pdf_shapes(got))
     for title, only in (("missing", x - y), ("extra", y - x)):
         for item, n in list(only.items())[:LIMIT]:
             notes.append(f"{name}: {title} x{n}: {item[:20000 if LIMIT > 2 else 400]}")

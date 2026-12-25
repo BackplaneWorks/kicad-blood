@@ -115,18 +115,31 @@ impl KicadBloodPane {
         }
         Ok(())
     }
-    /// Reads the tree again when a sheet in the open file came, went or changed.
+    /// Reads the tree again when a sheet in the open file came, went or changed, and keeps
+    /// in-memory symbol/wire counts current for all open schematics before save.
     pub(super) fn follow_sheets(&mut self) {
         let Some(sheet) = self.sheets.get(&EditorMode::Schematic) else { return };
         let now = Some((sheet.doc.path().to_owned(), sheet.doc.sheets_mark()));
-        if self.seen_sheets == now {
-            return;
+        if self.seen_sheets != now {
+            let edited = self.seen_sheets.as_ref().map(|s| &s.0) == now.as_ref().map(|s| &s.0);
+            self.seen_sheets = now;
+            if edited {
+                let read = self.reread_tree();
+                self.say(read);
+            }
         }
-        let edited = self.seen_sheets.as_ref().map(|s| &s.0) == now.as_ref().map(|s| &s.0);
-        self.seen_sheets = now;
-        if edited {
-            let read = self.reread_tree();
-            self.say(read);
+        let counts: Vec<(PathBuf, usize, usize)> = self
+            .open_schematics()
+            .into_iter()
+            .map(|s| {
+                let (symbols, wires) = s.doc.symbol_and_wire_counts();
+                (s.doc.path().to_owned(), symbols, wires)
+            })
+            .collect();
+        if let Some(tree) = self.hierarchy.tree.as_mut() {
+            for (path, symbols, wires) in counts {
+                tree.update_counts(&path, symbols, wires);
+            }
         }
     }
 }

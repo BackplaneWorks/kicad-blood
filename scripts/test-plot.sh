@@ -83,6 +83,8 @@ python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-svg-clear pcb-svg-fi
 python3 "$ROOT/test/parity/gerber_bytes.py" "$bin" "${boards[@]}"
 python3 "$ROOT/test/parity/board_dxf_diff.py" "$bin" "${boards[@]}"
 python3 "$ROOT/test/parity/png_diff.py" "$bin" pcb "${boards[@]%.kicad_pcb}"
+python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-fab "$ROOT/test/parity/pcb_shapes/answers/answers.kicad_pcb"
+python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-variant pcb-pdf-variant "$ROOT/test/parity/pcb_shapes/choices/choices.kicad_pcb"
 if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-menus "$ref"/qa/data/pcbnew/{issue24442,issue4257,odbpp/variant_field_textvar}.kicad_pcb
 fi

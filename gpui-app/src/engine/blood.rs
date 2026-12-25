@@ -1357,6 +1357,19 @@ impl Session for Doc {
     fn sheets_mark(&self) -> u64 {
         self.looks.sheets
     }
+    fn symbol_and_wire_counts(&self) -> (usize, usize) {
+        let (mut symbols, mut wires) = (0, 0);
+        for t in &self.items {
+            if t.parent == KB_NONE {
+                if t.kind == KB_ITEM_SYMBOL {
+                    symbols += 1;
+                } else if t.kind == KB_ITEM_WIRE {
+                    wires += 1;
+                }
+            }
+        }
+        (symbols, wires)
+    }
     fn reread_project(&mut self) -> R<()> {
         self.layout = None;
         self.refresh()

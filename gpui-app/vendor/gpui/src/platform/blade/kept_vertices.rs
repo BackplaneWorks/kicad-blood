@@ -52,6 +52,8 @@ struct Old {
 pub(super) struct KeptVertices {
     kept: FxHashMap<usize, Kept>,
     pages: Vec<Option<Page>>,
+    /// The last page made.
+    last: usize,
     /// Buffers no longer drawn from, and the frame from which on the GPU is done with them.
     old: Vec<Old>,
     frame: u64,
@@ -102,7 +104,7 @@ impl KeptVertices {
                 let lasting = kept.seen || Arc::strong_count(vertices) > 1;
                 kept.seen = true;
                 if lasting && kept.at.is_none() && total + count as u64 <= SENT.max(count as u64) {
-                    kept.at = room(&mut self.pages, &mut self.old, self.frame, gpu, count);
+                    kept.at = room(&mut self.pages, &mut self.last, &mut self.old, self.frame, gpu, count);
                     if let Some((page, start)) = kept.at {
                         sent.push((page, start, vertices));
                         total += count as u64;
@@ -157,7 +159,7 @@ impl KeptVertices {
             std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
         if *PROFILE {
             let live: u64 = self.pages.iter().flatten().map(|page| page.live as u64).sum();
-            eprintln!("kept vertices: {total} sent, {live} on the GPU, {} paths, places {placed:?}, all {:?}", paths.len(), start.elapsed());
+            eprintln!("kept vertices: {total} sent, {live} on the GPU in {} slots, {} paths, places {placed:?}, all {:?}", self.pages.len(), paths.len(), start.elapsed());
         }
         self.old.push(Old { buffer: staging, size, staging: true, done: self.frame + 2 });
     }
@@ -225,13 +227,24 @@ fn spare(old: &mut Vec<Old>, staging: bool, count: u32, frame: u64) -> Option<(g
     Some((old.buffer, old.size))
 }
 
-fn room(pages: &mut Vec<Option<Page>>, old: &mut Vec<Old>, frame: u64, gpu: &gpu::Context, count: u32) -> Option<(usize, u32)> {
+/// Puts a page where one has gone, or behind the others. Each picture's pages are made before the last one's go, so
+/// without this the list would only grow.
+fn put(pages: &mut Vec<Option<Page>>, page: Page) -> usize {
+    let i = pages.iter().position(Option::is_none).unwrap_or(pages.len());
+    if i == pages.len() {
+        pages.push(None);
+    }
+    pages[i] = Some(page);
+    i
+}
+
+fn room(pages: &mut Vec<Option<Page>>, last: &mut usize, old: &mut Vec<Old>, frame: u64, gpu: &gpu::Context, count: u32) -> Option<(usize, u32)> {
     // The last page made has the room if any has: looking through them all costs more than the holes it would fill.
-    if let Some((i, page)) = pages.iter_mut().enumerate().rev().find_map(|(i, page)| Some((i, page.as_mut()?))) {
+    if let Some(Some(page)) = pages.get_mut(*last) {
         if page.size - page.used >= count {
             page.used += count;
             page.live += count;
-            return Some((i, page.used - count));
+            return Some((*last, page.used - count));
         }
     }
     let size = count.max(PAGE);
@@ -243,6 +256,6 @@ fn room(pages: &mut Vec<Option<Page>>, old: &mut Vec<Old>, frame: u64, gpu: &gpu
         let desc = gpu::BufferDesc { name: "kept path vertices", size: size as u64 * VERTEX, memory: gpu::Memory::Device };
         (gpu.create_buffer(desc), size)
     });
-    pages.push(Some(Page { buffer, size, used: count, live: count }));
-    Some((pages.len() - 1, 0))
+    *last = put(pages, Page { buffer, size, used: count, live: count });
+    Some((*last, 0))
 }

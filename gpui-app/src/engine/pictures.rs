@@ -172,6 +172,20 @@ fn whole_turn(angle: f64) -> f64 {
 pub(super) fn is(n: &Sexpr) -> bool {
     n.key() == "image"
 }
+pub(super) fn box_of(n: &Sexpr) -> Option<crate::editors::corners::PictureBox> {
+    if !is(n) {
+        return None;
+    }
+    let center = n.xy("at")?;
+    let base_mm = file(n).and_then(|f| pictures::size(&f))?;
+    let scale = setting(n, "scale", 1.);
+    let angle = setting(n, "rotate", 0.);
+    Some(crate::editors::corners::PictureBox { center, base_mm, scale, angle })
+}
+pub(super) fn write_box(n: &mut Sexpr, p: &crate::editors::corners::PictureBox) {
+    n.set(list("at", p.center.map(num)));
+    put(n, "scale", p.scale, 1.);
+}
 pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
     if !is(n) {
         return vec![];
