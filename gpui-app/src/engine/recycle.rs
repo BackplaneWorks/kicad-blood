@@ -212,6 +212,8 @@ pub(super) struct Patched {
     /// Items whose net or class may be another now.
     pub nets: bool,
     pub classes: bool,
+    /// Those that the last scene had. They hold while the classes do.
+    pub pieces: std::sync::Arc<[(u32, u64)]>,
 }
 
 impl Before {
@@ -287,9 +289,10 @@ impl Steady {
             let key = if t.net_len == 0 { 0 } else { doc.text_at(t.net_off, t.net_len).map_or(0, crate::canvas::net_key) };
             nets |= std::mem::replace(&mut keep.nets[i], key) != key;
         }
+        let pieces = old.scene.pieces.clone();
         let scene = old.scene.patched(changes, keep.older.take());
         keep.older = Some(std::mem::take(&mut old.scene));
-        Ok(Patched { scene, owners, keep, spare: std::mem::take(&mut old.items), nets, classes })
+        Ok(Patched { scene, owners, keep, spare: std::mem::take(&mut old.items), nets, classes, pieces })
     }
 }
 

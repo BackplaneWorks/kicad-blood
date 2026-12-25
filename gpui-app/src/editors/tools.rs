@@ -3,7 +3,7 @@
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left, Oval};
 use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, Kind}};
-use crate::canvas::{Item, Rect, Shape, XY};
+use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::rotation::{self, Rotation, Twist};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -2447,9 +2447,11 @@ impl Tools {
         out
     }
 
-    /// Preview for `Scene::overlay`. `items` is the scene, for ghosts of what is being moved;
+    /// Preview for `Scene::overlay`. `scene` is for ghosts of what is being moved;
     /// `color` gives a layer's RRGGBBAA.
-    pub fn preview(&self, items: &[Item], px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+    pub fn preview(&self, scene: &Scene, px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+        let items = scene.items();
+        let chosen = || scene.among(&self.selection.iter().copied().collect()).map(|(_, i)| i).collect::<Vec<_>>();
         const HINT: u32 = 0x8ab4f8ff;
         let hair = 1. / px_per_mm.max(1e-6);
         let item = |color, shape| Item { id: 0, layer: i32::MAX, color, shape };
@@ -2551,7 +2553,9 @@ impl Tools {
                 if let (Some(ids), Phase::Carry { from, .. }) = (block, &self.phase) {
                     let (d, ids) = (sub(lead.to, *from), ids.iter().collect::<std::collections::HashSet<_>>());
                     let tint = |c: u32| if lead.clear { (c & !0xff) | 0xb0 } else { 0xffe14db0 };
-                    out.extend(items.iter().filter(|i| ids.contains(&i.id)).map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: tint(i.color), ..*i }));
+                    // Texts of other footprints that are selected too go along.
+                    let along = chosen().into_iter().filter(|i| !ids.contains(&i.id));
+                    out.extend(items.iter().filter(|i| ids.contains(&i.id)).chain(along).map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: tint(i.color), ..*i }));
                 }
                 out.extend(lead.vias.iter().map(|(at, size)| item(0xd0d0d0c0, Shape::Circle(*at, size / 2., 0.))));
                 out.extend(lead.pushed.iter().map(giving_way));
@@ -2566,7 +2570,7 @@ impl Tools {
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
                 let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
-                out.extend(self.held_shapes(items.iter().filter(|i| self.selection.contains(&i.id)), d));
+                out.extend(self.held_shapes(chosen().into_iter(), d));
                 // What comes along on the wires is not turned or swapped.
                 let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id));
                 out.extend(along.map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
@@ -2574,9 +2578,8 @@ impl Tools {
             }
             Phase::Turning(turn) => {
                 let (pivot, by) = (turn.pivot, turn.delta());
-                let mut out: Vec<Item> = items
-                    .iter()
-                    .filter(|i| self.selection.contains(&i.id))
+                let mut out: Vec<Item> = chosen()
+                    .into_iter()
                     .map(|i| Item { id: 0, shape: rotation::turned(&i.shape, pivot, by), color: (i.color & !0xff) | 0xb0, ..*i })
                     .collect();
                 let [from, to] = turn.rays();
@@ -3412,7 +3415,7 @@ mod tests {
         assert!(t.up([10., 10.], &mut Fake).is_empty() && t.ids() == [1]);
         t.down([10., 10.], [10., 10.], 1, NONE, &mut Fake);
         t.moved([12., 11.], 0.1);
-        assert!(!t.preview(&[], 10., &|_| 0xff).is_empty());
+        assert!(!t.preview(&Scene::default(), 10., &|_| 0xff).is_empty());
         let mut want = points;
         want[2] = [12., 11.];
         let made = |v: &[XY]| vec![Edit::Redraw { id: 1, figure: drawn(v).figure, also: None }];
@@ -3529,7 +3532,7 @@ mod tests {
         near(t.lands([8., 10.]), [11., 14.]);
         near(t.lands([8. + 30f64.to_radians().cos(), 10. - 30f64.to_radians().sin()]), [11., 13.]);
         assert!(t.flip(Some([8., 10.]), Mirror::Horizontal, &mut Fake).is_empty());
-        let shown = t.preview(&[Item { id: 1, layer: 0, color: 0xff0000ff, shape: Shape::Circle([8., 10.], 1., 0.) }], 10., &|_| 0);
+        let shown = t.preview(&Scene::new(vec![Item { id: 1, layer: 0, color: 0xff0000ff, shape: Shape::Circle([8., 10.], 1., 0.) }]), 10., &|_| 0);
         assert!(shown.iter().any(|i| matches!(i.shape, Shape::Circle(p, ..) if (p[0] - 11.).hypot(p[1] - 14.) < 1e-9)));
         let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);
         let [Edit::Move { delta, .. }, Edit::Flip { center, mirror: Mirror::Horizontal, .. }, Edit::Rotate { ids, center: c, degrees }] = &done[..] else { panic!("{done:?}") };

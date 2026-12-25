@@ -124,6 +124,6 @@ impl Doc {
     /// All that is drawn of one item as areas with their holes, with the width of its lines.
     pub(super) fn solid(&self, id: u64) -> R<Vec<Area>> {
         let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
-        Ok(covered_by(scene.items().iter().filter(|i| i.id == id).map(|i| (&i.shape, i.color == CUT))))
+        Ok(covered_by(scene.among(&[id].into()).map(|(_, i)| (&i.shape, i.color == CUT))))
     }
 }

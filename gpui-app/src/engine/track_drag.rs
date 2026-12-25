@@ -642,6 +642,10 @@ impl Doc {
 
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
     pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<Held>> {
+        // Nothing is joined to a text of a footprint, and tracks held with one go as a block.
+        if ids.iter().any(|id| pieces::is_piece(*id)) {
+            return Ok(None);
+        }
         if ids.len() > 1 && let Some(via) = self.stack_grip(ids, at)? {
             return self.hold_track(&[via], at, free, alone);
         }

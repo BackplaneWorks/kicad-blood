@@ -247,9 +247,7 @@ impl Picker for Pick<'_> {
         self.ok(found).into_iter().find(|&id| self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
-        let mut ids = within(self.scene, area, touching);
-        ids.retain(|&id| self.allowed(id));
-        ids
+        within(self.scene, area, touching, &mut |id| self.allowed(id))
     }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
         match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
@@ -354,30 +352,33 @@ fn overlap(a: Rect, b: Rect) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
-    let mut boxes: HashMap<u64, Rect> = HashMap::new();
+/// `allowed` has the last word. As in KiCad the texts of a footprint do not count for where it is, and are
+/// taken by themselves when it is not.
+fn within(scene: &Scene, area: Rect, touching: bool, allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
+    let grow = |a: &mut Option<Rect>, b: Rect| *a = Some(a.map_or(b, |a| shared::union(a, b)));
+    // What an item has by itself, and with its pieces.
+    let mut boxes: HashMap<u64, [Option<Rect>; 2]> = HashMap::new();
+    let mut parts: HashMap<u64, (u64, Option<Rect>)> = HashMap::new();
+    let mut next = scene.pieces.iter().peekable();
     for (i, item) in scene.items().iter().enumerate() {
+        while next.next_if(|p| (p.0 as usize) < i).is_some() {}
+        let piece = next.peek().filter(|p| p.0 as usize == i).map(|p| p.1);
         if !scene.shows(i) {
             continue;
         }
         let b = item.bounds();
-        boxes
-            .entry(item.id)
-            .and_modify(|a| *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
-            .or_insert(b);
+        let all = boxes.entry(item.id).or_default();
+        grow(&mut all[1], b);
+        match piece {
+            Some(piece) => grow(&mut parts.entry(piece).or_insert((item.id, None)).1, b),
+            None => grow(&mut all[0], b),
+        }
     }
     let [x, y, r, b] = area;
-    let mut ids: Vec<u64> = boxes
-        .into_iter()
-        .filter(|(_, i)| {
-            if touching {
-                i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y
-            } else {
-                i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b
-            }
-        })
-        .map(|(id, _)| id)
-        .collect();
+    let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
+    let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
+    let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, i))| holds(*i) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
+    ids.extend(texts);
     ids.sort_unstable();
     ids
 }
@@ -433,7 +434,7 @@ impl Sheet {
         self.stale = true;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
-        let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
+        let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
         self.tools.selection.retain(|id| live.contains(id));
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
@@ -591,7 +592,7 @@ impl Sheet {
         if ids.is_empty() {
             return None;
         }
-        self.scene.items().iter().filter(|i| ids.contains(&i.id)).map(|i| i.bounds()).reduce(shared::union)
+        self.scene.among(&ids).map(|(_, i)| i.bounds()).reduce(shared::union)
     }
     /// The items an edit changes and the area it covers.
     fn reach(&mut self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
@@ -773,7 +774,7 @@ impl Sheet {
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
-            self.tools.preview(self.scene.items(), self.view.px_per_mm(), &|name| Self::color(layers, name));
+            self.tools.preview(&self.scene, self.view.px_per_mm(), &|name| Self::color(layers, name));
         let gap = 2. / self.view.px_per_mm();
         self.scene.overlay.extend(self.children.iter().map(|c| {
             let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
@@ -5433,10 +5434,10 @@ mod tests {
         let pad = |id, layer, x| Item { id, layer, color: 0, shape: Shape::Circle([x, 0.], 1., 0.) };
         let mut scene = Scene::new(vec![pad(1, 0, 0.), pad(1, 0, 10.), pad(2, 1, 0.)]);
         let left = [-2., -2., 5., 2.];
-        assert_eq!(within(&scene, left, false), [2]);
-        assert_eq!(within(&scene, left, true), [1, 2]);
+        assert_eq!(within(&scene, left, false, &mut |_| true), [2]);
+        assert_eq!(within(&scene, left, true, &mut |_| true), [1, 2]);
         scene.hidden.insert(1);
-        assert_eq!(within(&scene, left, true), [1]);
+        assert_eq!(within(&scene, left, true, &mut |_| true), [1]);
     }
 
     #[test]

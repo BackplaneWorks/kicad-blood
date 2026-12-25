@@ -1292,6 +1292,7 @@ pub(crate) use blood::dimensions;
 pub(crate) use blood::ellipses;
 pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
+pub use blood::pieces::is_piece;
 pub use blood::pivots::Pivot;
 pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::Pulled;

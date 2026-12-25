@@ -315,13 +315,13 @@ fn whole(a: f64) -> f64 {
 }
 
 /// Where a footprint lies.
-struct Place {
+pub(super) struct Place {
     at: XY,
-    turn: f64,
+    pub(super) turn: f64,
     scale: XY,
 }
 impl Place {
-    fn of(fp: &Sexpr) -> R<Self> {
+    pub(super) fn of(fp: &Sexpr) -> R<Self> {
         let new = fp.get("transform");
         let scale = new.and_then(|t| t.xy("scale")).unwrap_or([1.; 2]);
         if scale[0].abs() < 1e-9 || scale[1].abs() < 1e-9 {
@@ -336,12 +336,12 @@ impl Place {
     fn is_unit(&self) -> bool {
         same(self.scale[0], 1.) && same(self.scale[1], 1.)
     }
-    fn out(&self, [x, y]: XY) -> XY {
+    pub(super) fn out(&self, [x, y]: XY) -> XY {
         let [x, y] = [x * self.scale[0], y * self.scale[1]];
         let (s, c) = self.turn.to_radians().sin_cos();
         [self.at[0] + x * c + y * s, self.at[1] - x * s + y * c].map(rounded)
     }
-    fn into(&self, p: XY) -> XY {
+    pub(super) fn into(&self, p: XY) -> XY {
         let (s, c) = self.turn.to_radians().sin_cos();
         let [x, y] = [p[0] - self.at[0], p[1] - self.at[1]];
         [(x * c - y * s) / self.scale[0], (x * s + y * c) / self.scale[1]].map(rounded)

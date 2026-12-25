@@ -240,6 +240,8 @@ impl Doc {
 
     /// Take hold of footprints, or of vias, tracks and footprints together. `None` for anything else.
     pub(in super::super) fn hold_block(&mut self, ids: &[u64], at: XY) -> R<Option<Held>> {
+        // Texts of footprints go along without holding anything.
+        let ids = &self.split_pieces(ids)?.1[..];
         if self.kind != KB_DOC_BOARD || ids.is_empty() {
             return Ok(None);
         }

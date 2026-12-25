@@ -93,7 +93,10 @@ impl Doc {
     /// One angle for all of these: that of the first footprint, else of the first that points somewhere,
     /// else from the first to the next one that is elsewhere.
     pub(super) fn orientation(&self, ids: &[u64]) -> R<f64> {
-        let all = ids.iter().map(|id| self.get(*id)).collect::<R<Vec<_>>>()?;
+        if let Some(id) = ids.first().filter(|_| ids.iter().all(|id| pieces::is_piece(*id))) {
+            return Ok(points_to(&self.node_of(*id)?).unwrap_or(0.));
+        }
+        let all = ids.iter().filter(|id| !pieces::is_piece(**id)).map(|id| self.get(*id)).collect::<R<Vec<_>>>()?;
         Ok(self.stance(&all, 0)?.unwrap_or(0.))
     }
     fn stance(&self, all: &[Raw], deep: usize) -> R<Option<f64>> {
@@ -122,12 +125,13 @@ impl Doc {
     pub(super) fn pivot(&self, ids: &[u64], turn: bool) -> R<Pivot> {
         let board = self.kind == KB_DOC_BOARD;
         if let [id] = ids {
-            let t = self.get(*id)?;
+            let t = self.raw(*id)?;
             let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
             if (t.uuid_hi, t.uuid_lo) == (0, 0) {
                 return Ok(Pivot::At(at));
             }
-            let n = self.expression(t)?;
+            let n = self.node_of(*id)?;
+            let at = if pieces::is_piece(*id) { n.xy("at").unwrap_or(at) } else { at };
             return Ok(if board { on_board(&n, *id, at, turn) } else { on_sheet(&n, *id, at, turn) });
         }
         if board {
