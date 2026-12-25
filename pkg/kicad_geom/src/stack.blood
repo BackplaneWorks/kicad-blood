@@ -11,7 +11,8 @@ priv const SNAP: f64 = 0.0000004
 priv const ALIKE: f64 = 0.000002
 
 /// An area between two heights: a ring around it, then its holes. One that cuts takes away from all that are not `spared`.
-pub struct Block { pub rings: Vec<Vec<kicad_geom.arcs.Side>>, pub low: f64, pub high: f64, pub cut: bool = false, pub spared: bool = false }
+/// Where `grow` is told it cuts a cone around its one circle: `foot` wide at its low end, and wider by `grow` a millimetre upwards.
+pub struct Block { pub rings: Vec<Vec<kicad_geom.arcs.Side>>, pub low: f64, pub high: f64, pub cut: bool = false, pub spared: bool = false, pub foot: f64 = 0.0, pub grow: f64 = 0.0 }
 
 @derive(Copy)
 pub struct Spot { pub x: f64, pub y: f64, pub z: f64 }
@@ -22,7 +23,8 @@ pub struct Edge { pub a: u64, pub b: u64, pub side: kicad_geom.arcs.Side, pub up
 
 /// `flat` faces look up or down, the others are walls along `side` that look to its right.
 /// Seen from outside the first loop runs against the clock and holes with it.
-pub struct Face { pub flat: bool, pub up: bool, pub side: kicad_geom.arcs.Side, pub loops: Vec<Vec<(u64, bool)>> }
+/// The wall of a cone has `side` at the height `z`, its low end, and gets wider by `grow` a millimetre upwards.
+pub struct Face { pub flat: bool, pub up: bool, pub side: kicad_geom.arcs.Side, pub loops: Vec<Vec<(u64, bool)>>, pub grow: f64 = 0.0, pub z: f64 = 0.0 }
 
 pub struct Solid { pub faces: Vec<u64>, pub voids: Vec<Vec<u64>> = [] }
 
@@ -383,6 +385,9 @@ fn pieces(blocks: [Block], mut spots: Places) -> (Vec<Bit>, Vec<Vec<Mine>>) {
         for j in grid.near(frames[i], frames, mut seen, i + 1) {
             if j <= i { continue }
             let (s, o) = (sides[i], sides[j])
+            // A cone does not see what lies wholly over or under it.
+            let (c, d) = (whose[i], whose[j])
+            if (blocks[c].grow != 0.0 || blocks[d].grow != 0.0) && (blocks[c].high < blocks[d].low - SNAP || blocks[d].high < blocks[c].low - SNAP) { continue }
             for e in [ends[j].0, ends[j].1] {
                 if e == ends[i].0 || e == ends[i].1 { continue }
                 if where_on(s, spots.at[e].0, spots.at[e].1) is .Some(t) { cuts[i].push((t, e)) }
@@ -600,21 +605,285 @@ priv fn nested(bits: [Bit], move rings: Vec<Vec<(u64, bool)>>) -> Vec<Vec<Vec<(u
     out
 }
 
-struct Build { levels: Vec<f64>, spots: Map<(u64, u64), u64>, level: Map<(u64, u64), u64>, upright: Map<(u64, u64, u64, u64), u64>, first_edge: u64, first_face: u64 }
+// --- Cones --------------------------------------------------------------------------------------------------------
+
+/// A stretch of a cone that passes no other circle around its middle. Laid out flat it is the circle `flat`, which is no wider
+/// than its wide end and no narrower than its narrow one, so that everything around it lies as it does at every height.
+@derive(Copy)
+struct Cone { x: f64, y: f64, low: f64, high: f64, foot: f64, head: f64, flat: f64 }
+
+fn Cone.grow(c: Cone) -> f64 { (c.head - c.foot) / (c.high - c.low) }
+
+fn Cone.at(c: Cone, z: f64) -> f64 {
+    if z <= c.low + SNAP { return c.foot }
+    if z >= c.high - SNAP { return c.head }
+    c.foot + (z - c.low) * c.grow()
+}
+
+/// Circles around the middle of a cone that are nearer than this are the cone's own there.
+priv const SAME_WIDTH: f64 = 0.000005
+
+/// How far copper that is spared may reach into a cone: a track ends there with straight sides across the arc, which are
+/// up to 0.005 off it, and the cone may start 0.001 deeper than it was cut for.
+priv const REACH: f64 = 0.0055
+
+/// The least and the greatest distance of a side from a point.
+priv fn reach(s: kicad_geom.arcs.Side, x: f64, y: f64) -> (f64, f64) {
+    let (a, b) = (std.f64.hypot(s.ax - x, s.ay - y), std.f64.hypot(s.bx - x, s.by - y))
+    let (least, most) = (std.f64.min(a, b), std.f64.max(a, b))
+    if s.turn == 0 {
+        let (dx, dy) = (s.bx - s.ax, s.by - s.ay)
+        let long = dx * dx + dy * dy
+        let t = if long > 0.0 { ((x - s.ax) * dx + (y - s.ay) * dy) / long } else { 0.0 }
+        if t > 0.0 && t < 1.0 { least = std.f64.min(least, std.f64.hypot(s.ax + t * dx - x, s.ay + t * dy - y)) }
+        return (least, most)
+    }
+    let far = std.f64.hypot(x - s.cx, y - s.cy)
+    if far < SNAP { return (s.r, s.r) }
+    let (ux, uy) = ((x - s.cx) / far, (y - s.cy) / far)
+    if is_whole(s) || on_arc(s, s.cx + ux * s.r, s.cy + uy * s.r) { least = std.f64.min(least, std.f64.abs(far - s.r)) }
+    if is_whole(s) || on_arc(s, s.cx - ux * s.r, s.cy - uy * s.r) { most = std.f64.max(most, far + s.r) }
+    (least, most)
+}
+
+/// What a cone passes: a side or a circle from `low` to `high`, how near its middle and how far from it that is.
+@derive(Copy)
+struct Fence { low: f64, high: f64, least: f64, most: f64, spared: bool }
+
+/// Whether a stretch of a cone lies inside (1) or outside (-1) of a fence, or just meets it (0). None where it goes through.
+fn Fence.way(f: Fence, c: Cone) -> Option<i64> {
+    let (low, high) = (std.f64.max(f.low, c.low), std.f64.min(f.high, c.high))
+    let (p, q) = (c.at(low), c.at(std.f64.max(low, high)))
+    let (narrow, wide) = (std.f64.min(p, q), std.f64.max(p, q))
+    if f.spared && f.least > wide - REACH - 0.0011 * std.f64.abs(c.grow()) { return .Some(1) }
+    let (inside, outside) = (f.least > wide - SAME_WIDTH, f.most < narrow + SAME_WIDTH)
+    if inside && outside { return .Some(0) }
+    if inside { return .Some(1) }
+    if outside { return .Some(-1) }
+    .None
+}
+
+/// Takes cones apart where they pass circles around the same middle, one another among them.
+fn coned(blocks: [Block]) -> (Vec<Block>, Vec<Cone>) fails { Tangled } {
+    let out: Vec<Block> = []
+    let whole: Vec<Cone> = []
+    for b in blocks {
+        if b.grow == 0.0 { out.push(Block { rings: b.rings.clone(), low: b.low, high: b.high, cut: b.cut, spared: b.spared }); continue }
+        let c = b.rings[0][0]
+        whole.push(Cone { x: c.cx, y: c.cy, low: b.low, high: b.high, foot: std.f64.max(b.foot, 0.0), head: std.f64.max(b.foot + b.grow * (b.high - b.low), 0.0), flat: 0.0 })
+    }
+    let cones: Vec<Cone> = []
+    for n in 0..whole.len() {
+        let c = whole[n]
+        // Where it is cut, and how wide it is there.
+        let stops: Vec<(f64, f64)> = [(c.low, c.foot), (c.high, c.head)]
+        let taken: Vec<f64> = []
+        let fences: Vec<Fence> = []
+        for b in 0..out.len() {
+            let (low, high) = (std.f64.max(out[b].low, c.low), std.f64.min(out[b].high, c.high))
+            let near = low <= high + SNAP
+            for g in 0..out[b].rings.len() {
+                let sides = out[b].rings[g].clone()
+                if sides.len() == 1 && is_whole(sides[0]) && std.f64.hypot(sides[0].cx - c.x, sides[0].cy - c.y) <= SAME_WIDTH {
+                    let r = sides[0].r
+                    out[b].rings[g] = [kicad_geom.arcs.hoop(c.x, c.y, r)]
+                    taken.push(r)
+                    if !near { continue }
+                    let f = Fence { low, high, least: r, most: r, spared: out[b].spared }
+                    fences.push(f)
+                    if f.way(c) is .Some(way) && way != 0 { continue }
+                    if std.f64.abs(r - c.foot) <= SAME_WIDTH { stops[0].1 = r }
+                    else if std.f64.abs(r - c.head) <= SAME_WIDTH { stops[1].1 = r }
+                    else { stops.push((c.low + (r - c.foot) / c.grow(), r)) }
+                    continue
+                }
+                if !near { continue }
+                for s in sides {
+                    let (least, most) = reach(s, c.x, c.y)
+                    fences.push(Fence { low, high, least, most, spared: out[b].spared })
+                }
+            }
+        }
+        for m in 0..whole.len() {
+            if m == n { continue }
+            let o = whole[m]
+            let far = std.f64.hypot(o.x - c.x, o.y - c.y)
+            if o.low > c.high + SNAP || c.low > o.high + SNAP { continue }
+            if far > SAME_WIDTH {
+                if far < std.f64.max(c.foot, c.head) + std.f64.max(o.foot, o.head) { fail Tangled { why: "two cones meet" } }
+                continue
+            }
+            let (low, high) = (std.f64.max(c.low, o.low), std.f64.min(c.high, o.high))
+            if high <= low { continue }
+            let (p, q) = (c.at(low) - o.at(low), c.at(high) - o.at(high))
+            if (p > 0.0) != (q > 0.0) {
+                let z = low + (high - low) * p / (p - q)
+                stops.push((z, c.at(z)))
+            } else {
+                // The end of the narrower one stands on the wider one.
+                for z in [low, high] { if z > c.low + SNAP && z < c.high - SNAP { stops.push((z, c.at(z))) } }
+            }
+        }
+        for d in cones { if std.f64.hypot(d.x - c.x, d.y - c.y) <= SAME_WIDTH { taken.push(d.flat) } }
+        stops.sort_by(|a, b| if a.0 == b.0 { std.Ordering.Equal } else if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater })
+        // The stretches that are left to lay out, the lowest at the end.
+        let todo: Vec<Cone> = []
+        let at = 0u64
+        for k in 1..stops.len() {
+            let (from, to) = (stops[at], stops[k])
+            if to.0 - from.0 <= SNAP { continue }
+            at = k
+            todo.push(Cone { x: c.x, y: c.y, low: from.0, high: to.0, foot: from.1, head: to.1, flat: 0.0 })
+        }
+        todo.reverse()
+        while !todo.is_empty() {
+            let part = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            let mid = (part.low + part.high) / 2.0
+            let hidden = false
+            for m in 0..whole.len() {
+                let o = whole[m]
+                if m == n || std.f64.hypot(o.x - c.x, o.y - c.y) > SAME_WIDTH || mid < o.low || mid > o.high { continue }
+                let (a, b) = (c.at(mid), o.at(mid))
+                if a < b - SNAP || a <= b + SNAP && m < n { hidden = true }
+            }
+            if hidden { continue }
+            // It has to be laid out inside of what it is inside of anywhere, and outside of the rest.
+            let (over, under) = (0.0f64, 1e300f64)
+            let (first, second) = (Fence { low: 0.0, high: 0.0, least: 0.0, most: 0.0, spared: false }, Fence { low: 0.0, high: 0.0, least: 0.0, most: 0.0, spared: false })
+            let bounds: Vec<(Fence, f64, f64)> = []
+            for f in fences { bounds.push((f, f.least, f.most)) }
+            for d in cones {
+                if std.f64.hypot(d.x - c.x, d.y - c.y) > SAME_WIDTH { continue }
+                let (low, high) = (std.f64.max(d.low, part.low), std.f64.min(d.high, part.high))
+                if low > high + SNAP { continue }
+                let r = d.at(low)
+                bounds.push((Fence { low, high: low, least: r, most: r, spared: false }, d.flat, d.flat))
+            }
+            for (f, least, most) in bounds {
+                if f.low > part.high + SNAP || f.high < part.low - SNAP { continue }
+                let .Some(way) = f.way(part) else { fail Tangled { why: "the edge of a cone meets another edge" } }
+                if way == 1 && least < under { under = least; first = f }
+                if way == -1 && most > over { over = most; second = f }
+            }
+            if under - over <= 2.0 * SAME_WIDTH {
+                let z = if first.high < second.low { (first.high + second.low) / 2.0 } else { (second.high + first.low) / 2.0 }
+                if first.high >= second.low && second.high >= first.low || z <= part.low + SNAP || z >= part.high - SNAP { fail Tangled { why: "a cone passes edges that are almost one" } }
+                todo.push(Cone { low: z, foot: part.at(z), ..part })
+                todo.push(Cone { high: z, head: part.at(z), ..part })
+                continue
+            }
+            let (low, high) = (std.f64.max(over, std.f64.min(part.foot, part.head)), std.f64.min(under, std.f64.max(part.foot, part.head)))
+            let tries: Vec<f64> = []
+            for k in [0.5f64, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7] { if low < high { tries.push(low + (high - low) * k) } }
+            for k in 1..40 {
+                let off = SAME_WIDTH * 1.1 * k.to_f64()
+                if under < 1e300 { tries.push(under - off) }
+                tries.push(over + off)
+            }
+            let flat = 0.0
+            for r in tries {
+                let free = r > over + ALIKE * 2.0 && r < under - ALIKE * 2.0
+                for t in taken { if std.f64.abs(t - r) <= SAME_WIDTH { free = false } }
+                if free { flat = r; break }
+            }
+            if flat == 0.0 { fail Tangled { why: "a cone between two circles that are almost one" } }
+            taken.push(flat)
+            cones.push(Cone { flat, ..part })
+        }
+    }
+    for c in cones { out.push(Block { rings: [[kicad_geom.arcs.hoop(c.x, c.y, c.flat)]], low: c.low, high: c.high, cut: true, foot: c.foot, grow: c.grow() }) }
+    (out, cones)
+}
+
+/// Takes out what a cone leaves without a width: rings where it passes another circle, and its tip.
+priv fn folded(first_spot: u64, first_edge: u64, first_face: u64, mut lift: Vec<f64>, mut out: Shape) {
+    let own: Vec<Face> = []
+    for f in first_face..out.faces.len() { own.push(Face { ..out.faces[f] }) }
+    out.faces.truncate(first_face)
+    let edges = out.edges.len() - first_edge
+    let stands: Vec<u64> = []
+    for k in 0..edges { stands.push(k) }
+    let gone: Vec<bool> = Vec.filled(edges, false)
+    let keep: Vec<bool> = Vec.filled(own.len(), true)
+    for f in 0..own.len() {
+        if !own[f].flat { continue }
+        let rings: Vec<u64> = []
+        for ring in own[f].loops { if ring.len() == 1 && is_whole(out.edges[ring[0].0].side) { rings.push(ring[0].0) } }
+        if rings.len() != own[f].loops.len() { continue }
+        if rings.len() == 1 && out.edges[rings[0]].side.r <= SNAP { keep[f] = false; gone[rings[0] - first_edge] = true }
+        if rings.len() != 2 { continue }
+        let (p, q) = (out.edges[rings[0]].side, out.edges[rings[1]].side)
+        if std.f64.hypot(p.cx - q.cx, p.cy - q.cy) > SNAP || std.f64.abs(p.r - q.r) > ALIKE { continue }
+        keep[f] = false
+        let (a, b) = (root(mut stands, rings[0] - first_edge), root(mut stands, rings[1] - first_edge))
+        stands[b] = a
+    }
+    let spots: Map<u64, u64> = Map.new()
+    let named: Map<u64, u64> = Map.new()
+    let old_spots: Vec<Spot> = []
+    for s in first_spot..out.spots.len() { old_spots.push(out.spots[s]) }
+    let old_edges: Vec<Edge> = []
+    for e in first_edge..out.edges.len() { old_edges.push(out.edges[e]) }
+    out.spots.truncate(first_spot)
+    out.edges.truncate(first_edge)
+    // The two ends of what was folded are one spot.
+    let one: Map<u64, u64> = Map.new()
+    for k in 0..edges { let r = root(mut stands, k); if r != k { one.insert(old_edges[k].a, old_edges[r].a) } }
+    let left: Vec<f64> = []
+    for f in 0..own.len() {
+        if !keep[f] { continue }
+        let loops: Vec<Vec<(u64, bool)>> = []
+        for ring in own[f].loops {
+            let path: Vec<(u64, bool)> = []
+            for (e, ahead) in ring {
+                let k = root(mut stands, e - first_edge)
+                if gone[k] { continue }
+                let id = named.lookup(k) ?? out.edges.len()
+                if id == out.edges.len() {
+                    named.insert(k, id)
+                    let ends = [old_edges[k].a, old_edges[k].b]
+                    for i in 0..2 {
+                        let was = one.lookup(ends[i]) ?? ends[i]
+                        let now = spots.lookup(was) ?? out.spots.len()
+                        if now == out.spots.len() { spots.insert(was, now); out.spots.push(old_spots[was - first_spot]) }
+                        ends[i] = now
+                    }
+                    out.edges.push(Edge { a: ends[0], b: ends[1], side: old_edges[k].side, upright: old_edges[k].upright })
+                }
+                path.push((id, ahead))
+            }
+            loops.push(path)
+        }
+        out.faces.push(Face { flat: own[f].flat, up: own[f].up, side: own[f].side, loops, grow: own[f].grow, z: own[f].z })
+        left.push(lift[f])
+    }
+    lift = left
+}
+
+struct Build { cones: Vec<Cone>, cone_of: Map<u64, u64>, cone_at: Map<u64, u64>, levels: Vec<f64>, spots: Map<(u64, u64), u64>, level: Map<(u64, u64), u64>, upright: Map<(u64, u64, u64, u64), u64>, first_edge: u64, first_face: u64 }
 
 fn Build.spot(mut b: Build, at: [(f64, f64)], v: u64, l: u64, mut out: Shape) -> u64 {
     if b.spots.lookup((v, l)) is .Some(k) { return k }
     let k = out.spots.len()
-    out.spots.push(Spot { x: at[v].0, y: at[v].1, z: b.levels[l] })
+    let (x, y) = if b.cone_at.lookup(v) is .Some(c) { (b.cones[c].x + b.cones[c].at(b.levels[l]), b.cones[c].y) } else { at[v] }
+    out.spots.push(Spot { x, y, z: b.levels[l] })
     b.spots.insert((v, l), k)
     k
+}
+
+/// A piece as it is at a height.
+fn Build.side(b: Build, bits: [Bit], n: u64, l: u64) -> kicad_geom.arcs.Side {
+    let .Some(c) = b.cone_of.lookup(n) else { return bits[n].side }
+    let hoop = kicad_geom.arcs.hoop(b.cones[c].x, b.cones[c].y, b.cones[c].at(b.levels[l]))
+    if bits[n].side.turn > 0 { hoop } else { back(hoop) }
 }
 
 fn Build.along(mut b: Build, bits: [Bit], at: [(f64, f64)], n: u64, l: u64, mut out: Shape) -> u64 {
     if b.level.lookup((n, l)) is .Some(k) { return k }
     let (p, q) = (b.spot(at, bits[n].a, l, mut out), b.spot(at, bits[n].b, l, mut out))
     let k = out.edges.len()
-    out.edges.push(Edge { a: p, b: q, side: bits[n].side })
+    out.edges.push(Edge { a: p, b: q, side: b.side(bits, n, l) })
     b.level.insert((n, l), k)
     k
 }
@@ -623,7 +892,7 @@ fn Build.up(mut b: Build, at: [(f64, f64)], v: u64, low: u64, high: u64, wedge: 
     if b.upright.lookup((v, low, high, wedge)) is .Some(k) { return k }
     let (p, q) = (b.spot(at, v, low, mut out), b.spot(at, v, high, mut out))
     let k = out.edges.len()
-    let (x, y) = at[v]
+    let (x, y) = (out.spots[p].x, out.spots[p].y)
     out.edges.push(Edge { a: p, b: q, side: kicad_geom.arcs.Side { ax: x, ay: y, bx: x, by: y }, upright: true })
     b.upright.insert((v, low, high, wedge), k)
     k
@@ -642,6 +911,15 @@ priv fn wedge(bits: [Bit], fans: [Vec<(u64, bool)>], v: u64, n: u64, from_a: boo
 
 /// The solids that blocks make together, put into `out`.
 pub fn raised(blocks: [Block], mut out: Shape) fails { Tangled } {
+    for b in blocks {
+        if b.grow == 0.0 { continue }
+        let (all, cones) = coned(blocks)?
+        return raised_with(all, cones, mut out)?
+    }
+    raised_with(blocks, [], mut out)?
+}
+
+priv fn raised_with(blocks: [Block], cones: [Cone], mut out: Shape) fails { Tangled } {
     if blocks.is_empty() { return }
     let zs: Vec<f64> = []
     for b in blocks { zs.push(b.low); zs.push(b.high) }
@@ -701,7 +979,19 @@ pub fn raised(blocks: [Block], mut out: Shape) fails { Tangled } {
         used[bits[n].b] |= changes
     }
     for v in 0..fans.len() { if fans[v].len() > 2 { fan(bits, mut fans[v]) } }
-    let build = Build { levels: levels.clone(), spots: Map.new(), level: Map.new(), upright: Map.new(), first_edge: out.edges.len(), first_face: out.faces.len() }
+    let cone_of: Map<u64, u64> = Map.new()
+    let cone_at: Map<u64, u64> = Map.new()
+    for c in 0..cones.len() {
+        for n in 0..bits.len() {
+            let s = bits[n].side
+            if !bits[n].live || s.turn == 0 || std.f64.hypot(s.cx - cones[c].x, s.cy - cones[c].y) > SNAP || std.f64.abs(s.r - cones[c].flat) > ALIKE { continue }
+            if !is_whole(s) { fail Tangled { why: "a cone is cut from the side" } }
+            cone_of.insert(n, c)
+            cone_at.insert(bits[n].a, c)
+        }
+    }
+    let first_spot = out.spots.len()
+    let build = Build { cones: cones.to_vec(), cone_of, cone_at, levels: levels.clone(), spots: Map.new(), level: Map.new(), upright: Map.new(), first_edge: out.edges.len(), first_face: out.faces.len() }
     let lift: Vec<f64> = []
     for l in 0..=layers {
         for up in [true, false] {
@@ -750,11 +1040,14 @@ pub fn raised(blocks: [Block], mut out: Shape) fails { Tangled } {
                 let m = down[down.len() - 1 - i]
                 path.push((build.up(spots.at, from, m.0, m.1, wedge(bits, fans, from, n, solid_left, m.0), mut out), false))
             }
-            out.faces.push(Face { flat: false, up: false, side: if solid_left { bits[n].side } else { back(bits[n].side) }, loops: [path] })
+            let side = build.side(bits, n, k)
+            let grow = if build.cone_of.lookup(n) is .Some(c) { cones[c].grow() } else { 0.0 }
+            out.faces.push(Face { flat: false, up: false, side: if solid_left { side } else { back(side) }, loops: [path], grow, z: levels[k] })
             lift.push(0.0)
             k = top
         }
     }
+    if !cones.is_empty() { folded(first_spot, build.first_edge, build.first_face, mut lift, mut out) }
     gather(build.first_edge, build.first_face, lift, mut out)?
 }
 
@@ -866,6 +1159,13 @@ pub fn volume(shape: Shape, solid: Solid) -> f64 {
     for v in solid.voids { for f in v { all.push(f) } }
     for f in all {
         let face = shape.faces[f]
+        if face.grow != 0.0 {
+            // What stands over or under the wall of a cone, which always looks to its middle.
+            let top = face.z
+            for ring in face.loops { for (e, _) in ring { top = std.f64.max(top, std.f64.max(shape.spots[shape.edges[e].a].z, shape.spots[shape.edges[e].b].z)) } }
+            let (h, r, g) = (top - face.z, face.side.r, face.grow)
+            out += TURN * g * (r * face.z * h + (r + g * face.z) * h * h / 2.0 + g * h * h * h / 3.0)
+        }
         if !face.flat { continue }
         for ring in face.loops {
             let sides: Vec<kicad_geom.arcs.Side> = []
@@ -927,4 +1227,64 @@ test "a slot across a corner of a round block" {
     let s = Shape {}
     raised([Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 1.0)]], low: 0.0, high: 1.0 }, Block { rings: [square(0.0, -2.0, 2.0, 4.0)], low: 0.0, high: 1.0, cut: true }], mut s)?
     assert s.solids.len() == 1 && s.faces.len() == 4 && near(volume(s, s.solids[0]), TURN / 4.0)
+}
+
+priv fn cone(x: f64, y: f64, low: f64, high: f64, foot: f64, head: f64) -> Block {
+    Block { rings: [[kicad_geom.arcs.hoop(x, y, std.f64.max(foot, head))]], low, high, cut: true, foot, grow: (head - foot) / (high - low) }
+}
+
+priv fn stump(h: f64, r: f64, s: f64) -> f64 { TURN / 6.0 * h * (r * r + r * s + s * s) }
+
+test "a countersunk hole, a cone with a floor and one with a tip" {
+    let body = Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.5 }
+    let drill = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.5)]], low: -1.0, high: 2.0, cut: true }
+    let s = Shape {}
+    // It is as wide as the drill at 1.0 and 1.0 wide at the top.
+    raised([body, drill, cone(0.0, 0.0, 0.6, 2.0, 0.1, 1.5)], mut s)?
+    assert s.solids.len() == 1 && s.faces.len() == 8 && s.solids[0].voids.is_empty()
+    assert near(volume(s, s.solids[0]), 24.0 - TURN / 8.0 - stump(0.5, 0.5, 1.0))
+    let t = Shape {}
+    raised([Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.5 }, cone(0.0, 0.0, 0.5, 2.0, 0.25, 1.0)], mut t)?
+    assert t.solids.len() == 1 && t.faces.len() == 8 && near(volume(t, t.solids[0]), 24.0 - stump(1.0, 0.25, 0.75))
+    let u = Shape {}
+    raised([Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.5 }, cone(0.0, 0.0, -0.5, 0.5, 1.0, 0.0)], mut u)?
+    assert u.solids.len() == 1 && u.faces.len() == 7 && near(volume(u, u.solids[0]), 24.0 - stump(0.5, 0.5, 0.0))
+}
+
+test "cones from both sides that meet, and one through a plated wall" {
+    let s = Shape {}
+    raised([Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.0 }, cone(0.0, 0.0, 0.2, 1.0, 0.2, 1.0), cone(0.0, 0.0, 0.0, 0.8, 1.0, 0.2)], mut s)?
+    assert s.solids.len() == 1 && s.faces.len() == 8 && near(volume(s, s.solids[0]), 16.0 - 2.0 * stump(0.5, 0.5, 1.0))
+    let t = Shape {}
+    let wall = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.5)]], low: 0.0, high: 1.0 }
+    raised([wall, Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.4)]], low: -0.1, high: 1.1, cut: true }, cone(0.0, 0.0, 0.2, 2.0, 0.1, 1.9)], mut t)?
+    // The wall is whole up to 0.5 and gone from 0.6 on.
+    assert t.solids.len() == 1 && t.faces.len() == 4 && near(volume(t, t.solids[0]), TURN / 2.0 * (0.25 * 0.6 - 0.16 * 0.5) - stump(0.1, 0.4, 0.5))
+}
+
+test "tracks that end at a cone and reach into it a little" {
+    let s = Shape {}
+    let land = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 1.2)]], low: 0.9, high: 1.05 }
+    let wall = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.3)]], low: 0.0, high: 1.0 }
+    raised([land, wall, Block { rings: [square(0.997, -0.05, 2.0, 0.1)], low: 0.9, high: 1.0, spared: true }, cone(0.0, 0.0, 0.1, 2.0, 0.1, 2.0)], mut s)?
+    assert s.solids.len() == 2
+    let all = volume(s, s.solids[0]) + volume(s, s.solids[1])
+    let ring = TURN / 2.0 * 1.44 * 0.15 - stump(0.15, 0.9, 1.05)
+    assert std.f64.abs(all - (TURN / 2.0 * 0.09 * 0.3 - stump(0.2, 0.1, 0.3) + ring + 1.798 * 0.01)) < 0.0001
+}
+
+test "a cone that ends inside a second drill" {
+    let s = Shape {}
+    let body = Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.5 }
+    let drill = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.5)]], low: -1.0, high: 2.0, cut: true }
+    let again = Block { rings: [[kicad_geom.arcs.hoop(0.0, 0.0, 0.7)]], low: -1.0, high: 1.1, cut: true }
+    raised([body, drill, again, cone(0.0, 0.0, 0.5, 2.0, 0.0, 1.5)], mut s)?
+    // At 1.1 it is 0.6 wide.
+    assert s.solids.len() == 1 && s.faces.len() == 9 && near(volume(s, s.solids[0]), 24.0 - TURN / 2.0 * 0.49 * 1.1 - stump(0.4, 0.6, 1.0))
+}
+
+test "a cone over a track that crosses under it" {
+    let s = Shape {}
+    raised([Block { rings: [square(-2.0, -2.0, 4.0, 4.0)], low: 0.0, high: 1.0 }, Block { rings: [square(-3.0, -0.1, 6.0, 0.2)], low: 0.0, high: 0.2, spared: true }, cone(0.0, 0.0, 0.4, 1.0, 0.3, 0.9)], mut s)?
+    assert s.solids.len() == 1 && near(volume(s, s.solids[0]), 16.0 + 0.4 * 0.2 - stump(0.6, 0.3, 0.9))
 }

@@ -49,7 +49,7 @@ fn Level.top(l: Level) -> i64 { std.num.max(l.z, l.z + l.thick) }
 fn Level.bottom(l: Level) -> i64 { std.num.min(l.z, l.z + l.thick) }
 
 /// What is drilled away.
-struct Tool { ring: Vec<kicad_geom.arcs.Side>, low: f64, high: f64, body: bool, copper: bool, l: f64, d: f64, r: f64, u: f64 }
+struct Tool { ring: Vec<kicad_geom.arcs.Side>, low: f64, high: f64, body: bool, copper: bool, l: f64, d: f64, r: f64, u: f64, foot: f64 = 0.0, grow: f64 = 0.0 }
 
 const EXTRA: i64 = 5000
 const ALONG: f64 = 0.001
@@ -110,7 +110,7 @@ fn Work.tool(mut w: Work, a: kicad_plot.P, b: kicad_plot.P, width: i64, low: f64
 }
 
 /// Drills, second drills and counterbores. Tells what they leave open on the layers they come through.
-fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> Vec<(u64, kicad_plot.P, i64)> fails { kicad_plot.Unsupported } {
+fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> Vec<(u64, kicad_plot.P, i64, bool)> fails { kicad_plot.Unsupported } {
     let (front, back) = (level_of(w.stack, kicad_plot.F_CU), level_of(w.stack, kicad_plot.B_CU))
     let room = if w.a.level_pads { ALONG } else { ALONG + 0.01 }
     for h in plot.pad_bores() {
@@ -124,7 +124,7 @@ fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.Bo
         if !w.a.fill_vias { w.tool(v.at, v.at, v.drill - 2 * kicad_plot.PLATING, low, high, false, true) }
         if w.a.cut_vias { w.tool(v.at, v.at, v.drill, low, high, true, false) }
     }
-    let open: Vec<(u64, kicad_plot.P, i64)> = []
+    let open: Vec<(u64, kicad_plot.P, i64, bool)> = []
     for fp in board.footprints { for p in fp.pads { if p.drill_nm > 0 { w.redrill(copper, p.x, p.y, p.redrills, p.front_cut, p.back_cut, copper, mut open)? } } }
     for v in board.vias {
         let on: Vec<u64> = []
@@ -139,7 +139,7 @@ fn Work.drill(mut w: Work, plot: kicad_plot.BoardPlot, board: kicad_cli.model.Bo
     open
 }
 
-fn Work.redrill(mut w: Work, copper: [u64], x: i64, y: i64, again: [(i64, str, str)], front_cut: kicad_cli.model.Machining, back_cut: kicad_cli.model.Machining, on: [u64], mut open: Vec<(u64, kicad_plot.P, i64)>) fails { kicad_plot.Unsupported } {
+fn Work.redrill(mut w: Work, copper: [u64], x: i64, y: i64, again: [(i64, str, str)], front_cut: kicad_cli.model.Machining, back_cut: kicad_cli.model.Machining, on: [u64], mut open: Vec<(u64, kicad_plot.P, i64, bool)>) fails { kicad_plot.Unsupported } {
     let at = kicad_plot.P { x, y }
     let (front, back) = (level_of(w.stack, kicad_plot.F_CU), level_of(w.stack, kicad_plot.B_CU))
     for (size, from, to) in again {
@@ -156,29 +156,53 @@ fn Work.redrill(mut w: Work, copper: [u64], x: i64, y: i64, again: [(i64, str, s
             let is_end = l == ends[0] || l == ends[1]
             let has = false
             for q in on { if q == l { has = true } }
-            if (is_end || within) && has { open.push((l, at, size)) }
+            if (is_end || within) && has { open.push((l, at, size, true)) }
             if is_end && ends[0] != ends[1] { within = !within }
         }
-        if ends[0] == kicad_plot.F_CU || ends[1] == kicad_plot.F_CU { open.push((kicad_plot.F_SILK, at, size)); open.push((kicad_plot.F_MASK, at, size)) }
-        if ends[0] == kicad_plot.B_CU || ends[1] == kicad_plot.B_CU { open.push((kicad_plot.B_SILK, at, size)); open.push((kicad_plot.B_MASK, at, size)) }
+        if ends[0] == kicad_plot.F_CU || ends[1] == kicad_plot.F_CU { open.push((kicad_plot.F_SILK, at, size, true)); open.push((kicad_plot.F_MASK, at, size, true)) }
+        if ends[0] == kicad_plot.B_CU || ends[1] == kicad_plot.B_CU { open.push((kicad_plot.B_SILK, at, size, true)); open.push((kicad_plot.B_MASK, at, size, true)) }
     }
     for top in [true, false] {
         let c = if top { front_cut } else { back_cut }
         if c.mode == 0 || c.diameter <= 0 { continue }
         if c.mode == 1 {
-            if c.angle <= 0 { continue }
-            fail kicad_plot.Unsupported { what: "countersunk hole" }
+            if c.angle <= 0 || c.angle >= 1800 { continue }
+            w.sink(copper, at, c, top, mut open)
+            continue
         }
         if c.depth <= 0 { continue }
         let (low, high) = if top { (mm(front.top() - c.depth), mm(front.top())) } else { (mm(back.bottom()), mm(back.bottom() + c.depth)) }
         w.tool(at, at, c.diameter, low - ALONG - (if top { 0.0 } else { 0.5 }), high + ALONG + (if top { 0.5 } else { 0.0 }), true, true)
         for l in copper {
             let own = level_of(w.stack, l)
-            if mm(own.top()) >= low && mm(own.bottom()) <= high { open.push((l, at, c.diameter)) }
+            if mm(own.top()) >= low && mm(own.bottom()) <= high { open.push((l, at, c.diameter, false)) }
         }
-        open.push((if top { kicad_plot.F_SILK } else { kicad_plot.B_SILK }, at, c.diameter))
-        open.push((if top { kicad_plot.F_MASK } else { kicad_plot.B_MASK }, at, c.diameter))
+        open.push((if top { kicad_plot.F_SILK } else { kicad_plot.B_SILK }, at, c.diameter, false))
+        open.push((if top { kicad_plot.F_MASK } else { kicad_plot.B_MASK }, at, c.diameter, false))
     }
+}
+
+/// STEP_PCB_MODEL::AddCountersink and GetCopperLayerKnockouts.
+fn Work.sink(mut w: Work, copper: [u64], at: kicad_plot.P, c: kicad_cli.model.Machining, top: bool, mut open: Vec<(u64, kicad_plot.P, i64, bool)>) {
+    let slope = std.f64.tan(c.angle.to_f64() * TURN / 7200.0)
+    let r = mm(c.diameter) / 2.0
+    let depth = if c.depth > 0 { mm(c.depth) } else { r / slope }
+    let face = if top { mm(level_of(w.stack, kicad_plot.F_CU).top()) } else { mm(level_of(w.stack, kicad_plot.B_CU).bottom()) }
+    let tip = std.f64.max(0.0, r - depth * slope)
+    let mouth = r + (0.5 + ALONG) * slope
+    let tall = depth + 0.5 + ALONG
+    let (x, y) = (mm(at.x - w.a.ox), mm(w.a.oy - at.y))
+    let (low, foot, grow) = if top { (face - depth - ALONG, tip, (mouth - tip) / tall) } else { (face - 0.5 - ALONG, mouth, (tip - mouth) / tall) }
+    w.tools.push(Tool { ring: [kicad_geom.arcs.hoop(x, y, mouth)], low, high: low + tall, body: true, copper: true, l: x - mouth, d: y - mouth, r: x + mouth, u: y + mouth, foot, grow })
+    for l in copper {
+        let own = level_of(w.stack, l)
+        let (upper, lower) = (mm(own.top()), mm(own.bottom()))
+        if if top { upper < face - depth || lower > face } else { upper < face || lower > face + depth } { continue }
+        let wide = r - (if top { face - upper } else { lower - face }) * slope
+        if wide > 0.0 { open.push((l, at, (wide * 2000000.0).to_i64(), false)) }
+    }
+    open.push((if top { kicad_plot.F_SILK } else { kicad_plot.B_SILK }, at, c.diameter, false))
+    open.push((if top { kicad_plot.F_MASK } else { kicad_plot.B_MASK }, at, c.diameter, false))
 }
 
 /// The sides of polygons for the solids: an outline, then its holes. Those of the board keep to its own arcs.
@@ -218,7 +242,7 @@ priv fn box_of(rings: [Vec<kicad_geom.arcs.Side>]) -> (f64, f64, f64, f64) {
 }
 
 /// Blocks with the drills that reach them.
-fn Work.near(w: Work, of_body: bool, blocks: [kicad_geom.stack.Block], wider: f64) -> Vec<kicad_geom.stack.Block> {
+fn Work.near(w: Work, of_body: bool, blocks: [kicad_geom.stack.Block], wider: f64, clear: bool) -> Vec<kicad_geom.stack.Block> {
     let out: Vec<kicad_geom.stack.Block> = []
     let boxes: Vec<(f64, f64, f64, f64)> = []
     for b in blocks {
@@ -232,7 +256,9 @@ fn Work.near(w: Work, of_body: bool, blocks: [kicad_geom.stack.Block], wider: f6
         if !hit { continue }
         let ring: Vec<kicad_geom.arcs.Side> = []
         for s in t.ring { ring.push(widened(s, wider)) }
-        out.push(kicad_geom.stack.Block { rings: [ring], low: t.low, high: t.high, cut: true })
+        // KiCad lets cones from the front start a little deeper to cut cleanly. Beside tracks that can leave slivers, which go without it.
+        let up = if t.grow > 0.0 && clear { ALONG } else { 0.0 }
+        out.push(kicad_geom.stack.Block { rings: [ring], low: t.low + up, high: t.high + up, cut: true, foot: if t.grow == 0.0 { 0.0 } else { t.foot + wider }, grow: t.grow })
     }
     out
 }
@@ -254,8 +280,8 @@ fn Work.raise(w: Work, of_body: bool, blocks: [kicad_geom.stack.Block], what: st
     let (spots, edges, faces, solids) = (out.spots.len(), out.edges.len(), out.faces.len(), out.solids.len())
     let last = ""
     // Holes that touch exactly are told apart by half a nanometre.
-    for wider in [0.0f64, 0.0000005, 0.000001, -0.0000005] {
-        kicad_geom.stack.raised(w.near(of_body, blocks, wider), mut out) catch { kicad_geom.stack.Tangled { why } => {
+    for (wider, clear) in [(0.0f64, false), (0.0, true), (0.0000005, false), (0.0000005, true), (0.000001, false), (0.000001, true), (-0.0000005, false), (-0.0000005, true)] {
+        kicad_geom.stack.raised(w.near(of_body, blocks, wider, clear), mut out) catch { kicad_geom.stack.Tangled { why } => {
             last = why
             out.spots.truncate(spots)
             out.edges.truncate(edges)
