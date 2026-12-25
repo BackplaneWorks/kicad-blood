@@ -405,16 +405,13 @@ impl Doc {
             if n.key() != "footprint" || n.items().len() < 2 {
                 return Err("Expected KiCad footprint".into());
             }
-            if let Some(name) = path
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_suffix(".pretty"))
-            {
+            if !lib.ends_with(".kicad_mod") {
+                // By the name the library has in the table, which its folder need not have.
+                n.items_mut()[1] = quote(lib);
+            } else if let Some(name) = path.parent().and_then(|dir| dir.file_name()).and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".pretty")) {
                 // Called like its file, whatever it says in there.
                 let own = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| n.arg(0));
-                let id = format!("{name}:{own}");
-                n.items_mut()[1] = quote(&id);
+                n.items_mut()[1] = quote(&format!("{name}:{own}"));
             }
             n
         } else {
@@ -900,3 +897,18 @@ fn new_parts_have_no_number() {
     assert_eq!(ref_placeholder("REF**"), "REF**");
 }
 
+/// A part keeps the name its library has in the project's table, not that of the folder.
+#[test]
+fn a_placed_footprint_is_named_by_its_library() {
+    let folder = std::env::temp_dir().join(format!("kb-nickname-{}", std::process::id()));
+    fs::create_dir_all(folder.join("Vendor.pretty")).unwrap();
+    fs::write(folder.join("fp-lib-table"), r#"(fp_lib_table (lib (name "Local")(type "KiCad")(uri "${KIPRJMOD}/Vendor.pretty")(options "")(descr "")))"#).unwrap();
+    fs::write(folder.join("Vendor.pretty/X.kicad_mod"), r#"(footprint "Y" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))"#).unwrap();
+    let mut doc = Doc::default();
+    doc.folder = folder.clone();
+    assert_eq!(doc.footprint("Local:X", [0., 0.], 0.).unwrap().arg(0), "Local:X");
+    let file = folder.join("Vendor.pretty/X.kicad_mod");
+    assert_eq!(doc.footprint(file.to_str().unwrap(), [0., 0.], 0.).unwrap().arg(0), "Vendor:X");
+    std::mem::forget(doc);
+    fs::remove_dir_all(&folder).unwrap();
+}

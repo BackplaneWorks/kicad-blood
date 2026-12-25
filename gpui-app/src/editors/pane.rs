@@ -1027,6 +1027,7 @@ pub struct KicadBloodPane {
     /// Searchable Place Symbol / Place Power library browser modal.
     symbol_browser: SymbolBrowserState,
     footprints: chosen_footprint::Footprints,
+    pictured: chosen_footprint::Pictured,
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
@@ -1283,6 +1284,7 @@ impl KicadBloodPane {
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             footprints: Default::default(),
+            pictured: Default::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             assign: None,
@@ -2879,6 +2881,7 @@ impl KicadBloodPane {
     }
     fn prompt_key(&mut self, key: &str, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = &mut self.prompt else { return };
+        self.pictured.over = None;
         match key {
             "escape" => self.prompt = None,
             "enter" => {
@@ -4723,13 +4726,26 @@ impl Render for KicadBloodPane {
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
+            let pictures = mode == EditorMode::Pcb && matches!(prompt.ask, Ask::Part | Ask::Footprint { .. }) && self.pane_width.get() > 640.;
+            if pictures {
+                self.pictured.show(chosen.and_then(|i| found.get(i).copied()));
+            }
             // A window of the list that keeps the chosen one in it.
             const ROWS: usize = 12;
             let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(found.len().saturating_sub(ROWS));
             let list = found.iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
                 let name = prompt.said(name);
+                let looked = name.clone();
                 div()
                     .id(("choice", i))
+                    .when(pictures, |d| d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on {
+                            this.pictured.over = Some(looked.clone());
+                        } else if this.pictured.over.as_ref() == Some(&looked) {
+                            this.pictured.over = None;
+                        }
+                        cx.notify();
+                    })))
                     .px_2()
                     .py(px(2.))
                     .cursor_pointer()
@@ -4767,7 +4783,11 @@ impl Render for KicadBloodPane {
                         .child(div().text_color(theme.dim()).child(title))
                         .child(format!("{}|", prompt.said(&prompt.value))),
                 )
-                .when(!prompt.choices.is_empty(), |d| d.child(list)),
+                .when(!prompt.choices.is_empty(), |d| d.child(if pictures {
+                    div().flex().items_start().child(list.flex_1().min_w_0()).child(self.pictured.view(theme))
+                } else {
+                    list
+                })),
             );
         }
         middle = middle.child(top);
