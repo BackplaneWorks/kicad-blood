@@ -22,9 +22,13 @@ struct StrokeKey {
 /// and reusable scratch buffers so repeated labels and post-edit refreshes avoid FFI churn.
 #[derive(Clone, Default)]
 pub(super) struct Fonts {
-    plain: RefCell<HashSet<u64>>,
+    /// Of this revision: what is undone may bring other letters back.
+    plain: RefCell<(u64, HashSet<u64>)>,
     strokes: RefCell<HashMap<StrokeKey, Vec<Vec<[i64; 2]>>>>,
     scratch: RefCell<(Vec<kicad_scene_StrokeRun>, Vec<kicad_scene_Pt>)>,
+    /// What the texts of one item say beside what a scene has, as their file does: of the last item asked
+    /// for, since its texts follow each other.
+    parts: RefCell<Option<((u64, u64, u64), HashMap<(u64, u64), sexpr::Sexpr>)>>,
     /// The file just opened has no text in another font.
     pub(super) none: bool,
 }
@@ -49,13 +53,49 @@ pub(super) fn has_outlines(path: &Path) -> bool {
 }
 
 impl Doc {
-    /// A part's text is turned by half when it would stand on its head, unless it says `unlocked`.
+    /// A text as the file has it, if there is more to it than usual. One of a footprint or a table is no
+    /// item to the engine, so it comes out of the whole.
+    fn as_filed(&self, t: Raw) -> Option<sexpr::Sexpr> {
+        const MORE: [&str; 4] = ["(render_cache", "unlocked", "(fp_text_box", "(table"];
+        let mut top = t;
+        while let Some(up) = self.items.get(top.parent as usize).filter(|_| top.parent != KB_NONE) {
+            top = *up;
+        }
+        if t.parent == KB_NONE {
+            return self.expression(t).ok();
+        }
+        let key = (self.rev, top.uuid_hi, top.uuid_lo);
+        let mut last = self.fonts.parts.borrow_mut();
+        if last.as_ref().is_none_or(|l| l.0 != key) {
+            let source = self.source(top).ok()?;
+            let mut found = HashMap::new();
+            if MORE.iter().any(|m| source.contains(m)) {
+                Self::texts_in(&sexpr::parse(&source).ok()?, &mut found);
+            }
+            *last = Some((key, found));
+        }
+        last.as_ref()?.1.get(&(t.uuid_hi, t.uuid_lo)).cloned()
+    }
+    fn texts_in(n: &sexpr::Sexpr, found: &mut HashMap<(u64, u64), sexpr::Sexpr>) {
+        for c in n.items() {
+            match c.key() {
+                "fp_text" | "property" | "fp_text_box" | "table_cell" => {
+                    found.extend(board_edits::identity(c).and_then(|u| uuid_words(&u.arg(0))).map(|id| (id, c.clone())));
+                }
+                "table" | "cells" => Self::texts_in(c, found),
+                _ => {}
+            }
+        }
+    }
+
+    /// A part's text is turned by half when it would stand on its head, unless it says `unlocked`. Boxes and
+    /// tables turn as they are.
     fn upright(t: Raw, own: Option<&sexpr::Sexpr>, angle: f64) -> f64 {
         let mut turned = angle.rem_euclid(360.);
         if turned > 180. {
             turned -= 360.;
         }
-        if t.parent == KB_NONE || (turned > -90. && turned <= 90.) || own.is_some_and(|n| n.flag("unlocked")) {
+        if t.parent == KB_NONE || (turned > -90. && turned <= 90.) || own.is_some_and(|n| matches!(n.key(), "fp_text_box" | "table_cell") || crate::editors::text_style::is_free(n)) {
             return angle;
         }
         if turned > 90. { turned - 180. } else { turned + 180. }
@@ -171,16 +211,23 @@ impl Doc {
         let mut key = DefaultHasher::new();
         (t.uuid_hi, t.uuid_lo, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
         let key = key.finish();
-        let plain = self.fonts.none || self.fonts.plain.borrow().contains(&key);
+        let plain = self.fonts.none || {
+            let known = self.fonts.plain.borrow();
+            known.0 == self.rev && known.1.contains(&key)
+        };
         // Only a board turns the text of its parts; a schematic's is turned already.
         let turn = |own| if self.kind == KB_DOC_BOARD { Self::upright(t, own, mm(p.x2)) } else { mm(p.x2) };
         let turned = turn(None) != mm(p.x2);
         let known = self.kind == KB_DOC_BOARD && (t.uuid_hi, t.uuid_lo) != (0, 0);
-        let own = if known && (turned || !plain) { self.expression(t).ok() } else { None };
+        let own = if known && (turned || !plain) { self.as_filed(t) } else { None };
         let angle = turn(own.as_ref());
         let font = own.as_ref().and_then(|n| Self::outlines(n, text));
         if font.is_none() {
-            self.fonts.plain.borrow_mut().insert(key);
+            let mut known = self.fonts.plain.borrow_mut();
+            if known.0 != self.rev {
+                *known = (self.rev, HashSet::new());
+            }
+            known.1.insert(key);
         }
         let outlined = font.is_some();
         let lines = font.map_or_else(|| self.strokes(p, text, angle), Ok)?;

@@ -2,6 +2,7 @@
 //! What the board says of a part stays: its texts and fields, nets, links and own clearances.
 use super::update_pcb::{on_back, property, said, word};
 use super::*;
+use crate::editors::text_style::{is_free, stand};
 use crate::editors::sexpr::{Sexpr, list, num};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -392,13 +393,17 @@ fn no_field(name: &str) -> bool {
 fn is_drawn_text(n: &Sexpr) -> bool {
     n.key() == "fp_text" && name_of(n).is_none()
 }
+/// Such a mark, bare or as a list, but not a text that reads the same.
+fn is_word(n: &Sexpr, word: &str) -> bool {
+    n.key() == word || matches!(n, Sexpr::Atom(a) if a == word)
+}
 fn hidden(text: &Sexpr) -> bool {
     text.flag("hide") || text.get("effects").is_some_and(|e| e.flag("hide"))
 }
 /// Size, style and alignment, in the order they are compared.
 fn looks(text: &Sexpr) -> Sexpr {
     let mut e = text.get("effects").cloned().unwrap_or(list("effects", []));
-    e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+    e.items_mut().retain(|c| !is_word(c, "hide"));
     if let Some(j) = e.get_mut("justify") {
         j.items_mut()[1..].sort_by_key(Sexpr::text);
     }
@@ -439,7 +444,7 @@ fn retold(old: &Sexpr, lib: &Sexpr, how: &Taking, words: bool, what: &mut BTreeS
         (a[0] - b[0]).hypot(a[1] - b[1]) > 1.5e-6 || turn.min(360. - turn) > 1e-3
     };
     let knockout = |t: &Sexpr| t.get("layer").is_some_and(|l| l.items().iter().any(|w| w.text() == "knockout"));
-    let unlike = |a: &Sexpr, b: &Sexpr| !alike(&looks(a), &looks(b)) || knockout(a) != knockout(b) || a.flag("unlocked") != b.flag("unlocked");
+    let unlike = |a: &Sexpr, b: &Sexpr| !alike(&looks(a), &looks(b)) || knockout(a) != knockout(b) || is_free(a) != is_free(b);
     let mut lib = list("footprint", [lib.clone()]);
     let own = lib.items()[1].get("effects").cloned();
     if how.looks || how.places {
@@ -463,9 +468,9 @@ fn retold(old: &Sexpr, lib: &Sexpr, how: &Taking, words: bool, what: &mut BTreeS
     };
     if how.layers && (layer(old) != layer(lib) || hidden(old) != hidden(lib)) {
         out.set(on(&layer(lib), knockout(old)));
-        out.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+        out.items_mut().retain(|c| !is_word(c, "hide"));
         if let Some(e) = out.get_mut("effects") {
-            e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+            e.items_mut().retain(|c| !is_word(c, "hide"));
         }
         if hidden(lib) {
             let at = out.items().iter().position(|c| c.key() == "layer").map_or(out.items().len(), |i| i + 1);
@@ -475,21 +480,20 @@ fn retold(old: &Sexpr, lib: &Sexpr, how: &Taking, words: bool, what: &mut BTreeS
     }
     if how.looks && unlike(old, lib) {
         let mut e = lib.get("effects").cloned().unwrap_or(list("effects", []));
-        e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+        e.items_mut().retain(|c| !is_word(c, "hide"));
         if old.get("effects").is_some_and(|e| e.flag("hide")) && !how.layers {
             e.items_mut().push(list("hide", [Sexpr::Atom("yes".into())]));
         }
         out.set(e);
         out.set(on(&layer(&out), knockout(lib)));
-        out.items_mut().retain(|c| c.key() != "unlocked" && c.text() != "unlocked");
-        if lib.flag("unlocked") {
-            let at = out.items().iter().position(|c| c.key() == "at").map_or(out.items().len(), |i| i + 1);
-            out.items_mut().insert(at, list("unlocked", [Sexpr::Atom("yes".into())]));
-        }
+        stand(&mut out, !is_free(lib));
         what.insert("looks of texts");
     }
     if how.places && elsewhere(old, lib) && let Some(at) = lib.get("at") {
+        // An older file says in the place whether it stays upright, which is not taken with it.
+        let free = is_free(&out);
         out.set(at.clone());
+        stand(&mut out, !free);
         what.insert("places of texts");
     }
     if out != *old {

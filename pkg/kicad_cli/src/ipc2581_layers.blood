@@ -1,0 +1,371 @@
+/// What stands on each layer of a board, in KiCad's order: layer by layer, net by net by
+/// name, the board's own things before its parts', and those by kind.
+namespace kicad_cli.ipc2581
+
+@derive(Copy)
+priv enum Thing { Pad, Line, Arc, Curve, Rect, Circle, Poly, Words, Track, Via, Bend, Pour }
+
+/// One thing on a layer. `part` counts from one; nought is the board itself.
+@derive(Copy)
+priv struct Item { net: u64, part: u64, kind: u64, order: u64, what: Thing, fp: u64, at: u64 }
+
+/// One set of a layer: strokes and areas in a feature of its own, then pads and vias.
+priv struct Group {
+    open: str
+    strokes: std.bytes.Bytes
+    after: std.bytes.Bytes
+    /// A set made elsewhere, whole.
+    made: str = ""
+    vias: bool = false
+    drops: bool = false
+}
+
+/// Padstacks named so far for the pads and vias of the board, and what names them.
+priv struct Holes {
+    pads: Vec<Vec<str>>
+    pins: Vec<Vec<str>>
+    vias: Vec<str>
+    copper: Vec<Vec<str>>
+    open: Vec<Vec<bool>>
+    layer_of: Vec<u64>
+    layers: Vec<HoleLayers>
+    sides: Vec<str>
+    order: Vec<str>
+}
+
+priv fn group(open: str) -> Group { Group { open: open.clone(), strokes: std.bytes.Bytes.new(), after: std.bytes.Bytes.new() } }
+
+/// A pad's padstack, made when it is first needed.
+priv fn pad_stack(mut h: Holes, mut d: Dicts, fp: u64, at: u64, pad: kicad_cli.model.Pad, prec: Dimensions) -> str {
+    if h.pads[fp][at].is_empty() { h.pads[fp][at] = intern_pad_padstack(mut d, pad, h.order, pad.angle_mdeg, prec) }
+    h.pads[fp][at].clone()
+}
+
+priv fn via_stack(mut h: Holes, mut d: Dicts, at: u64, via: kicad_cli.model.Via, prec: Dimensions) -> str {
+    if h.vias[at].is_empty() { h.vias[at] = intern_via_padstack(mut d, via, h.copper[at], h.layers[h.layer_of[at]], h.sides, h.open[at], prec) }
+    h.vias[at].clone()
+}
+
+/// Where each part stands when they go by their ids.
+priv fn part_places(board: kicad_cli.model.BoardModel) -> Vec<u64> {
+    let ids: Vec<(str, u64)> = []
+    for i in 0..board.footprints.len() { ids.push((board.footprints[i].uuid.lower(), i)) }
+    ids.sort_by_key(|x: (str, u64)| (x.0.clone(), x.1))
+    let out: Vec<u64> = []
+    for _ in 0..ids.len() { out.push(0) }
+    for i in 0..ids.len() { out[ids[i].1] = i + 1 }
+    move out
+}
+
+priv fn net_place(places: Map<str, u64>, net: str) -> u64 { places.lookup(net) ?? 0 }
+
+priv fn note_net(mut out: Vec<str>, mut seen: Map<str, bool>, net: str) {
+    if seen.lookup(net) is .None { seen.insert(net.clone(), true); out.push(net.clone()) }
+}
+
+/// Every net that something of the board has, by name.
+priv fn net_order(board: kicad_cli.model.BoardModel) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = [""]
+    seen.insert("", true)
+    for x in board.nets { note_net(mut out, mut seen, x.name) }
+    for x in board.segments { note_net(mut out, mut seen, x.net) }
+    for x in board.arcs { note_net(mut out, mut seen, x.net) }
+    for x in board.vias { note_net(mut out, mut seen, x.net) }
+    for x in board.zones { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_lines { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_arcs { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_curves { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_rects { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_circles { note_net(mut out, mut seen, x.net) }
+    for x in board.gr_polys { note_net(mut out, mut seen, x.net) }
+    for fp in board.footprints { for x in fp.pads { note_net(mut out, mut seen, x.net) } }
+    out.sort()
+    move out
+}
+
+priv const SHAPES: u64 = 2
+priv const FIELDS: u64 = 4
+priv const TEXTS: u64 = 6
+priv const BOXES: u64 = 7
+
+priv fn text_kind(t: kicad_cli.model.GrText) -> u64 { if t.is_field { FIELDS } else if !t.frame.is_empty() { BOXES } else { TEXTS } }
+
+/// Everything on one layer, sorted.
+priv fn things_on(board: kicad_cli.model.BoardModel, h: Holes, places: Map<str, u64>, parts: [u64], lay: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let mask: u64 = if lay == "F.Mask" { 0 } else if lay == "B.Mask" { 1 } else { 2 }
+    for i in 0..board.gr_lines.len() { let x = board.gr_lines[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Line, fp: 0, at: i }) } }
+    for i in 0..board.gr_arcs.len() { let x = board.gr_arcs[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Arc, fp: 0, at: i }) } }
+    for i in 0..board.gr_curves.len() { let x = board.gr_curves[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Curve, fp: 0, at: i }) } }
+    for i in 0..board.gr_rects.len() { let x = board.gr_rects[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Rect, fp: 0, at: i }) } }
+    for i in 0..board.gr_circles.len() { let x = board.gr_circles[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Circle, fp: 0, at: i }) } }
+    for i in 0..board.gr_polys.len() { let x = board.gr_polys[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: SHAPES, order: x.seq, what: .Poly, fp: 0, at: i }) } }
+    for i in 0..board.gr_texts.len() { let x = board.gr_texts[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part: 0, kind: text_kind(x), order: i, what: .Words, fp: 0, at: i }) } }
+    for i in 0..board.segments.len() { let x = board.segments[i]; if x.layer == lay || mask < 2 && x.mask == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: 10, order: i, what: .Track, fp: 0, at: i }) } }
+    for i in 0..board.vias.len() {
+        let on = if mask < 2 { h.open[i][mask] } else { h.copper[i].contains(lay) }
+        if on { out.push(Item { net: net_place(places, board.vias[i].net), part: 0, kind: 11, order: i, what: .Via, fp: 0, at: i }) }
+    }
+    for i in 0..board.arcs.len() { let x = board.arcs[i]; if x.layer == lay || mask < 2 && x.mask == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: 12, order: i, what: .Bend, fp: 0, at: i }) } }
+    for i in 0..board.zones.len() { let x = board.zones[i]; if canon_layer(x.layer) == lay { out.push(Item { net: net_place(places, x.net), part: 0, kind: 22, order: i, what: .Pour, fp: 0, at: i }) } }
+    for f in 0..board.footprints.len() {
+        let fp = board.footprints[f]
+        let part = parts[f]
+        for i in 0..fp.pads.len() {
+            let x = fp.pads[i]
+            if !pad_on_layer(x, lay) || lay.ends_with(".Cu") && (bare_hole(x) || x.bare.contains(lay)) { continue }
+            out.push(Item { net: net_place(places, x.net), part, kind: 1, order: i, what: .Pad, fp: f, at: i })
+        }
+        for i in 0..fp.lines.len() { let x = fp.lines[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Line, fp: f, at: i }) } }
+        for i in 0..fp.arcs.len() { let x = fp.arcs[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Arc, fp: f, at: i }) } }
+        for i in 0..fp.curves.len() { let x = fp.curves[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Curve, fp: f, at: i }) } }
+        for i in 0..fp.rects.len() { let x = fp.rects[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Rect, fp: f, at: i }) } }
+        for i in 0..fp.circles.len() { let x = fp.circles[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Circle, fp: f, at: i }) } }
+        for i in 0..fp.polys.len() { let x = fp.polys[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: SHAPES, order: x.seq, what: .Poly, fp: f, at: i }) } }
+        for i in 0..fp.texts.len() { let x = fp.texts[i]; if canon_layer(x.layer) == lay { out.push(Item { net: 0, part, kind: text_kind(x), order: i, what: .Words, fp: f, at: i }) } }
+    }
+    out.sort_by_key(|x: Item| (x.net, x.part, x.kind, x.order))
+    move out
+}
+
+/// A part's stroke in a set of its own.
+priv fn part_stroke(d: Dicts, name: str, stroke: str) -> str {
+    let b = std.bytes.Bytes.new()
+    emit_gr_set_open(mut b, name, d.include_refdes)
+    b.push_str("<Location x=\"0.0\" y=\"0.0\"/>"); b.push_str(stroke); b.push_str("</Features></Set>\n")
+    b.to_str() ?? ""
+}
+
+priv fn push_layers(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad_cli.model.BoardModel, mut h: Holes, mut nets: Nets, prec: Dimensions) {
+    let names = net_order(board)
+    let places: Map<str, u64> = Map.new()
+    for i in 0..names.len() { places.insert(names[i].clone(), i) }
+    let parts = part_places(board)
+    for l in board.layers {
+        let lay = canon_layer(l.name)
+        let copper = lay.ends_with(".Cu")
+        let all = things_on(board, h, places, parts, lay)
+        let groups: Vec<Group> = []
+        let first: u64 = 0
+        while first < all.len() {
+            let net = names[all[first].net].clone()
+            let end = first
+            while end < all.len() && all[end].net == all[first].net { end += 1 }
+            push_net_sets(mut groups, mut d, board, mut h, mut nets, all[first..end], net, lay, copper, prec)
+            first = end
+        }
+        let body = std.bytes.Bytes.new()
+        for g in groups {
+            if !g.made.is_empty() { body.push_str(g.made); continue }
+            if g.strokes.is_empty() && g.after.is_empty() && !g.drops { continue }
+            body.push_str("          <Set"); body.push_str(g.open)
+            if g.vias { body.push_str(" padUsage=\"VIA\"") }
+            body.push_str(">")
+            if g.drops { body.push_str("<Features><Location x=\"0.0\" y=\"0.0\"/><UserSpecial>") }
+            else if !g.strokes.is_empty() { body.push_str("<Features><UserSpecial>") }
+            body.push_bytes(g.strokes.view_of())
+            if g.drops || !g.strokes.is_empty() { body.push_str("</UserSpecial></Features>") }
+            body.push_bytes(g.after.view_of())
+            body.push_str("</Set>\n")
+        }
+        if body.is_empty() { continue }
+        out.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut out, label_of(d, lay)); out.push_str("\">\n")
+        out.push_bytes(body.view_of())
+        out.push_str("        </LayerFeature>\n")
+    }
+}
+
+priv fn wider(mask: str, margin: i64, lay: str) -> i64 { if mask == lay { 2 * margin } else { 0 } }
+
+/// The sets of one net on one layer.
+priv fn push_net_sets(mut out: Vec<Group>, mut d: Dicts, board: kicad_cli.model.BoardModel, mut h: Holes, mut nets: Nets, items: [Item], net: str, lay: str, copper: bool, prec: Dimensions) {
+    let own = ""
+    if copper && nets.shown && !net.is_empty() {
+        let b = std.bytes.Bytes.new()
+        b.push_str(" net=\""); push_net(mut b, mut nets.aliases, mut d, nets.anonymous, net); b.push_str("\"")
+        own = b.to_str() ?? ""
+    }
+    let main = out.len()
+    out.push(group(own))
+    let pads: Option<u64> = .None
+    let drops: Option<u64> = .None
+    for x in items {
+        let made = std.bytes.Bytes.new()
+        match x.what {
+            .Track => {
+                let s = board.segments[x.at]
+                push_line_xml(mut out[main].strokes, s.x1, s.y1, s.x2, s.y2, s.width_nm + wider(s.mask, s.mask_margin, lay), prec)
+            }
+            .Bend => {
+                let s = board.arcs[x.at]
+                push_arc_xml(mut out[main].strokes, s.x1, s.y1, s.mx, s.my, s.x2, s.y2, s.width_nm + wider(s.mask, s.mask_margin, lay), prec)
+            }
+            .Via => {
+                let via = board.vias[x.at]
+                out[main].vias = true
+                let stack = via_stack(mut h, mut d, x.at, via, prec)
+                let size = if copper { kicad_cli.model.via_size_on(via, lay) } else { mask_opening(via, if lay == "F.Mask" { "F.Cu" } else { "B.Cu" }) }
+                let prim = intern_pad_std_prim(mut d, via_pad_key(d, size, via.drill_nm), "circle", size, size, 0, prec)
+                made.push_str("<Pad padstackDefRef=\""); made.push_str(stack)
+                made.push_str("\"><Location x=\""); push_length(mut made, via.x, prec)
+                made.push_str("\" y=\""); push_length(mut made, -via.y, prec)
+                made.push_str("\"/><StandardPrimitiveRef id=\""); made.push_str(prim); made.push_str("\"/></Pad>")
+                out[main].after.push_bytes(made.view_of())
+            }
+            .Pour => {
+                let z = board.zones[x.at]
+                let to = main
+                if z.teardrop {
+                    if drops is .None {
+                        drops = .Some(out.len())
+                        let g = group(" geometryUsage=\"TEARDROP\"$own")
+                        g.drops = true
+                        out.push(move g)
+                    }
+                    to = drops ?? main
+                }
+                for poly in z.polys {
+                    let ring: Vec<kicad_cli.model.Pt> = []
+                    for p in poly { if ring.is_empty() || ring[ring.len() - 1].x != p.x || ring[ring.len() - 1].y != p.y { ring.push(p) } }
+                    while ring.len() > 1 && ring[0].x == ring[ring.len() - 1].x && ring[0].y == ring[ring.len() - 1].y { ring.truncate(ring.len() - 1) }
+                    if ring.len() < 3 { continue }
+                    made.push_str("<Contour>"); push_polygon_xml(mut made, ring, prec, true); made.push_str("</Contour>")
+                }
+                out[to].strokes.push_bytes(made.view_of())
+            }
+            .Pad => {
+                let fp = board.footprints[x.fp]
+                let pad = fp.pads[x.at]
+                if pads is .None {
+                    if out[main].vias { pads = .Some(out.len()); out.push(group(own)) } else { pads = .Some(main) }
+                }
+                let stack = pad_stack(mut h, mut d, x.fp, x.at, pad, prec)
+                emit_pad_instance(mut out[pads ?? main].after, mut d, fp, pad, h.pins[x.fp][x.at], lay, stack, d.include_refdes, prec)
+            }
+            .Line => {
+                let s = if x.part == 0 { board.gr_lines[x.at].clone() } else { board.footprints[x.fp].lines[x.at].clone() }
+                push_line_xml(mut made, s.x1, s.y1, s.x2, s.y2, drawn_width(s.width_nm), prec)
+                put_stroke(mut out, d, main, x, board, styled(made, s.style))
+            }
+            .Arc => {
+                let s = if x.part == 0 { board.gr_arcs[x.at].clone() } else { board.footprints[x.fp].arcs[x.at].clone() }
+                push_arc_xml(mut made, s.x1, s.y1, s.mx, s.my, s.x2, s.y2, drawn_width(s.width_nm), prec, s.centre)
+                put_stroke(mut out, d, main, x, board, styled(made, s.style))
+            }
+            .Curve => {
+                let s = if x.part == 0 { board.gr_curves[x.at].clone() } else { board.footprints[x.fp].curves[x.at].clone() }
+                if s.pts.len() != 4 { continue }
+                push_curve_xml(mut made, s.pts, drawn_width(s.width_nm), prec)
+                put_stroke(mut out, d, main, x, board, styled(made, s.style))
+            }
+            .Rect => {
+                if x.part == 0 { emit_rect_feat(mut made, mut d, "", board.gr_rects[x.at], prec); put_made(mut out, made, own); continue }
+                let fp = board.footprints[x.fp]
+                let r = fp.rects[x.at]
+                if fp.angle_mdeg % 90000 != 0 && r.radius_nm == 0 {
+                    let p = kicad_cli.model.GrPoly { pts: rect_corners(fp, r), width_nm: r.width_nm, layer: r.layer.clone(), fill: r.fill, hatch: r.hatch, style: r.style.clone() }
+                    emit_poly_feat(mut made, mut d, fp.refdes, p, prec, true)
+                } else { emit_rect_feat(mut made, mut d, fp.refdes, r, prec) }
+                put_made(mut out, made, "")
+            }
+            .Circle => {
+                if x.part == 0 { emit_circle_feat(mut made, mut d, "", board.gr_circles[x.at], prec); put_made(mut out, made, own); continue }
+                emit_circle_feat(mut made, mut d, board.footprints[x.fp].refdes, board.footprints[x.fp].circles[x.at], prec)
+                put_made(mut out, made, "")
+            }
+            .Poly => {
+                if x.part == 0 { emit_poly_feat(mut made, mut d, "", board.gr_polys[x.at], prec); put_made(mut out, made, own); continue }
+                emit_poly_feat(mut made, mut d, board.footprints[x.fp].refdes, board.footprints[x.fp].polys[x.at], prec, true)
+                put_made(mut out, made, "")
+            }
+            .Words => {
+                if x.part == 0 { emit_text_feat(mut made, mut d, "", "", "", board.gr_texts[x.at], prec) }
+                else {
+                    let fp = board.footprints[x.fp]
+                    emit_text_feat(mut made, mut d, fp.refdes, fp.shown_ref, fp.value, fp.texts[x.at], prec)
+                }
+                put_made(mut out, made, "")
+            }
+        }
+    }
+}
+
+priv fn put_stroke(mut out: Vec<Group>, d: Dicts, main: u64, x: Item, board: kicad_cli.model.BoardModel, stroke: str) {
+    if x.part == 0 { out[main].strokes.push_str(stroke); return }
+    let g = group("")
+    g.made = part_stroke(d, board.footprints[x.fp].refdes, stroke)
+    out.push(move g)
+}
+
+/// A shape with a set of its own, which has the net `own` gives.
+priv fn put_made(mut out: Vec<Group>, made: std.bytes.Bytes, own: str) {
+    let text = made.to_str() ?? ""
+    if text.is_empty() { return }
+    let g = group("")
+    g.made = if own.is_empty() { move text } else { text.replace("<Set>", "<Set$own>") }
+    out.push(move g)
+}
+
+/// A file with one tag to a line, set in by depth, and tags around nothing closed at once: the way KiCad's library writes it.
+priv fn set_in(xml: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(xml.len() + xml.len() / 2)
+    let depth: u64 = 0
+    let at: u64 = 0
+    let n = xml.len()
+    // The last tag opened, if nothing followed it yet: where its `>` would go.
+    let open = false
+    while at < n {
+        if xml.byte(at) != '<' { at += 1; continue }
+        let end = at + 1
+        let quoted = false
+        while end < n && (quoted || xml.byte(end) != '>') { if xml.byte(end) == '"' { quoted = !quoted }; end += 1 }
+        let tag = xml[at..std.num.min(end + 1, n)]
+        at = end + 1
+        if tag.starts_with("<?") { out.push_str(tag); out.push_str("\n"); continue }
+        if tag.starts_with("</") {
+            depth -= 1
+            if open { out.push_str("/>\n"); open = false; continue }
+            for _ in 0..depth { out.push_str("  ") }
+            out.push_str(tag); out.push_str("\n")
+            continue
+        }
+        if open { out.push_str(">\n"); open = false }
+        for _ in 0..depth { out.push_str("  ") }
+        if tag.ends_with("/>") { out.push_str(tag); out.push_str("\n"); continue }
+        out.push_str(tag[0..tag.len() - 1])
+        open = true
+        depth += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The letters of what the file holds, by the function of its layers and the sections it has.
+priv fn section_key(funcs: [(str, str)], padstacks: bool, parts: bool, outline: bool) -> str {
+    let has: Map<str, bool> = Map.new()
+    has.insert("S", true)
+    if padstacks { has.insert("K", true) }
+    if parts { has.insert("B", true); has.insert("C", true); has.insert("A", true) }
+    if outline { has.insert("U", true) }
+    for f in funcs {
+        let letter = match f.0 {
+            "DRILL" | "ROUT" => "R"
+            "SOLDERMASK" => "M"
+            "SOLDERPASTE" => "P"
+            "SILKSCREEN" => "L"
+            "DOCUMENT" | "BOARD_OUTLINE" | "COURTYARD" => "D"
+            "ASSEMBLY" => "A"
+            "CONDUCTOR" => if f.1 == "INTERNAL" { "I" } else { "O" }
+            _ => if f.0.starts_with("DIEL") { "E" } else { "F" }
+        }
+        has.insert(letter, true)
+    }
+    let out = ""
+    for c in ["K", "B", "C", "A", "S", "U", "M", "P", "L", "R", "D", "O", "I", "E", "F"] { if has.lookup(c) is .Some(_) { out = "$out$c" } }
+    out
+}
+
+test "ipc2581 files are set in as KiCad's are" {
+    assert set_in("<?xml?>\n<A x=\"1>2\"><B></B>\n<C><D/></C></A>") == "<?xml?>\n<A x=\"1>2\">\n  <B/>\n  <C>\n    <D/>\n  </C>\n</A>\n"
+    assert section_key([("CONDUCTOR", "TOP"), ("ASSEMBLY", "TOP"), ("DIELCORE", "INTERNAL")], false, false, true) == "ASUOE"
+}

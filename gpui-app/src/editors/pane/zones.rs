@@ -146,8 +146,7 @@ impl KicadBloodPane {
         let zone = self.one_zone()?;
         let sheet = self.sheet()?;
         let to = sheet.tools.layer.clone();
-        let copper = sheet.layers.iter().any(|l| l.copper && l.name == to);
-        let layer = (!zone.layers.contains(&to) && (copper || zone.rule)).then_some(to);
+        let layer = (!zone.layers.contains(&to)).then_some(to);
         let delta = if layer.is_some() { [0.; 2] } else { [1.; 2] };
         let on = layer.as_ref().map_or("1 mm beside it. For another layer make that one active first".to_string(), |l| format!("on {l}. B fills it"));
         self.apply(&[Edit::CopyZone { id: zone.id, delta, points: None, layer }])?;

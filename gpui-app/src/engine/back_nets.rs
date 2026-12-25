@@ -27,8 +27,11 @@ pub(super) struct Pin {
     /// The number as its symbol has it, and its name.
     pub(super) number: String,
     pub(super) name: String,
-    /// What it is electrically: `input`, `passive`, ...
+    /// What it is electrically, `input`, `passive`, ..., by the function chosen for it.
     pub(super) kind: String,
+    /// Its name by that function, empty when it has none.
+    pub(super) shown: String,
+    pub(super) length: f64,
     pub(super) hidden: bool,
     pub(super) at: XY,
     /// Which way a wire leaves it.
@@ -92,7 +95,11 @@ pub(super) fn pins(library: &Sexpr, symbol: &Sexpr, unit: u32) -> Vec<Pin> {
                 Some(p) => (super::update_pcb::said(symbol, "Value"), p.arg(0) != "local"),
                 None => (word(pin, "name"), true),
             });
-            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), kind: pin.arg(0), hidden: pin.flag("hide"), at: transform_pin(at, angle, mx, my, p), away, common: its_unit == 0, names });
+            let number = word(pin, "number");
+            let chosen = symbol.all("pin").find(|p| p.arg(0) == number).map(|p| word(p, "alternate")).filter(|a| !a.is_empty());
+            let other = chosen.and_then(|c| pin.all("alternate").find(|a| a.arg(0) == c));
+            let shown = other.map_or_else(|| word(pin, "name"), |a| a.arg(0));
+            out.push(Pin { numbers: stacked(&word(pin, "number")), number: word(pin, "number"), name: word(pin, "name"), kind: other.map_or(pin.arg(0), |a| a.arg(1)), shown: if shown == "~" { String::new() } else { shown }, length: word(pin, "length").parse().unwrap_or(0.), hidden: pin.flag("hide"), at: transform_pin(at, angle, mx, my, p), away, common: its_unit == 0, names });
         }
     }
     out

@@ -86,7 +86,24 @@ impl Scene {
         };
         let (count, path) = (tree.count().to_string(), tree.name_path(&node.instance_path));
         let shown = &source.layout;
-        if source.instance == node.instance_path && (shown.page.as_str(), &shown.count, &shown.path) == (node.printed_page(), &count, &path) {
+        let project_name = if tree.projectless {
+            String::new()
+        } else if !shown.project.is_empty() {
+            shown.project.clone()
+        } else {
+            tree.root_file
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let var = |k| shown.variables.get(k).map(String::as_str);
+        if source.instance == node.instance_path
+            && (shown.page.as_str(), &shown.count, &shown.path) == (node.printed_page(), &count, &path)
+            && var("SHEETNAME") == Some(node.variable_name.as_str())
+            && var("SHEETFILE") == Some(node.variable_file.as_str())
+            && var("PROJECTNAME") == Some(project_name.as_str())
+        {
             return;
         }
         let source = std::sync::Arc::make_mut(source);
@@ -95,7 +112,9 @@ impl Scene {
         layout.page = node.printed_page().to_owned();
         layout.count = count;
         layout.path = path;
-        layout.variables.insert("SHEETNAME".into(), node.name.clone());
+        layout.variables.insert("SHEETNAME".into(), node.variable_name.clone());
+        layout.variables.insert("SHEETFILE".into(), node.variable_file.clone());
+        layout.variables.insert("PROJECTNAME".into(), project_name);
         source.layout = std::sync::Arc::new(layout.clone());
         let settings = source.settings.clone();
         layout.draw(self, &settings, true);
@@ -571,5 +590,87 @@ mod tests {
         assert!(
             matches!(&scene.worksheet[6].shape, Shape::Text([277.,195.],s,_,_) if s=="Power A")
         );
+    }
+
+    #[test]
+    fn custom_sheet_tracks_sheet_variables_and_root_renames() {
+        use crate::editors::schematic_hierarchy::{HierarchyNavState, HierarchyTree};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo.kicad_sch");
+        let pro = dir.path().join("demo.kicad_pro");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let child = dir.path().join("sub/child.kicad_sch");
+        std::fs::write(
+            &root,
+            r#"(kicad_sch (version 20260306) (uuid "00000000-0000-4000-8000-000000000001")
+                (sheet (at 20 20) (size 10 10) (uuid "00000000-0000-4000-8000-000000000002")
+                    (property "Sheetname" "Sub" (at 20 19 0))
+                    (property "Sheetfile" "sub/child.kicad_sch" (at 20 31 0))))"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &child,
+            r#"(kicad_sch (version 20260306) (uuid "00000000-0000-4000-8000-000000000003"))"#,
+        )
+        .unwrap();
+
+        let template = Template::new(
+            parse(r#"(kicad_wks (tbtext "${PROJECTNAME}|${SHEETNAME}|${SHEETFILE}" (pos 10 5)))"#)
+                .unwrap(),
+        );
+        let layout = std::sync::Arc::new(Layout {
+            project: "demo".into(),
+            file: "demo.kicad_sch".into(),
+            template: Some(template),
+            ..Layout::default()
+        });
+        let settings = PageSettings::default();
+        let mut scene = Scene::default();
+        scene.draw_page(&layout, &settings, true);
+
+        let text_of = |scene: &Scene| {
+            scene.worksheet.iter().find_map(|item| match &item.shape {
+                Shape::Text(_, s, _, _) => Some(s.clone()),
+                _ => None,
+            })
+        };
+
+        // Named single root: "Power" -> "Supply" keeps instance "/", page and path unchanged.
+        std::fs::write(
+            &pro,
+            r#"{"meta":{"filename":"demo.kicad_pro","version":3},"schematic":{"top_level_sheets":[{"name":"Power","filename":"demo.kicad_sch"}]}}"#,
+        )
+        .unwrap();
+        let mut nav = HierarchyNavState {
+            tree: Some(HierarchyTree::from_root(&root).unwrap()),
+            active_path: "/".into(),
+            ..HierarchyNavState::default()
+        };
+        scene.set_page_instance(&nav);
+        assert_eq!(text_of(&scene).as_deref(), Some("demo|Power|demo.kicad_sch"));
+
+        std::fs::write(
+            &pro,
+            r#"{"meta":{"filename":"demo.kicad_pro","version":3},"schematic":{"top_level_sheets":[{"name":"Supply","filename":"demo.kicad_sch"}]}}"#,
+        )
+        .unwrap();
+        nav.tree = Some(HierarchyTree::from_root(&root).unwrap());
+        scene.set_page_instance(&nav);
+        assert_eq!(text_of(&scene).as_deref(), Some("demo|Supply|demo.kicad_sch"));
+
+        // Child sheet preserves original Sheetfile spelling.
+        nav.active_path = "/00000000-0000-4000-8000-000000000002".into();
+        scene.set_page_instance(&nav);
+        assert_eq!(text_of(&scene).as_deref(), Some("demo|Sub|sub/child.kicad_sch"));
+
+        // Projectless schematic clears PROJECTNAME and uses Root + variable_file.
+        std::fs::remove_file(&pro).unwrap();
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let expected_file = tree.find_by_path("/").unwrap().variable_file.clone();
+        nav.tree = Some(tree);
+        nav.active_path = "/".into();
+        scene.set_page_instance(&nav);
+        assert_eq!(text_of(&scene).as_deref(), Some(format!("|Root|{expected_file}").as_str()));
     }
 }

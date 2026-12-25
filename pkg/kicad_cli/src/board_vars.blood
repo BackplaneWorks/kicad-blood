@@ -70,6 +70,8 @@ priv fn field_of(p: PartWords, key: str, rules: Option<kicad_plot.Drawing>) -> O
 }
 
 priv fn variable(w: Words, key: str, part: Option<u64>, layer: str, depth: u64) -> Option<str> {
+    // Warnings and errors written on a board show in its checks alone.
+    for told in ["ERC_WARNING", "ERC_ERROR", "DRC_WARNING", "DRC_ERROR"] { if key.starts_with(told) { return .Some("") } }
     if key == "LAYER" { return .Some(w.layers.lookup(layer) ?? kicad_plot.layer_title(kicad_plot.layer_number(layer))) }
     if part is .Some(at) { if field_of(w.parts[at], key, w.rules) is .Some(v) { return .Some(fill(w, v, part, layer, depth + 1)) } }
     let cut = key.find(":") ?? key.len()
@@ -222,12 +224,10 @@ priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
 /// The board `src` of the file `path` with its texts filled in, or nothing when none need it.
 pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } { filled_with(src, path, [], ("", "")) }
 
-/// The same, with variables that go before the project's.
-pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str)) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    if !worth_reading(src) { return .None }
-    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+/// What the project of the board at `path` gives its variables, before the board's own.
+priv fn project_words(path: str, defined: [(str, str)], variant: (str, str), expressions: bool) -> Words needs { std.sys.Fs, std.sys.Clock } {
     let w = Words { title: Map.new(), vars: Map.new(), rules: .None, layers: Map.new(), parts: [], path: path.clone(), today: today(), variant: (variant.0.clone(), variant.1.clone()),
-        world: if src.contains("@{") { kicad_cli.plot.world_now() } else { kicad_plot.World {} } }
+        world: if expressions { kicad_cli.plot.world_now() } else { kicad_plot.World {} } }
     let stem = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     if !project.is_empty() {
@@ -241,24 +241,54 @@ pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, st
     for d in defined { w.vars.insert(d.0.clone(), d.1.clone()) }
     for k in ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY"] { w.title.insert(k.clone(), "") }
     for i in 1..10 { w.title.insert("COMMENT$i", "") }
+    w
+}
+
+/// A board's title block.
+priv fn read_title(mut w: Words, src: str, nodes: [kicad_sexpr.Node], i: u64) {
+    for x in [("title", "TITLE"), ("date", "ISSUE_DATE"), ("rev", "REVISION"), ("company", "COMPANY")] {
+        w.title.insert(x.1.clone(), kicad_cli.model.child_arg(src, nodes, i, x.0, 0))
+    }
+    let k = i + 2
+    while k < nodes[i].after {
+        if nodes[k].list && kicad_cli.model.list_head(src, nodes, k) == "comment" {
+            w.title.insert("COMMENT${kicad_cli.model.nth_arg(src, nodes, k, 0)}", kicad_cli.model.nth_arg(src, nodes, k, 1))
+        }
+        k = nodes[k].after
+    }
+}
+
+/// An output path of the board at `path` with its variables filled in: the board's, the project's, then the system's.
+pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !out.contains("$${") { return out.clone() }
+    let w = project_words(path, [], ("", ""), false)
+    let nodes = kicad_sexpr.parse(src) catch { _ => return out.clone() }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if nodes[i].list && kicad_cli.model.list_head(src, nodes, i) == "title_block" { read_title(mut w, src, nodes, i) }
+        i = nodes[i].after
+    }
+    let s = fill(w, out, .None, "", 0)
+    for piece in s.split("$${") {
+        let end = piece.find("}") ?? continue
+        let name = piece[0..end].clone()
+        if std.sys.Env.var(name) is .Some(v) { s = s.replace("$${$name}", v) }
+    }
+    s
+}
+
+/// The same, with variables that go before the project's.
+pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str)) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !worth_reading(src) { return .None }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    let w = project_words(path, defined, variant, src.contains("@{"))
     let old = false
     let part_of: Vec<(u64, u64)> = []
     let i: u64 = 2
     while i < nodes[0].after {
         let kind = if nodes[i].list { kicad_cli.model.list_head(src, nodes, i) } else { "" }
         if kind == "version" { old = kicad_cli.model.parse_i64_loose(kicad_cli.model.nth_arg(src, nodes, i, 0)) < 20200922 }
-        if kind == "title_block" {
-            for x in [("title", "TITLE"), ("date", "ISSUE_DATE"), ("rev", "REVISION"), ("company", "COMPANY")] {
-                w.title.insert(x.1.clone(), kicad_cli.model.child_arg(src, nodes, i, x.0, 0))
-            }
-            let k = i + 2
-            while k < nodes[i].after {
-                if nodes[k].list && kicad_cli.model.list_head(src, nodes, k) == "comment" {
-                    w.title.insert("COMMENT${kicad_cli.model.nth_arg(src, nodes, k, 0)}", kicad_cli.model.nth_arg(src, nodes, k, 1))
-                }
-                k = nodes[k].after
-            }
-        }
+        if kind == "title_block" { read_title(mut w, src, nodes, i) }
         // Boards keep what their project said when they were saved.
         if kind == "property" && w.vars.lookup(kicad_cli.model.nth_arg(src, nodes, i, 0)).is_none() { w.vars.insert(kicad_cli.model.nth_arg(src, nodes, i, 0), kicad_cli.model.nth_arg(src, nodes, i, 1)) }
         if kind == "layers" {
@@ -407,5 +437,16 @@ test "a field of another part is found in either case, and one that is missing i
     provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
         let out = filled(src, "/x/b.kicad_pcb") ?? ""
         assert out.contains(r#""10k <Unresolved: r1:NOPE> <Unresolved: U9:VALUE> ${NOPE}""#)
+    }
+}
+
+test "an output path takes the variables of the board, the project and the system" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("SHELF", "/s")
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/amp.kicad_pro", b"{\"text_variables\":{\"BATCH\":\"7\"}}")?
+        let src = "(kicad_pcb (version 20260901) (title_block (rev \"C\")))"
+        assert output_path("$${SHELF}/$${PROJECTNAME}-$${REVISION}-$${BATCH}-$${NONE}/", src, "/p/amp.kicad_pcb") == "/s/amp-C-7-$${NONE}/"
+        assert output_path("plain", src, "/p/amp.kicad_pcb") == "plain"
     }
 }

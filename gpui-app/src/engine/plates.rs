@@ -6,6 +6,9 @@ use super::*;
 use crate::editors::tools::Plate;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 
+#[path = "board_words.rs"]
+pub(super) mod words;
+
 const SORTS: [(&str, &str); 5] = [("qr", "QR code"), ("microqr", "Micro QR code"), ("datamatrix", "Data Matrix"), ("code39", "Code 39"), ("code128", "Code 128")];
 const LEVELS: [(&str, &str); 4] = [("L", "L (low)"), ("M", "M (medium)"), ("Q", "Q (quartile)"), ("H", "H (high)")];
 const MARGINS: [&str; 4] = ["Margin left", "Margin top", "Margin right", "Margin bottom"];
@@ -18,7 +21,10 @@ pub(crate) fn choices(key: &str) -> Vec<String> {
         "Error correction" => of(&LEVELS),
         "Show text" | "Knockout" | "Border" | "Outer border" | "Header line" | "Row lines" | "Column lines" => vec!["yes".into(), "no".into()],
         "Target shape" => vec!["plus".into(), "x".into()],
-        _ => vec![],
+        _ => {
+            let zone = zone_settings::choices(key);
+            if zone.is_empty() { words::choices(key) } else { zone }
+        }
     }
 }
 /// What to call such an item. The engine only says text or graphic.
@@ -76,7 +82,6 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
     match n.key() {
         "gr_text_box" => {
             add("Text", n.arg(0));
-            add("Text height", n.at(&["effects", "font", "size"]).map(|h| h.arg(0)).unwrap_or_default());
             add("Angle", num(n.get("angle").and_then(|a| a.num(0)).unwrap_or(0.)).text());
             add("Border", flag(n.get("border").is_none() || n.flag("border")));
             add("Width", n.at(&["stroke", "width"]).map(|w| w.arg(0)).unwrap_or_default());

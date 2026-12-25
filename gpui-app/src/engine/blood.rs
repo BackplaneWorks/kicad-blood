@@ -79,6 +79,8 @@ pub(crate) mod ellipses;
 pub mod pivots;
 #[path = "sheet_drag.rs"]
 pub mod sheet_drag;
+#[path = "sheet_pin_slide.rs"]
+pub mod sheet_pin_slide;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]
@@ -91,6 +93,8 @@ pub mod via_stacks;
 pub mod outset;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
+#[path = "zone_settings.rs"]
+mod zone_settings;
 #[path = "zone_shapes.rs"]
 pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
@@ -150,6 +154,8 @@ mod back_annotate;
 pub(crate) mod renew;
 #[path = "pin_swaps.rs"]
 pub(crate) mod pin_swaps;
+#[path = "on_pins.rs"]
+pub mod on_pins;
 #[path = "loose_ends.rs"]
 pub(crate) mod loose_ends;
 #[path = "back_nets.rs"]
@@ -296,6 +302,8 @@ struct Doc {
     points: Vec<kicad_scene_Pt>,
     ids: Vec<u64>,
     pieces: pieces::Pieces,
+    /// The pins of the sheet's symbols, for this revision and copy.
+    known_pins: Option<((u64, Option<(String, String)>), std::sync::Arc<Vec<pin_swaps::Swappable>>)>,
     index: HashMap<u64, usize>,
     stable: HashMap<(u64, u64), u64>,
     strings: Vec<u8>,
@@ -523,7 +531,7 @@ impl Doc {
             self.ids.push(id)
         }
         // Which place is a piece holds as long as no part and no text changed.
-        let same_pieces = calm(&[KB_ITEM_TEXT, KB_ITEM_FIELD, KB_ITEM_FOOTPRINT]);
+        let same_pieces = calm(&[KB_ITEM_TEXT, KB_ITEM_FIELD, KB_ITEM_FOOTPRINT, KB_ITEM_PIN, KB_ITEM_SHEET_PIN, KB_ITEM_SYMBOL, KB_ITEM_SHEET]);
         if !same_pieces {
             self.read_pieces();
         }
@@ -958,9 +966,11 @@ impl Doc {
         }
     }
 
-    fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
+    pub(super) fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
         let project = self.copy().0.to_owned();
-        let config: Value = fs::read(self.folder.join(format!("{project}.kicad_pro"))).ok()
+        let pro_file = self.project_file();
+        let pro_dir = pro_file.parent().unwrap_or(&self.folder);
+        let config: Value = fs::read(&pro_file).ok()
             .and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         let key = if schematic { "schematic" } else { "pcbnew" };
         let name = config[key]["page_layout_descr_file"].as_str().unwrap_or_default();
@@ -973,7 +983,7 @@ impl Doc {
                 Some(reply["worksheet"].as_str()?.to_string())
             })
         } else {
-            let path = self.folder.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
+            let path = pro_dir.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
             path.extension().is_some_and(|x| x=="kicad_wks").then(||fs::read_to_string(path).ok()).flatten()
         };
         let template = source.and_then(|src| sexpr::parse(&src).ok())
@@ -1082,6 +1092,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_LABEL => "label",
         KB_ITEM_FIELD | KB_ITEM_TEXT => "text",
         KB_ITEM_PIN => "pin",
+        KB_ITEM_SHEET_PIN => "sheet_pin",
         KB_ITEM_SHEET => "sheet",
         KB_ITEM_NO_CONNECT => "no_connect",
         KB_ITEM_DIMENSION => "dimension",
@@ -1197,6 +1208,11 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::SwapPlaces { .. } => "Swap",
         Edit::SwapLabels { .. } => "Swap labels",
         Edit::Unfold { .. } => "Unfold from bus",
+        Edit::PutOn { what, .. } => match what {
+            crate::editors::tools::PutOn::Wires { .. } => "Wire pins",
+            crate::editors::tools::PutOn::NoConnects => "No connect pins",
+            crate::editors::tools::PutOn::Labels(_) => "Label pins",
+        },
         Edit::Sheet { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
         Edit::SheetPins { .. } => "Add sheet pins",
@@ -1352,8 +1368,27 @@ impl Session for Doc {
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
     }
-    fn swappable(&mut self) -> R<Vec<pin_swaps::Swappable>> {
-        Doc::swappable(self)
+    fn swappable(&mut self) -> R<std::sync::Arc<Vec<pin_swaps::Swappable>>> {
+        let now = (self.revision(), self.here.clone());
+        if let Some((_, pins)) = self.known_pins.as_ref().filter(|k| k.0 == now) {
+            return Ok(pins.clone());
+        }
+        let pins = std::sync::Arc::new(Doc::swappable(self)?);
+        self.known_pins = Some((now, pins.clone()));
+        Ok(pins)
+    }
+    fn sheet_pin_spots(&mut self) -> R<Vec<(u64, on_pins::PinSpot)>> {
+        Doc::sheet_pin_spots(self)
+    }
+    fn in_place_of_pins(&self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::in_place_of_pins(self, ids)
+    }
+    fn pin_name(&self, id: u64) -> R<String> {
+        let t = self.raw(id)?;
+        Ok(self.text_at(t.name_off, t.name_len)?.to_owned())
+    }
+    fn owner(&self, id: u64) -> R<u64> {
+        Doc::owner(self, id)
     }
     fn free_ends(&mut self) -> R<Vec<loose_ends::LooseEnd>> {
         Doc::free_ends(self)
@@ -1405,8 +1440,12 @@ impl Session for Doc {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
             return Ok(false);
         }
+        let project_changed = self.place.project_file != place.project_file;
         self.place = place;
-        if !self.placed.get() {
+        if project_changed {
+            self.layout = None;
+        }
+        if !project_changed && !self.placed.get() {
             return Ok(false);
         }
         self.refresh().map(|()| true)
@@ -1904,6 +1943,9 @@ impl Session for Doc {
     fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         Doc::copy_out(self, ids, from)
     }
+    fn said(&mut self, ids: &[u64]) -> R<String> {
+        Doc::said(self, ids)
+    }
     fn render(&mut self) -> R<Vec<u8>> {
         self.written_out()
     }
@@ -2100,14 +2142,14 @@ impl Session for Doc {
         {
             return self.apply(actor, &moved);
         }
-        if let Edit::SwapPins { id, pins: [a, b] } = edit {
-            let items = self.swap_two_pins(*id, [a, b])?;
+        if let Edit::SwapPins { id, pins } = edit {
+            let items = self.swap_two_pins(*id, pins)?;
             self.put_items(actor, "Swap pins", items, &[])?;
             return Ok(vec![*id]);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
             let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
-            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
+            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -2210,6 +2252,20 @@ impl Session for Doc {
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
         let t = self.raw(id)?;
+        if pieces::is_piece(id) && self.kind == KB_DOC_SCHEMATIC {
+            let say = |k: &str, v: &str| (k.to_owned(), v.to_owned(), false);
+            let place = [say("X", &mm(t.at_x).to_string()), say("Y", &mm(t.at_y).to_string())];
+            let kind = say("Kind", kind_name(t));
+            let own = if t.kind == KB_ITEM_PIN {
+                let pins = Session::swappable(self)?;
+                let p = pins.iter().find(|p| p.id == Some(id)).ok_or("The pin is not on the sheet")?;
+                vec![kind, say("Symbol", &p.reference), say("Number", &p.number), say("Name", &text_vars::plain(&p.name)), say("Type", &p.kind.replace('_', " "))]
+            } else {
+                let name = text_vars::plain(self.text_at(t.name_off, t.name_len)?);
+                vec![kind, say("Name", &name)]
+            };
+            return Ok(own.into_iter().chain(place).collect());
+        }
         let mut fields: Properties = vec![
             ("Kind".into(), kind_name(t).into(), false),
             (

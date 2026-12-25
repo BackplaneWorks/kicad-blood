@@ -5,15 +5,36 @@ namespace kicad_cli.paths
 // whom the umask lets, as KiCad's are; replacements keep the old file's access bits.
 fn publish(path: str, content: str) -> bool needs { std.sys.Fs } { publish_bytes(path, std.bytes.of_str(content)) }
 
-fn publish_bytes(path: str, content: [u8]) -> bool needs { std.sys.Fs } {
+pub fn publish_bytes(path: str, content: [u8]) -> bool needs { std.sys.Fs } {
     if !ensure_parent(path) { return false }
+    (try replace(path, content, false)).is_ok()
+}
+
+/// Saves a person's document: the old file stands until the new one is on the disk.
+pub fn save_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { replace(path, content, true)? }
+
+/// A generated file, which needs no wait for the disk.
+pub fn put_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { replace(path, content, false)? }
+
+priv fn save_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } { replace(path, std.bytes.of_str(content), true)? }
+
+priv fn replace(named: str, content: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let mode: u32 = 438
+    let path = named.clone()
     if (try std.sys.Fs.lstat(path)).ok() is .Some(old) {
-        // A link or a device is written through, not replaced.
-        if old.kind == .Symlink || old.kind == .Other {
-            let fd = std.sys.Fs.open(path, .Truncate) catch { _ => return false }
-            let written = (try std.sys.Fs.write_all(fd, content)).is_ok()
-            return (try std.sys.Fs.close(move fd)).is_ok() && written
+        let direct = old.kind == .Other
+        if old.kind == .Symlink {
+            // The file a link names is replaced, and the link stays.
+            path = std.sys.Fs.resolve(named) ?? ""
+            if (try std.sys.Fs.lstat(path)).ok() is .Some(aim) && aim.kind == .File { if aim.mode != 0 { mode = aim.mode.to_u32() & 511 } }
+            else { direct = true }
+        }
+        if direct {
+            let fd = std.sys.Fs.open(named, .Truncate)?
+            let written = try std.sys.Fs.write_all(fd, content)
+            std.sys.Fs.close(move fd)?
+            written?
+            return
         }
         if old.kind == .File && old.mode != 0 { mode = old.mode.to_u32() & 511 }
     }
@@ -21,15 +42,18 @@ fn publish_bytes(path: str, content: [u8]) -> bool needs { std.sys.Fs } {
     for i in 0..16 {
         let tmp = join(parent(path), ".export-${seed.0}-${seed.1}-$i")
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) catch {
-            std.sys.IoError { kind, .. } => { if kind == .Exists { continue }; return false }
+            std.sys.IoError { kind, path: at } => { if kind == .Exists { continue }; fail std.sys.IoError { kind, path: at } }
         }
-        let written = (try std.sys.Fs.write_all(fd, content)).is_ok()
-        let closed = (try std.sys.Fs.close(move fd)).is_ok()
-        if written && closed && (try std.sys.Fs.rename(tmp, path)).is_ok() { return true }
+        let written = try std.sys.Fs.write_all(fd, content)
+        if written.is_ok() && durable { written = try std.sys.Fs.sync(fd, .Ordered) }
+        let closed = try std.sys.Fs.close(move fd)
+        if written.is_ok() { written = move closed }
+        if written.is_ok() { written = try std.sys.Fs.rename(tmp, path) }
+        if written.is_ok() { return }
         std.sys.Fs.remove(tmp) ?? ()
-        return false
+        written?
     }
-    false
+    fail std.sys.IoError { kind: .Exists, path: named.clone() }
 }
 
 /// Atomic output for generated text files only. Keep durable writes for user documents.
@@ -47,5 +71,17 @@ test "generated files replace previous output and failed renames leave no tempor
         std.sys.Fs.make_dir_all("/out/dir")?
         assert !publish("/out/dir", "invalid")
         assert std.sys.Fs.list("/out")?.len() == 2
+    }
+}
+
+test "a document is replaced whole, and a failed save leaves it alone" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/d")?
+        save_text("/d/a.kicad_pcb", "one")?
+        save_text("/d/a.kicad_pcb", "two")?
+        assert std.sys.Fs.read_text("/d/a.kicad_pcb")? == "two"
+        std.sys.Fs.make_dir_all("/d/dir")?
+        assert (try save_text("/d/dir", "x")).is_err()
+        assert std.sys.Fs.list("/d")?.len() == 2
     }
 }

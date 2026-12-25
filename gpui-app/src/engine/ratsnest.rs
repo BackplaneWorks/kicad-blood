@@ -212,7 +212,9 @@ impl Doc {
 
     /// Like `hit`, among what `scene` shows.
     pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
-        Ok(self.hits_seen(at, t, scene)?.first().copied())
+        // On a sheet this asks for the symbol, not for its pin.
+        let sheet = self.kind == KB_DOC_SCHEMATIC;
+        Ok(self.hits_seen(at, t, scene)?.into_iter().find(|id| !sheet || !pieces::is_piece(*id)))
     }
     /// All of what `hit_seen` takes the first of, so that a caller can pass over some.
     pub(super) fn hits_seen(&self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
@@ -222,15 +224,25 @@ impl Doc {
             found.extend(self.pieces.of.get(i as usize).copied().filter(|p| *p != 0));
             found.push(id);
         }
+        if self.kind == KB_DOC_SCHEMATIC {
+            self.pins_first(at, &mut found)?;
+        }
         if found.is_empty() && self.kind == KB_DOC_SCHEMATIC {
             found.extend(self.body_at(at, scene));
         }
         Ok(found)
     }
     /// The symbol whose body has `at` in its box, also where nothing is drawn: the one with the nearest middle.
+    /// As in KiCad neither pins nor fields belong to the body.
     fn body_at(&self, at: XY, scene: &Scene) -> Option<u64> {
         let mut bodies: HashMap<u64, [f64; 4]> = HashMap::new();
+        let fields: Vec<i32> = self.layers.iter().filter(|l| l.is_field()).map(|l| l.id).collect();
+        let mut pins = scene.pieces.iter().map(|p| p.0 as usize).peekable();
         for (i, item) in scene.items().iter().enumerate() {
+            while pins.next_if(|p| *p < i).is_some() {}
+            if pins.peek() == Some(&i) || fields.contains(&item.layer) {
+                continue;
+            }
             let symbol = self.index.get(&item.id).and_then(|&k| self.items.get(k)).is_some_and(|t| t.kind == KB_ITEM_SYMBOL);
             if symbol && scene.shows(i) {
                 let b = item.bounds();

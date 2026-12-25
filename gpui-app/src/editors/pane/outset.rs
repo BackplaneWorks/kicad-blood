@@ -31,7 +31,7 @@ pub(super) struct Outsets {
 
 /// As `KiCad` has it where the board says nothing.
 pub(super) fn usual(defaults: &serde_json::Value, layer: &str) -> f64 {
-    let class = text_graphics::class_of(layer);
+    let class = crate::editors::text_style::class_of(layer);
     let plain = match class {
         "silk" | "fab" | "other" => 0.1,
         "copper" => 0.2,

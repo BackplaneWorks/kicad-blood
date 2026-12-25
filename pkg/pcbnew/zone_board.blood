@@ -539,8 +539,10 @@ priv fn flat_fills(b: pcbnew.board.Board, filter: Set<str>, board_clip: Vec<Vec<
                 if other.rule_area || other.teardrop || other.area.len == 0 || pcbnew.geom.gap(b.geo, z.area, other.area, 0).d != 0.0 { continue }
                 if !walled_off(b, idx, id, i) { for path in pcbnew.polygon.all_lobes(outlines(other)) { job.neighbor_outlines.push(path.clone()) } }
             }
-            out.push(ZoneFillResult { uuid: owner.uuid.clone(), layer_name: pcbnew.board.layer_name(lid), layer_id: lid,
-                pours: pcbnew.zone_io.fracture(pcbnew.polygon.fill_flat(job)) })
+            let pours = pcbnew.zone_io.fracture(pcbnew.polygon.fill_flat(job))
+            // KiCad's ZONE::IsIsland returns true unconditionally when GetNetCode() < 1.
+            if owner.net == 0 { for p in mut pours { p.island = true } }
+            out.push(ZoneFillResult { uuid: owner.uuid.clone(), layer_name: pcbnew.board.layer_name(lid), layer_id: lid, pours: move pours })
         }
     }
     out
@@ -1639,9 +1641,19 @@ priv fn emptied_at_first(b: pcbnew.board.Board, done: Vec<RefillDone>, lone: Vec
 /// those that lost or regained some, the lower zones next to them, and in the
 /// `first` round the same for those that lie under a zone of their net.
 /// `winners` is left with the copper that stands.
-priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, done: Vec<RefillDone>, lone: Vec<Vec<bool>>, alone: Vec<bool>, first: bool, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> Vec<u64> {
+priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, mut done: Vec<RefillDone>, lone: Vec<Vec<bool>>, alone: Vec<bool>, first: bool, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> Vec<u64> {
+    let connected: Set<u64> = Set.new()
+    for k in 0..done.len() {
+        if lone[k].contains(false) { let _ = connected.insert(done[k].task.zone_sub) }
+    }
     let changed: Vec<u64> = []
     for k in 0..done.len() {
+        let net0 = b.items[done[k].task.item].net == 0
+        let z = b.zones[done[k].task.zone_sub]
+        let mark_kept = !net0 && !z.teardrop && connected.contains(done[k].task.zone_sub)
+        for i in 0..done[k].pours.len() {
+            done[k].pours[i].island = net0 || (mark_kept && lone[k][i])
+        }
         let one = done[k]
         let dropped = islands_to_drop(b, one, lone[k], alone[k])
         let rings = if dropped.is_empty() { one.rings.clone() } else { without(one, dropped) }
@@ -1780,7 +1792,7 @@ pub fn refill_board_serial(
         for node in search.nodes { found.push(pcbnew.drc.island_contacts(search, node)) }
         let lone = pcbnew.drc.islands_of(search, found)
         if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
-        let redo = settle(b, r, done, lone, alone, round == 0, mut gone, mut layer_winners)
+        let redo = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
         if redo.is_empty() || round == MOST_ROUNDS { break }
         for k in redo {
             let t = done[k].task.clone()
@@ -2034,7 +2046,7 @@ priv fn pour_layers(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<st
         let found = std.tasks.par_map_dynamic(search.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(search, node) })
         let lone = pcbnew.drc.islands_of(search, found)
         if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
-        let redo = settle(b, r, done, lone, alone, round == 0, mut gone, mut layer_winners)
+        let redo = settle(b, r, mut done, lone, alone, round == 0, mut gone, mut layer_winners)
         if redo.is_empty() || round == MOST_ROUNDS { break }
         let fresh = std.tasks.par_map_dynamic(redo, 1, |k: u64| -> RefillDone {
             let t = done[k].task.clone()
@@ -2128,13 +2140,23 @@ pub fn refill_rebuilt(board: pcbnew.board.Board, project: str, dru: str) -> Opti
             let again = pcbnew.drc.island_search(on, r, pourings(on, done))
             let found = std.tasks.par_map_dynamic(again.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(again, node) })
             let lone = pcbnew.drc.islands_of(again, found)
+            let connected: Set<u64> = Set.new()
+            for k in 0..done.len() {
+                if lone[k].contains(false) { let _ = connected.insert(done[k].task.zone_sub) }
+            }
             for k in 0..done.len() {
                 let more = islands_to_drop(on, done[k], lone[k], all.alone[k])
+                let net0 = on.items[done[k].task.item].net == 0
+                let z = on.zones[done[k].task.zone_sub]
+                let mark_kept = !net0 && !z.teardrop && connected.contains(done[k].task.zone_sub)
                 // `done` has lost the earlier islands; count the pieces of the full pour.
                 let at: u64 = 0
                 for i in 0..all.done[k].pours.len() {
                     if all.gone[k].contains(i) { continue }
-                    if nets.contains(on.items[done[k].task.item].net) && more.contains(at) { let _ = all.gone[k].insert(i) }
+                    if nets.contains(on.items[done[k].task.item].net) {
+                        if more.contains(at) { let _ = all.gone[k].insert(i) }
+                        else { all.done[k].pours[i].island = net0 || (mark_kept && lone[k][at]) }
+                    }
                     at += 1
                 }
             }

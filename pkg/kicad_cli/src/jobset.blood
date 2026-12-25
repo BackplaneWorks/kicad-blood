@@ -348,14 +348,11 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
         let layers = j_str_list(settings, "layers")
         if layers.is_empty() { return .Wrong { msg: "At least one layer must be specified" } }
         let mode = or_word(j_str(settings, "gen_mode"), "multi")
-        if mode != "multi" { return .Companion }
-        if !j_bool(settings, "plot_drawing_sheet", true) || !j_bool(settings, "plot_footprint_values", true)
-            || !j_bool(settings, "plot_ref_des", true) || j_bool(settings, "use_drill_origin", false)
-            || j_bool(settings, "fit_page_to_board", false) || every_copper(settings, layers) { return .Companion }
         argv.push("png")
         push_sheet(mut argv, settings)
         push_on(mut argv, settings, [("check_zones", false, "--check-zones")])
-        push_two(mut argv, "-o", join_path(p.dir, p.name))
+        argv.push(if mode == "single" { "--mode-single" } else { "--mode-multi" })
+        push_two(mut argv, "-o", if mode == "single" { file_in(p, "${p.stem}.png") } else { join_path(p.dir, p.name) })
         push_two(mut argv, "--layers", layers)
         if !common.is_empty() { push_two(mut argv, "--common-layers", common) }
         push_two(mut argv, "--drill-shape-opt", drill_word(settings))
@@ -366,7 +363,12 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
         if !j_bool(settings, "antialias", true) { argv.push("--no-antialias") }
         if j_bool(settings, "use_background_color", true) { argv.push("--use-theme-background") }
         push_fab(mut argv, settings)
-        push_on(mut argv, settings, [("mirror", false, "--mirror"), ("negative", false, "--negative"), ("black_and_white", false, "--black-and-white")])
+        push_on(mut argv, settings, [("mirror", false, "--mirror"), ("negative", false, "--negative"), ("black_and_white", false, "--black-and-white"), ("use_drill_origin", false, "--use-drill-origin")])
+        // The command has no word for these; it takes them from a job alone.
+        if !j_bool(settings, "plot_drawing_sheet", true) { argv.push("--exclude-drawing-sheet") }
+        if every_copper(settings, layers) { argv.push("--all-copper-layers") }
+        if !j_bool(settings, "plot_footprint_values", true) { argv.push("--exclude-value") }
+        if !j_bool(settings, "plot_ref_des", true) { argv.push("--exclude-refdes") }
     } else if kind == "pcb_export_stackup" {
         let json = j_str(settings, "output_format") == "json"
         argv.push("stackup")
@@ -625,6 +627,7 @@ priv fn native_type(t: str) -> bool {
         "pcb_export_copper_json" | "pcb_export_ipc2581" | "pcb_export_3d" | "pcb_drc" => true,
         "pcb_export_ps" | "pcb_export_stackup" | "pcb_export_gencad" | "pcb_export_idf" | "pcb_export_stats" | "pcb_export_specctra_dsn" | "pcb_export_bom" => true,
         "sch_erc" | "sch_export_netlist" | "sch_export_bom" | "sch_export_plot_svg" | "sch_export_plot_pdf" | "sch_export_plot_dxf" | "sch_export_plot_ps" | "sch_export_plot_png" => true,
+        "special_copyfiles" => true,
         _ => false,
     }
 }
@@ -634,13 +637,33 @@ priv fn is_known_bridged_type(t: str) -> bool {
     match t {
         "pcb_export_hpgl" | "pcb_export_odb" => true,
         "pcb_render" | "sch_export_plot_hpgl" => true,
-        "special_archive" | "special_copyfiles" | "special_execute" => true,
+        "special_archive" | "special_execute" => true,
         _ => false,
     }
 }
 
 priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: str, stem: str) -> Runs needs { std.sys.Fs } {
     if !native_type(kind) { return if is_known_bridged_type(kind) { .Companion } else { .Wrong { msg: "unknown job type: $kind" } } }
+    if kind == "special_copyfiles" {
+        if !j_bool(settings, "overwrite", true) { return .Companion }
+        let proj_dir = parent_dir(pcb)
+        let raw_src = norm_slashes(j_str(settings, "source"))
+        if raw_src.is_empty() { return .Wrong { msg: "special_copyfiles requires a source path" } }
+        let src = raw_src.replace(r#"${KIPRJMOD}"#, proj_dir).replace(r#"${PROJECTNAME}"#, stem)
+        let raw_dest = norm_slashes(j_str(settings, "dest")).replace(r#"${PROJECTNAME}"#, stem)
+        if src.contains(r#"${"#) || src.contains("$$(") || raw_dest.contains(r#"${"#) || raw_dest.contains("$$(") {
+            return .Companion
+        }
+        if raw_dest.split("/").contains("..") {
+            return .Wrong { msg: "output must stay inside destination: $raw_dest" }
+        }
+        if raw_dest.contains("/") { return .Companion }
+        let resolved_src = if kicad_cli.paths.absolute(src) { src } else { join_path(proj_dir, src) }
+        let dest_rel = if raw_dest.is_empty() { dir.clone() } else { join_path(dir, raw_dest) }
+        let argv: Vec<str> = ["special_copyfiles", "--source", resolved_src, "-o", dest_rel]
+        if j_bool(settings, "zero_copies_error", false) { argv.push("--zero-copies-error") }
+        return .Native { argvs: [argv] }
+    }
     // The jobs that write many files keep a folder.
     let folder = kind == "pcb_export_drill" || kind == "sch_export_plot_svg" || kind == "sch_export_plot_dxf" || kind == "sch_export_plot_ps" || kind == "sch_export_plot_png"
     let name = norm_slashes(j_str(settings, if folder { "output_dir" } else { "output_filename" })).replace(r#"${PROJECTNAME}"#, stem)

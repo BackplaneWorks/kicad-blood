@@ -422,9 +422,6 @@ impl Doc {
                 }
             }
             Form::Polygon { .. } | Form::Zone { .. } => {
-                if matches!(to, Form::Zone { spec } if spec.keepout.is_none()) && !copper(layer) {
-                    return Err("Choose a copper layer for the zone".into());
-                }
                 if let Form::Zone { spec } = to {
                     spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
                 }

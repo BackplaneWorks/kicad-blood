@@ -1,0 +1,236 @@
+namespace kicad_import
+
+// Which zone goes over which, worked out as KiCad's AutoAssignZonePriorities does, and nets for outlines that lie on filled areas.
+
+@derive(Copy)
+struct Frame { left: i64, top: i64, right: i64, bottom: i64 }
+
+fn frame_of(way: [kicad_plot.P]) -> Frame {
+    let f = Frame { left: way[0].x, top: way[0].y, right: way[0].x, bottom: way[0].y }
+    for p in way { f = Frame { left: std.num.min(f.left, p.x), top: std.num.min(f.top, p.y), right: std.num.max(f.right, p.x), bottom: std.num.max(f.bottom, p.y) } }
+    f
+}
+
+fn Frame.meets(f: Frame, o: Frame) -> bool { f.left <= o.right && o.left <= f.right && f.top <= o.bottom && o.top <= f.bottom }
+
+/// Whether a point is within two nanometres of a side.
+fn beside(way: [kicad_plot.P], box: Frame, p: kicad_plot.P) -> bool {
+    if p.x < box.left - 2 || p.x > box.right + 2 || p.y < box.top - 2 || p.y > box.bottom + 2 { return false }
+    let last = way[way.len() - 1]
+    for b in way {
+        let from = last
+        last = b
+        if p.x < std.num.min(from.x, b.x) - 2 || p.x > std.num.max(from.x, b.x) + 2 || p.y < std.num.min(from.y, b.y) - 2 || p.y > std.num.max(from.y, b.y) + 2 { continue }
+        if alike(from, p) || alike(b, p) { return true }
+        let (d, v) = (minus(b, from), minus(p, from))
+        let long = d.x * d.x + d.y * d.y
+        if long == 0 { continue }
+        let t = d.x * v.x + d.y * v.y
+        let near = if t <= 0 { from } else if t >= long { b } else { plus(from, pt(kicad_plot.rescale(t, d.x, long), kicad_plot.rescale(t, d.y, long))) }
+        let off = minus(near, p)
+        if off.x * off.x + off.y * off.y <= 4 { return true }
+    }
+    false
+}
+
+/// KiCad compares the one layer of each; those of several layers have none.
+fn Zone.beds_with(a: Zone, b: Zone) -> bool {
+    let (one, two) = (a.layers.count() == 1, b.layers.count() == 1)
+    if one && two { a.layers.same(b.layers) } else { one == two }
+}
+
+/// Gives every outline without a net that of the areas it shares most corners with, and drops those areas.
+fn Board.match_fills(mut b: Board) {
+    let ways: Vec<Vec<kicad_plot.P>> = []
+    let boxes: Vec<Frame> = []
+    let had: Vec<bool> = []
+    let gone: Vec<bool> = []
+    for z in b.zones { let w = z.rings[0].corners(); boxes.push(frame_of(w)); ways.push(w); had.push(z.net > 0); gone.push(false) }
+    for i in 0..ways.len() {
+        if b.zones[i].net > 0 || b.zones[i].rule { continue }
+        let (most, best): (u64, u64) = (0, 0)
+        let hits: Vec<(u64, u64)> = []
+        let sums: Map<u64, u64> = Map.new()
+        for j in 0..ways.len() {
+            let net = b.zones[j].net
+            if net == 0 || !b.zones[i].beds_with(b.zones[j]) || !boxes[i].meets(boxes[j]) { continue }
+            let n: u64 = 0
+            for p in ways[i] { if beside(ways[j], boxes[j], p) { n += 1 } }
+            for p in ways[j] { if beside(ways[i], boxes[i], p) { n += 1 } }
+            if n > 0 { hits.push((net, j)); sums.insert(net, (sums.lookup(net) ?? 0) + n) }
+        }
+        for h in hits { let n = sums.lookup(h.0) ?? 0; if n > most || (n == most && h.0 < best) { most = n; best = h.0 } }
+        if most == 0 { continue }
+        b.zones[i].net = best
+        for h in hits { if h.0 == best && had[h.1] { gone[h.1] = true } }
+    }
+    let left: Vec<Zone> = []
+    for i in 0..gone.len() { if !gone[i] { left.push(b.zones[i].clone()) } }
+    b.zones = left
+}
+
+fn Zone.whole(z: Zone) -> kicad_plot.PolySet {
+    let one: Vec<Vec<kicad_plot.P>> = []
+    for r in z.rings { one.push(r.points()) }
+    kicad_plot.PolySet { polys: [one] }
+}
+
+fn way_holds(way: [kicad_plot.P], p: kicad_plot.P) -> bool {
+    if way.len() < 3 { return false }
+    let into = false
+    let last = way[0]
+    for i in 1..way.len() + 1 {
+        let (a, b) = (last, way[if i == way.len() { 0 } else { i }])
+        last = b
+        if (a.y >= p.y) != (b.y >= p.y) && p.x - a.x < kicad_plot.rescale(b.x - a.x, p.y - a.y, b.y - a.y) { into = !into }
+    }
+    into
+}
+
+/// Whether a point is in a polygon and in none of its holes.
+fn set_holds(s: kicad_plot.PolySet, p: kicad_plot.P) -> bool {
+    for poly in s.polys {
+        if poly.is_empty() || !way_holds(poly[0], p) { continue }
+        let out = false
+        for k in 1..poly.len() { if way_holds(poly[k], p) { out = true } }
+        if !out { return true }
+    }
+    false
+}
+
+fn turn_sign(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P) -> i64 {
+    let v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+fn sides_meet(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P) -> bool {
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) || std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return false }
+    turn_sign(a, b, c) * turn_sign(a, b, d) <= 0 && turn_sign(c, d, a) * turn_sign(c, d, b) <= 0
+}
+
+fn sets_meet(a: kicad_plot.PolySet, b: kicad_plot.PolySet) -> bool {
+    if set_holds(a, b.polys[0][0][0]) || set_holds(b, a.polys[0][0][0]) { return true }
+    for v in a.polys[0] { for i in 0..v.len() { for w in b.polys[0] { for j in 0..w.len() {
+        if sides_meet(v[i], v[(i + 1) % v.len()], w[j], w[(j + 1) % w.len()]) { return true }
+    } } } }
+    false
+}
+
+fn surface(s: kicad_plot.PolySet) -> f64 {
+    let sum = 0.0
+    for poly in s.polys { for k in 0..poly.len() { let v = twice(poly[k]) / 2.0; if k == 0 { sum += v } else { sum -= v } } }
+    sum
+}
+
+fn chief(mut up: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while up[k] != k { k = up[k] }
+    up[i] = k
+    k
+}
+
+fn ranked(ids: [u64], ranks: [i64]) -> Vec<u64> {
+    let rows: Vec<[i64; 3]> = []
+    for i in ids { rows.push([ranks[i], 0, 0]) }
+    let out: Vec<u64> = []
+    for k in kicad_plot.std_sorted(ids.len(), kicad_plot.SortBy.Rows { rows }) { out.push(ids[k]) }
+    out
+}
+
+/// Which of two zones that overlap goes on top: that with more pads and vias in what they share, or else the smaller one. With how sure that is.
+fn Board.upper(b: Board, i: u64, j: u64, one: kicad_plot.PolySet, two: kicad_plot.PolySet, spots: [(kicad_plot.P, u64, Layers)]) -> Option<(bool, i64, bool)> {
+    let both = one.with(kicad_plot.Joining.Intersect, two)
+    if both.polys.is_empty() { return .None }
+    let shared = b.zones[i].layers.both(b.zones[j].layers).both(ALL_COPPER)
+    let (n, m): (i64, i64) = (0, 0)
+    for s in spots {
+        if s.1 != b.zones[i].net && s.1 != b.zones[j].net { continue }
+        if s.2.both(shared).same(NO_LAYERS) || !set_holds(both, s.0) { continue }
+        if s.1 == b.zones[i].net { n += 1 } else { m += 1 }
+    }
+    let gap = size_of(n - m)
+    if gap == 0 || gap.to_f64() / std.num.max(n, m).to_f64() < 0.20 {
+        let (a, c) = (surface(one), surface(two))
+        if a == c { return .None }
+        return .Some((a < c, gap, true))
+    }
+    .Some((n > m, gap, false))
+}
+
+fn Board.rank_zones(mut b: Board) fails { Broken } {
+    let all: Vec<u64> = []
+    let sets: Vec<kicad_plot.PolySet> = []
+    let boxes: Vec<Frame> = []
+    let ranks: Vec<i64> = []
+    let wild: Vec<bool> = []
+    for z in b.zones {
+        if !z.rule && !z.tear && !z.layers.both(ALL_COPPER).same(NO_LAYERS) { all.push(sets.len()) }
+        boxes.push(frame_of(z.rings[0].corners()))
+        sets.push(z.whole())
+        ranks.push(z.priority)
+        wild.push(z.rings.any({ r => crosses_itself(r.points()) }))
+    }
+    if all.len() < 2 { return }
+    let spots: Vec<(kicad_plot.P, u64, Layers)> = []
+    for f in b.foots { for p in f.pads { spots.push((f.outside(p.at), p.net, p.layers)) } }
+    for v in b.vias {
+        let on = NO_LAYERS
+        for k in copper_of(b.copper) { if (k == B_CU && v.to == B_CU) || (k != B_CU && (k == F_CU || k >= v.from) && (v.from == F_CU || k >= v.from) && (v.to == B_CU || k <= v.to)) { on.put(k) } }
+        spots.push((v.at, v.net, on))
+    }
+    let up: Vec<u64> = []
+    for i in 0..sets.len() { up.push(i) }
+    let edges: Vec<(u64, u64)> = []
+    let rows: Vec<[i64; 3]> = []
+    for x in 0..all.len() { for y in x + 1..all.len() {
+        let (i, j) = (all[x], all[y])
+        if b.zones[i].layers.both(b.zones[j].layers).both(ALL_COPPER).same(NO_LAYERS) || !boxes[i].meets(boxes[j]) { continue }
+        // KiCad cuts outlines into triangles to see whether they meet, and may find none in one that crosses itself.
+        if (wild[i] || wild[j]) && !set_holds(sets[i], sets[j].polys[0][0][0]) && !set_holds(sets[j], sets[i].polys[0][0][0]) && sets_meet(sets[i], sets[j]) { fail broken("") }
+        if b.zones[i].net == b.zones[j].net {
+            if sets_meet(sets[i], sets[j]) { let (p, q) = (chief(mut up, i), chief(mut up, j)); up[q] = p }
+            continue
+        }
+        let .Some(r) = b.upper(i, j, sets[i], sets[j], spots) else { continue }
+        edges.push(if r.0 { (i, j) } else { (j, i) })
+        rows.push([if r.2 { 0 } else { 1 }, r.1, 0])
+    } }
+    if !edges.is_empty() {
+        let under: Vec<Vec<u64>> = []
+        let above: Vec<u64> = []
+        for i in 0..sets.len() { under.push([]); above.push(0) }
+        for k in kicad_plot.std_sorted(edges.len(), kicad_plot.SortBy.Rows { rows }) { let e = edges[k]; under[e.0].push(e.1); above[e.1] += 1 }
+        let queue: Vec<u64> = []
+        for i in all { if above[i] == 0 { queue.push(i) } }
+        queue = ranked(queue, ranks)
+        let order: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        while !queue.is_empty() {
+            let now = queue[0]
+            order.push(now)
+            let _ = seen.insert(now)
+            let rest: Vec<u64> = []
+            for k in 1..queue.len() { rest.push(queue[k]) }
+            for n in ranked(under[now], ranks) { above[n] -= 1; if above[n] == 0 { rest.push(n) } }
+            queue = ranked(rest, ranks)
+        }
+        let rest: Vec<u64> = []
+        for i in all { if !seen.contains(i) { rest.push(i) } }
+        for i in ranked(rest, ranks) { order.push(i) }
+        for k in 0..order.len() { ranks[order[k]] = (order.len() - 1 - k).to_i64() }
+    }
+    let tops: Map<u64, i64> = Map.new()
+    for i in all { let c = chief(mut up, i); tops.insert(c, std.num.max(tops.lookup(c) ?? 0, ranks[i])) }
+    for i in all { b.zones[i].priority = tops.lookup(chief(mut up, i)) ?? 0 }
+}
+
+test "the smaller of two zones goes on top, and those of one net go together" {
+    let b = Board.new()
+    b.copper = 2
+    b.nets = ["", "A", "B"]
+    for z in [(0i64, 100i64, 1u64), (10, 20, 2), (90, 130, 1)] {
+        b.zones.push(Zone { layers: layers_of([F_CU]), net: z.2, rings: [ring_of([pt(z.0, z.0), pt(z.1, z.0), pt(z.1, z.1), pt(z.0, z.1)])], priority: 50 })
+    }
+    b.rank_zones()?
+    assert b.zones[1].priority > b.zones[0].priority && b.zones[0].priority == b.zones[2].priority
+}

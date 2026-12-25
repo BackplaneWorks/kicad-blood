@@ -27,7 +27,8 @@ pub struct TextStyle {
     pub flags: u32
 }
 
-priv const STROKE_UNIT: f64 = 21.0
+/// KiCad multiplies by this fraction; dividing by 21 differs in the last bit.
+priv const STROKE_SCALE: f64 = 1.0 / 21.0
 priv const STROKE_SMALL: f64 = 0.8
 priv const STROKE_SUB_DROP: f64 = 0.15
 priv const STROKE_SUPER_DROP: f64 = -0.35
@@ -121,7 +122,7 @@ priv fn glyph_coord(c: u8) -> f64 { c.to_f64() - 82.0 }
 
 priv fn glyph_advance(g: str) -> f64 {
     if g.len() < 2 { return 0.0 }
-    (glyph_coord(g.byte(1)) - glyph_coord(g.byte(0))) / STROKE_UNIT
+    glyph_coord(g.byte(1)) * STROKE_SCALE - glyph_coord(g.byte(0)) * STROKE_SCALE
 }
 
 priv fn markup_var(name: str) -> u32 {
@@ -141,6 +142,21 @@ priv fn markup_var(name: str) -> u32 {
     0
 }
 
+/// The cosine and sine of an angle in millionths of a degree, to KiCad's last bit.
+priv fn glyph_turn(udeg: i64) -> (f64, f64) {
+    let a = udeg % 360_000_000
+    if a < 0 { a += 360_000_000 }
+    if a % 90_000_000 == 0 { return turn(a) }
+    let half: f64 = 0.70710678118654752440
+    if a % 45_000_000 == 0 {
+        let c: f64 = if a == 45_000_000 || a == 315_000_000 { half } else { 0.0 - half }
+        let s: f64 = if a < 180_000_000 { half } else { 0.0 - half }
+        return (c, s)
+    }
+    let r = a.to_f64() / 1_000_000.0 * (3.141592653589793 / 180.0)
+    (std.f64.cos(r), std.f64.sin(r))
+}
+
 priv struct StrokePen {
     runs: Vec<StrokeRun>
     points: Vec<Pt>
@@ -154,6 +170,12 @@ priv struct StrokePen {
 }
 
 priv fn pen_settle(p: StrokePen, x: f64, y: f64) -> Pt {
+    // Unturned text never leaves its own coordinates: taking the origin off and
+    // putting it back would cost the last bit.
+    if p.c == 1.0 && p.s == 0.0 {
+        let tx = if p.mirror { p.origin.x.to_f64() - (x - p.origin.x.to_f64()) } else { x }
+        return Pt { x: tx.to_i64(), y: y.to_i64() }
+    }
     let lx = x - p.origin.x.to_f64()
     let ly = y - p.origin.y.to_f64()
     if p.mirror { lx = -lx }
@@ -171,7 +193,7 @@ priv fn pen_push_run(mut p: StrokePen, start: u64) {
 
 priv fn pen_ink(mut p: StrokePen, g: str, cur: Pt, w: f64, h: f64) {
     if g.len() < 4 { return }
-    let gx0 = glyph_coord(g.byte(0)) / STROKE_UNIT
+    let gx0 = glyph_coord(g.byte(0)) * STROKE_SCALE
     let tilt = if p.italic { STROKE_ITALIC_TILT } else { 0.0 }
     let run_start = p.points.len()
     let i: u64 = 2
@@ -180,8 +202,8 @@ priv fn pen_ink(mut p: StrokePen, g: str, cur: Pt, w: f64, h: f64) {
             pen_push_run(mut p, run_start)
             run_start = p.points.len()
         } else {
-            let gy = (glyph_coord(g.byte(i + 1)) - 8.0) / STROKE_UNIT * h
-            let gx = (glyph_coord(g.byte(i)) / STROKE_UNIT - gx0) * w - gy * tilt
+            let gy = (glyph_coord(g.byte(i + 1)) - 8.0) * STROKE_SCALE * h
+            let gx = (glyph_coord(g.byte(i)) * STROKE_SCALE - gx0) * w - gy * tilt
             p.points.push(pen_settle(p, cur.x.to_f64() + gx, cur.y.to_f64() + gy))
         }
         i += 2
@@ -212,7 +234,7 @@ priv fn pen_run_cp(mut p: StrokePen, cp: u32, cur: Pt, at_x: i64, w: f64, h: f64
     let out = cur
     if cp == 9 {
         count = (count / 4 + 1) * 4 - 1
-        let to = at_x + p.st.width * count + round(p.st.width.to_f64() * space)
+        let to = ((at_x + p.st.width * count).to_f64() + p.st.width.to_f64() * space).to_i64()
         while p.st.width > 0 && to <= out.x {
             count += 4
             to += p.st.width * 4
@@ -341,7 +363,7 @@ pub fn stroke_text(text: str, at: Pt, style: TextStyle) -> StrokedText {
     } else {
         dy -= tall / 2
     }
-    let (c, s) = turn(style.angle)
+    let (c, s) = glyph_turn(style.angle)
     let p = StrokePen {
         runs: [], points: [], draw: true, origin: at,
         c, s, mirror: style.flags & MIRROR != 0, italic: style.flags & ITALIC != 0, st: style

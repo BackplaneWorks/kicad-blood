@@ -45,6 +45,19 @@ impl KicadBloodPane {
         self.message = Some(format!("{} {}", if cut { "Cut" } else { "Copied" }, count(ids.len())));
         Ok(())
     }
+    /// The words of what is chosen, for other programs.
+    pub(super) fn copy_text(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let _turn = sheet.doc.turn()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        let ids = tools.chosen(&mut pick);
+        if ids.is_empty() {
+            return Err("Select what to copy".into());
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(sheet.doc.said(&ids)?));
+        self.message = Some("Copied as text".into());
+        Ok(())
+    }
     /// What is on the clipboard follows the cursor until a click.
     pub(super) fn paste(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).ok_or("The clipboard is empty")?;

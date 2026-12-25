@@ -232,7 +232,11 @@ fn letters_of_a_footprint_become_a_part_of_it() {
         go(&mut doc, &texts[3..], &Form::Zone { spec: crate::editors::tools::ZoneSpec { keepout: Some(Default::default()), ..Default::default() } }, false).unwrap();
         assert_eq!((parsed(&doc.text().unwrap()).all("zone").count(), part(&mut doc).all("fp_text").count(), part(&mut doc).all("zone").count()), (2, 0, 0));
         doc.undo().unwrap();
-        assert!(go(&mut doc, &texts[3..], &zone, false).is_err());
+        // Silkscreen has zones too, without a net.
+        go(&mut doc, &texts[3..], &zone, false).unwrap();
+        let all = parsed(&doc.text().unwrap());
+        assert_eq!((all.all("zone").count(), all.all("zone").filter(|z| z.get("net").is_some() || z.get("layer").unwrap().arg(0) != "F.SilkS").count(), part(&mut doc).all("fp_text").count()), (2, 0, 0));
+        doc.undo().unwrap();
         assert_eq!(go(&mut doc, &[texts[3], free], &poly, false).unwrap().len(), 3);
         let all = parsed(&doc.text().unwrap());
         assert_eq!((all.all("gr_poly").count(), all.all("gr_text").count(), part(&mut doc).all("fp_text").count(), part(&mut doc).all("fp_poly").count()), (3, 0, 0, 0));

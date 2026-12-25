@@ -20,6 +20,7 @@ pub mod shared;
 pub mod symbol_browser;
 pub mod pin_table;
 pub mod symbol_editor;
+pub mod text_style;
 pub mod tools;
 pub mod tune;
 pub mod via_stacks;

@@ -18,6 +18,7 @@ pub enum FilterCategory {
     Vias,
     Zones,
     Symbols,
+    Pins,
     Wires,
     Labels,
     Graphics,
@@ -34,6 +35,7 @@ impl FilterCategory {
             Self::Vias => "Vias",
             Self::Zones => "Zones",
             Self::Symbols => "Symbols",
+            Self::Pins => "Pins",
             Self::Wires => "Wires & Buses",
             Self::Labels => "Labels",
             Self::Graphics => "Graphics",
@@ -58,6 +60,7 @@ impl FilterCategory {
     pub fn schematic_categories() -> &'static [Self] {
         &[
             Self::Symbols,
+            Self::Pins,
             Self::Wires,
             Self::Labels,
             Self::Graphics,
@@ -121,7 +124,8 @@ impl SelectionFilterState {
             "track" | "arc" => FilterCategory::Tracks,
             "via" => FilterCategory::Vias,
             "zone" => FilterCategory::Zones,
-            "symbol" => FilterCategory::Symbols,
+            "symbol" | "sheet" => FilterCategory::Symbols,
+            "pin" | "sheet_pin" => FilterCategory::Pins,
             "wire" | "bus" | "junction" => FilterCategory::Wires,
             "label" | "global_label" | "hierarchical_label" => FilterCategory::Labels,
             "text" | "fp_text" => FilterCategory::Text,
