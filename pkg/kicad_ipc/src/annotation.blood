@@ -82,24 +82,12 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
         return refuse(ANNOT_NOT_READY, "the schematic is not open")
     }
     let sch_path = s.docs[sch_idx].path.clone()
-    let sch_text = kicad_doc.render(s.docs[sch_idx].src) catch {
-        _ => return refuse(INTERNAL, "the schematic could not be read")
-    }
-    let texts: Map<str, str> = Map.new()
-    texts.insert(sch_path.clone(), move sch_text)
-    let net_text = kicad_cli.netlist.netlist_reply(sch_path, texts) catch {
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let net_text = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", texts, .Some(kicad_cli.erc.library_home())) catch {
         eeschema.erc.BadSheet { .. } => return refuse(BAD, "netlist generation failed")
-    }
-    let pcb_dir = std.path.parent(s.docs[pcb_idx].path) catch { _ => "." }
-    let tmp_net = kicad_cli.paths.join(pcb_dir, ".bp-fwd-annot-${s.jobs}.net")
-    s.jobs += 1
-    kicad_cli.paths.put_bytes(tmp_net, std.bytes.of_str(net_text)) catch {
-        _ => return refuse(INTERNAL, "failed to stage netlist for forward annotation")
     }
     let settings = part(body, 3)
     let imp = std.bytes.Bytes.new()
-    put_message_bytes(mut imp, 1, board_spec)
-    put_text(mut imp, 2, tmp_net)
     if uint(settings, 2) != 0 { put_bool(mut imp, 3, true) } // dry_run
     let mm = uint(settings, 1)
     if mm != 0 { put_uint(mut imp, 4, mm) } // match_mode
@@ -108,17 +96,9 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
     if uint(settings, 5) != 0 { put_bool(mut imp, 7, true) } // transfer_groups
     if uint(settings, 6) != 0 { put_bool(mut imp, 8, true) } // override_locks
 
-    let rep = import_netlist(mut s.docs[pcb_idx], c, imp.view_of())
-    let _ = try std.sys.Fs.remove(tmp_net)
+    let rep = import_netlist_text(mut s.docs[pcb_idx], c, imp.view_of(), net_text, "unable to handle schematic netlist")
     if rep.code != OK { return rep }
     good("kiapi.common.commands.ForwardAnnotationResponse", move rep.body)
-}
-
-priv fn put_message_bytes(mut out: std.bytes.Bytes, field: u64, raw: [u8]) {
-    if raw.len() == 0 { return }
-    push_varint(mut out, (field << 3) | 2)
-    push_varint(mut out, raw.len())
-    out.push_bytes(raw)
 }
 
 priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
@@ -212,9 +192,8 @@ priv fn dispatch_annotation(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
 }
 
-test "UpdateSchematicFromBoard back-annotates footprint and value and enforces open-document guards" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
-        let sch = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001")
+priv fn annotation_fixture() needs { std.sys.Fs } {
+    let sch = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001")
   (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (in_bom yes) (on_board yes) (dnp no)
     (uuid "00000000-0000-4000-8000-000000000100")
     (property "Reference" "R1" (at 0 0 0))
@@ -222,7 +201,7 @@ test "UpdateSchematicFromBoard back-annotates footprint and value and enforces o
     (property "Footprint" "Resistor_SMD:R_0603" (at 0 0 0))
   )
 )"#
-        let pcb = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+    let pcb = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
   (general (thickness 1.6))
   (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user))
   (net 0 "")
@@ -232,9 +211,50 @@ test "UpdateSchematicFromBoard back-annotates footprint and value and enforces o
     (property "Value" "4.7k" (at 0 0 0) (layer "F.Fab"))
   )
 )"#
-        std.sys.Fs.make_dir_all("/p") ?? ()
-        std.sys.write_text("/p/a.kicad_sch", sch) ?? ()
-        std.sys.write_text("/p/a.kicad_pcb", pcb) ?? ()
+    std.sys.Fs.make_dir_all("/p") ?? ()
+    std.sys.write_text("/p/a.kicad_sch", sch) ?? ()
+    std.sys.write_text("/p/a.kicad_pcb", pcb) ?? ()
+}
+
+test "UpdateBoardFromSchematic previews and applies the live schematic without staging a file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        annotation_fixture()
+        let s = server("human")
+        assert preload(mut s, "/p/a.kicad_sch").is_none()
+        assert preload(mut s, "/p/a.kicad_pcb").is_none()
+        let original = kicad_doc.render(s.docs[1].src)?
+        let sentinel = "/p/.bp-fwd-annot-${s.jobs}.net"
+        std.sys.write_text(sentinel, "keep")?
+        std.sys.Fs.remove("/p/a.kicad_sch")?
+        let call = Call { kind: "kiapi.common.commands.UpdateBoardFromSchematic", client: "agent:one", actor: "agent:one", arrived: 0, now: 1 }
+        for dry in [true, false] {
+            let board = std.bytes.Bytes.new()
+            put_uint(mut board, 1, DOC_PCB)
+            put_text(mut board, 4, "a.kicad_pcb")
+            let sheet = std.bytes.Bytes.new()
+            put_uint(mut sheet, 1, DOC_SCH)
+            put_text(mut sheet, 4, "a.kicad_sch")
+            let settings = std.bytes.Bytes.new()
+            put_bool(mut settings, 2, dry)
+            let req = std.bytes.Bytes.new()
+            put_message(mut req, 1, board)
+            put_message(mut req, 2, sheet)
+            put_message(mut req, 3, settings)
+            let rep = handle_update_board_from_schematic(mut s, call, req.view_of())
+            assert rep.code == OK
+            assert uint(rep.body.view_of(), 1) == 0
+            assert text(rep.body.view_of(), 4).contains("R1")
+            assert std.sys.Fs.read_text(sentinel)? == "keep"
+            let updated = kicad_doc.render(s.docs[1].src)?
+            if dry { assert updated == original }
+            else { assert updated.contains("10k") && !updated.contains("4.7k") }
+        }
+    }
+}
+
+test "UpdateSchematicFromBoard back-annotates footprint and value and enforces open-document guards" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        annotation_fixture()
         let s = server("human")
         assert preload(mut s, "/p/a.kicad_sch").is_none()
 
