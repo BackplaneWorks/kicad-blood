@@ -25,22 +25,21 @@ fn marker(mut c:kicad_plot.Canvas, x:i64,y:i64,d:i64, index:u64) {
     if mask & 64 != 0 { c.circle(mp(x,y),2*r,false,w) }
 }
 
+// The outline of a slot, upright and then turned: a side, the arc at its foot, the other side, the arc on top.
 fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit,ox:i64,oy:i64) {
-    let dx = (h.x2_nm-h.x1_nm).to_f64()
-    let dy = (h.y2_nm-h.y1_nm).to_f64()
-    let len = std.f64.sqrt(dx*dx+dy*dy)
-    if len == 0.0 { return }
-    let r = (h.diam_nm/2).to_f64()
-    let u = kicad_plot.near(dy*r/len)
-    let v = kicad_plot.near(-dx*r/len)
-    let a = mp(h.x1_nm-ox,h.y1_nm-oy)
-    let b = mp(h.x2_nm-ox,h.y2_nm-oy)
-    let angle = kicad_plot.bearing(dy,-dx)
+    let (w,l,turn) = if h.wide > h.high { (h.high,h.wide,h.turn+90.0) } else { (h.wide,h.high,h.turn) }
+    let half = (l-w)/2
+    let r = w/2
+    let pts:Vec<kicad_plot.P> = []
+    for p in [mp(-r,-half),mp(-r,half),mp(0,half),mp(r,half),mp(r,-half),mp(0,-half)] {
+        let q = kicad_plot.spin_about(p,mp(0,0),turn)
+        pts.push(mp(q.x+h.x-ox,q.y+h.y-oy))
+    }
     c.pen.width = 100000
-    c.line(mp(a.x-u,a.y-v),mp(b.x-u,b.y-v))
-    c.arc(kicad_plot.real(b),r,angle,180.0,false,100000)
-    c.line(mp(b.x+u,b.y+v),mp(a.x+u,a.y+v))
-    c.arc(kicad_plot.real(a),r,angle,-180.0,false,100000)
+    c.line(pts[0],pts[1])
+    c.arc(kicad_plot.real(pts[2]),r.to_f64(),-turn,180.0,false,100000)
+    c.line(pts[3],pts[4])
+    c.arc(kicad_plot.real(pts[5]),r.to_f64(),-turn,-180.0,false,100000)
 }
 
 // KiCad approximates each quarter with half-length end segments.
@@ -216,48 +215,70 @@ fn caption(t:DrillTool) -> str {
     "${mm}mm / $inch\" ($counts$more)$plating"
 }
 
-fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes {
+fn map_page(b:kicad_cli.model.BoardModel,holes:Holes,name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes needs { std.sys.Clock } {
     let pdf = ext == "pdf"
     let actual = ext == "dxf" || ext == "gbr"
+    // These take the board as it lies.
+    let flat = actual || ext == "ps"
     let edges = kicad_cli.ipc2581.edges_only(b)
     let bb = edges_box(b,edges)
+    if !bb.valid { bb = kicad_cli.model.BBox { valid:true,min_x:0,min_y:0,max_x:0,max_y:0 } }
     let w = (bb.max_x-bb.min_x).to_f64()
     let h = (bb.max_y-bb.min_y).to_f64()
-    if w <= 0.0 || h <= 0.0 { return std.bytes.Bytes.new() }
-    let scale = std.f64.min(3.0,std.f64.min(277002200.0/w,116004320.0/h))
-    let x = kicad_plot.near((bb.min_x+bb.max_x).to_f64()*0.5-148501100.0/scale)
-    let y = kicad_plot.near((bb.min_y+bb.max_y).to_f64()*0.5-63002160.0/scale)
+    let scale = 3.0
+    if w > 0.0 { scale = std.f64.min(scale,277002200.0/w) }
+    if h > 0.0 { scale = std.f64.min(scale,116004320.0/h) }
+    let off = mp(kicad_plot.near(((bb.min_x+bb.max_x)/2).to_f64()-148501100.0/scale),kicad_plot.near(((bb.min_y+bb.max_y)/2).to_f64()-63002160.0/scale))
+    // The foot of the page. KiCad sets it against places on the board.
+    let foot = (200007200.0/std.f64.min(scale,1.0)).to_i64()
     if actual {
         scale = 1.0
-        // Round Newstroke vertices in board space before moving the origin.
-        x = 0
-        y = 0
+        foot = 0
     }
-    let c = kicad_plot.Canvas.new(1000000.0/scale)
+    let (x,y) = if flat { (0i64,0i64) } else { (off.x,off.y) }
+    let c = kicad_plot.Canvas.new(if flat { 1000000.0 } else { 1000000.0/scale })
     outline(mut c,edges,(b.footprints.len()+1)*1099511627776,x,y,ext,actual)
+    for a in holes.hits {
+        marker(mut c,a.x-x,a.y-y,a.diam_nm,a.tool)
+        if a.is_slot { slot_outline(mut c,a,x,y) }
+    }
     let factor = std.f64.min(1.0,1.0/scale)
-    let size = kicad_plot.near(2000000.0*factor)
-    let thick = kicad_plot.near(200000.0*factor)
+    let tall = 2000000.0*factor
+    let size = kicad_plot.near(tall)
+    let thick = kicad_plot.near(tall/10.0)
     let step = size+thick
-    let tx = bb.min_x+size-x
-    let ty = bb.max_y+step-y
+    let tx = kicad_plot.near(bb.min_x.to_f64()+tall)
+    let ty = bb.max_y+step
+    let widest = 0i64
     let black = kicad_plot.rgb(0,0,0)
-    c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx,ty),w:size,h:size,hjust:-1 },black,thick)
+    c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx-x,ty-y),w:size,h:size,hjust:-1 },black,thick)
     for i in 0..holes.tools.len() {
         let tool = holes.tools[i]
-        for a in holes.hits {
-            if a.tool != i { continue }
-            marker(mut c,a.x-x,a.y-y,a.diam_nm,i)
-            if a.is_slot { slot_outline(mut c,a,x,y) }
-        }
         ty += step
+        if foot != 0 && ty+step > foot {
+            ty = bb.max_y+step
+            tx += widest+10000000
+            widest = 0
+        }
         let d = kicad_plot.low(size,tool.diam_nm)
-        marker(mut c,tx-size-d/2,ty+size,d,i)
-        c.text(kicad_plot.Label { text:caption(tool), at:mp(tx,ty+size),w:size,h:size,hjust:-1 },black,thick)
-        step = kicad_plot.high(kicad_plot.near((2000000.0*factor+thick.to_f64())*1.2),
-            d+thick+(1000000.0/scale).to_i64())
+        let row = kicad_plot.near(ty.to_f64()+tall)
+        marker(mut c,kicad_plot.near(tx.to_f64()-tall-d.to_f64()/2.0)-x,row-y,d,i)
+        let said = caption(tool)
+        c.text(kicad_plot.Label { text:said.clone(), at:mp(tx-x,row-y),w:size,h:size,hjust:-1 },black,thick)
+        step = kicad_plot.near((tall+thick.to_f64())*1.2)
+        let least = d.to_f64()+1000000.0/scale+thick.to_f64()
+        if step.to_f64() < least { step = least.to_i64() }
+        widest = kicad_plot.high(widest,(said.len().to_f64()*(tall+thick.to_f64())).to_i64()+d)
     }
-    if actual || ext == "ps" { return map_formats(c,b,ext,options.inches && !options.gerber,actual && options.plot_origin,date) }
+    if ext == "ps" {
+        c.view = kicad_plot.View { off,scale,mirror:false }
+        let sheet = kicad_plot.PsPage { creator:"PCBNEW",date:kicad_cli.plot.today_in_words(),number:"1",paper:"A4",w:11693.0,h:8268.0,line:200000,stretch:kicad_plot.PF { x:1.0,y:1.0 } }
+        let font = kicad_plot.Font.new()
+        return kicad_plot.write_ps(c,sheet,mut font) catch { _ => std.bytes.Bytes.new() }
+    }
+    if actual && options.plot_origin { c.view.off = mp(b.aux_x,b.aux_y) }
+    if ext == "dxf" { return kicad_cli.plot.flat_dxf(plain_strokes(c),options.inches && !options.gerber) }
+    if ext == "gbr" { return gerber_map(c,b) }
     let font = kicad_plot.Font.new()
     if pdf {
         let info = kicad_plot.PdfInfo { creator:"PCBNEW",title:name.clone(),

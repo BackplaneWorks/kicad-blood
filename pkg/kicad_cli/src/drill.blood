@@ -63,6 +63,10 @@ struct DrillHit {
     x2_nm: i64
     y2_nm: i64
     is_slot: bool = false
+    /// Both sizes of the hole, and how it is turned in degrees.
+    wide: i64 = 0
+    high: i64 = 0
+    turn: f64 = 0.0
     front: kicad_cli.model.Machining = kicad_cli.model.Machining {}
     back: kicad_cli.model.Machining = kicad_cli.model.Machining {}
     /// How deep a backdrill goes.
@@ -186,7 +190,7 @@ fn holes_of(board: kicad_cli.model.BoardModel, s: Span, plating: Plating, plot_o
                     match p.fabrication { "pad_prop_castellated" => HoleUse.Castellated, "pad_prop_pressfit" => HoleUse.PressFit, _ => HoleUse.Pad }
                 }
                 hits.push(DrillHit {
-                    use, bare, diam_nm: kicad_plot.low(w, h), x: p.x, y: p.y, x1_nm: p.x - arm.x, y1_nm: p.y - arm.y, x2_nm: p.x + arm.x, y2_nm: p.y + arm.y, is_slot: slot
+                    use, bare, diam_nm: kicad_plot.low(w, h), x: p.x, y: p.y, x1_nm: p.x - arm.x, y1_nm: p.y - arm.y, x2_nm: p.x + arm.x, y2_nm: p.y + arm.y, is_slot: slot, wide: w, high: h, turn: p.angle_mdeg.to_f64() * 0.001
                     source: fi,
                 })
             }
@@ -564,16 +568,30 @@ fn Flashes.put(mut f: Flashes, h: DrillHit, wide: i64, attr: str, part: str, pre
     f.active = code
 }
 
-fn gerber_text(board: kicad_cli.model.BoardModel, f: Flashes, function: str, precision: u64) -> str {
-    let out = std.bytes.Bytes.new()
+fn origin_key(v: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex((v + 4294967296).to_u64() & 4294967295, 1, .Lower)
+    b.into_str_lossy()
+}
+
+/// The top of a Gerber file down to its list of apertures; `function` is a whole line.
+fn gerber_head(board: kicad_cli.model.BoardModel, function: str, precision: u64) -> str needs { std.sys.Clock } {
+    let (now, ahead) = stamps()
     let rev = if board.revision.is_empty() { "rev?" } else { kicad_cli.gerber.project_field(board.revision) }
-    out.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,10.99.0-bp.17.4*%\n")
+    let same = if board.plot_aux_origin && board.aux_x != 0 && board.aux_y != 0 { "PX${origin_key(board.aux_x)}PY${origin_key(board.aux_y)}" } else { "Original" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,10.99.0-bp.17.4*%\n%TF.CreationDate,$now$ahead*%\n")
     out.push_str("%TF.ProjectId,${kicad_cli.gerber.project_field(board.name)},${kicad_cli.gerber.project_guid(board.name)},$rev*%\n")
-    out.push_str("%TF.SameCoordinates,Original*%\n")
-    out.push_str(function)
-    out.push_str("%TF.FilePolarity,Positive*%\n%FSLAX4${precision}Y4${precision}*%\n")
+    out.push_str("%TF.SameCoordinates,$same*%\n$function%TF.FilePolarity,Positive*%\n%FSLAX4${precision}Y4${precision}*%\n")
     out.push_str("G04 Gerber Fmt 4.$precision, Leading zero omitted, Abs format (unit mm)*\n")
+    out.push_str("G04 Created by KiCad (PCBNEW 10.99.0-bp.17.4) date ${now[0..10]} ${now[11..19]}*\n")
     out.push_str("%MOMM*%\n%LPD*%\nG01*\nG04 APERTURE LIST*\n")
+    out.into_str_lossy()
+}
+
+fn gerber_text(board: kicad_cli.model.BoardModel, f: Flashes, function: str, precision: u64) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(gerber_head(board, function, precision))
     out.push_bytes(f.apertures.view_of())
     out.push_str("G04 APERTURE END LIST*\n")
     out.push_bytes(f.body.view_of())
@@ -583,7 +601,7 @@ fn gerber_text(board: kicad_cli.model.BoardModel, f: Flashes, function: str, pre
 
 fn fresh_flashes() -> Flashes { Flashes { apertures: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), codes: Map.new() } }
 
-fn gerber_holes(board: kicad_cli.model.BoardModel, holes: Holes, s: Span, plating: Plating, precision: u64) -> str {
+fn gerber_holes(board: kicad_cli.model.BoardModel, holes: Holes, s: Span, plating: Plating, precision: u64) -> str needs { std.sys.Clock } {
     let f = fresh_flashes()
     let (slots, rounds) = (false, false)
     for h in holes.hits {
@@ -597,7 +615,7 @@ fn gerber_holes(board: kicad_cli.model.BoardModel, holes: Holes, s: Span, platin
 }
 
 // The vias a protection covers; nothing where it covers none.
-fn gerber_cover(board: kicad_cli.model.BoardModel, hits: [DrillHit], c: Cover, precision: u64) -> Option<str> {
+fn gerber_cover(board: kicad_cli.model.BoardModel, hits: [DrillHit], c: Cover, precision: u64) -> Option<str> needs { std.sys.Clock } {
     let f = fresh_flashes()
     for h in hits {
         if !h.of_via() || h.use == .ViaBackdrill { continue }
@@ -609,7 +627,7 @@ fn gerber_cover(board: kicad_cli.model.BoardModel, hits: [DrillHit], c: Cover, p
 }
 
 /// Every Gerber drill file, and those of the vias' protection.
-pub fn gerbers(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> Vec<(str, str)> {
+pub fn gerbers(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> Vec<(str, str)> needs { std.sys.Clock } {
     let files: Vec<(str, str)> = []
     let count = board.copper_layers
     let sided: Vec<DrillHit> = []
