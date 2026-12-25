@@ -66,6 +66,36 @@ def compare_case(name, blood_cli, kicad_cli, args_fn):
         return diffs
 
 
+def compare_merge(blood_cli, kicad_cli, pcb, sch):
+    with tempfile.TemporaryDirectory(prefix="proj_imp_merge_") as td:
+        d_b = os.path.join(td, "blood")
+        d_k = os.path.join(td, "kicad")
+        os.makedirs(d_b)
+        os.makedirs(d_k)
+        env_b = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+        for cli, env, d in [(blood_cli, env_b, d_b), (kicad_cli, os.environ, d_k)]:
+            r0 = run_one(cli, env, d, ["-o", os.path.join(d, "m"), pcb])
+            if r0.returncode != 0:
+                return [f"seed pcb import failed: rc={r0.returncode}"]
+            p = os.path.join(d, "m.kicad_pro")
+            j = json.load(open(p))
+            j["text_variables"]["CUSTOM_VAR"] = "keep_me"
+            json.dump(j, open(p, "w"), indent=2)
+        rb = run_one(blood_cli, env_b, d_b, ["-o", os.path.join(d_b, "m"), sch])
+        rk = run_one(kicad_cli, os.environ, d_k, ["-o", os.path.join(d_k, "m"), sch])
+        diffs = []
+        if rb.returncode != rk.returncode:
+            diffs.append(f"rc: blood={rb.returncode} kicad={rk.returncode}")
+        jb = norm_pro(json.load(open(os.path.join(d_b, "m.kicad_pro"))))
+        jk = norm_pro(json.load(open(os.path.join(d_k, "m.kicad_pro"))))
+        for key in ("text_variables", "boards", "sheets"):
+            if jb.get(key) != jk.get(key):
+                diffs.append(f"m.kicad_pro[{key}]: blood={jb.get(key)} kicad={jk.get(key)}")
+        if jb.get("schematic", {}).get("top_level_sheets") != jk.get("schematic", {}).get("top_level_sheets"):
+            diffs.append("m.kicad_pro[schematic.top_level_sheets] differs")
+        return diffs
+
+
 def main():
     if len(sys.argv) < 3:
         print("Usage: project_import_diff.py <BLOOD_KICAD_CLI> <QA_DATA_DIR> [KICAD_CLI]", file=sys.stderr)
@@ -78,6 +108,8 @@ def main():
     pcb_geda = os.path.join(qa, "pcbnew/plugins/geda/goodfet50.pcb")
     bad_sch = os.path.join(qa, "eeschema/io/geda/legacy_kicad.sch")
     sch_eagle_multi = os.path.join(qa, "eeschema/io/eagle/eagle-import-testfile.sch")
+    sch_pcad = os.path.join(qa, "eeschema/io/pcad/pcad_feature_test.sch")
+    pcb_easy_std = os.path.join(qa, "pcbnew/plugins/easyeda/PCB_PCB_ESP32-PICO-D4 smart watch_2023-09-02.json")
 
     cases = [
         ("geda_sch_only", lambda d: ["-o", os.path.join(d, "demo"), sch_geda]),
@@ -85,6 +117,8 @@ def main():
         ("geda_pair_pcb_first", lambda d: ["-o", os.path.join(d, "both"), pcb_geda, sch_geda]),
         ("geda_pair_sch_first", lambda d: ["-o", os.path.join(d, "both"), sch_geda, pcb_geda]),
         ("eagle_multi_root", lambda d: ["-o", os.path.join(d, "check"), sch_eagle_multi]),
+        ("pcad_hier_names", lambda d: ["-o", os.path.join(d, "check"), sch_pcad]),
+        ("easyeda_std_pcb", lambda d: ["-o", os.path.join(d, "eb"), pcb_easy_std]),
         ("dot_in_stem", lambda d: ["-o", os.path.join(d, "my.v1"), sch_geda]),
         ("pro_ext_stripped", lambda d: ["-o", os.path.join(d, "my.kicad_pro"), sch_geda]),
         ("default_cwd_stem", lambda d: [sch_geda]),
@@ -94,6 +128,7 @@ def main():
     ]
 
     failed = 0
+    total = len(cases) + 1
     for name, fn in cases:
         diffs = compare_case(name, blood_cli, kicad_cli, fn)
         if diffs:
@@ -103,7 +138,15 @@ def main():
                 print(f"  {df}")
         else:
             print(f"SAME    {name}")
-    print(f"{len(cases) - failed} same, {failed} differ of {len(cases)}")
+    mdiffs = compare_merge(blood_cli, kicad_cli, pcb_geda, sch_geda)
+    if mdiffs:
+        failed += 1
+        print("DIFFERS existing_pro_merge:")
+        for df in mdiffs:
+            print(f"  {df}")
+    else:
+        print("SAME    existing_pro_merge")
+    print(f"{total - failed} same, {failed} differ of {total}")
     return 1 if failed else 0
 
 

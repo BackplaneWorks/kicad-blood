@@ -21,6 +21,11 @@ fn full_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     kicad_cli.paths.normalize(kicad_cli.paths.join(kicad_cli.paths.from_root(if folder.is_empty() { "." } else { folder }), kicad_cli.paths.leaf(p)))
 }
 
+fn is_easyeda_std_pcb(data: [u8]) -> bool {
+    let head = std.text.from_utf8_slice(data[0..std.num.min(data.len(), 4096)]) ?? return false
+    head.contains("\"docType\":\"3\"") || head.contains("\"docType\": \"3\"") || head.contains("\"docType\":3") || head.contains("\"docType\": 3")
+}
+
 fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
     let low = kicad_cli.import_job.lower(path)
     if low.ends_with(".kicad_pcb") || low.ends_with(".kicad_sch") || low.ends_with(".kicad_pro") { return PcbProbe.No }
@@ -43,7 +48,8 @@ fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
         if low.ends_with(".epro") || low.ends_with(".epro2") || low.ends_with(".zip") { return PcbProbe.Bridge }
         if low.ends_with(".json") {
             if kicad_import.is_sch_easyeda(path, data) { return PcbProbe.No }
-            return PcbProbe.Bridge
+            if is_easyeda_std_pcb(data) { return PcbProbe.Yes }
+            return PcbProbe.No
         }
     }
     if low.ends_with(".asc") || low.ends_with(".pcb") {
@@ -117,6 +123,106 @@ fn render_pro(pro_leaf: str, boards: [(str, str)], sheets: [kicad_cli.sch_import
 
 fn render_prl(prl_leaf: str) -> str {
     PRL_TEMPLATE.replace("__PRL_FILE__", json_str(prl_leaf))
+}
+
+fn json_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+fn format_json(v: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => out.push_str(json_str(value)),
+        .List { items } => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_str("[\n")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",\n") }
+                json_indent(mut out, depth + 1)
+                format_json(items[i], depth + 1, mut out)
+            }
+            out.push_str("\n")
+            json_indent(mut out, depth)
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push_str("{}"); return }
+            out.push_str("{\n")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(",\n") }
+                json_indent(mut out, depth + 1)
+                out.push_str("${json_str(keys[i])}: ")
+                format_json(values[i], depth + 1, mut out)
+            }
+            out.push_str("\n")
+            json_indent(mut out, depth)
+            out.push_str("}")
+        }
+    }
+}
+
+fn jlist(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for x in items { b.push(x.clone()) }
+    std.json.Value.List { items: b }
+}
+
+fn jobj(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let ks = std.buf.new<str>()
+    let vs = std.buf.new<std.json.Value>()
+    for (k, v) in pairs { ks.push(k.clone()); vs.push(v.clone()) }
+    std.json.Value.Object { keys: ks, values: vs }
+}
+
+fn obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let nk = std.buf.new<str>()
+    let nv = std.buf.new<std.json.Value>()
+    let found = false
+    for i in 0..keys.len() {
+        nk.push(keys[i].clone())
+        if keys[i] == key { nv.push(val.clone()); found = true }
+        else { nv.push(values[i].clone()) }
+    }
+    if !found { nk.push(key.clone()); nv.push(val.clone()) }
+    std.json.Value.Object { keys: nk, values: nv }
+}
+
+fn merge_existing_pro(existing: str, boards: [(str, str)], sheets: [kicad_cli.sch_import.ProjectSheet], have_board: bool, have_sch: bool) -> Option<str> {
+    let root = std.json.Value.parse(existing) catch { _ => return .None }
+    if have_board {
+        let barr = std.buf.new<std.json.Value>()
+        for b in boards {
+            barr.push(jlist([std.json.Value.Str { value: b.0.clone() }, std.json.Value.Str { value: b.1.clone() }]))
+        }
+        root = obj_set(root, "boards", std.json.Value.List { items: barr })
+    }
+    if have_sch {
+        let sarr = std.buf.new<std.json.Value>()
+        let tarr = std.buf.new<std.json.Value>()
+        for sh in sheets {
+            sarr.push(jlist([std.json.Value.Str { value: sh.uuid.clone() }, std.json.Value.Str { value: sh.name.clone() }]))
+            if sh.top {
+                tarr.push(jobj([
+                    ("filename", std.json.Value.Str { value: sh.file.clone() }),
+                    ("name", std.json.Value.Str { value: sh.name.clone() }),
+                    ("uuid", std.json.Value.Str { value: sh.uuid.clone() }),
+                ]))
+            }
+        }
+        root = obj_set(root, "sheets", std.json.Value.List { items: sarr })
+        let sch_obj = match root.get_view("schematic") {
+            .Some(s) => obj_set(s.clone(), "top_level_sheets", std.json.Value.List { items: tarr }),
+            .None => jobj([("top_level_sheets", std.json.Value.List { items: tarr })]),
+        }
+        root = obj_set(root, "schematic", sch_obj)
+    }
+    let out = std.bytes.Bytes.new()
+    format_json(root, 0, mut out)
+    out.push_str("\n")
+    .Some(out.into_str_lossy())
 }
 
 fn validate_layer_map(v: std.json.Value, file: str) -> Option<str> {
@@ -200,9 +306,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let sch_leaf = "$stem.kicad_sch"
     let sch_path = kicad_cli.paths.join(dir, sch_leaf)
 
-    // Preserve existing projects' settings and links by delegating merges to KiCad before writing anything.
-    if (try std.sys.Fs.stat(pro_path)).ok().is_some() || (try std.sys.Fs.stat(prl_path)).ok().is_some() {
-        return 254
+    let existing_pro = std.sys.Fs.read_text(pro_path) catch { _ => "" }
+    let has_existing_prl = (try std.sys.Fs.stat(prl_path)).ok().is_some()
+    if !existing_pro.is_empty() {
+        let _ = std.json.Value.parse(existing_pro) catch { _ => return 254 }
     }
 
     if !dir.is_empty() {
@@ -250,8 +357,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         if !have_sch {
             let sargs: Vec<str> = ["-o", sch_path.clone(), raw_in.clone()]
             let (src, meta) = kicad_cli.sch_import.run_project(sargs.view_of())
-            if src == 254 { return 254 }
-            if src == 0 {
+            if src == 254 {
+                if accepted {
+                    kicad_cli.import_job.say("No schematic importer recognizes the file format of '$raw_in'\n")
+                } else {
+                    return 254
+                }
+            } else if src == 0 {
                 have_sch = true
                 sch_sheets = move meta
                 accepted = true
@@ -303,13 +415,19 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                 sheets.push(kicad_cli.sch_import.ProjectSheet { file: sch_leaf.clone(), name: "", uuid: suid, top: true })
             }
         }
-        let pro_txt = render_pro(pro_leaf, boards, sheets, have_board, have_sch)
-        let prl_txt = render_prl(prl_leaf)
+        let pro_txt = if !existing_pro.is_empty() {
+            merge_existing_pro(existing_pro, boards, sheets, have_board, have_sch) ?? render_pro(pro_leaf, boards, sheets, have_board, have_sch)
+        } else {
+            render_pro(pro_leaf, boards, sheets, have_board, have_sch)
+        }
         kicad_cli.paths.save_bytes(pro_path, std.bytes.of_str(pro_txt)) catch { _ => {
             std.sys.Stdio.eprintln("Failed to write project file: $pro_path")
             return 4
         } }
-        kicad_cli.paths.save_bytes(prl_path, std.bytes.of_str(prl_txt)) catch { _ => {} }
+        if !has_existing_prl {
+            let prl_txt = render_prl(prl_leaf)
+            kicad_cli.paths.save_bytes(prl_path, std.bytes.of_str(prl_txt)) catch { _ => {} }
+        }
         kicad_cli.import_job.say("Created project '$pro_path'\n")
     }
     ret
@@ -337,10 +455,18 @@ test "kicad-cli import creates project for schematic, board, pair, dot-stem, and
         let pro2 = std.sys.Fs.read_text("/out2/pair.kicad_pro") catch { _ => "" }
         assert pro2.contains("\"pair.kicad_pcb\"") && pro2.contains("\"pair.kicad_sch\"")
 
-        // 3. Error cases: missing file, unknown format, 3rd extra file, invalid layer map, existing project, no inputs
+        // 3. Existing .kicad_pro merge preserves custom keys and prior board when adding a schematic
+        let rc3 = run(["-o", "/out3/m", "/in/b.pcb"])
+        assert rc3 == 0
+        let m_pro = std.sys.Fs.read_text("/out3/m.kicad_pro") catch { _ => "" }
+        kicad_cli.paths.save_bytes("/out3/m.kicad_pro", std.bytes.of_str(m_pro.replace("\"text_variables\": {}", "\"text_variables\": {\"CUSTOM\": \"kept\"}"))) catch { _ => {} }
+        assert run(["-o", "/out3/m", "/in/a.sch"]) == 0
+        let m_pro2 = std.sys.Fs.read_text("/out3/m.kicad_pro") catch { _ => "" }
+        assert m_pro2.contains("\"CUSTOM\": \"kept\"") && m_pro2.contains("\"m.kicad_pcb\"") && m_pro2.contains("\"m.kicad_sch\"")
+
+        // 4. Error cases: missing file, unknown format, 3rd extra file, invalid layer map, no inputs
         kicad_cli.paths.save_bytes("/in/bad_map.json", std.bytes.of_str("{\"q\": 3}")) catch { _ => {} }
         assert run(["-o", "/err/x", "--layer-map", "/in/bad_map.json", "/in/missing.sch"]) == 1
-        assert run(["-o", "/out/my.v1", "/in/a.sch"]) == 254
         assert run(["-o", "/err/x", "/in/missing.sch"]) == 3
         assert run(["-o", "/err/x", "/in/bad.sch"]) == 3
         assert run(["-o", "/err2/x", "/in/b.pcb", "/in/a.sch", "/in/a.sch"]) == 3
