@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 const BOARD: [&str; 12] = ["segment", "arc", "via", "image", "footprint", "module", "dimension", "table", "target", "point", "barcode", "group"];
-const SHEET: [&str; 20] = [
+const SHEET: [&str; 21] = [
     "wire", "bus", "junction", "no_connect", "bus_entry", "symbol", "sheet", "text", "text_box", "label", "global_label", "hierarchical_label",
-    "netclass_flag", "directive_label", "polyline", "arc", "circle", "rectangle", "bezier", "image",
+    "netclass_flag", "directive_label", "polyline", "arc", "circle", "rectangle", "bezier", "image", "table",
 ];
 
 /// A list: where it is, its first word, and how deep.
@@ -99,7 +99,7 @@ pub(super) fn filled(text: &str) -> Option<String> {
             (2, true) if matches!(all[l.of].head, "footprint" | "module") => {
                 matches!(l.head, "pad" | "zone") || l.head.starts_with("fp_") || l.head == "property" && word == "uuid" && within.contains("(at ")
             }
-            (2, false) => all[l.of].head == "sheet" && l.head == "pin",
+            (2, false) => matches!((all[l.of].head, l.head), ("sheet", "pin") | ("rule_area", "polyline")),
             _ => false,
         }
     };
@@ -179,6 +179,11 @@ mod tests {
  (rule_area (polyline (pts) (uuid "33333333-3333-4333-8333-333333333333"))) (sheet (at 0 0) (pin "A" input (at 0 0))))"#;
         let new = filled(sheet).unwrap();
         assert_eq!(count(&new, "(uuid"), 4, "{new}");
+        let areas = r#"(kicad_sch (version 20250114) (text "x" (uuid "33333333-3333-4333-8333-333333333333")) (rule_area (polyline (pts)))
+ (table (column_count 1) (cells (table_cell "a" (uuid "44444444-4444-4444-8444-444444444444")))))"#;
+        let new = filled(areas).unwrap();
+        assert_eq!(count(&new, "(uuid"), 4, "{new}");
+        assert!(new.contains("(polyline (pts) (uuid") && filled(&new).is_none(), "{new}");
         assert!(filled("(kicad_pcb (via").is_none() && filled("").is_none() && filled("(kicad_sym (symbol \"R\"))").is_none());
     }
 
@@ -205,6 +210,12 @@ mod tests {
         assert!(saved != text && filled(&saved).is_none());
         let again = open_doc(&path).unwrap();
         assert!(again.items.iter().all(|t| t.kind == KB_ITEM_ZONE || (t.uuid_hi, t.uuid_lo) != (0, 0)));
+
+        // A zone that alone has none is noticed too.
+        let lone = dir.path().join("lone.kicad_pcb");
+        let zone = r#"(zone (net "") (layer "F.Cu") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill (thermal_gap 0.2) (thermal_bridge_width 0.3)) (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))"#;
+        fs::write(&lone, format!("(kicad_pcb (version 20260206) (generator \"x\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) {zone})")).unwrap();
+        assert!(open_doc(&lone).unwrap().items.iter().any(|t| t.kind == KB_ITEM_ZONE && (t.uuid_hi, t.uuid_lo) != (0, 0)));
 
         for path in std::env::var_os("KICAD_TEST_BOARDS").iter().flat_map(|v| std::env::split_paths(v).collect::<Vec<_>>()) {
             let Ok(text) = fs::read_to_string(&path) else { continue };

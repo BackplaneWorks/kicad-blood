@@ -4,6 +4,7 @@ use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
+use super::older_version::{self, OlderVersion};
 use super::project::{self, ProjectManager};
 use super::rotation::Pressed;
 use super::schematic_dialogs::{
@@ -1060,6 +1061,8 @@ pub struct KicadBloodPane {
     variables: Option<text_variables::Variables>,
     sync_pins: Option<sync_pins::Sync>,
     printing: Option<print::Printing>,
+    /// The window for a copy for an older KiCad.
+    older: Option<Entity<OlderVersion>>,
     print_choice: print::Choice,
     /// The pages of the last preview, which its viewer may still read.
     print_preview: Option<tempfile::TempDir>,
@@ -1246,6 +1249,11 @@ impl KicadBloodPane {
     ) -> Self {
         let project = cx.new(ProjectManager::new);
         cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
+        cx.subscribe(&project, |this, _, _: &project::ExportOlder, cx| {
+            let opened = this.open_older(cx);
+            this.say(opened);
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
         let (mut ipc, mut message) = (IpcBridge::in_process(), None);
@@ -1335,6 +1343,7 @@ impl KicadBloodPane {
             fields: None,
             assign: None,
             printing: None,
+            older: None,
             print_choice: Default::default(),
             print_preview: None,
             statistics: None,
@@ -3470,6 +3479,12 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::OlderVersion) => {
+                        let opened = self.open_older(cx);
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Statistics) => {
                         let opened = self.open_statistics(cx);
                         self.say(opened);
@@ -4442,6 +4457,7 @@ enum Entry {
     PageSettings,
     Fields,
     Assign,
+    OlderVersion,
     Statistics,
     Bulk(bulk::Kind),
     Variables,
@@ -4468,6 +4484,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
+        "file.export_older" => return Some(OlderVersion),
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
         "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
@@ -4736,6 +4753,7 @@ impl KicadBloodPane {
             || self.fields.is_some()
             || self.assign.is_some()
             || self.printing.is_some()
+            || self.older.is_some()
             || self.statistics.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
@@ -4745,6 +4763,9 @@ impl KicadBloodPane {
             || self.variables.is_some()
             || self.sync_pins.is_some()
             || self.board_setup.is_open;
+        if let Some(older) = self.older.as_ref().map(|o| o.focus_handle(cx)).filter(|o| !o.contains_focused(window, cx)) {
+            older.focus(window);
+        }
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
@@ -5086,6 +5107,7 @@ impl KicadBloodPane {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
+            .children(self.older.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
@@ -5105,6 +5127,35 @@ impl KicadBloodPane {
 }
 
 impl KicadBloodPane {
+    /// A copy of what is shown here, for people with an older KiCad.
+    fn open_older(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        use older_version::What;
+        let path = match self.mode() {
+            EditorMode::Project => self.project.read(cx).project().map(|p| p.file.clone()).filter(|p| What::of(p) == Some(What::Project)),
+            EditorMode::Schematic => self.schematic_root_path(),
+            EditorMode::Symbol => self.libraries.get(&EditorMode::Symbol).map(|l| l.read(cx).doc.path.clone()),
+            EditorMode::Footprint => self.libraries.get(&EditorMode::Footprint).and_then(|l| l.read(cx).doc.path.parent().map(Path::to_owned)),
+            mode => self.sheets.get(&mode).map(|s| s.doc.path().to_owned()),
+        };
+        let path = path.ok_or("Open a project, schematic, board or library first")?;
+        let what = What::of(&path).ok_or_else(|| format!("{} cannot be exported for an older KiCad", path.display()))?;
+        // The main pane knows of all that is open.
+        let main = self.group.main.upgrade().map_or(self.me.clone(), |p| p.downgrade());
+        let of = main.clone();
+        let unsaved = std::rc::Rc::new(move |cx: &mut App| of.update(cx, |p, cx| p.unsaved(cx)).unwrap_or_default());
+        let save = std::rc::Rc::new(move |cx: &mut App| main.update(cx, |p, cx| p.save_all(cx)).unwrap_or(Ok(())));
+        let theme = self.theme;
+        let view = cx.new(|cx| OlderVersion::new(what, path, theme, unsaved, save, cx));
+        cx.subscribe(&view, |this, _, _: &older_version::Close, cx| {
+            this.older = None;
+            this.refocus = true;
+            cx.notify();
+        })
+        .detach();
+        self.older = Some(view);
+        cx.notify();
+        Ok(())
+    }
     fn schematic_root_path(&self) -> Option<PathBuf> {
         self.hierarchy
             .tree
@@ -5388,6 +5439,9 @@ impl KicadBloodPane {
         self.project.update(cx, |p, cx| p.set_theme(theme, cx));
         for library in self.libraries.values() {
             library.update(cx, |l, cx| l.set_theme(theme, cx));
+        }
+        if let Some(older) = &self.older {
+            older.update(cx, |o, cx| o.set_theme(theme, cx));
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));

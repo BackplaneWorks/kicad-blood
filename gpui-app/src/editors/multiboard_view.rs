@@ -25,6 +25,7 @@ use std::{
 
 #[path = "multiboard_view/draw.rs"]
 mod draw;
+pub(super) use draw::typed;
 #[path = "multiboard_view/layout.rs"]
 mod layout;
 #[path = "multiboard_view/panels.rs"]
