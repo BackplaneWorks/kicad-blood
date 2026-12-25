@@ -583,6 +583,11 @@ fn opened_at<T>(path: &Path, f: impl FnOnce(&Opened) -> Option<T>) -> Option<T> 
     all.retain(|o| o.origin.strong_count() > 0);
     find_opened(&all, path).and_then(f)
 }
+/// Avoid waiting for an agent when the host considers releasing an idle editor.
+pub(crate) fn try_idle_turn() -> Option<agents::Turn> {
+    agents::person_now()
+}
+
 /// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
 /// undone may still be among them.
 pub fn unsaved_files() -> Vec<PathBuf> {
@@ -1010,6 +1015,12 @@ impl Document {
             engine.commit_zones(id, base_seq, replacements)
         })
     }
+    /// Eviction must fail closed even if the cached save point looks clean.
+    pub(crate) fn clean_for_release(&mut self) -> bool {
+        let Ok(_turn) = self.turn() else { return false };
+        matches!(self.engine.unsaved(), Ok(false)) && !self.dirty()
+    }
+
     pub fn dirty(&mut self) -> bool {
         if self.served() {
             let _turn = agents::person();

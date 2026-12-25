@@ -647,7 +647,7 @@ impl IpcBridge {
 
             let stop_bg = Arc::clone(&stop);
             let tx_bg = tx.clone();
-            let count_bg = Arc::clone(&tx_count);
+            let count_bg = Arc::downgrade(&tx_count);
             let waker_bg = Arc::clone(&waker);
             thread::Builder::new()
                 .name("kicad-blood-ipc".to_string())
@@ -657,7 +657,7 @@ impl IpcBridge {
                             Ok((stream, _)) => {
                                 let peer = TRUSTED_HUB.peer(&stream);
                                 let tx_conn = tx_bg.clone();
-                                let count_conn = Arc::clone(&count_bg);
+                                let Some(count_conn) = count_bg.upgrade() else { break };
                                 let waker_conn = Arc::clone(&waker_bg);
                                 let stop_conn = Arc::clone(&stop_bg);
                                 let _ = thread::Builder::new()
@@ -755,7 +755,7 @@ impl IpcBridge {
             let first = make_pipe(&wide)? as usize;
             let stop_bg = Arc::clone(&stop);
             let tx_bg = tx.clone();
-            let count_bg = Arc::clone(&tx_count);
+            let count_bg = Arc::downgrade(&tx_count);
             let waker_bg = Arc::clone(&waker);
             thread::Builder::new()
                 .name("kicad-blood-ipc-win".to_string())
@@ -783,7 +783,7 @@ impl IpcBridge {
                         let pipe = Arc::new(WinPipe(h));
                         let peer = TRUSTED_HUB.peer_pipe(h);
                         let tx_conn = tx_bg.clone();
-                        let count_conn = Arc::clone(&count_bg);
+                        let Some(count_conn) = count_bg.upgrade() else { break };
                         let waker_conn = Arc::clone(&waker_bg);
                         let stop_conn = Arc::clone(&stop_bg);
                         let _ = thread::Builder::new()
@@ -853,6 +853,12 @@ impl IpcBridge {
 
     pub fn socket_path(&self) -> Option<&Path> {
         self.socket_path.as_deref()
+    }
+
+    /// Only the bridge, in-process clients and accepted connections own the
+    /// request counter. A listener waiting for its next client holds a weak reference.
+    pub(crate) fn has_clients(&self) -> bool {
+        Arc::strong_count(&self.tx_count) > 1
     }
 
     pub fn tx_count(&self) -> u64 {
@@ -1209,7 +1215,9 @@ mod tests {
         bridge.set_waker(Arc::new(move || {
             wakes_c.fetch_add(1, Ordering::Relaxed);
         }));
+        assert!(!bridge.has_clients());
         let client = bridge.in_process_client();
+        assert!(bridge.has_clients());
 
         let h = thread::spawn(move || {
             client.call_with(
@@ -1241,6 +1249,7 @@ mod tests {
         let res = h.join().unwrap().unwrap();
         assert_eq!(res["pong"], true);
         assert_eq!(bridge.tx_count(), 1);
+        assert!(!bridge.has_clients());
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
     }
 
@@ -1268,6 +1277,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("ipc.sock");
         let bridge = IpcBridge::start(Some(sock.clone())).unwrap();
+        assert!(!bridge.has_clients());
         // The listener must accept a connection as soon as start returns.
         let mut stream = UnixStream::connect(&sock).unwrap();
         let timeout = Duration::from_secs(5);
@@ -1282,6 +1292,7 @@ mod tests {
         )
         .unwrap();
         ready.recv_timeout(timeout).expect("socket request did not wake the UI");
+        assert!(bridge.has_clients());
         let mut requests = bridge.drain_requests();
         assert_eq!(requests.len(), 1);
         let env = requests.pop().unwrap();
@@ -1306,6 +1317,11 @@ mod tests {
         assert_eq!(resp["result"]["actor"], "agent-rf");
         assert_eq!(resp["result"]["document"], "rf.kicad_pcb");
         assert_eq!(resp["result"]["tx_id"], 7);
+        let until = Instant::now() + timeout;
+        while bridge.has_clients() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!bridge.has_clients());
         drop(bridge);
         assert!(!sock.exists());
     }

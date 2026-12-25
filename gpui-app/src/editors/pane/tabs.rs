@@ -82,6 +82,40 @@ pub enum Beside {
 }
 
 impl KicadBloodPane {
+    /// For the embedder after the last container has left. On true, remove
+    /// the cached editor in the same GPUI update. On false retain it for
+    /// reopening or a later idle check. Never use this to decide what to save.
+    pub fn prepare_idle_release(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.group.main.entity_id() != self.id() {
+            return false;
+        }
+        let Some(turn) = crate::engine::try_idle_turn() else { return false };
+        if !self.idle_here(cx)
+            || self.other_panes().iter().any(|p| !p.update(cx, |p, cx| p.idle_here(cx)))
+            || self.group.guests().iter().any(|g| g.unsaved(cx))
+        {
+            return false;
+        }
+        // GPUI releases dropped entities before running deferred effects.
+        // Keep agent writes out until the last handles have been withdrawn.
+        App::defer(cx, move |_| drop(turn));
+        true
+    }
+
+    fn idle_here(&mut self, cx: &App) -> bool {
+        if self.ipc.has_clients() || !self.transactions.is_empty() || self.loading.is_some() || self.reading
+            || self.filling || self.ui.plan.run.is_some() || self.plan_hand.is_some()
+            || self.open_libraries().any(|lib| lib.read(cx).dirty())
+        {
+            return false;
+        }
+        self.sheets.values_mut().chain(self.parked_schematics.values_mut()).all(|s| {
+            s.shared.claims().next().is_none()
+                && !s.doc.claims().iter().any(|c| !c.human)
+                && s.doc.clean_for_release()
+        })
+    }
+
     pub(super) fn id(&self) -> EntityId {
         self.me.entity_id()
     }
@@ -825,6 +859,72 @@ impl Sheet {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn idle_release_checks_every_pane_and_guest() {
+        Application::new().with_assets(crate::ui::icons::Assets).run(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: None, socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let board = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/multiboard_sample/carrier/carrier.kicad_pcb");
+                host.update(cx, |p, cx| p.show_beside(Beside::File(board, None), false, window, cx)).unwrap();
+                let child = host.read(cx).other_panes().remove(0);
+                cx.spawn(async move |cx| {
+                    for _ in 0..100 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if child.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Pcb)).unwrap() {
+                            break;
+                        }
+                    }
+                    cx.update(|cx| {
+                        let idle = |cx: &mut App| host.update(cx, |p, cx| p.prepare_idle_release(cx));
+                        std::thread::scope(|threads| {
+                            let (ready, wait) = std::sync::mpsc::channel();
+                            let (done, hold) = std::sync::mpsc::channel();
+                            threads.spawn(move || {
+                                let _turn = crate::engine::try_idle_turn().unwrap();
+                                ready.send(()).unwrap();
+                                let _ = hold.recv_timeout(Duration::from_secs(2));
+                            });
+                            wait.recv().unwrap();
+                            assert!(!idle(cx));
+                            done.send(()).unwrap();
+                        });
+                        let client = child.read(cx).client();
+                        assert!(!idle(cx));
+                        drop(client);
+                        child.update(cx, |p, _| {
+                            let mode = EditorMode::Pcb;
+                            let doc = &p.sheets[&mode].doc;
+                            p.transactions.insert(1, Transaction {
+                                actor: "agent".into(), mode, on: doc.handle(), path: doc.path().into(), edits: 0, pending: vec![],
+                            });
+                        });
+                        assert!(!idle(cx));
+                        child.update(cx, |p, _| {
+                            p.transactions.clear();
+                            let s = p.sheets.get_mut(&EditorMode::Pcb).unwrap();
+                            s.shared.lease("agent", "Agent", [0., 0., 1., 1.], vec![], "route").unwrap();
+                        });
+                        assert!(!idle(cx));
+                        child.update(cx, |p, _| p.sheets.get_mut(&EditorMode::Pcb).unwrap().shared.coedit.leases.clear());
+                        assert!(idle(cx));
+                        let dir = tempfile::tempdir().unwrap();
+                        host.update(cx, |p, cx| {
+                            let file = dir.path().join("unsaved.kicad_mbsch");
+                            let guest = crate::editors::split::guest(&file, p.theme, cx).unwrap().unwrap();
+                            p.group.put(p.id(), false, Leaf::Guest(guest), cx);
+                        });
+                        assert!(!idle(cx));
+                        cx.quit();
+                    }).unwrap();
+                }).detach();
+                cx.new(|_| EmptyView)
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn each_library_has_a_tab_of_its_own() {
