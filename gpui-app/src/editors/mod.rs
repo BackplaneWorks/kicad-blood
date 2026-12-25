@@ -10,6 +10,7 @@ pub mod page_settings;
 pub mod pair;
 pub mod pane;
 pub mod project;
+pub mod rotation;
 pub mod schematic_dialogs;
 pub mod schematic_hierarchy;
 pub mod schematic_review;

@@ -25,6 +25,8 @@ pub struct GencadOptions {
     pub unique_footprints: bool = false
     pub use_drill_origin: bool = false
     pub store_origin_coord: bool = false
+    /// The board and the cutouts of its parts as `board_and_cutouts` has them.
+    pub outline: Option<(PolySet, PolySet)> = .None
 }
 
 /// What PAD::Compare looks at on one layer.
@@ -268,8 +270,10 @@ fn BoardPlot.laid_entries(b: BoardPlot, i: u64, over: bool) -> Vec<(u64, u64)> {
 fn entry_layer(b: BoardPlot, i: u64, layer: u64, over: bool = false) -> u64 {
     let stack = b.d.kid(i, "padstack")
     if stack == NOWHERE_THERE { return F_CU }
-    if b.d.string(stack, "mode") == "front_inner_back" { return if layer == F_CU || layer == B_CU { layer } else { 4 } }
-    for e in b.laid_entries(i, over) { if e.0 == layer { return layer } }
+    // A mask or paste layer goes by the copper of its side.
+    let side = if is_copper(layer) { layer } else if is_front_side(layer) { F_CU } else if is_back_side(layer) { B_CU } else { 4 }
+    if b.d.string(stack, "mode") == "front_inner_back" { return if side == F_CU || side == B_CU { side } else { 4 } }
+    for e in b.laid_entries(i, over) { if e.0 == side { return side } }
     if over { B_CU } else { F_CU }
 }
 
@@ -506,6 +510,16 @@ fn BoardPlot.drawing_print(b: BoardPlot, k: u64, t: Thing, l: Laid) -> str {
     let on = if l.over { b.turned_over(t.on) } else { t.on }
     let s = std.bytes.Bytes.new()
     s.push_str("$kind|${on.lo},${on.hi}")
+    if kind == "table" {
+        // KiCad looks at its lines alone.
+        for name in ["border", "separators"] { if b.d.kid(i, name) != NOWHERE_THERE { s.push_str(b.d.raw(b.d.kid(i, name))) } }
+        return s.into_str_lossy()
+    }
+    if kind == "fp_arc" {
+        // The centre is found on the board, so where the part stands may tell two arcs apart.
+        let (a, _, _, o) = b.arc_of(i, k)
+        s.push_str("|${near(distance(a, o))}")
+    }
     if kind == "fp_text" {
         let (at, angle) = b.gencad_text(k, i, l)
         let (w, h) = b.text_size(i)
@@ -552,16 +566,20 @@ fn BoardPlot.gencad_text(b: BoardPlot, k: u64, i: u64, l: Laid) -> (P, f64) {
     let file = b.d.spot(i, "at")
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     let own = if b.version < 20260616 { b.parts[k].local(b.parts[k].old_text(file)) } else { file }
-    (l.own(own), if l.over { turn(180.0 - turn(angle)) } else { turn(angle) })
+    // KiCad comes to it by way of the angle within the part.
+    let own_turn = b.parts[k].angle
+    angle = turn(turn(turn(angle) - own_turn) + own_turn)
+    (l.own(own), if l.over { turn(180.0 - angle) } else { angle })
 }
 
 /// The board's area as KiCad joins its outline, or the box about it where that is open.
-fn BoardPlot.board_area(mut b: BoardPlot) -> PolySet fails { Unsupported } {
-    let whole = b.edge_polys(true)?
+fn BoardPlot.board_area(mut b: BoardPlot, given: Option<(PolySet, PolySet)>) -> PolySet fails { Unsupported } {
+    let whole = if given is .Some(both) { both.0.clone() } else { b.edge_polys(true)? }
     if whole.polys.is_empty() {
         let r = b.rough_outline()?
         whole.add([P { x: r.x, y: r.y }, P { x: r.x, y: r.bottom() }, P { x: r.right(), y: r.bottom() }, P { x: r.right(), y: r.y }])
     }
+    if given is .Some(both) { return whole.cut_by(both.1) }
     whole.with(.Subtract, PolySet.new()).simplified()
 }
 
@@ -659,7 +677,7 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
     g.say("$$HEADER\nGENCAD 1.4\nUSER \"KiCad $build\"\nDRAWING \"$path\"\nREVISION \"$rev $date\"\nUNITS INCH")
     g.say(if o.store_origin_coord { "ORIGIN ${inches(zero.x)} ${inches(zero.y)}" } else { "ORIGIN 0 0" })
     g.say("INTERTRACK 0\n$$ENDHEADER\n\n$$BOARD")
-    for poly in b.board_area()?.polys { for ring in poly { for k in 0..ring.len() {
+    for poly in b.board_area(o.outline)?.polys { for ring in poly { for k in 0..ring.len() {
         let (a, z) = (g.map(ring[k]), g.map(ring[(k + 1) % ring.len()]))
         g.line(a, z)
     } } }
@@ -889,7 +907,12 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
     for r in runs {
         let i = r.0.node
         let net = codes.lookup(b.net_of(i)) ?? 0
-        if r.1 { rows.push([net, b.gencad_via(r.0).widest(), 0]) } else {
+        if r.1 {
+            // A via goes by the topmost layer it is on.
+            let top: u64 = if r.0.on.has(F_CU) { F_CU } else { B_CU }
+            if top == B_CU { for l in 2..32 { if r.0.on.has(2 * l) { top = 2 * l; break } } }
+            rows.push([net, b.gencad_via(r.0).widest(), top.to_i64()])
+        } else {
             let w = b.d.length(i, "width")
             if widths.insert(w) { sizes.push(w) }
             // A track on the mask as well names both layers.
@@ -927,8 +950,9 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
             g.say("LAYER ${gencad_layer(layer.to_u64())}")
         }
         let (a, z) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
-        if b.d.name(i) == "arc" {
-            let m = b.d.spot(i, "mid")
+        let m = if b.d.name(i) == "arc" { b.d.spot(i, "mid") } else { a }
+        // KiCad loads an arc whose points are in line as a track.
+        if b.d.name(i) == "arc" && !pcbnew.geom.straight(pcbnew.geom.pt(a.x, a.y), pcbnew.geom.pt(m.x, m.y), pcbnew.geom.pt(z.x, z.y)) {
             let c = whole_center(a, m, z)
             let o = g.map(P { x: near(c.x), y: near(c.y) })
             let clockwise = (m.x - a.x).to_f64() * (z.y - a.y).to_f64() - (m.y - a.y).to_f64() * (z.x - a.x).to_f64() > 0.0

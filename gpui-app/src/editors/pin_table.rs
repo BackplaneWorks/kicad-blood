@@ -29,6 +29,25 @@ impl Default for Look {
     }
 }
 
+/// Rows made by hand from what was selected at the time. They hold for as long as these are the pins.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Picked {
+    /// Only these are shown.
+    pub only: Option<BTreeSet<u64>>,
+    /// These are one row, the first.
+    pub together: Option<BTreeSet<u64>>,
+    among: Vec<u64>,
+}
+impl Picked {
+    /// Nothing is picked any more once pins came, went or changed places.
+    pub fn check(&mut self, kind: &dyn Kind, cell: &Sexpr) {
+        let now: Vec<u64> = kind.rows(cell).into_iter().map(|r| r.0).collect();
+        if self.among != now {
+            *self = Self { among: now, ..Self::default() };
+        }
+    }
+}
+
 /// Numbers by their size and text by letters, so that A2 comes before A10.
 pub fn order(a: &str, b: &str) -> Ordering {
     if let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) {
@@ -64,7 +83,8 @@ pub fn place(cell: &Sexpr, at: u64) -> Unit {
 }
 
 /// The rows: one pin or pad each, or all pins of one name.
-pub fn rows(kind: &dyn Kind, cell: &Sexpr, look: &Look) -> Vec<Vec<u64>> {
+pub fn rows(kind: &dyn Kind, cell: &Sexpr, look: &Look, picked: &Picked) -> Vec<Vec<u64>> {
+    let mut first: Vec<(String, u64)> = vec![];
     let shown = |own: u32, want: Option<u32>| own == 0 || want.is_none_or(|w| w == own);
     let value = |at: u64| match look.by {
         "Unit" => place(cell, at).number.to_string(),
@@ -77,6 +97,13 @@ pub fn rows(kind: &dyn Kind, cell: &Sexpr, look: &Look) -> Vec<Vec<u64>> {
     for (at, _) in kind.rows(cell) {
         let unit = place(cell, at);
         if !shown(unit.number, look.unit) || !shown(unit.style, look.style) {
+            continue;
+        }
+        if picked.only.as_ref().is_some_and(|o| !o.contains(&at)) {
+            continue;
+        }
+        if picked.together.as_ref().is_some_and(|o| o.contains(&at)) {
+            first.push((named(at), at));
             continue;
         }
         if look.grouped {
@@ -98,7 +125,9 @@ pub fn rows(kind: &dyn Kind, cell: &Sexpr, look: &Look) -> Vec<Vec<u64>> {
         let which = if look.down { which.reverse() } else { which };
         which.then_with(|| order(&a.1[0].0, &b.1[0].0))
     });
-    out.into_iter().map(|r| r.1.into_iter().map(|p| p.1).collect()).collect()
+    first.sort_by(|a, b| order(&a.0, &b.0));
+    let first = Some(first).filter(|f| !f.is_empty());
+    first.into_iter().chain(out.into_iter().map(|r| r.1)).map(|r| r.into_iter().map(|p| p.1).collect()).collect()
 }
 
 /// `1-8, 10` for all numbers in use, and those used more than once in one body.

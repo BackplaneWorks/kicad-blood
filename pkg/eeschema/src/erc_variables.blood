@@ -18,7 +18,7 @@ struct Scope {
 }
 
 @derive(Copy, Eq)
-enum ScopeKind { Symbol, Label, Sheet }
+enum ScopeKind { Symbol, Library, Label, Sheet }
 
 /// A symbol on one sheet.
 struct Stood { sheet: u64, symbol: u64, who: Placed }
@@ -62,6 +62,13 @@ priv fn standard_first(fields: Vec<Field>) -> Vec<Field> {
 fn World.symbol_scope(w: World, y: RawSymbol, n: u64, who: Placed, sheet: u64) -> Scope {
     let _ = w
     Scope { kind: .Symbol, fields: standard_first(y.fields), sheet, symbol: n, who: who.clone(), id: y.id.clone() }
+}
+
+/// The texts of the library copy of a symbol, which know nothing of where it is placed.
+fn Scope.library(s: Scope) -> Scope {
+    let out = s.clone()
+    out.kind = .Library
+    out
 }
 
 fn label_scope(l: RawLabel, sheet: u64, drawn_on: u64) -> Scope {
@@ -108,8 +115,42 @@ fn World.kept(w: World, text: str, scope: Scope, level: u64 = 0) -> str {
 fn World.lookup(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
     match scope.kind {
         .Symbol => w.of_symbol(scope, token, level)
+        .Library => w.of_library(scope, token, level)
         .Label => w.of_label(scope, token, level)
         .Sheet => w.of_sheet(scope.sheet, token, level)
+    }
+}
+
+/// LIB_SYMBOL::ResolveTextVar.
+fn World.of_library(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
+    let y = w.screens[w.sheets[scope.sheet].screen].symbols[scope.symbol]
+    let .Some(p) = w.screens[w.sheets[scope.sheet].screen].parts.get_view(y.part) else { return .None }
+    let key = lower(token)
+    let footprint = ""
+    for f in p.fields {
+        if f.0 == "Footprint" && token.starts_with("FOOTPRINT_") { footprint = w.kept(unescape(f.1), scope, level + 1) }
+        if lower(f.0) == key { return .Some(w.kept(unescape(f.1), scope, level + 1)) }
+    }
+    let colon = std.text.find(y.part, ":") ?? NONE
+    match token {
+        "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" => .Some("")
+        "FOOTPRINT_LIBRARY" => .Some(footprint.split(":")[0].clone())
+        "FOOTPRINT_NAME" => {
+            let parts = footprint.split(":")
+            .Some(if parts.len() > 1 { parts[1].clone() } else { "" })
+        }
+        "SYMBOL_LIBRARY" => .Some(if colon == NONE { "" } else { y.part[0..colon].clone() })
+        "SYMBOL_NAME" | "SYMBOL_ROOT" => .Some(if colon == NONE { y.part.clone() } else { y.part[colon + 1..y.part.len()].clone() })
+        "SYMBOL_PARENT" => .Some("")
+        "SYMBOL_DESCRIPTION" => .Some(w.kept(unescape(p.description), scope, level + 1))
+        "SYMBOL_KEYWORDS" => .Some(w.kept(p.keywords, scope, level + 1))
+        "SYMBOL_IS_POWER" => .Some(if p.power != 0 { "Power Symbol" } else { "" })
+        "SYMBOL_IS_LOCAL_POWER" => .Some(if p.power == 2 { "Local Power Symbol" } else { "" })
+        "EXCLUDE_FROM_BOM" => .Some(if p.in_bom { "" } else { "Excluded from BOM" })
+        "EXCLUDE_FROM_BOARD" => .Some(if p.on_board { "" } else { "Excluded from board" })
+        "EXCLUDE_FROM_SIM" => .Some(if p.no_sim { "Excluded from simulation" } else { "" })
+        "DNP" => .Some("")
+        _ => .None
     }
 }
 
@@ -130,7 +171,7 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
         // A field that only names itself ends the search, and the bare name is what KiCad shows.
         if f.text.len() > 3 && upper(f.text.replace(" ", "")) == upper("$${${f.name}}") { return .Some(token.clone()) }
         if upper(f.name) != key { continue }
-        return .Some(if f.name == "Reference" { scope.who.with_unit.clone() } else { w.kept(f.text, scope, level + 1) })
+        return .Some(if f.name == "Reference" { scope.who.with_unit.clone() } else { w.kept(unescape(f.text), scope, level + 1) })
     }
     if token is "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" { return .Some("") }
     for t in w.settings.template_fields { if token == t || token == upper(t) { return .Some("") } }
@@ -149,8 +190,8 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
     let power: u64 = if part is .Some(p) { p.power } else { 0 }
     if token == "SYMBOL_IS_POWER" { return .Some(if power != 0 { "Power Symbol" } else { "" }) }
     if token == "SYMBOL_IS_LOCAL_POWER" { return .Some(if power == 2 { "Local Power Symbol" } else { "" }) }
-    if token == "SYMBOL_DESCRIPTION" { return .Some(if part is .Some(p) { w.kept(p.description, scope, level + 1) } else { "" }) }
-    if token == "SYMBOL_KEYWORDS" { return .Some(if part is .Some(p) { w.kept(p.keywords, scope, level + 1) } else { "" }) }
+    if token == "SYMBOL_DESCRIPTION" { return .Some(if part is .Some(p) { w.kept(unescape(p.description), scope.library(), level + 1) } else { "" }) }
+    if token == "SYMBOL_KEYWORDS" { return .Some(if part is .Some(p) { w.kept(p.keywords, scope.library(), level + 1) } else { "" }) }
     let sh = w.sheets[scope.sheet]
     if token == "EXCLUDE_FROM_BOM" { return .Some(if !y.in_bom || !sh.in_bom { "Excluded from BOM" } else { "" }) }
     if token == "EXCLUDE_FROM_BOARD" { return .Some(if !y.on_board || !sh.on_board { "Excluded from board" } else { "" }) }
@@ -178,7 +219,7 @@ priv fn property_of(scope: Scope, y: RawSymbol, part: Option<view LibPart>, name
         "position x" => return .Some("${in_mils(y.at.x)} mils")
         "position y" => return .Some("${in_mils(y.at.y)} mils")
         "reference" => return .Some(scope.who.reference.clone())
-        "value" => return .Some(field_text(scope.fields, "Value"))
+        "value" => return .Some(unescape(field_text(scope.fields, "Value")))
         "library link" => return .Some(y.lib_id.clone())
         "library description" => return .Some(if part is .Some(p) { p.description.clone() } else { "" })
         "keywords" => return .Some(if part is .Some(p) { p.keywords.clone() } else { "" })
@@ -354,7 +395,7 @@ fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
         if up == sheet {
             if token == "#" { return .Some(sh.page.clone()) }
             if token == "##" { return .Some("${w.sheets.len()}") }
-            if token == "SHEETPATH" { return .Some(sh.human_path.clone()) }
+            if token == "SHEETPATH" { return .Some(unescape(sh.human_path)) }
             if token == "EXCLUDE_FROM_BOM" { return .Some(if sh.in_bom { "" } else { "Excluded from BOM" }) }
             if token == "EXCLUDE_FROM_BOARD" { return .Some(if sh.on_board { "" } else { "Excluded from board" }) }
             if token == "EXCLUDE_FROM_SIM" { return .Some(if sh.no_sim { "Excluded from simulation" } else { "" }) }
@@ -422,14 +463,49 @@ fn World.reference(w: World, token: str, level: u64) -> str {
     "<Unresolved: ${spot.who.reference}:$name>"
 }
 
+/// The files with parts of several units that a text asks by their plain reference.
+fn World.unit_questions(w: World) -> Set<str> {
+    let units: Map<str, u64> = Map.new()
+    let many: Map<str, str> = Map.new()
+    for s in w.spots {
+        if s.who.reference.is_empty() || s.who.reference.starts_with("#") { continue }
+        if units.lookup(s.who.reference) is .Some(at) { if at == s.sheet { many.insert(s.who.reference.clone(), w.sheets[at].file.clone()) } }
+        else { units.insert(s.who.reference.clone(), s.sheet) }
+    }
+    let out: Set<str> = Set.new()
+    if many.is_empty() { return out }
+    let names = many.keys()
+    let look: Vec<str> = []
+    for k in w.settings.text_vars.keys() { look.push(w.settings.text_vars.lookup(k) ?? "") }
+    for sc in w.screens {
+        for y in sc.symbols { for f in y.fields { if f.text.contains(":") { look.push(f.text.clone()) } } }
+        for l in sc.labels { look.push(l.text.clone()); for f in l.fields { look.push(f.text.clone()) } }
+        for t in sc.texts { look.push(t.text.clone()) }
+        for c in sc.sheets { for f in c.fields { look.push(f.text.clone()) } }
+    }
+    for t in look {
+        if !t.contains("$${") || !t.contains(":") { continue }
+        for n in names { if t.contains("$${$n:") { let _ = out.insert(many.lookup(n) ?? "") } }
+    }
+    out
+}
+
 /// Finds the symbols that texts may name.
 fn World.find_symbols(mut w: World, old: Map<str, u64>) {
     let spots: Vec<Stood> = []
     for i in 0..w.sheets.len() {
         let sc = w.screens[w.sheets[i].screen]
         // Of several units KiCad finds the one its drawing tree lists first, which hangs on the box of every item on the
-        // sheet. This takes the first in the file.
-        for n in 0..sc.symbols.len() {
+        // sheet. Where nobody has worked that out this takes the first in the file.
+        let order: Vec<(u64, u64)> = []
+        for n in 0..sc.symbols.len() { order.push((0, n)) }
+        if w.settings.drawn.get_view(sc.file) is .Some(ids) {
+            let place: Map<str, u64> = Map.new()
+            for k in 0..ids.len() { place.insert(lower(ids[k]), k) }
+            for n in 0..order.len() { order[n].0 = place.lookup(lower(sc.symbols[n].id)) ?? ids.len() }
+            order.sort_by { a, b => num_cmp(a.0, b.0) }
+        }
+        for (_, n) in order {
             let y = sc.symbols[n]
             spots.push(Stood { sheet: i, symbol: n, who: w.placed(y, sc.parts.get_view(y.part), i, old) })
         }
@@ -543,9 +619,8 @@ priv fn in_area(area: Vec<eeschema.schematic.Pt>, f: Fact) -> bool {
     false
 }
 
-/// The class of every net, from the project's patterns and from directive labels on the net, on a bus it is in or on
-/// a rule area around a part of it, and from net chains.
-fn World.class_titles(w: World, m: Model) -> Vec<str> {
+/// The classes asked for by directive labels on each net, on a bus it is in or on a rule area around a part of it.
+fn World.asked_classes(w: World, m: Model) -> Vec<Vec<str>> {
     let extra: Vec<Vec<str>> = Vec.filled(m.components.len(), [])
     // The rule areas with a class, by sheet.
     let areas: Vec<Vec<(Vec<eeschema.schematic.Pt>, Vec<str>)>> = Vec.filled(w.sheets.len(), [])
@@ -572,13 +647,19 @@ fn World.class_titles(w: World, m: Model) -> Vec<str> {
             for k in m.components[f.component].members { if k != NONE { extra[k].push(x.clone()) } }
         }
     }
+    extra
+}
+
+/// The class of every net, from the project's patterns, from directive labels and from net chains.
+fn World.class_titles(w: World, m: Model) -> Vec<str> {
     let root = std.json.Value.parse(w.settings.project_text) ?? std.json.Value.Null
     let all = kicad_doc.netclass.read(root)
+    all.forget_labels()
     for c in m.net_chains { for n in c.nets { all.chain(n, c.class) } }
     let out: Vec<str> = []
     for k in 0..m.components.len() {
         // KiCad takes the escaped slash of a name for a bus with the one member `slash`, so such nets share a class.
-        let of = all.of(m.components[k].name, extra[k])
+        let of = all.of(m.components[k].name, m.asked_classes[k])
         out.push(all.title(of))
     }
     out

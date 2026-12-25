@@ -2,10 +2,11 @@
 """Every `${...}` a symbol's field can hold, in random schematics: the netlist of our kicad_cli against that of kicad-cli.
 
 usage: variable_oracle.py KICAD_CLI OURS [SCHEMATICS] [SEED]      env: DUMP=folder keeps the files, SHOW=lines shown,
+     WHOLE=1 also counts every other line of the two netlists that differs, by kind;
      SLASH=1 lets an {slash} pass that the netlist writer should have written as /
 A root sheet and a sub-sheet used once or twice hold parts of one or three units, some power symbols, wires, labels and
 net class directives, rule areas and nets that cross into the sub-sheet. Each part's fields X0, X1, ... are one variable or a random mix."""
-import collections, os, random, re, resource, subprocess, sys, tempfile, uuid, json
+import collections, difflib, os, random, re, resource, subprocess, sys, tempfile, uuid, json
 from concurrent.futures import ThreadPoolExecutor
 K, O = sys.argv[1:3]
 N, SEED = (int(x) for x in (sys.argv[3:5] + ["12", "1"][len(sys.argv[3:5]):]))
@@ -27,7 +28,7 @@ PLAIN = ["REFERENCE", "VALUE", "FOOTPRINT", "DATASHEET", "DESCRIPTION", "Extra",
 
 def small():
     # Texts that name themselves twice grow without end in KiCad.
-    resource.setrlimit(resource.RLIMIT_AS, (5 << 30, 5 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
 
 
 def name(r):
@@ -57,10 +58,10 @@ def prop(n, t): return "(property %s %s (at 0 0 0) %s)" % (q(n), q(t), FONT)
 
 def symbols(r):
     def pin(x, y, a, n, nm, t="passive", alt=""): return '(pin %s line (at %s %s %d) (length 2.54) (name "%s" %s) (number "%s" %s) %s)' % (t, x, y, a, nm, FONT, n, FONT, alt)
-    base = lambda n, ref, d, extra="": '(symbol "t:%s" %s (exclude_from_sim no) (in_bom yes) (on_board yes) %s %s %s %s %s %s' % (n, extra, prop("Reference", ref), prop("Value", n), prop("Footprint", ""), prop("Datasheet", ""), prop("Description", d), prop("ki_keywords", "kw ${TV}"))
+    base = lambda n, ref, d, extra="": '(symbol "t:%s" %s (exclude_from_sim no) (in_bom yes) (on_board yes) %s %s %s %s %s %s' % (n, extra, prop("Reference", ref), prop("Value", n), prop("Footprint", r.choice(["", "L{slash}M:N"])), prop("Datasheet", ""), prop("Description", d), prop("ki_keywords", "kw ${TV}"))
     alts = '(alternate "Z" input line) (alternate "ALT" output line)'
     out = base("R", "R", "A resistor") + '(symbol "R_1_1" %s %s))' % (pin(0, 5.08, 270, "1", "~"), pin(0, -5.08, 90, "2", "B{slash}C"))
-    out += base("U", "U", "Three ${SYMBOL_NAME}", "(pin_numbers (hide yes))")
+    out += base("U", "U", r.choice(["Three ${SYMBOL_NAME}", "${TV} ${value}", "${SYMBOL_LIBRARY}/${Footprint}|${FOOTPRINT_LIBRARY}|${FOOTPRINT_NAME}", "${SYMBOL_KEYWORDS} ${NOPE}", "${DNP}${SIM.TYPE} ${REFERENCE}{slash}${UNIT}", " \\${VALUE} @{1+1} ${${NOPE}} "]), "(pin_numbers (hide yes))")
     for u in (1, 2, 3):
         out += '(symbol "U_%d_1" %s %s %s)' % (u, '(unit_name "XY")' if u == 3 else "", pin(0, 5.08, 270, 2 * u - 1, "P%d" % u, alt=alts), pin(0, -5.08, 90, 2 * u, "Q%d" % u))
     out += ")" + base("PWR", "#PWR", "", "(power global)") + '(symbol "PWR_1_1" %s))' % pin(0, 0, 90, "1", "~", "power_in")
@@ -85,7 +86,7 @@ def sheet(r, ident, places, count, texts, hier=False):
         flags = flags.replace("(on_board no)", "(on_board yes)" if r.random() < .8 else "(on_board no)")
         fields = [prop("Reference", "R?"), prop("Value", {"PWR": "VCC", "LOC": "VEE"}.get(kind) or r.choice(["10k", "a{slash}b", "${TV}", "${Extra}", " 1u "])),
                   prop("Footprint", r.choice(["", "Lib:F_1", "Lib:A{slash}B", "Plain"])), prop("Datasheet", r.choice(["", "http://x"])), prop("Description", r.choice(["", "own ${VALUE}"]))]
-        if r.random() < .7: fields.append(prop("Extra", r.choice(["e", "e ${REFERENCE}", "${TV2}", "${Extra}"])))
+        if r.random() < .7: fields.append(prop("Extra", r.choice(["e", "e ${REFERENCE}", "${TV2}", "${Extra}", "p{slash}q ${VALUE}"])))
         fields += [prop("X%d" % n, text(r).replace("@:", r.choice(ids) + ":")) for n in range(texts)]
         y = 50.8
         out.append('(symbol (lib_id "t:%s") (at %s %s %d) %s (unit %d) (body_style 1) %s (uuid "%s") %s %s (instances (project "a" %s)))' % (
@@ -135,7 +136,7 @@ def make(k):
     cls = lambda n, p: {"name": n, "priority": p, "clearance": .2, "track_width": .2, "via_diameter": .6, "via_drill": .3}
     json.dump({"meta": {"filename": "a.kicad_pro", "version": 3}, "text_variables": {"TV": r.choice(["2", "Fast", "tv"]), "TV2": "VALUE", "SELF": "${SELF}", "LOOP": "x${LOOP}", "COMMENT0": "zero"},
                "schematic": {"drawing": {"field_names": [{"name": "Tolerance", "url": False, "visible": False}, {"name": "Rating", "url": False, "visible": True}]}},
-               "net_settings": {"classes": [cls("Default", 2147483647), cls("Fast", 0), cls("HV", 1)], "netclass_patterns": [{"netclass": "HV", "pattern": "*HV_*"}, {"netclass": "Fast", "pattern": "/N?"}], "meta": {"version": 4}}},
+               "net_settings": {"classes": [cls("Default", 2147483647), cls("Fast", 0), cls("HV", 1)], "netclass_assignments": {"/N1": ["Other"], "GL": ["HV"]}, "netclass_patterns": [{"netclass": "HV", "pattern": "*HV_*"}, {"netclass": "Fast", "pattern": "/N?"}], "meta": {"version": 4}}},
               open(d + "/a.kicad_pro", "w"))
     said = []
     for tool, out in ((K, "k"), (O, "o")):
@@ -164,14 +165,28 @@ def make(k):
     return k, said, src
 
 
+def whole(k, count, example):
+    """Every differing line of the two netlists, by its form."""
+    a, b = ([l.strip() for l in open(os.path.join(ROOT, "%d_%d" % (SEED, k), x + ".xml")) if "<date>" not in l and "<field " not in l] for x in "ko")
+    for t, i, j, m, n in difflib.SequenceMatcher(None, a, b, False).get_opcodes():
+        if t == "equal": continue
+        kind = re.sub(r'"[^"]*"', '""', (a[i:j] + b[m:n])[0])
+        kind = re.sub(r">[^<]*<", "><", kind)
+        count[kind] += 1
+        example.setdefault(kind, (k, " ".join(a[i:j])[:160], " ".join(b[m:n])[:160]))
+
+
 same, lines, mute = 0, [], 0
-with ThreadPoolExecutor(3) as pool:
+kinds, example = collections.Counter(), {}
+with ThreadPoolExecutor(2) as pool:
     for k, both, src in pool.map(make, range(N)):
         if both is None: mute += 1; continue
         a, b = both[0], both[1] or {}
+        if os.environ.get("WHOLE") and both[1] is not None: whole(k, kinds, example)
         for key in sorted(set(a) | set(b)):
             if a.get(key) == b.get(key) or os.environ.get("SLASH") and a.get(key) == (b.get(key) or "").replace("{slash}", "/"): same += 1; continue
             t = src.get(key, "?")
             lines.append("%d %s %s | %s | kicad %r ours %r" % (k, *key, t, a.get(key), b.get(key)))
+for kind, n in kinds.most_common(): print("%d x %s\n    schematic %d, KiCad: %s\n    ours: %s" % (n, kind, *example[kind]))
 for l in lines[:int(os.environ.get("SHOW", 40))]: print(l)
 print("%d schematics (%d that KiCad does not finish): %d texts the same, %d differ" % (N, mute, same, len(lines)))

@@ -482,6 +482,7 @@ trait Session {
     fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
+    fn orientation(&mut self, ids: &[u64]) -> Result<f64, String>;
     fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
@@ -1124,6 +1125,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.pivot(ids, turn)
     }
+    /// The one angle that these stand at together, first chosen first.
+    pub fn orientation(&mut self, ids: &[u64]) -> Result<f64, String> {
+        let _turn = self.turn()?;
+        self.engine.orientation(ids)
+    }
     /// The points of a zone or a drawing. None for what has none to take hold of.
     pub fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String> {
         let _turn = self.turn()?;
@@ -1265,6 +1271,10 @@ pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
+/// Where KiCad keeps its settings.
+pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {
+    checks::home().map(|h| h.0)
+}
 pub use checks::{Check, Report};
 
 #[test]

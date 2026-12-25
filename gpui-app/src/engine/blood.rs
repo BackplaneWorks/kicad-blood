@@ -299,7 +299,8 @@ struct Doc {
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
     /// The dimensions on a board, for drawing them and telling what the mouse is on.
-    dimensions: HashMap<u64, dimensions::Dimension>,
+    /// By item: those in a footprint share its id.
+    dimensions: HashMap<u32, dimensions::Dimension>,
     pictures: pictures::Pictures,
     drills: drills::Drills,
     rules: routing::Rules,
@@ -682,7 +683,7 @@ impl Doc {
             };
             if kind == KB_ITEM_DIMENSION {
                 // The engine has the line between the points it measures, not what KiCad draws.
-                if let Some(d) = self.dimensions.get(&id) {
+                if let Some(d) = self.dimensions.get(&p.item) {
                     out.extend(d.shapes().into_iter().map(|shape| (Item { id, layer, color, shape }, p.item)));
                     continue;
                 }
@@ -983,11 +984,14 @@ impl Doc {
             found.retain(|&i| !self.items.get(i as usize).is_some_and(|t| t.kind == KB_ITEM_ZONE && t.uuid_hi | t.uuid_lo == 0));
         }
         if !self.dimensions.is_empty() {
-            found.retain(|&i| !self.ids.get(i as usize).is_some_and(|id| self.dimensions.contains_key(id)));
+            found.retain(|i| !self.dimensions.contains_key(i));
             let on = self.dimensions.iter().filter(|(_, d)| d.touches([mm(x), mm(y)], mm(t)));
-            let mut on: Vec<u32> = on.filter_map(|(id, _)| Some(*self.index.get(id)? as u32)).collect();
+            let mut on: Vec<u32> = on.map(|(&i, _)| i).collect();
             on.sort_unstable();
-            found.splice(0..0, on);
+            // One in a footprint stands for the footprint, whose pads and what is on them come first.
+            let (inside, free): (Vec<_>, Vec<_>) = on.into_iter().partition(|&i| self.items.get(i as usize).is_some_and(|t| t.parent != KB_NONE));
+            found.splice(0..0, free);
+            found.extend(inside);
         }
         // What lies on a picture is easier to miss than the picture.
         found.extend(self.drills_at([mm(x), mm(y)], mm(t)));
@@ -1811,6 +1815,9 @@ impl Session for Doc {
     }
     fn pivot(&mut self, ids: &[u64], turn: bool) -> R<pivots::Pivot> {
         Doc::pivot(self, ids, turn)
+    }
+    fn orientation(&mut self, ids: &[u64]) -> R<f64> {
+        Doc::orientation(self, ids)
     }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)

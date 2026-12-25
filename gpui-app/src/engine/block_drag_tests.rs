@@ -171,6 +171,43 @@ fn pieces_of_grouped_tracks_stay_in_the_group() {
     assert!(doc.text().unwrap() == was);
 }
 
+/// A via and a track push one that is in a group inside of another, and its pieces stay in it.
+#[test]
+#[ignore = "requires the real Blood library with groups in route.drag"]
+fn grouped_tracks_are_pushed() {
+    let items = [
+        format!(r#"(via (at 6 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, id(3)),
+        track(1, "A", [6., 10.], [2., 10.]), track(2, "A", [2., 30.], [8., 30.]), track(5, "A", [8., 30.], [8., 36.]),
+        track(8, "D", [10., 2.], [10., 26.]), track(9, "D", [10., 26.], [10., 38.]),
+        format!(r#"(group "inner" (uuid "{}") (members "{}" "{}"))"#, id(20), id(8), id(9)),
+        format!(r#"(group "outer" (uuid "{}") (members "{}"))"#, id(21), id(20)),
+    ].concat();
+    let mut doc = open("pushed", &items);
+    let was = doc.text().unwrap();
+    for (n, from, to) in [(3, [6., 10.], [9.8, 10.]), (5, [8., 33.], [9.8, 33.])] {
+        let one = doc.find(&id(n)).unwrap();
+        let held = doc.hold_track(&[one], from, false, false).unwrap().unwrap();
+        let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+        println!("note: {n} {lead:?}");
+        assert!(lead.clear && !lead.round && away(lead.to, to) < 1e-6, "{n}: {lead:?}");
+        doc.apply(&Edit::DragTrack { ids: vec![one], from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        let mut pieces: Vec<String> = tracks(&mut doc, "D").into_iter().map(|t| t.0).collect();
+        pieces.sort();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let of = |name: &str| {
+            let m = tree.all("group").find(|g| g.arg(0) == name).unwrap().get("members").unwrap();
+            (1..m.items().len()).map(|j| m.arg(j - 1)).collect::<Vec<_>>()
+        };
+        assert!(pieces.len() > 2, "{n} pushed nothing");
+        assert_eq!((of("inner"), of("outer")), (pieces, vec![id(20)]), "{n}");
+        if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+            doc.save_as(&PathBuf::from(out).join(format!("pushed-{n}.kicad_pcb"))).unwrap();
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was);
+    }
+}
+
 #[test]
 #[ignore = "requires the real Blood library"]
 fn groups_hear_of_what_a_batch_does() {
@@ -216,27 +253,57 @@ fn groups_hear_of_what_a_batch_does() {
 #[ignore = "requires the real Blood library with route.moved_hits"]
 fn pads_keep_to_custom_rules_and_keepouts() {
     let area = |pads: &str| format!(r#"(zone (net "") (layer "F.Cu") (uuid "{}") (hatch edge 0.5) (keepout (tracks allowed) (vias allowed) (pads {pads}) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 42 17) (xy 46 17) (xy 46 23) (xy 42 23))))"#, id(40));
-    let clear = |rule: &str, pads: &str, to: XY| {
-        let text = open("ruled", &[track(8, "D", [14., 25.], [18., 25.]), area(pads)].concat()).text().unwrap();
+    let ask = |rule: &str, pads: &str, y: f64, to: XY| {
+        let text = open("ruled", &[track(1, "A", [17., 20.], [12., 20.]), track(8, "D", [14., y], [18., y]), area(pads)].concat()).text().unwrap();
         let folder = std::env::temp_dir().join(format!("ruled-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let at = folder.join("ruled.kicad_pcb");
         std::fs::write(&at, text).unwrap();
-        std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{}}},"meta":{"filename":"ruled.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
+        // The tracks are thinner than the project allows, which must not switch its rules off.
+        std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_track_width":0.3}}},"meta":{"filename":"ruled.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
         std::fs::write(at.with_extension("kicad_dru"), format!("(version 1)\n{rule}")).unwrap();
         let mut doc = Document::open(&at).unwrap();
         let part = doc.find(&id(50)).unwrap();
         let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
         let Grip::Block(b) = &held.grip else { panic!() };
-        assert!(b.rigid.is_some(), "the engine was not asked");
+        let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(8)));
         let clear = doc.drag_lead(&held, to, Way::Walk).unwrap().clear;
         std::fs::remove_dir_all(&folder).unwrap();
-        clear
+        (before, clear)
     };
+    let clear = |rule: &str, pads: &str, to: XY| ask(rule, pads, 25., to).1;
     let far = r#"(rule "far" (condition "A.NetName == 'D'") (constraint clearance (min 1.5mm)))"#;
     // A gap of 2.2, then of 1 mm.
     assert_eq!([clear(far, "allowed", [20., 22.]), clear(far, "allowed", [20., 23.2]), clear("", "allowed", [20., 23.2])], [true, false, true]);
+    // 0.6 mm where the rule wants 0.8: more is a step in the right direction, less is not, though the class only asks for 0.2.
+    let near = r#"(rule "near" (condition "A.NetName == 'D'") (constraint clearance (min 0.8mm)))"#;
+    assert_eq!([ask(near, "allowed", 21.4, [20., 19.9]), ask(near, "allowed", 21.4, [20., 20.2])], [(true, true), (true, false)]);
     assert_eq!([clear("", "allowed", [41., 20.]), clear("", "not_allowed", [41., 20.])], [true, false]);
+}
+
+/// The bore of pad 1 lies too close to that of a via of its own net, and its copper is off to the side.
+#[test]
+#[ignore = "requires the real Blood library with route.moved_hits"]
+fn plated_bores_come_no_closer() {
+    let via = format!(r#"(via (at 17 20.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, id(9));
+    let was = open("bores", &via).text().unwrap();
+    let from = was.find("(pad \"1\"").unwrap();
+    let to = from + was[from..].find("(pad \"2\"").unwrap();
+    let pad = format!(r#"(pad "1" thru_hole circle (at -3 0) (size 0.8 0.8) (drill 0.3 (offset 0.2 0)) (layers "*.Cu" "*.Mask") (net "A") (uuid "{}")) "#, id(52));
+    let folder = std::env::temp_dir().join(format!("bores-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let at = folder.join("bores.kicad_pcb");
+    std::fs::write(&at, [&was[..from], &pad, &was[to..]].concat()).unwrap();
+    std::fs::write(at.with_extension("kicad_pro"), r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}},"meta":{"filename":"bores.kicad_pro","version":3},"net_settings":{"classes":[{"name":"Default","clearance":0.2,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3}]}}"#).unwrap();
+    let mut doc = Document::open(&at).unwrap();
+    let part = doc.find(&id(50)).unwrap();
+    let held = doc.hold_block(&[part], [20., 20.]).unwrap().unwrap();
+    let Grip::Block(b) = &held.grip else { panic!() };
+    let before = b.rigid.as_ref().expect("the engine was not asked").before.contains(&(id(52), id(9)));
+    // Away with its copper but closer with its bore, then away with both.
+    let clear = [[20.1, 20.025], [20.1, 19.975]].map(|to| doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!((before, clear), (true, [false, true]));
 }
 
 #[test]
@@ -331,7 +398,10 @@ fn largest_parts_take_so_long() {
             (ms(clock), clear)
         }).collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
-        println!("time: {pads} pads, {before} pairs too close before; hold {hold:.0} ms, moves {:.1} middle, {:.1} most, {} clear", all[12].0, all[23].0, all.iter().filter(|a| a.1).count());
+        // Back where it was nothing new is in the way, so all of it has to be asked about.
+        let clock = std::time::Instant::now();
+        let clear = doc.drag_lead(&held, [0.; 2], Way::Walk).unwrap().clear;
+        println!("time: {pads} pads, {before} pairs too close before; hold {hold:.0} ms, back where it was {:.1} ms ({clear}), moves {:.1} middle, {:.1} most, {} clear", ms(clock), all[12].0, all[23].0, all.iter().filter(|a| a.1).count());
     }
 }
 fn held_before(held: &Held) -> usize {

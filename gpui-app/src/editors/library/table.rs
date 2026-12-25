@@ -1,17 +1,18 @@
 //! The pin or pad table under the drawing: sorted by any column, one row for all pins of a name,
 //! the pins of one unit alone, and pins from and to other programs as CSV.
 use super::*;
-use crate::editors::pin_table::{self, Look};
+use crate::editors::pin_table::{self, Look, Picked};
 
 /// Lines go up to this, however long the table.
 const LINE: f32 = 24.;
 const UNIT: f32 = 70.;
 
-type State = (u64, usize, Look);
+type State = (u64, usize, Look, Picked);
 
 #[derive(Default)]
 pub(super) struct Table {
     look: Look,
+    picked: Picked,
     /// The row a shift-click counts from.
     from: Option<u64>,
     /// Where the menu that reads pins was opened, for the question that may follow.
@@ -32,12 +33,14 @@ enum Way {
 impl LibraryEditor {
     /// Bring the rows up to date. They hold until the symbol or the way it is looked at changes.
     pub(super) fn lay_table(&mut self) {
-        let of = (self.doc.state, self.current, self.table.look);
-        if self.table.of == Some(of) {
+        let same = |t: &Table| t.of.as_ref().is_some_and(|o| (o.0, o.1, o.2) == (self.doc.state, self.current, t.look) && o.3 == t.picked);
+        if same(&self.table) {
             return;
         }
         let Some(cell) = self.doc.cell(self.current) else { return };
-        self.table.rows = Rc::new(pin_table::rows(&*self.kind, cell, &self.table.look));
+        self.table.picked.check(&*self.kind, cell);
+        let of = (self.doc.state, self.current, self.table.look, self.table.picked.clone());
+        self.table.rows = Rc::new(pin_table::rows(&*self.kind, cell, &self.table.look, &self.table.picked));
         let (numbers, twice) = pin_table::summary(&*self.kind, cell);
         // Pads that are connected inside share a number by design.
         let twice = if self.doc.symbols && !cell.flag("duplicate_pin_numbers_are_jumpers") { twice.join(", ") } else { String::new() };
@@ -230,7 +233,28 @@ impl LibraryEditor {
         let mut bar = div().h(px(26.)).px_1().flex().flex_none().items_center().gap_1().border_b_1().border_color(t.line());
         if self.doc.symbols {
             bar = bar.child(button("group", Icon::Group, "Group by name".into(), "One row for all pins of a name", look.grouped, false)
-                .on_click(cx.listener(|this, _, _, cx| this.look(cx, |l| l.grouped = !l.grouped))));
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.table.picked.together = None;
+                    this.look(cx, |l| l.grouped = !l.grouped);
+                })));
+            // As many rows as are wholly selected.
+            let picked = self.table.rows.iter().filter(|r| r.iter().all(|p| self.selected.contains(p))).count();
+            let together = self.table.picked.together.is_some();
+            if together || picked > 1 {
+                bar = bar.child(button("group-picked", Icon::Group, "Group selected".into(), "One row for the selected pins, to edit them as one", together, false).on_click(cx.listener(|this, _, _, cx| {
+                    let on = this.table.picked.together.is_none();
+                    this.table.picked.together = on.then(|| this.selected.clone());
+                    this.look(cx, |l| l.grouped = false);
+                })));
+            }
+            let only = self.table.picked.only.is_some();
+            if only || !self.selected.is_empty() {
+                bar = bar.child(button("only-picked", Icon::Filter, "Only selected".into(), "Show the pins that are selected now", only, false).on_click(cx.listener(|this, _, _, cx| {
+                    let on = this.table.picked.only.is_none();
+                    this.table.picked.only = on.then(|| this.selected.clone());
+                    this.look(cx, |_| {});
+                })));
+            }
             for (style, names, now) in [(false, self.unit_names(), look.unit), (true, self.style_names(), look.style)] {
                 if names.len() < 3 {
                     continue;
@@ -285,7 +309,7 @@ impl LibraryEditor {
                 columns.insert(2, (label, UNIT));
             }
         }
-        if self.table.look.grouped {
+        if self.table.look.grouped || self.table.picked.together.is_some() {
             columns.insert(0, ("Count", 44.));
         }
         // The names between the edges, with the gaps.

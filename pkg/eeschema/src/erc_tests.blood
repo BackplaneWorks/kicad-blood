@@ -840,7 +840,7 @@ test "texts are filled in the way KiCad does it" {
     let two = "(symbol (lib_id \"t:P\") (at 0 0 0) (unit 1) (uuid c2) (property \"Reference\" \"R2\" (at 0 0 0)) ${property("Value", r"${VALUE}")} ${property("value", "b")} ${property("Extra", r"${Footprint} ${Value} ${Reference}")} (pin \"1\" (uuid e1)) (pin \"2\" (uuid e2)))"
     let title = std.json.encode(r"Board of ${N}")
     let sc = Screen.parse("a.kicad_sch", "(kicad_sch (version 20260306) (uuid aaaa) (paper A4) (title_block (title $title)) $lib $one $two)")?
-    let m = Model.build([move sc], Settings.parse(r#"{"text_variables": {"N": "7"}, "net_settings": {"classes": [{"name": "Fast", "priority": 0}], "netclass_patterns": [{"netclass": "Fast", "pattern": "*-A)"}]}}"#)?, "p")
+    let m = Model.build([move sc], Settings.parse(r#"{"text_variables": {"N": "7"}, "net_settings": {"classes": [{"name": "Fast", "priority": 0}], "netclass_patterns": [{"netclass": "Fast", "pattern": "*-A)"}], "netclass_assignments": {"Net-(R1-B)": ["Fast"]}}}"#)?, "p")
     let want = "Value=10k;Footprint=Lib:A;"
     k = 0
     for c in cases { want.push("X$k=${c.1};"); k += 1 }
@@ -907,4 +907,34 @@ test "a file from before KiCad 6 has its overbars and empty pin numbers brought 
         for f in m.facts { if f.pin is .Some(p) { out.push("${p.number}=${p.name}@${m.components[f.component].name};") } }
         assert out == c.1
     }
+}
+
+test "a library symbol's texts know the symbol alone, and nets keep the classes asked for them" {
+    let said = std.json.encode(r" ${SYMBOL_NAME} ${value} a{slash}b ${UNIT} ")
+    let lib = r#"(lib_symbols (symbol "t:P" (property "Reference" "R") (property "Value" "V") (property "Description" SAID) (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "B{slash}C") (number "1")))))"#.replace("SAID", said)
+    let one = "(symbol (lib_id \"t:P\") (at 0 0 0) (unit 1) (uuid c1) (property \"Reference\" \"R1\" (at 0 0 0)) ${property("Value", "x{slash}y")} ${property("A", r"${SYMBOL_DESCRIPTION}")} ${property("B", r"${PROPERTY.Value}|${PROPERTY.Library_Description}")} ${property("C", r"${NET_NAME(1)}")})"
+    // The wire only crosses the area.
+    let net = "(wire (pts (xy 0 0) (xy 40 0)) (uuid a1)) (rule_area (polyline (pts (xy 20 -5) (xy 30 -5) (xy 30 5) (xy 20 5) (xy 20 -5)) (uuid a3))) (netclass_flag \"\" (at 25 -5 0) (uuid b5) ${property("Netclass", "Area")})"
+    let sc = Screen.parse("a.kicad_sch", "(kicad_sch (version 20260306) (uuid aaaa) (paper A4) $lib $one $net)")?
+    let m = Model.build([move sc], Settings.new(), "p")
+    assert m.symbols[0].description == r"P V a/b ${UNIT}"
+    assert said_by(m, "c1") == r"Value=x/y;A=P V a/b A;B=x/y|P x/y a{slash}b A;C=unconnected-(R1-B{slash}C-Pad1);"
+    let seen: u64 = 0
+    for f in m.facts { if f.pin is .Some(p) { seen += 1; assert p.written == "B{slash}C" && p.name == "B/C" && m.asked_classes[f.component] == ["Area"] } }
+    assert seen == 1
+}
+
+priv fn unit_of_u1(id: str, unit: u64, value: str) -> str {
+    "(symbol (lib_id \"t:P\") (at 0 0 0) (unit $unit) (uuid $id) (property \"Reference\" \"U1\" (at 0 0 0)) (property \"Value\" \"$value\" (at 0 0 0)) ${property("X", r"${U1:VALUE} ${U1B:VALUE}")})"
+}
+
+test "a part of several units answers from the unit that is drawn first" {
+    let body = "${unit_of_u1("c1", 1, "a")} ${unit_of_u1("c2", 2, "b")}"
+    let text = r#"(kicad_sch (version 20260306) (uuid aaaa) (paper A4) (lib_symbols (symbol "t:P" (property "Reference" "U") (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "A") (number "1"))) (symbol "P_2_1" (pin passive line (at 0 5 0) (length 0) (name "B") (number "2"))))) "#
+    let m = Model.build([Screen.parse("a.kicad_sch", "$text $body)")?], Settings.new(), "a")
+    assert said_by(m, "c1") == "Value=a;X=a b;" && m.asks_units.contains("a.kicad_sch")
+    let s = Settings.new()
+    s.drawn.insert("a.kicad_sch", ["C2", "C1"])
+    let turned = Model.build([Screen.parse("a.kicad_sch", "$text $body)")?], s, "a")
+    assert said_by(turned, "c1") == "Value=a;X=b b;" && turned.asks_units.is_empty()
 }
