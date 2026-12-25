@@ -1,6 +1,7 @@
 """Check ODB++ ZIP packaging independently of interchange_diff.py's content checks."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -89,7 +90,9 @@ def check(cli, board, work):
         for member in z.infolist():
             if not member.is_dir():
                 path = tree / member.filename.split("/", 1)[1]
-                assert z.read(member) == path.read_bytes(), member.filename
+                # The two runs may fall in different seconds.
+                packed, plain = (re.sub(rb"\d{8}\.\d{6}|\d{4}-\d\d-\d\dT[\d:]+", b"DATE", x) for x in (z.read(member), path.read_bytes()))
+                assert packed == plain, member.filename
     assert not list(work.glob("*.stage-*"))
     print(board.stem, len(members[0]), "members, paths and CRCs verified,", feature_ids(tree), "feature references")
 

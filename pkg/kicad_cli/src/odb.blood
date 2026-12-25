@@ -396,7 +396,7 @@ pub fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_p
         let style = kicad_scene.TextStyle {
             // Bold text stands where its pen would put it before being widened.
             width:t.size_x_nm, height:t.size_y_nm, thick:if (t.flags & kicad_scene.BOLD) != 0 { kicad_plot.near(t.thickness_nm.to_f64()/1.6) } else { t.thickness_nm },
-            angle:t.angle_mdeg*1000, spacing:1000000, flags:t.flags,
+            angle:t.angle_mdeg*1000 + t.angle_rest, spacing:1000000, flags:t.flags,
         }
         let strokes = kicad_scene.stroke_text(kicad_cli.model.strokable(txt), kicad_scene.Pt { x:t.x, y:t.y }, style)
         for run in strokes.runs {
@@ -420,7 +420,7 @@ pub fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_p
     }
     let bb = kicad_cli.model.bbox_empty()
     let at = kicad_plot.P { x:t.x, y:t.y }
-    let angle = t.angle_mdeg.to_f64()/1000.0
+    let angle = t.angle_mdeg.to_f64()/1000.0 + t.angle_rest.to_f64()/1000000.0
     for poly in ink.polys { for path in poly { for p in path {
         let q = kicad_plot.spin_about(p, at, -angle)
         bb = kicad_cli.model.bbox_include(bb,q.x,q.y)
@@ -440,7 +440,7 @@ pub fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_p
 
 priv fn plot_label(t: kicad_cli.model.GrText, text: str) -> kicad_plot.Label {
     kicad_plot.Label {
-        text: text.clone(), at: kicad_plot.P { x: t.x, y: t.y }, angle: t.angle_mdeg.to_f64()/1000.0,
+        text: text.clone(), at: kicad_plot.P { x: t.x, y: t.y }, angle: t.angle_mdeg.to_f64()/1000.0 + t.angle_rest.to_f64()/1000000.0,
         w: t.size_x_nm, h: t.size_y_nm,
         hjust: if (t.flags & kicad_scene.LEFT) != 0 { -1 } else if (t.flags & kicad_scene.RIGHT) != 0 { 1 } else { 0 },
         vjust: if (t.flags & kicad_scene.TOP) != 0 { -1 } else if (t.flags & kicad_scene.BOTTOM) != 0 { 1 } else { 0 },
@@ -476,6 +476,7 @@ priv fn resolve_label(mut t: kicad_cli.model.GrText, refdes: str, value: str, re
 priv fn turn_text(mut t: kicad_cli.model.GrText) {
     t.y = -t.y
     t.angle_mdeg = (540000 - t.angle_mdeg) % 360000
+    t.angle_rest = -t.angle_rest
     t.flags = t.flags ^ kicad_scene.MIRROR
 }
 
@@ -491,6 +492,14 @@ pub fn resolve_fonts(mut board: kicad_cli.model.BoardModel) needs { std.sys.Fs, 
         let value = board.footprints[f].value.clone()
         for j in 0..board.footprints[f].texts.len() {
             resolve_label(mut board.footprints[f].texts[j], refdes, value, revision, places, mut cache)
+            let t = board.footprints[f].texts[j].clone()
+            if t.family.is_empty() { continue }
+            t.flags = package_flags(board.footprints[f], t)
+            t.x = 0; t.y = 0
+            let said = t.text.replace(r#"${REFERENCE}"#, refdes).replace(r#"${VALUE}"#, value).replace(r#"${REVISION}"#, revision)
+            if kicad_plot.outline_box(t.family, plot_label(t, said), places) is .Some(q) {
+                board.footprints[f].texts[j].face_box = .Some(kicad_cli.model.BBox { min_x: q.x, min_y: q.y, max_x: q.right(), max_y: q.bottom(), valid: true })
+            }
         }
         if board.footprints[f].home.is_empty() { continue }
         for j in 0..board.footprints[f].home[0].texts.len() {
@@ -1364,7 +1373,29 @@ priv fn package_flags(fp: kicad_cli.model.Footprint, t: kicad_cli.model.GrText) 
     flags
 }
 
-priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
+/// On which layers KiCad finds a land for a drilled pad, in the order of its layers. A part on the back
+/// is turned over twice for this, and then only the board's own inner layers are left of `*.Cu`.
+priv fn drilled_layers(pad: kicad_cli.model.Pad, back: bool, copper: i64) -> str {
+    let ids: Vec<i64> = []
+    for l in pad.layers {
+        if l == "*.Cu" || l == "F&B.Cu" { ids.push(0); ids.push(2) }
+        if l == "*.Cu" { for i in 1i64..(if back && copper >= 4 { copper - 1 } else { 31 }) { ids.push(2 + 2 * i) } }
+        if l.starts_with("In") && l.ends_with(".Cu") { ids.push(2 + 2 * (std.num.parse_i64(l[2..l.len() - 3]) ?? 0)) }
+        let sides: [(str, i64, i64); 7] = [("Cu", 0, 2), ("Mask", 1, 3), ("SilkS", 5, 7), ("Adhes", 9, 11), ("Paste", 13, 15), ("CrtYd", 31, 29), ("Fab", 35, 33)]
+        for s in sides {
+            if l == "F.${s.0}" || l == "*.${s.0}" && s.0 != "Cu" { ids.push(s.1) }
+            if l == "B.${s.0}" || l == "*.${s.0}" && s.0 != "Cu" { ids.push(s.2) }
+        }
+    }
+    ids.sort()
+    ids.dedup()
+    let bare = pad.kind == "np_thru_hole" && no_wider(pad)
+    let out = std.bytes.Bytes.new()
+    for i in ids { out.push_str(if bare && i % 2 == 0 { "-" } else { "+" }) }
+    out.to_str() ?? ""
+}
+
+priv fn package_key(fp: kicad_cli.model.Footprint, copper: i64) -> str {
     let kbuf = std.bytes.Bytes.new()
     kbuf.push_u64(fp.pads.len())
     let art: Vec<str> = []
@@ -1376,6 +1407,7 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
         if kicad_cli.model.has_cuts(pad) { row.push_str(",cut ${pad.chamfer_ppb}"); for c in pad.chamfers { row.push_str(c) } }
         if pad.sheds && pad.drill_nm > 0 { row.push_str(if pad.sheds_ends { ",sheds all" } else { ",sheds" }) }
         for l in pad.lands { row.push_str(";${l.layer},${l.shape},${l.sx},${l.sy},${l.offset_x},${l.offset_y},${l.rratio_ppb},${l.chamfer_ppb},${l.delta_x},${l.delta_y}"); for c in l.chamfers { row.push_str(c) } }
+        if pad.kind == "thru_hole" || pad.kind == "np_thru_hole" { row.push_str(",on "); row.push_str(drilled_layers(pad, fp.layer == "B.Cu", copper)) }
         if pad.shape == "custom" {
             // The file keeps these about the pad. The board has them in place.
             let own = kicad_cli.ipc2581.alone(pad, false)
@@ -1519,10 +1551,11 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
     let deg = angle.to_f64()/1000.0
     let small = std.num.min(pad.sx, pad.sy)
     if pad.shape == "circle" || (pad.shape == "oval" && pad.sx == pad.sy) {
-        poly.circle(at, pad.sx/2, error, 8)
+        // KiCad gives round pads at least 16 sides, however small.
+        poly.circle(at, pad.sx/2, error, 16)
     } else if pad.shape == "oval" {
         let delta = xform_rot(0, 0, angle, (pad.sx-small)/2, (pad.sy-small)/2)
-        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, error, 8)
+        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, error, 16)
     } else if pad.shape == "roundrect" {
         let r = (small*pad.rratio_ppb+500000000)/1000000000
         poly.soft(at, size, deg, r, pad.chamfer_ppb.to_f64()/1000000000.0, cut_corners(pad), 0, error)
@@ -1758,6 +1791,7 @@ priv fn arc_spots(a: kicad_cli.model.Pt, m: kicad_cli.model.Pt, z: kicad_cli.mod
         let delta = i.to_f64() * 90.0 - start
         if sweep < 0.0 { delta = -delta }
         while delta < 0.0 { delta += 360.0 }
+        while delta >= 360.0 { delta -= 360.0 }
         if delta > std.f64.abs(sweep) { continue }
         let dx = if i == 0 { radius } else if i == 2 { -radius } else { 0.0 }
         let dy = if i == 1 { radius } else if i == 3 { -radius } else { 0.0 }
@@ -1771,7 +1805,7 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
     let font = kicad_plot.Font.new()
     for part in board.footprints {
         let pname = fp_lib_item_name(part.lib_id)
-        let key = package_key(part)
+        let key = package_key(part, board.copper_layers)
         if seen.lookup(key) is .Some(_) { continue }
         seen.insert(move key, true)
 
@@ -1806,8 +1840,8 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
             let tree = pcbnew.turn.turned(dim.0, motion)
             let t = dim.1.clone()
             let at = pcbnew.turn.spot(motion, pcbnew.geom.pt(t.x,t.y))
-            let (spot, angle) = pcbnew.dimension.settled(tree, t.size_y_nm, t.thickness_nm, at, t.angle_mdeg.to_f64()/1000.0+deg)
-            t.x = spot.x; t.y = spot.y; t.angle_mdeg = kicad_plot.near(angle*1000.0)
+            let (spot, angle) = pcbnew.dimension.settled(tree, t.size_y_nm, t.thickness_nm, at, t.angle_mdeg.to_f64()/1000.0+t.angle_rest.to_f64()/1000000.0+deg)
+            t.x = spot.x; t.y = spot.y; t.angle_mdeg = kicad_plot.near(angle*1000.0); t.angle_rest = kicad_plot.near(angle*1000000.0) - t.angle_mdeg*1000
             let q = font.text_box(plot_label(t,t.text), t.thickness_nm, true)
             min_x = std.num.min(min_x,q.x); max_x = std.num.max(max_x,q.right())
             min_y = std.num.min(min_y,q.y); max_y = std.num.max(max_y,q.bottom())
@@ -1904,7 +1938,14 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, f: Form, board: kicad_cli.mode
             let local = t.clone()
             local.flags = package_flags(fp, t)
             if txt.is_empty() { local.size_x_nm = 0; local.size_y_nm = 0 }
-            let own = kicad_cli.ipc2581.package_text_bounds(kicad_cli.model.bbox_empty(), local, txt, lp, angle)
+            let own = if t.face_box is .Some(q) {
+                let turned = kicad_cli.model.bbox_empty()
+                for c in [(q.min_x, q.min_y), (q.max_x, q.min_y), (q.max_x, q.max_y), (q.min_x, q.max_y)] {
+                    let p = xform_rot(lp.x, lp.y, angle, c.0, c.1)
+                    turned = kicad_cli.model.bbox_include(turned, p.x, p.y)
+                }
+                turned
+            } else { kicad_cli.ipc2581.package_text_bounds(kicad_cli.model.bbox_empty(), local, txt, lp, angle) }
             if !own.valid { continue }
             // What is cut out of a plate has the plate around it.
             let edge = if t.knockout && !txt.is_empty() { std.num.max((t.thickness_nm + 1) / 2, (t.size_y_nm + 4) / 9) } else { 0 }
@@ -3521,7 +3562,7 @@ test "odb package_key canonicalizes fp_line endpoints and multiline outline text
         (footprint "R_0402" (layer "B.Cu") (at 20 20 90)
           (fp_line (start 0.15 -0.38) (end -0.15 -0.38) (stroke (width 0.12)) (layer "B.SilkS"))
           (pad "1" smd rect (at -0.5 0 90) (size 0.5 0.6) (layers "B.Cu"))))"#, "test")
-    assert package_key(board.footprints[0]) == package_key(board.footprints[1])
+    assert package_key(board.footprints[0], 2) == package_key(board.footprints[1], 2)
 
     let t = kicad_cli.model.GrText {
         text: "ROW0\nROW1\nROW2\nROW3", layer: "F.SilkS",
@@ -3540,4 +3581,44 @@ test "odb package_key canonicalizes fp_line endpoints and multiline outline text
     let out = sheet.body.to_str() ?? ""
     // Row 2 dot at y=4.55mm (above 5.0mm center, below 3.75mm midpoint) must map to ROW2 (index 2)
     assert out.contains(";0=2\n")
+}
+
+test "an arc that starts left of its centre and runs over the top keeps its outermost point" {
+    // The silkscreen of One-Air-Max's LED: its top lies between the middle and the end.
+    let spots = arc_spots(kicad_cli.model.Pt { x: -1740000, y: -800000 }, kicad_cli.model.Pt { x: -140199, y: -1878930 }, kicad_cli.model.Pt { x: 1574210, y: -993349 })
+    let top: i64 = 0
+    for p in spots { top = std.num.min(top, p.y) }
+    assert top == -1882142
+}
+
+priv fn holed_part(side: str, layers: str) -> str { "(footprint \"H\" (layer \"$side\") (at 0 0) (pad \"\" np_thru_hole circle (at 1 0) (size 1 1) (drill 1) (layers $layers)))" }
+
+priv fn both_sides(layers: str, copper: i64) -> bool {
+    let board = kicad_cli.model.parse_board("(kicad_pcb (version 20240101) ${holed_part("F.Cu", layers)} ${holed_part("B.Cu", layers)})", "test")
+    package_key(board.footprints[0], copper) == package_key(board.footprints[1], copper)
+}
+
+test "a drilled part on both sides is two packages where the board has inner layers" {
+    assert !both_sides("\"*.Cu\" \"*.Mask\"", 6) && both_sides("\"*.Cu\" \"*.Mask\"", 2) && both_sides("\"F.Cu\" \"B.Cu\"", 6)
+}
+
+test "a tiny round pad has 16 sides" {
+    let board = kicad_cli.model.parse_board("(kicad_pcb (version 20240101) (footprint \"P\" (layer \"F.Cu\") (at 0 0) (pad \"1\" smd circle (at 0 0) (size 0.025 0.025) (layers \"F.Cu\"))))", "test")
+    let ring = pin_outline(board.footprints[0].pads[0], kicad_cli.model.Pt { x: 0, y: 0 }, 0, 5000)
+    assert ring.len() == 16 || ring.len() == 17
+}
+
+test "a dimension of KiCad 4 is measured and placed anew, and small angles keep their digits" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb (version 4) (layers (0 F.Cu signal) (31 B.Cu signal) (41 Cmts.User user))
+        (dimension 81.28 (width 0.3048) (layer Cmts.User)
+          (gr_text "3.2000 " (at 143.256 114.173) (layer Cmts.User) (effects (font (thickness 0.3048))))
+          (feature1 (pts (xy 184.15 110.49) (xy 184.15 118.3132)))
+          (feature2 (pts (xy 102.87 110.49) (xy 102.87 118.3132)))
+          (crossbar (pts (xy 102.87 115.57) (xy 184.15 115.57)))))"#, "test")
+    assert board.dimensions.len() == 1
+    let d = board.dimensions[0]
+    assert pcbnew.dimension.saying(d.0, d.1.text) == "3.2000 in"
+    assert d.1.x == 143510000
+    let fine = kicad_cli.model.parse_board("(kicad_pcb (version 20240101) (gr_text \"A\" (at 0 0 0.007126340699) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.1)))))", "test")
+    assert fine.gr_texts[0].angle_mdeg * 1000 + fine.gr_texts[0].angle_rest == 7126
 }
