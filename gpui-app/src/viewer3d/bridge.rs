@@ -220,6 +220,15 @@ pub(super) struct Scene {
     pub manifest: PathBuf,
     pub bridge: SexcrandrBridge,
     pub dir: Arc<tempfile::TempDir>,
+    pub snapshot: Option<Arc<PrivateScene>>,
+}
+
+// Owned only by this pane and its in-flight loads. The unmarked assets must
+// outlive every locator manifest which points into this directory.
+pub(super) struct PrivateScene {
+    cache: CachedScene,
+    manifest: PathBuf,
+    pub dir: Arc<tempfile::TempDir>,
 }
 
 // Reopening the same saved PCB should not start Python. The companion reports
@@ -321,12 +330,13 @@ fn matches_source(path: &Path, text: &str) -> std::io::Result<bool> {
 
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
-        Self::prepare_with_progress(board, bridge, |_| {})
+        Self::prepare_with_progress(board, bridge, None, |_| {})
     }
 
     pub fn prepare_with_progress(
         board: &Board3dSummary,
         bridge: SexcrandrBridge,
+        previous: Option<Arc<PrivateScene>>,
         progress: impl Fn(&'static str) + Send,
     ) -> Result<Self> {
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-studio-").tempdir()?);
@@ -349,8 +359,20 @@ impl Scene {
             .unwrap_or(Path::new("board.kicad_pcb"));
         let source = project_source(std::path::absolute(source)?);
         // Saved boards can reuse the companion's model-aware, content-addressed cache.
-        let saved = board.source_path.is_some()
-            && matches_source(&source, &board.text).unwrap_or(false);
+        let saved =
+            board.source_path.is_some() && matches_source(&source, &board.text).unwrap_or(false);
+        let exporter = blood_exporter(Path::new(&bin))?;
+        if !saved && let Some(snapshot) = previous {
+            let cache = &snapshot.cache;
+            if cache.source == source
+                && cache.helper == helper
+                && cache.exporter == exporter
+                && cache.text == board.text
+                && cache.valid()
+            {
+                return Self::from_snapshot(snapshot, bridge, board.highlight.as_deref());
+            }
+        }
         let pcb = if saved {
             source.clone()
         } else {
@@ -368,7 +390,6 @@ impl Scene {
                 fs::write(&pcb, board.text.as_bytes())?;
             }
         }
-        let exporter = blood_exporter(Path::new(&bin))?;
         let cached = SCENES
             .lock()
             .ok()
@@ -475,12 +496,14 @@ impl Scene {
                 return Ok(Self {
                     manifest,
                     bridge,
+                    snapshot: None,
                     dir,
                 });
             }
             return Ok(Self {
                 manifest,
                 bridge,
+                snapshot: None,
                 dir,
             });
         }
@@ -491,14 +514,48 @@ impl Scene {
         let mut data: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
         // The native load command preserves the live camera when pcb_file is stable.
         data["pcb_file"] = Value::String(source.to_string_lossy().into_owned());
-        if let Some(reference) = &board.highlight {
-            highlight(&data, manifest.parent().unwrap(), reference)?;
-        }
         fs::write(&manifest, serde_json::to_vec(&data)?)?;
+        let snapshot = Arc::new(PrivateScene {
+            cache: CachedScene {
+                source,
+                helper,
+                exporter,
+                text: board.text.clone(),
+                info,
+            },
+            manifest,
+            dir,
+        });
+        Self::from_snapshot(snapshot, bridge, board.highlight.as_deref())
+    }
+
+    fn from_snapshot(
+        snapshot: Arc<PrivateScene>,
+        bridge: SexcrandrBridge,
+        reference: Option<&str>,
+    ) -> Result<Self> {
+        let (manifest, dir) = if let Some(reference) = reference {
+            let dir = Arc::new(
+                tempfile::Builder::new()
+                    .prefix("kicad-locator-")
+                    .tempdir()?,
+            );
+            let data = serde_json::from_slice(&fs::read(&snapshot.manifest)?)?;
+            let manifest = probe_scene(
+                data,
+                snapshot.manifest.parent().unwrap(),
+                dir.path(),
+                reference,
+            )?;
+            (manifest, dir)
+        } else {
+            (snapshot.manifest.clone(), snapshot.dir.clone())
+        };
         Ok(Self {
             manifest,
             bridge,
             dir,
+            snapshot: Some(snapshot),
         })
     }
 }
@@ -869,6 +926,50 @@ mod tests {
         assert_eq!(fs::read(file).unwrap(), original);
     }
     #[test]
+    fn private_locator_keeps_geometry_alive_without_marking_the_original() {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let manifest = root.join("scene.json");
+        let file = root.join("top_basecolor.png");
+        image::RgbaImage::new(100, 100).save(&file).unwrap();
+        let original = fs::read(&file).unwrap();
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "assets":{"top_basecolor":"top_basecolor.png"},
+                "components":[{"ref":"U1","bbox_mm":[12,23,14,24]}],
+                "board_bbox_mm":[10,20,20,30],"textures":{"mm_per_px":0.1}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snapshot = Arc::new(PrivateScene {
+            cache: CachedScene {
+                source: "layout".into(),
+                helper: "cli.py".into(),
+                exporter: "blood-kicad-cli".into(),
+                text: "".into(),
+                info: Value::Null,
+            },
+            manifest: manifest.clone(),
+            dir,
+        });
+        let bridge = SexcrandrBridge { binary: None };
+        let marked = Scene::from_snapshot(snapshot, bridge.clone(), Some("U1")).unwrap();
+        assert_ne!(marked.manifest, manifest);
+        assert_ne!(
+            fs::read(marked.dir.path().join("top_basecolor.png")).unwrap(),
+            original
+        );
+        let clear = Scene::from_snapshot(marked.snapshot.clone().unwrap(), bridge, None).unwrap();
+        drop(marked);
+        assert_eq!(clear.manifest, manifest);
+        assert_eq!(fs::read(file).unwrap(), original);
+        drop(clear);
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn locator_uses_mm_and_board_origin() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("top_basecolor.png");
@@ -900,7 +1001,45 @@ fn studio_reopen_timing() {
     }
     times.sort();
     eprintln!("Reopen median: {:?}", times[3]);
-    assert!(SCENES.lock().unwrap().iter().any(|s| s.source == path && s.valid()));
+    assert!(
+        SCENES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.source == path && s.valid())
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires the SexyRendr bundle, Blood CLI and KB_TEST_BOARD with a component"]
+fn studio_unsaved_probe() {
+    let path = PathBuf::from(env::var_os("KB_TEST_BOARD").unwrap());
+    let mut board = Board3dSummary::from_kicad_pcb(&path).unwrap();
+    board.source_path = Some(path.with_file_name("studio-private-test.kicad_pcb"));
+    assert!(!board.source_path.as_ref().unwrap().exists());
+    let bridge = SexcrandrBridge::discover();
+    let start = Instant::now();
+    let first = Scene::prepare(&board, bridge.clone()).unwrap();
+    eprintln!("Private preparation: {:?}", start.elapsed());
+    let data: Value = serde_json::from_slice(&fs::read(&first.manifest).unwrap()).unwrap();
+    board.highlight = Some(data["components"][0]["ref"].as_str().unwrap().to_owned());
+    let snapshot = first.snapshot.clone().unwrap();
+    assert!(snapshot.cache.valid());
+    let start = Instant::now();
+    let marked =
+        Scene::prepare_with_progress(&board, bridge.clone(), first.snapshot.clone(), |_| {})
+            .unwrap();
+    eprintln!("Private probe: {:?}", start.elapsed());
+    assert!(Arc::ptr_eq(marked.snapshot.as_ref().unwrap(), &snapshot));
+    assert_ne!(first.manifest, marked.manifest);
+    board.highlight = None;
+    let start = Instant::now();
+    let clear =
+        Scene::prepare_with_progress(&board, bridge, marked.snapshot.clone(), |_| {}).unwrap();
+    eprintln!("Clear probe: {:?}", start.elapsed());
+    assert_eq!(clear.manifest, first.manifest);
+    assert!(!board.source_path.unwrap().exists());
 }
 
 #[cfg(test)]

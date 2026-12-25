@@ -5,8 +5,12 @@ use gpui::{Bounds, Pixels, Window};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
+
+// The stream acknowledges a load asynchronously. Retain both its locator
+// and its source assets until then, without retaining old board text.
+type SceneDirs = (Arc<tempfile::TempDir>, Option<Arc<tempfile::TempDir>>);
 
 pub struct Studio {
     child: Child,
@@ -18,7 +22,7 @@ pub struct Studio {
     standalone: bool,
     pub stream: bool,
     pub png: std::path::PathBuf,
-    pending: std::collections::VecDeque<std::sync::Arc<tempfile::TempDir>>,
+    pending: std::collections::VecDeque<SceneDirs>,
 }
 
 pub enum Event {
@@ -180,10 +184,11 @@ impl Studio {
             "Unsupported scene path"
         );
         self.commands.send(format!("load {path}\n"))?;
+        let previous = std::mem::replace(&mut self.scene, scene);
         if self.stream {
-            self.pending.push_back(self.scene.dir.clone());
+            self.pending
+                .push_back((previous.dir, previous.snapshot.map(|s| s.dir.clone())));
         }
-        self.scene = scene;
         Ok(())
     }
     pub fn hide(&mut self) {
