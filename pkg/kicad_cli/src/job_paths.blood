@@ -1,0 +1,181 @@
+/// The paths and commands of jobsets, with their variables filled in as KiCad's jobs do (ExpandPathVariables,
+/// ExpandEnvVarSubstitutions, ExpandExecuteCommand).
+namespace kicad_cli.job_paths
+
+/// Stands for the folder a destination's jobs write to, until there is one.
+pub const WORK: str = "\u{1}work\u{1}"
+priv const WORK_NAME: str = "JOBSET_OUTPUT_WORK_PATH"
+priv const BUILT_IN: [str; 3] = ["KICAD_PYTHON", "KICAD_PROJECT_PCB", "KICAD_PROJECT_SCH"]
+
+/// What the names in a jobset stand for.
+pub struct Names {
+    pub env: Map<str, str> = Map.new()
+    /// The project's: its name, the clock, version control and the text variables.
+    pub project: Map<str, str> = Map.new()
+    /// Of the board or schematic a job is about.
+    pub title: Map<str, str> = Map.new()
+    /// The variant of a plot.
+    pub variant: Option<str> = .None
+    pub home: str = ""
+    /// Whether jobs are running, who then know the folder they write to.
+    pub working: bool = true
+}
+
+/// Folders that KiCad itself puts in the environment, or finds under the name of an older version.
+priv fn kicads_own(name: str) -> bool {
+    name.contains("KISYS3DMOD") || name.starts_with("KICAD") && (name.ends_with("_DIR") || name.ends_with("_3RD_PARTY") || name.ends_with("_HOME"))
+}
+
+/// `s` with what the environment and the project say, or nothing where only KiCad knows. A name inside its own value stays.
+priv fn from_environment(s: str, n: Names, above: [str]) -> Option<str> {
+    let windows = std.path.host_flavor() is .Windows
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() && (s.byte(i + 1) is '$' | '%') {
+            out.push_str(s[i..i + 2])
+            i += 2
+            continue
+        }
+        if c != '$' && !(windows && c == '%') { out.push_byte(c); i += 1; continue }
+        let after: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let close: u8 = if c == '%' { '%' } else if after == '(' { ')' } else if after == '{' { '}' } else { 0 }
+        let from = if close == 0 || close == '%' { i + 1 } else { i + 2 }
+        // KiCad drops a sign with nothing behind it.
+        if from >= s.len() { break }
+        let e = from
+        while e < s.len() && name_byte(s.byte(e)) { e += 1 }
+        let name = s[from..e].clone()
+        let shut = close != 0 && e < s.len() && s.byte(e) == close
+        let next = if shut { e + 1 } else { e }
+        let value: Option<str> = .None
+        if !above.any({ a => a == name }) {
+            value = n.project.lookup(name)
+            if value.is_none() && name == WORK_NAME && n.working { value = .Some(WORK) }
+            if value.is_none() { value = n.env.lookup(name) }
+            if value.is_none() && kicads_own(name) { return .None }
+        }
+        if value is .Some(v) {
+            let inside: Vec<str> = []
+            for a in above { inside.push(a.clone()) }
+            inside.push(name.clone())
+            out.push_str(from_environment(v, n, inside)?)
+        } else { out.push_str(s[i..next]) }
+        i = next
+    }
+    .Some(out.to_str() ?? s.clone())
+}
+
+priv fn name_byte(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ':' || c >= 128 }
+
+/// A path of a job or a destination, or nothing where only KiCad knows what a name in it stands for.
+pub fn path(given: str, n: Names) -> Option<str> {
+    // Before a name a backslash is a folder's, not an escape.
+    let s = given.replace(r"\${", r"/${").replace("\\@{", "/@{")
+    if s.contains(r"${") || s.contains("@{") {
+        let filled = kicad_doc.text_vars.once(s, 1, 0) { key, _ => named(key, n) }
+        s = kicad_doc.text_vars.opened(filled, r"\${", "\\@{")
+    }
+    s = from_environment(s, n, [])?
+    if (s == "~" || s.starts_with("~/") || s.starts_with("~\\")) && !n.home.is_empty() { s = "${n.home}${s[1..s.len()]}" }
+    .Some(s)
+}
+
+priv fn named(key: str, n: Names) -> Option<str> {
+    if key == "VARIANT" && n.variant is .Some(v) { return .Some(v.clone()) }
+    if n.title.lookup(key) is .Some(t) { return .Some(kicad_doc.text_vars.once(t, 1, 0) { k, _ => n.project.lookup(k) }) }
+    n.project.lookup(key)
+}
+
+/// The command of a job with its names filled in, last those KiCad has of its own: Python, the board and the schematic.
+/// What no one knows is the shell's.
+pub fn command(given: str, n: Names, own: [str; 3]) -> Option<str> {
+    let s = from_environment(given, n, [])?
+    for k in 0..3 {
+        let name = BUILT_IN[k]
+        if n.env.contains(name) || n.project.contains(name) { continue }
+        for form in ["$${$name}", "$$($name)"] { s = unless_escaped(s, form, own[k]) }
+    }
+    .Some(s)
+}
+
+priv fn unless_escaped(s: str, form: str, value: str) -> str {
+    let parts = s.split(form)
+    let out = parts[0].clone()
+    for k in 1..parts.len() { out = if out.ends_with("\\") { "$out$form${parts[k]}" } else { "$out$value${parts[k]}" } }
+    out
+}
+
+/// What the title block of a board or a schematic says, by the names of its variables.
+pub fn title_of(source: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for name in ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY"] { out.insert(name.clone(), "") }
+    for k in 1..10 { out.insert("COMMENT$k", "") }
+    // The rest of the file need not be read.
+    let from = source.find("(title_block") catch { _ => return out }
+    let e = from
+    let deep: i64 = 0
+    let quoted = false
+    while e < source.len() {
+        let c = source.byte(e)
+        if quoted {
+            if c == '\\' { e += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true } else if c == '(' { deep += 1 } else if c == ')' {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        e += 1
+    }
+    if e >= source.len() { return out }
+    let block = source[from..e + 1].clone()
+    let nodes = kicad_sexpr.parse(block) catch { _ => return out }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let after = nodes[i].after
+        if nodes[i].list && i + 2 < after {
+            let name = match word_at(block, nodes, i + 1) {
+                "title" => "TITLE", "date" => "ISSUE_DATE", "rev" => "REVISION", "company" => "COMPANY"
+                "comment" => "COMMENT${word_at(block, nodes, i + 2)}", _ => ""
+            }
+            let at = if name.starts_with("COMMENT") { i + 3 } else { i + 2 }
+            if out.contains(name) && at < after { out.insert(name.clone(), word_at(block, nodes, at)) }
+        }
+        i = after
+    }
+    out
+}
+
+priv fn word_at(block: str, nodes: [kicad_sexpr.Node], i: u64) -> str { kicad_sexpr.unquote(block[nodes[i].start..nodes[i].end].clone()) }
+
+test "paths of jobs with names of the project, the title block and the environment" {
+    let n = Names { home: "/home/me", variant: .Some("A") }
+    n.env.insert("HERE", "e")
+    n.env.insert("LOOP", r"x${LOOP}")
+    n.project.insert("MINE", "m")
+    n.project.insert("OUTER", r"o-${MINE}")
+    n.title.insert("TITLE", r"T ${MINE}")
+    n.title.insert("REVISION", "")
+    assert path(r"${TITLE}-${REVISION}/${VARIANT}", n) == .Some("T m-/A")
+    assert path(r"$HERE/$(HERE)/${HERE}x/${OUTER}", n) == .Some("e/e/ex/o-m")
+    assert path(r"${NOPE}/$(NOPE)/$NOPE", n) == .Some(r"${NOPE}/$(NOPE)/$NOPE")
+    assert path(r"${LOOP}", n) == .Some(r"x${LOOP}") && path(r"a$", n) == .Some("a")
+    assert path(r"a\${MINE}", n) == .Some("a/m") && path("~/x", n) == .Some("/home/me/x")
+    assert path(r"${KICAD10_SYMBOL_DIR}/x", n) == .None
+    assert path(r"${JOBSET_OUTPUT_WORK_PATH}f", n) == .Some("${WORK}f")
+}
+
+test "commands of jobs leave to the shell what no one knows" {
+    let n = Names {}
+    n.env.insert("HERE", "e")
+    n.project.insert("KICAD_PYTHON", "mine")
+    let own = ["python3", "/p/a.kicad_pcb", "/p/a.kicad_sch"]
+    assert command(r"echo $HERE $(date) `x` ${NOPE:-y} \${HERE}", n, own) == .Some(r"echo e $(date) `x` ${NOPE:-y} \${HERE}")
+    assert command(r"${KICAD_PYTHON} ${KICAD_PROJECT_PCB} \${KICAD_PROJECT_SCH} $(KICAD_PROJECT_SCH)", n, own) == .Some(r"mine /p/a.kicad_pcb \${KICAD_PROJECT_SCH} /p/a.kicad_sch")
+}
+
+test "the title block of a file" {
+    let t = title_of("(kicad_pcb (version 1) (title_block (title \"a (b\") (rev \"2\") (comment 3 \"c\\\"\")) (layers))")
+    assert t.lookup("TITLE") == .Some("a (b") && t.lookup("REVISION") == .Some("2") && t.lookup("COMMENT3") == .Some("c\"") && t.lookup("COMPANY") == .Some("")
+    assert title_of("(kicad_pcb)").lookup("TITLE") == .Some("")
+}

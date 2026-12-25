@@ -39,36 +39,37 @@ priv fn trim_trailing_slash(p: str) -> str {
     s
 }
 
-priv fn copy_dir_entries(src_dir: str, pattern: str, dest_dir: str, mut copied: u64) -> bool needs { std.sys.Fs } {
+priv fn copy_dir_entries(src_dir: str, pattern: str, dest_dir: str, keep: bool, mut copied: Vec<str>) -> bool needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(src_dir) catch { _ => return false }
     let ok = true
     for entry in entries {
         if entry.name == "." || entry.name == ".." { continue }
         if is_lock_file(entry.name) { continue }
         if !pattern.is_empty() && !glob_match(pattern, entry.name) { continue }
-        let entry_src = kicad_cli.paths.join(src_dir, entry.name)
+        let entry_src = kicad_cli.job_archive.within(src_dir, entry.name)
         if entry.kind == .Dir {
-            if !copy_path(entry_src, dest_dir, mut copied) { ok = false }
+            if !copy_path(entry_src, dest_dir, keep, mut copied) { ok = false }
         } else {
             let data = std.sys.Fs.read(entry_src) catch { _ => { ok = false; continue } }
-            let dst = kicad_cli.paths.join(dest_dir, entry.name)
-            kicad_cli.paths.put_bytes(dst, data) catch { _ => { ok = false; continue } }
-            copied += 1
+            if !put("$dest_dir/${entry.name}", data, keep, mut copied) { ok = false }
         }
     }
     ok
 }
 
-priv fn copy_path(src_in: str, dest_dir: str, mut copied: u64) -> bool needs { std.sys.Fs } {
+// A folder is copied by its name, and one with a separator behind it as what is in it.
+// KiCad writes `folder//file` for what a pattern finds and for what is in such a folder. It looks for `folder/file`
+// among the files to keep, so those do go over others in the destination.
+priv fn copy_path(src_in: str, dest_dir: str, keep: bool, mut copied: Vec<str>) -> bool needs { std.sys.Fs } {
     let src = trim_trailing_slash(kicad_cli.paths.portable(src_in))
     let is_dir = match (try std.sys.Fs.stat(src)) {
         .Ok(st) => st.kind == .Dir,
         .Err(_) => false,
     }
     if is_dir {
-        let base_dest = kicad_cli.paths.join(dest_dir, kicad_cli.paths.leaf(src))
+        let base_dest = if src_in.ends_with("/") { "$dest_dir/" } else { kicad_cli.job_archive.within(dest_dir, kicad_cli.paths.leaf(src)) }
         std.sys.Fs.make_dir_all(base_dest) catch { _ => return false }
-        return copy_dir_entries(src, "", base_dest, mut copied)
+        return copy_dir_entries(src, "", base_dest, keep, mut copied)
     }
     let name = kicad_cli.paths.leaf(src)
     if name.contains("*") || name.contains("?") {
@@ -80,21 +81,28 @@ priv fn copy_path(src_in: str, dest_dir: str, mut copied: u64) -> bool needs { s
         }
         if !dir_ok { return false }
         std.sys.Fs.make_dir_all(dest_dir) catch { _ => return false }
-        return copy_dir_entries(dir_path, name, dest_dir, mut copied)
+        return copy_dir_entries(dir_path, name, "$dest_dir/", keep, mut copied)
     }
     std.sys.Fs.make_dir_all(dest_dir) catch { _ => return false }
     let data = std.sys.Fs.read(src) catch { _ => return false }
-    let dst = kicad_cli.paths.join(dest_dir, name)
-    kicad_cli.paths.put_bytes(dst, data) catch { _ => return false }
-    copied += 1
+    put(kicad_cli.job_archive.within(dest_dir, name), data, keep, mut copied)
+}
+
+/// Writes one file, and with `keep` never over another.
+priv fn put(path: str, data: [u8], keep: bool, mut copied: Vec<str>) -> bool needs { std.sys.Fs } {
+    if keep && (try std.sys.Fs.stat(path)).ok().is_some() { return false }
+    kicad_cli.paths.put_bytes(path, data) catch { _ => return false }
+    copied.push(path.clone())
     true
 }
 
-/// Execute a planned `special_copyfiles` job (`--source <src> -o <dest_dir> [--zero-copies-error]`).
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs } {
+/// Execute a planned `special_copyfiles` job (`--source <src> -o <dest_dir> [--zero-copies-error] [--keep]`).
+/// What it copied with `--keep` is added to `kept`: that never replaces a file of the destination.
+pub fn run(args: [str], mut kept: Vec<str>) -> u8 needs { std.sys.Fs } {
     let source = ""
     let dest_dir = ""
     let zero_copies_error = false
+    let keep = args.any({ a => a == "--keep" })
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--source" && i + 1 < args.len() {
@@ -111,9 +119,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs } {
         }
     }
     if source.is_empty() || dest_dir.is_empty() { return 1 }
-    let copied: u64 = 0
-    if !copy_path(source, dest_dir, mut copied) { return 1 }
-    if zero_copies_error && copied == 0 { return 1 }
+    let copied: Vec<str> = []
+    let ok = copy_path(source, dest_dir, keep, mut copied)
+    let none = copied.is_empty()
+    if keep { for c in move copied { kept.push(c) } }
+    if !ok || zero_copies_error && none { return 1 }
     0
 }
 
@@ -126,7 +136,7 @@ test "special_copyfiles glob_match handles wildcards" {
     assert glob_match("*", "anything")
 }
 
-test "special_copyfiles plans natively and bridges overwrite=false" {
+test "special_copyfiles plans and runs natively, and keeps files with overwrite=false" {
     provide { std.sys.MemFs() } {
         let j1 = r#"{
             "jobs": [{"id": "c1", "type": "special_copyfiles", "settings": {
@@ -153,17 +163,21 @@ test "special_copyfiles plans natively and bridges overwrite=false" {
             "outputs": [{"id": "o1", "type": "folder", "settings": {"output_path": "out"}}]
         }"#
         match kicad_cli.jobset.parse_and_plan(j2, "/proj/demo.kicad_pro", "") {
-            .NeedBridge => (),
+            .Ready { jobs } => assert jobs[0].argv.contains("--keep"),
             _ => assert false,
         }
         // Test execution on MemFs: wildcard + .lck skip + zero_copies_error
+        let kept: Vec<str> = []
         std.sys.Fs.make_dir_all("/proj/docs") ?? ()
         std.sys.Fs.write("/proj/docs/a.txt", std.bytes.of_str("hello")) ?? ()
         std.sys.Fs.write("/proj/docs/b.lck", std.bytes.of_str("lock")) ?? ()
-        assert run(["special_copyfiles", "--source", "/proj/docs/*", "-o", "/out/sub"]) == 0
+        assert run(["special_copyfiles", "--source", "/proj/docs/*", "-o", "/out/sub"], mut kept) == 0
         assert (std.sys.Fs.read_text("/out/sub/a.txt") catch { _ => "" }) == "hello"
         assert (try std.sys.Fs.stat("/out/sub/b.lck")).is_err()
-        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty", "--zero-copies-error"]) == 1
-        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty"]) == 0
+        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty", "--zero-copies-error"], mut kept) == 1
+        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty"], mut kept) == 0
+        assert kept.is_empty()
+        assert run(["special_copyfiles", "--source", "/proj/docs/", "-o", "/out/flat", "--keep"], mut kept) == 0 && kept == ["/out/flat//a.txt"]
+        assert run(["special_copyfiles", "--source", "/proj/docs/a.txt", "-o", "/out/flat", "--keep"], mut kept) == 1
     }
 }

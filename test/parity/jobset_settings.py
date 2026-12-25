@@ -122,6 +122,8 @@ def plain(data):
             if isinstance(v, list): return sorted((even(w) for w in v), key=lambda w: json.dumps(w))
             return round(v, 4) if isinstance(v, float) else v
         data = json.dumps(even(tree), indent=0).encode()
+    # A GenCAD shape that several parts share is named after the one at the lowest address in KiCad.
+    if data.lstrip().startswith(b"$HEADER"): data = re.sub(rb'(?m)^PART ".*"\r?$', b"PART", data)
     # KiCad lists the units of a part in the order of their addresses.
     data = re.sub(rb"<tstamps>[^<]*</tstamps>|\(tstamps( *\s*\"[0-9a-f-]+\")+", lambda m: b" ".join(sorted(re.findall(rb"[0-9a-f-]{36}", m[0]))), data)
     return b"\n".join(l for l in data.replace(b"\r\n", b"\n").split(b"\n") if l.strip())

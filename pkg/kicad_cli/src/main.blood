@@ -235,7 +235,16 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                 return 1
             }
         }
-        match kicad_cli.jobset.parse_and_plan(jtext, kicad_cli.paths.portable(proj_file), output_filter) {
+        let project = kicad_cli.paths.from_root(kicad_cli.paths.portable(proj_file))
+        let around = kicad_cli.job_paths.Names { home: kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")) }
+        for entry in std.sys.Env.vars_bytes() {
+            let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
+            around.env.insert(key, entry.value.to_str() catch { std.Malformed { .. } => continue })
+        }
+        // Asking version control takes a while, so only when a name does.
+        let hash = jtext.contains("VCS") || (std.sys.Fs.read_text(project) catch { _ => "" }).contains("VCS")
+        kicad_cli.plot.add_world_words(mut around.project, kicad_cli.plot.world_here(), project, hash)
+        match kicad_cli.jobset.parse_and_plan(jtext, project, output_filter, around) {
             .NeedBridge => return bridge(args),
             .Error { msg } => {
                 std.sys.Stdio.eprintln("jobset run: $msg")
@@ -250,27 +259,45 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                     let group = jobs[i].group
                     let dest = jobs[i].out_dir.clone()
                     let archive = jobs[i].archive
-                    let dir = kicad_cli.job_archive.stage(dest)
+                    let dir = if dest.is_empty() { "" } else { kicad_cli.job_archive.stage(dest) }
                     if dir.is_empty() {
-                        std.sys.Stdio.eprintln("jobset run: failed to stage $dest")
-                        return JOBS_FAILED
+                        std.sys.Stdio.eprintln(if dest.is_empty() { "jobset run: ${jobs[i].argv[0]}" } else { "jobset run: failed to stage $dest" })
+                        failed = true
+                        while i < jobs.len() && jobs[i].group == group { i += 1 }
+                        continue
                     }
                     // Rule violations fail a run but still deliver its files, any other failure delivers none.
                     let broken = false
                     let status = false
+                    let kept: Vec<str> = []
                     while i < jobs.len() && jobs[i].group == group {
                         let argv = jobs[i].argv.clone()
-                        for k in 1..argv.len() {
-                            if argv[k-1] == "-o" || argv[k-1] == "--report-path" {
-                                let path = if argv[k].is_empty() { dir.clone() } else { kicad_cli.paths.join(dir, argv[k]) }
-                                argv[k] = move path
-                            }
+                        let kind = jobs[i].kind.clone()
+                        let homeless = false
+                        for k in 0..argv.len() {
+                            if argv[k].contains(kicad_cli.job_paths.WORK) { argv[k] = argv[k].replace(kicad_cli.job_paths.WORK, "$dir/") }
+                            if k == 0 || argv[k - 1] != "-o" && argv[k - 1] != "--report-path" { continue }
+                            // Only Windows has drives; elsewhere `a:b` is a name like any other.
+                            let named = if argv[k].len() > 1 && argv[k].byte(1) == ':' && !std.os.windows() { "./${argv[k]}" } else { argv[k].clone() }
+                            argv[k] = if named.is_empty() { dir.clone() } else { kicad_cli.paths.join(dir, named) }
                         }
-                        let rc = if jobs[i].kind == "special_copyfiles" {
-                            kicad_cli.job_copyfiles.run(argv.view_of())
-                        } else if jobs[i].kind == "special_archive" {
+                        // The report of a drill job makes no folder for itself.
+                        if (try argv.index_of("--report-path")).ok() is .Some(at) {
+                            let folder = kicad_cli.paths.parent(argv[at + 1])
+                            let own = if (try argv.index_of("-o")).ok() is .Some(k) { kicad_cli.paths.normalize(argv[k + 1]) } else { "" }
+                            homeless = (try std.sys.Fs.stat(folder)).is_err() && kicad_cli.paths.normalize(folder) != own
+                        }
+                        let rc = if kind == kicad_cli.jobset.NOTHING { 0u8 } else if kind == kicad_cli.jobset.WRONG {
+                            std.sys.Stdio.eprintln("jobset run: ${argv[0]}")
+                            4u8
+                        } else if homeless {
+                            std.sys.Stdio.eprintln("jobset run: no folder for the drill report")
+                            4u8
+                        } else if kind == "special_copyfiles" {
+                            kicad_cli.job_copyfiles.run(argv.view_of(), mut kept)
+                        } else if kind == "special_archive" {
                             kicad_cli.job_special_archive.run(argv.view_of())
-                        } else if jobs[i].kind == "special_execute" {
+                        } else if kind == "special_execute" {
                             kicad_cli.job_special_execute.run(argv.view_of(), dir)
                         } else {
                             run_cli(argv.view_of())
@@ -283,15 +310,13 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                         i += 1
                         if status && stop_on_error { break }
                     }
-                    let done = if archive { kicad_cli.job_archive.finish(dir, dest, !broken) } else if !broken { kicad_cli.job_archive.deliver(dir, dest) } else {
+                    let done = if archive { kicad_cli.job_archive.finish(dir, dest, !broken, true, true) } else if !broken { kicad_cli.job_archive.deliver(dir, dest, kept) } else {
                         std.sys.Fs.remove_tree(dir) catch { _ => () }
                         false
                     }
                     if !done { std.sys.Stdio.eprintln("jobset run: nothing delivered to $dest") }
-                    if status || !done {
-                        failed = true
-                        if stop_on_error { return JOBS_FAILED }
-                    }
+                    // A failure ends its own destination at most: KiCad goes on with the next one.
+                    if status || !done { failed = true }
                     while i < jobs.len() && jobs[i].group == group { i += 1 }
                 }
                 return if failed { JOBS_FAILED } else { 0 }

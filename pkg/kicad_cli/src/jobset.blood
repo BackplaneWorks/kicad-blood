@@ -1,7 +1,7 @@
 /// Native `.kicad_jobset` JSON parser & runner (`blood-kicad-cli jobset run`).
 /// Translates supported KiCad 10 jobset entries into native `blood-kicad-cli` invocations,
-/// strictly failing on unknown job types or missing input files, and returning `BRIDGE` (254)
-/// for KiCad-only job types (e.g. non-ZIP archives, raytraced render, full-component 3D).
+/// and returning `BRIDGE` (254) for what only KiCad can do. A job that cannot run fails when its turn comes; those
+/// after it still run, as KiCad's do.
 namespace kicad_cli.jobset
 
 pub const BRIDGE: u8 = 254
@@ -13,8 +13,14 @@ pub struct PlannedJob {
     pub id: str
     pub kind: str
     pub out_dir: str
+    /// What is wrong, alone, for a job of the kind `WRONG`; nothing for one of the kind `NOTHING`.
     pub argv: Vec<str>
 }
+
+/// A job that fails when it is run.
+pub const WRONG: str = "wrong"
+/// Stands for the jobs of a destination that has none.
+pub const NOTHING: str = "nothing"
 
 pub enum PlanOutcome {
     Ready { jobs: Vec<PlannedJob> }
@@ -42,7 +48,9 @@ priv fn stem_of(p: str) -> str {
 
 priv fn join_path(dir: str, rel: str) -> str {
     let r = norm_slashes(rel)
-    if r.starts_with("/") || (r.len() >= 2 && r.byte(1) == ':') { return r }
+    // Only Windows has drives; elsewhere `a:b` is a name like any other.
+    let drive = r.len() >= 2 && r.byte(1) == ':' && (std.path.host_flavor() is .Windows || r.len() >= 3 && r.byte(2) == '/')
+    if r.starts_with("/") || drive { return r }
     let d = norm_slashes(dir)
     if d.is_empty() || d == "." { return r }
     if r.starts_with("./") { r = r[2..r.len()].clone() }
@@ -173,12 +181,13 @@ priv fn with_tail(path: str, tail: str, ext: str) -> str {
 }
 
 priv fn severities(mut argv: Vec<str>, settings: std.json.Value) -> bool {
-    // KiCad's bits: 32 errors, 16 warnings, 4 exclusions.
+    // KiCad's bits: 32 errors, 16 warnings, 4 exclusions. Without any of them a report is empty.
     let bits = j_i64(settings, "severity", 48)
-    if bits <= 0 || bits > 63 || bits / 32 + bits / 16 % 2 + bits / 4 % 2 == 0 { return false }
+    if bits < 0 { return false }
     if bits / 32 % 2 == 1 { argv.push("--severity-error") }
     if bits / 16 % 2 == 1 { argv.push("--severity-warning") }
     if bits / 4 % 2 == 1 { argv.push("--severity-exclusions") }
+    if bits / 32 % 2 + bits / 16 % 2 + bits / 4 % 2 == 0 { argv.push("--severity-none") }
     let units = or_word(j_str(settings, "units"), "mm")
     push_two(mut argv, "--units", units)
     push_two(mut argv, "--format", or_word(j_str(settings, "format"), "report"))
@@ -385,7 +394,7 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
             ("use_drill_origin", false, "--use-drill-origin"), ("use_unique_pins", false, "--unique-pins")])
     } else if kind == "pcb_export_idf" {
         argv.push("idf")
-        push_two(mut argv, "-o", file_in(p, "${p.stem}.emn"))
+        push_two(mut argv, "-o", if p.name.ends_with("/") { join_path(p.dir, p.name) } else { file_in(p, "${p.stem}.emn") })
         push_two(mut argv, "--units", if j_str(settings, "units") == "mils" { "mils" } else { "mm" })
         push_two(mut argv, "--origin", or_word(j_str(settings, "origin"), "center"))
         push_two(mut argv, "--user-origin-x", "${j_num(settings, "user_origin.x", 0.0)}")
@@ -506,24 +515,28 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
     .Native { argvs: [argv] }
 }
 
-/// `pcb_render` jobset settings mapped to `pcb render` CLI arguments (PNG natively, JPEG bridged).
+/// `pcb_render` jobset settings mapped to `pcb render` CLI arguments.
 priv fn render_job(settings: std.json.Value, p: Place, board: str) -> Runs {
-    let fmt = or_word(j_str(settings, "format"), "png").lower()
-    if fmt != "png" { return .Companion }
+    // A word KiCad does not know is the first it does.
+    let ext = if or_word(j_str(settings, "format"), "png") == "png" { "png" } else { "jpg" }
     let argv: Vec<str> = ["pcb", "render"]
-    let w = j_i64(settings, "width", 1600)
-    let h = j_i64(settings, "height", 900)
+    if ext == "jpg" { push_two(mut argv, "--as", "jpeg") } else { push_two(mut argv, "--as", "png") }
+    let w = j_i64(settings, "width", 0)
+    let h = j_i64(settings, "height", 0)
+    if w <= 0 || h <= 0 { return .Wrong { msg: "Invalid image dimensions" } }
+    if p.name.ends_with("/") { return .Wrong { msg: "no file name in ${p.name}" } }
     push_two(mut argv, "--width", "$w")
     push_two(mut argv, "--height", "$h")
-    push_two(mut argv, "--side", or_word(j_str(settings, "side"), "top"))
+    let (side, number) = match or_word(j_str(settings, "side"), "top") { "top" => ("top", "0"), "bottom" => ("bottom", "1"), "left" => ("left", "2"), "right" => ("right", "3"), "front" => ("front", "4"), _ => ("back", "5") }
+    push_two(mut argv, "--side", side)
     let bg = j_str(settings, "bg_style")
     if !bg.is_empty() { push_two(mut argv, "--background", bg) }
     let q = j_str(settings, "quality")
-    if !q.is_empty() { push_two(mut argv, "--quality", q) }
+    if q == "high" || q == "user" { push_two(mut argv, "--quality", q) }
     let preset = j_str(settings, "preset")
     if !preset.is_empty() { push_two(mut argv, "--preset", preset) }
     push_on(mut argv, settings, [
-        ("use_board_stackup_colors", false, "--use-board-stackup-colors"),
+        ("use_board_stackup_colors", true, "--use-board-stackup-colors"),
         ("perspective", false, "--perspective"),
         ("floor", false, "--floor"),
     ])
@@ -537,7 +550,17 @@ priv fn render_job(settings: std.json.Value, p: Place, board: str) -> Runs {
     if vx != 0.0 || vy != 0.0 || vz != 0.0 { push_two(mut argv, "--pivot", "$vx,$vy,$vz") }
     let variant = j_str(settings, "variant")
     if !variant.is_empty() { push_two(mut argv, "--variant", variant) }
-    push_two(mut argv, "-o", file_in(p, "${p.stem}.png"))
+    for (key, word) in [("light_top_intensity", "--light-top"), ("light_bottom_intensity", "--light-bottom"), ("light_side_intensity", "--light-side"), ("light_camera_intensity", "--light-camera")] {
+        let .Some(all) = settings.get_view(key) else { continue }
+        if all.len() != 3 { continue }
+        let parts: Vec<str> = []
+        for k in 0..3 { parts.push("${if all.at_view(k) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }}") }
+        // Those a job has when it says nothing are the usual ones of the command.
+        let usual = if key == "light_side_intensity" { "0.5,0.5,0.5" } else { "0.0,0.0,0.0" }
+        if std.text.join(parts, ",") != usual { push_two(mut argv, word, std.text.join(parts, ",")) }
+    }
+    if settings.get_view("light_side_elevation") is .Some(_) { push_two(mut argv, "--light-side-elevation", "${j_i64(settings, "light_side_elevation", 60)}") }
+    push_two(mut argv, "-o", file_in(p, "${p.stem}-$number.$ext"))
     argv.push(board.clone())
     .Native { argvs: [argv] }
 }
@@ -547,7 +570,7 @@ priv fn positions(settings: std.json.Value, p: Place, board: str) -> Runs {
     let format = or_word(j_str(settings, "format"), "ascii")
     let side = or_word(j_str(settings, "side"), "both")
     let gerber = format == "gerber"
-    let base = file_in(p, if format == "csv" { "${p.stem}.csv" } else if gerber { "${p.stem}.gbr" } else { "${p.stem}.pos" })
+    let base = if p.name.ends_with("/") { join_path(p.dir, p.name) } else { file_in(p, if format == "csv" { "${p.stem}.csv" } else if gerber { "${p.stem}.gbr" } else { "${p.stem}.pos" }) }
     let shared: Vec<str> = ["pcb", "export", "pos", "--format", format.clone(), "-u", or_word(j_str(settings, "units"), "mm")]
     let variant = j_str(settings, "variant")
     if !variant.is_empty() { push_two(mut shared, "--variant", variant) }
@@ -641,7 +664,7 @@ priv fn schematic_job(kind: str, settings: std.json.Value, p: Place, sheet: str)
         if !severities(mut argv, settings) { return .Companion }
         push_two(mut argv, "-o", file_in(p, if j_str(settings, "format") == "json" { "${p.stem}-erc.json" } else { "${p.stem}-erc.rpt" }))
     } else if kind == "sch_export_netlist" {
-        if !at_defaults(settings, "spice.save_all_voltages=false spice.save_all_currents=false spice.save_all_events=false spice.save_all_dissipations=false") { return .Companion }
+        // KiCad keeps the settings for what a simulation saves, and does not read them here.
         let (name, ext) = match or_word(j_str(settings, "format"), "kicad") {
             "xml" => ("kicadxml", "xml"), "orcadpcb2" => ("orcadpcb2", "net"), "cadstar" => ("cadstar", "frp")
             "pads" => ("pads", "asc"), "spice" => ("spice", "cir"), "spicemodel" => ("spicemodel", "cir"), "allegro" => ("allegro", "txt"), _ => ("kicadsexpr", "net")
@@ -655,6 +678,7 @@ priv fn schematic_job(kind: str, settings: std.json.Value, p: Place, sheet: str)
     } else if kind.starts_with("sch_export_plot_") {
         // The format written in the job decides, not the type of the job, and is PDF when missing.
         let fmt = or_word(j_str(settings, "format"), if kind == "sch_export_plot_png" { "png" } else { "pdf" })
+        if fmt == "hpgl" { return .Wrong { msg: NO_HPGL } }
         if fmt != "pdf" && fmt != "svg" && fmt != "dxf" && fmt != "post" && fmt != "png" { return .Companion }
         if !at_defaults(settings, "plot_all=true sheet_path= page_size=auto min_pen_width=847") { return .Companion }
         if fmt == "dxf" && !at_defaults(settings, "drawing_sheet= show_hop_over=false variant_name= variant_names= color_theme=") { return .Companion }
@@ -704,176 +728,226 @@ priv fn native_type(t: str) -> bool {
     }
 }
 
-/// KiCad's other job types.
-priv fn is_known_bridged_type(t: str) -> bool {
-    match t {
-        "pcb_export_hpgl" => true,
-        "sch_export_plot_hpgl" => true,
-        _ => false,
-    }
+priv const NO_HPGL: str = "Plotting to HPGL is no longer supported as of KiCad 10.0."
+
+/// The project a jobset is run for.
+priv struct Project {
+    dir: str
+    stem: str
+    pcb: str
+    sch: str
+    /// The board and schematic a command is told about.
+    own: [str; 3]
+    names: kicad_cli.job_paths.Names
 }
 
-priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: str, stem: str, job_id: str = "") -> Runs needs { std.sys.Fs } {
-    if !native_type(kind) { return if is_known_bridged_type(kind) { .Companion } else { .Wrong { msg: "unknown job type: $kind" } } }
+/// The only file with this ending in a folder, or nothing.
+priv fn only_one(dir: str, ending: str) -> str needs { std.sys.Fs } {
+    let found = ""
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        if !e.name.ends_with(ending) || e.name == ending || e.kind == .Dir { continue }
+        if !found.is_empty() { return "" }
+        found = join_path(dir, e.name)
+    }
+    found
+}
+
+/// After a renaming the only board or schematic in a project's folder is the one that is meant (GetExecuteBuiltinVariables).
+priv fn own_files(dir: str, pcb: str, sch: str, settings: std.json.Value) -> [str; 3] needs { std.sys.Fs } {
+    let board = pcb.clone()
+    if !file_exists(board) { board = or_word(only_one(dir, ".kicad_pcb"), board) }
+    let sheet = ""
+    if settings.get_view("schematic") is .Some(part) && part.get_view("top_level_sheets") is .Some(tops) {
+        for i in 0..tops.len() {
+            if sheet.is_empty() && tops.at_view(i) is .Some(top) && !j_str(top, "filename").is_empty() {
+                let file = join_path(dir, j_str(top, "filename"))
+                if file_exists(file) { sheet = file }
+            }
+        }
+    }
+    if sheet.is_empty() { sheet = if file_exists(sch) { sch.clone() } else { or_word(only_one(dir, ".kicad_sch"), sch) } }
+    [if std.path.host_flavor() is .Windows { "python" } else { "python3" }, board, sheet]
+}
+
+/// The variants a job names; a table has a file for each of them where its name asks for that.
+priv fn variants_of(kind: str, settings: std.json.Value, name: str) -> Vec<Option<str>> {
+    if kind == "pcb_export_svg" || kind == "pcb_export_pdf" || kind == "pcb_export_dxf" || kind == "pcb_export_gerbers" || kind == "pcb_export_ps" || kind == "pcb_export_png" {
+        return [if settings.get_view("variant") is .Some(v) { .Some((v.as_str() ?? "").clone()) } else { .None }]
+    }
+    if kind != "sch_export_bom" && kind != "pcb_export_bom" { return [.None] }
+    let all: Vec<Option<str>> = []
+    if settings.get_view("variant_names") is .Some(names) {
+        for i in 0..names.len() { if names.at_view(i) is .Some(v) { all.push(.Some((v.as_str() ?? "").clone())) } }
+    }
+    if all.is_empty() { return [.Some("")] }
+    if all.len() > 1 && name.contains(r"${VARIANT}") { all } else { [all[0].clone()] }
+}
+
+priv fn outside(path: str) -> bool { path.split("/").contains("..") }
+
+priv fn plan_job(kind: str, settings: std.json.Value, job_id: str, project: Project) -> Runs needs { std.sys.Fs } {
+    if kind == "pcb_export_hpgl" || kind == "sch_export_plot_hpgl" { return .Wrong { msg: NO_HPGL } }
+    if !native_type(kind) { return .Wrong { msg: "Unsupported job type '$kind'" } }
+    let stem = project.stem.clone()
+    let special = kind.starts_with("special_")
     if kind == "special_copyfiles" {
-        if !j_bool(settings, "overwrite", true) { return .Companion }
-        let proj_dir = parent_dir(pcb)
-        let raw_src = norm_slashes(j_str(settings, "source"))
-        if raw_src.is_empty() { return .Wrong { msg: "special_copyfiles requires a source path" } }
-        let src = raw_src.replace(r#"${KIPRJMOD}"#, proj_dir).replace(r#"${PROJECTNAME}"#, stem)
-        let raw_dest = norm_slashes(j_str(settings, "dest")).replace(r#"${PROJECTNAME}"#, stem)
-        if src.contains(r#"${"#) || src.contains("$$(") || raw_dest.contains(r#"${"#) || raw_dest.contains("$$(") {
-            return .Companion
-        }
-        if raw_dest.split("/").contains("..") {
-            return .Wrong { msg: "output must stay inside destination: $raw_dest" }
-        }
-        if raw_dest.contains("/") { return .Companion }
-        let resolved_src = if kicad_cli.paths.absolute(src) { src } else { join_path(proj_dir, src) }
-        let dest_rel = if raw_dest.is_empty() { dir.clone() } else { join_path(dir, raw_dest) }
-        let argv: Vec<str> = ["special_copyfiles", "--source", resolved_src, "-o", dest_rel]
+        let raw = j_str(settings, "source")
+        if raw.is_empty() { return .Wrong { msg: "special_copyfiles requires a source path" } }
+        let .Some(from) = kicad_cli.job_paths.path(raw, project.names) else { return .Companion }
+        let .Some(to) = kicad_cli.job_paths.path(j_str(settings, "dest"), project.names) else { return .Companion }
+        // KiCad takes one folder here, and passes over a path with more of them.
+        if norm_slashes(to).contains("/") { to = "" }
+        if outside(to) { return .Wrong { msg: "output must stay inside destination: $to" } }
+        let argv: Vec<str> = ["special_copyfiles", "--source", join_path(project.dir, from), "-o", to]
         if j_bool(settings, "zero_copies_error", false) { argv.push("--zero-copies-error") }
-        return .Native { argvs: [argv] }
-    }
-    if kind == "special_archive" {
-        let proj_dir = parent_dir(pcb)
-        let raw_out = norm_slashes(j_str(settings, "output_filename")).replace(r#"${PROJECTNAME}"#, stem)
-        if raw_out.contains(r#"${"#) || raw_out.contains("$$(") { return .Companion }
-        if raw_out.split("/").contains("..") { return .Wrong { msg: "output must stay inside destination: $raw_out" } }
-        let out_rel = file_in(Place { dir: dir.clone(), name: raw_out, stem: stem.clone() }, "${stem}.zip")
-        let argv: Vec<str> = ["special_archive", "--project-dir", proj_dir, "-o", out_rel]
-        if !j_bool(settings, "include_extra_files", true) { argv.push("--no-extra-files") }
-        return .Native { argvs: [argv] }
-    }
-    if kind == "special_execute" {
-        let raw_cmd = j_str(settings, "command")
-        if raw_cmd.is_empty() { return .Wrong { msg: "special_execute requires a command" } }
-        let proj_dir = parent_dir(pcb)
-        let py = if std.path.host_flavor() is .Windows { "python" } else { "python3" }
-        let cmd = raw_cmd
-            .replace(r#"${KIPRJMOD}"#, proj_dir).replace(r#"$(KIPRJMOD)"#, proj_dir)
-            .replace(r#"${PROJECTNAME}"#, stem).replace(r#"$(PROJECTNAME)"#, stem)
-            .replace(r#"${KICAD_PYTHON}"#, py).replace(r#"$(KICAD_PYTHON)"#, py)
-            .replace(r#"${KICAD_PROJECT_PCB}"#, pcb).replace(r#"$(KICAD_PROJECT_PCB)"#, pcb)
-            .replace(r#"${KICAD_PROJECT_SCH}"#, sch).replace(r#"$(KICAD_PROJECT_SCH)"#, sch)
-        // Leave unknown variable expressions (other than JOBSET_OUTPUT_WORK_PATH) to KiCad.
-        let probe = cmd.replace(r#"${JOBSET_OUTPUT_WORK_PATH}"#, "").replace(r#"$(JOBSET_OUTPUT_WORK_PATH)"#, "")
-        if probe.contains(r#"${"#) || probe.contains(r#"$("#) { return .Companion }
-        let argv: Vec<str> = ["special_execute", "--command", cmd, "--cwd", proj_dir]
-        if j_bool(settings, "record_output", true) {
-            let raw_out = norm_slashes(j_str(settings, "output_filename")).replace(r#"${PROJECTNAME}"#, stem)
-            if raw_out.contains(r#"${"#) || raw_out.contains(r#"$("#) { return .Companion }
-            if raw_out.split("/").contains("..") { return .Wrong { msg: "output must stay inside destination: $raw_out" } }
-            let default_log = if job_id.is_empty() { "execute.log" } else { "${job_id}.log" }
-            let out_rel = file_in(Place { dir: dir.clone(), name: raw_out, stem: stem.clone() }, default_log)
-            push_two(mut argv, "-o", out_rel)
-        }
-        if j_bool(settings, "ignore_exit_code", false) { argv.push("--ignore-exit-code") }
+        if !j_bool(settings, "overwrite", true) { argv.push("--keep") }
         return .Native { argvs: [argv] }
     }
     // The jobs that write many files keep a folder.
     let folder = kind == "pcb_export_drill" || kind == "sch_export_plot_svg" || kind == "sch_export_plot_dxf" || kind == "sch_export_plot_ps" || kind == "sch_export_plot_png"
-    let name = norm_slashes(j_str(settings, if folder { "output_dir" } else { "output_filename" })).replace(r#"${PROJECTNAME}"#, stem)
-    let plots = kind == "pcb_export_svg" || kind == "pcb_export_pdf" || kind == "pcb_export_dxf" || kind == "pcb_export_gerbers" || kind == "pcb_export_ps" || kind == "pcb_export_png"
-    if plots && settings.get_view("variant") is .Some(v) { name = name.replace(r#"${VARIANT}"#, v.as_str() ?? "") }
-    let report = j_str(settings, "report_filename")
-    for path in [name.clone(), report] {
-        if path.contains(r#"${"#) || path.contains("$$(") { return .Companion }
-        if norm_slashes(path).split("/").contains("..") { return .Wrong { msg: "output must stay inside destination: $path" } }
+    let raw_name = j_str(settings, if folder { "output_dir" } else { "output_filename" })
+    let raw_report = j_str(settings, "report_filename")
+    let source = if kind.starts_with("pcb_") { project.pcb.clone() } else { project.sch.clone() }
+    if !special && !file_exists(source) { return .Wrong { msg: "missing ${if kind.starts_with("pcb_") { "board" } else { "schematic" }} file: $source" } }
+    let names = project.names.clone()
+    if raw_name.contains("{") || raw_report.contains("{") {
+        names.title = kicad_cli.job_paths.title_of(if special { "" } else { std.sys.Fs.read_text(source) catch { _ => "" } })
     }
-    let p = Place { dir: dir.clone(), name, stem: stem.clone() }
-    if kind.starts_with("pcb_") {
-        if !file_exists(pcb) { return .Wrong { msg: "missing board file: $pcb" } }
-        return board_job(kind, settings, p, pcb)
+    let argvs: Vec<Vec<str>> = []
+    for variant in variants_of(kind, settings, raw_name) {
+        names.variant = variant.clone()
+        let .Some(name) = kicad_cli.job_paths.path(raw_name, names) else { return .Companion }
+        let .Some(report) = kicad_cli.job_paths.path(raw_report, names) else { return .Companion }
+        name = norm_slashes(name)
+        for path in [name.clone(), report.clone()] { if outside(norm_slashes(path)) { return .Wrong { msg: "output must stay inside destination: $path" } } }
+        let p = Place { dir: "", name: name.clone(), stem: stem.clone() }
+        if kind == "special_archive" {
+            if name.ends_with("/") { return .Wrong { msg: "no file name in $name" } }
+            let argv: Vec<str> = ["special_archive", "--project-dir", project.dir.clone(), "-o", file_in(p, "${stem}.zip")]
+            if !j_bool(settings, "include_extra_files", true) { argv.push("--no-extra-files") }
+            return .Native { argvs: [argv] }
+        }
+        if kind == "special_execute" {
+            let .Some(cmd) = kicad_cli.job_paths.command(j_str(settings, "command"), project.names, project.own) else { return .Companion }
+            let argv: Vec<str> = ["special_execute", "--command", cmd]
+            if j_bool(settings, "record_output", true) { push_two(mut argv, "-o", file_in(p, "${job_id}.log")) }
+            if j_bool(settings, "ignore_exit_code", false) { argv.push("--ignore-exit-code") }
+            return .Native { argvs: [argv] }
+        }
+        let planned = if kind.starts_with("pcb_") { board_job(kind, settings, p, source) } else { schematic_job(kind, settings, p, source) }
+        let runs: Vec<Vec<str>> = match planned {
+            .Native { argvs: all } => all.clone(),
+            .Companion => return .Companion,
+            .Wrong { msg } => return .Wrong { msg: msg.clone() },
+        }
+        for k in 0..runs.len() {
+            let run = runs[k].clone()
+            for i in 1..run.len() {
+                if run[i - 1] == "--report-path" { run[i] = report.clone() }
+                // A board job that writes one file wants its name, where one for a schematic takes the usual one.
+                if run[i - 1] == "-o" && kind.starts_with("pcb_") && name.ends_with("/") && !run[i].ends_with("/") && kind != "pcb_export_idf" && kind != "pcb_export_pos" {
+                    return .Wrong { msg: "no file name in $name" }
+                }
+                if variant is .Some(v) && kind.ends_with("_bom") && run[i].starts_with("--variant=") { run[i] = "--variant=$v" }
+            }
+            argvs.push(run)
+        }
     }
-    if !file_exists(sch) { return .Wrong { msg: "missing schematic file: $sch" } }
-    schematic_job(kind, settings, p, sch)
+    .Native { argvs }
 }
 
-/// Parse a `.kicad_jobset` JSON file and plan all native jobs for `project_path`.
-pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -> PlanOutcome needs { std.sys.Fs } {
+/// The rows of a list in a jobset, or none of them where one has not what KiCad reads from it.
+priv fn rows(root: std.json.Value, key: str, needed: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = root.get_view(key) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { return [] }
+        for n in needed { if row.get_view(n) is .None { return [] } }
+        let .Some(settings) = row.get_view("settings") else { return [] }
+        if !settings.is_object() { return [] }
+        out.push(row.to_owned())
+    }
+    out
+}
+
+/// Parse a `.kicad_jobset` JSON file and plan all native jobs for `project_path`. `around` has the environment, what the
+/// clock and version control say, and the person's folder.
+pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str, around: kicad_cli.job_paths.Names = kicad_cli.job_paths.Names {}) -> PlanOutcome needs { std.sys.Fs } {
     let root = std.json.Value.parse(jobset_text) catch { _ => return .Error { msg: "invalid jobset JSON" } }
     if !root.is_object() { return .Error { msg: "jobset root must be an object" } }
 
-    let proj_dir = parent_dir(project_path)
-    let proj_stem = stem_of(project_path)
-    let pcb_path = join_path(proj_dir, "$proj_stem.kicad_pcb")
-    let sch_path = join_path(proj_dir, "$proj_stem.kicad_sch")
-
-    let jobs_val = match root.get_view("jobs") {
-        .Some(v) if v.is_array() => v,
-        _ => return .Error { msg: "jobset missing jobs array" },
-    }
-    let outs_val = match root.get_view("outputs") {
-        .Some(v) if v.is_array() => v,
-        _ => return .Error { msg: "jobset missing outputs array" },
-    }
-    if jobs_val.len() == 0 { return .Ready { jobs: [] } }
-
-    let empty_obj = std.json.object().finish()
-    let planned: Vec<PlannedJob> = []
-    let matched_output = false
-    for oi in 0..outs_val.len() {
-        let .Some(out_obj) = outs_val.at_view(oi) else { continue }
-        let desc = j_str(out_obj, "description")
-        let oid = j_str(out_obj, "id")
-        if !output_filter.is_empty() && desc != output_filter && oid != output_filter { continue }
-        matched_output = true
-        let otype = j_str(out_obj, "type")
-        if otype != "folder" && otype != "archive" && !otype.is_empty() { return .NeedBridge }
-        let rel_out = if out_obj.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
-        let path = rel_out.replace(r#"${PROJECTNAME}"#, proj_stem)
-        if path.is_empty() { return .Error { msg: "destination $oid requires an output path" } }
-        if path.contains(r#"${"#) { return .NeedBridge }
-        let dest = join_path(proj_dir, path)
-        while dest.len() > 1 && dest.ends_with("/") { dest = dest[0..dest.len() - 1].clone() }
-        let archive = otype == "archive"
-        if archive {
-            if out_obj.get_view("settings") is .Some(settings) {
-                let format = j_str(settings, "format")
-                if !format.is_empty() && format != "zip" { return .NeedBridge }
-            }
+    let dir = parent_dir(project_path)
+    let stem = stem_of(project_path)
+    let pcb = join_path(dir, "$stem.kicad_pcb")
+    let sch = join_path(dir, "$stem.kicad_sch")
+    let settings = std.json.Value.parse(std.sys.Fs.read_text(project_path) catch { _ => "{}" }) catch { _ => std.json.object().finish() }
+    let names = around.clone()
+    names.env.insert("KIPRJMOD", dir.clone())
+    if settings.get_view("text_variables") is .Some(vars) && vars is .Object { keys, values } {
+        for k in 0..keys.len() {
+            // KiCad's own names are before those of the project.
+            if !names.project.contains(keys[k]) && values[k].as_str() is .Some(v) { names.project.insert(keys[k].clone(), v.clone()) }
         }
+    }
+    names.project.insert("PROJECTNAME", stem.clone())
+    let project = Project { dir: dir.clone(), stem: stem.clone(), own: own_files(dir, pcb, sch, settings), pcb: move pcb, sch: move sch, names: move names }
+
+    let jobs = rows(root, "jobs", ["type", "id"])
+    let outs = rows(root, "outputs", ["type"])
+    let planned: Vec<PlannedJob> = []
+    let matched: u64 = 0
+    for o in outs { if j_str(o, "description") == output_filter || j_str(o, "id") == output_filter { matched += 1 } }
+    if !output_filter.is_empty() && matched != 1 { return .Error { msg: "output '$output_filter' is that of $matched destinations" } }
+    for oi in 0..outs.len() {
+        let out = outs[oi].clone()
+        let oid = j_str(out, "id")
+        if !output_filter.is_empty() && j_str(out, "description") != output_filter && oid != output_filter { continue }
+        // KiCad takes a kind of destination it does not know for a folder, and packs ZIP files whatever the format says.
+        let archive = j_str(out, "type") == "archive"
+        let raw = if out.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
+        let resting = project.names.clone()
+        resting.working = false
+        let .Some(dest) = kicad_cli.job_paths.path(raw, resting) else { return .NeedBridge }
+        if raw.is_empty() {
+            planned.push(PlannedJob { group: oi, archive, id: oid, kind: WRONG, out_dir: "", argv: ["destination $oid requires an output path"] })
+            continue
+        }
+        // A path that starts with a name no one knows is taken from where the command is run.
+        if !dest.starts_with(r"${") { dest = join_path(dir, dest) }
+        if archive {
+            let end = dest.lower().split(".")
+            if end[end.len() - 1] != "zip" { dest = if dest.ends_with(".") { "${dest}zip" } else { "$dest.zip" } }
+        }
+        dest = kicad_cli.paths.normalize(dest)
+        while dest.len() > 1 && dest.ends_with("/") { dest = dest[0..dest.len() - 1].clone() }
 
         // The jobs a destination names, in its order, or all of them.
         let chosen: Vec<u64> = []
         let named: u64 = 0
-        if out_obj.get_view("only") is .Some(names) && names.is_array() {
-            named = names.len()
-            for k in 0..names.len() {
-                let .Some(name) = names.at_view(k) else { continue }
-                for ji in 0..jobs_val.len() {
-                    let .Some(job) = jobs_val.at_view(ji) else { continue }
-                    if j_str(job, "id") == (name.as_str() ?? "") { chosen.push(ji); break }
-                }
+        if out.get_view("only") is .Some(only) && only.is_array() {
+            named = only.len()
+            for k in 0..only.len() {
+                let .Some(name) = only.at_view(k) else { continue }
+                for ji in 0..jobs.len() { if j_str(jobs[ji], "id") == (name.as_str() ?? "") { chosen.push(ji); break } }
             }
         }
-        if named == 0 { for ji in 0..jobs_val.len() { chosen.push(ji) } }
+        if named == 0 { for ji in 0..jobs.len() { chosen.push(ji) } }
+        if chosen.is_empty() { planned.push(PlannedJob { group: oi, archive, id: "", kind: NOTHING, out_dir: dest.clone(), argv: [] }) }
 
         for ji in chosen {
-            let .Some(job_obj) = jobs_val.at_view(ji) else { continue }
-            let jtype = j_str(job_obj, "type")
-            let jid = j_str(job_obj, "id")
+            let kind = j_str(jobs[ji], "type")
+            let id = j_str(jobs[ji], "id")
+            let .Some(said) = jobs[ji].get_view("settings") else { continue }
             // Files are named within a folder of their own, and reach the destination once every job is done.
-            let runs = if job_obj.get_view("settings") is .Some(sv) { plan_job(jtype, sv, "", pcb_path, sch_path, proj_stem, jid) }
-                else { plan_job(jtype, empty_obj, "", pcb_path, sch_path, proj_stem, jid) }
-            match runs {
+            match plan_job(kind, said, id, project) {
                 .Companion => return .NeedBridge,
-                .Wrong { msg } => return .Error { msg },
+                .Wrong { msg } => planned.push(PlannedJob { group: oi, archive, id, kind: WRONG, out_dir: dest.clone(), argv: [msg] }),
                 .Native { argvs } => {
-                    for argv in argvs {
-                        for i in 1..argv.len() {
-                            if argv[i-1] != "-o" && argv[i-1] != "--report-path" { continue }
-                            if argv[i].starts_with("/") || argv[i].contains(":") { return .NeedBridge }
-                        }
-                        planned.push(PlannedJob { group: oi, archive, id: j_str(job_obj, "id"), kind: jtype.clone(), out_dir: dest.clone(), argv: argv.clone() })
-                    }
+                    for argv in argvs { planned.push(PlannedJob { group: oi, archive, id: id.clone(), kind: kind.clone(), out_dir: dest.clone(), argv: argv.clone() }) }
                 },
             }
         }
-    }
-    if !output_filter.is_empty() && !matched_output {
-        return .Error { msg: "output '$output_filter' not found in jobset" }
     }
     .Ready { jobs: move planned }
 }

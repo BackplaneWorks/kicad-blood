@@ -85,6 +85,8 @@ priv fn m4_dir(m: [f64], n: Vec3) -> Vec3 {
 pub struct RenderOptions {
     pub input: str = ""
     pub output: str = ""
+    /// `png` or `jpeg`, for a job whose file may be called anything; otherwise the name says it.
+    pub kind: str = ""
     pub width: i64 = 1600
     pub height: i64 = 900
     pub side: str = "top"
@@ -180,6 +182,9 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         let (flag, inline) = split_opt(args[i])
         if flag == "-o" || flag == "--output" {
             o.output = kicad_cli.paths.portable(take_val(args, flag, inline, mut i)?)
+        } else if flag == "--as" {
+            // Only jobsets say this.
+            o.kind = take_val(args, flag, inline, mut i)?
         } else if flag == "-w" || flag == "--width" {
             let v = take_val(args, flag, inline, mut i)?
             o.width = std.num.parse_i64(v.trim()) catch { _ => return .Err("Invalid image dimensions") }
@@ -664,7 +669,21 @@ pub fn render_scene_png(
         raster_tri(mut pixels, mut zbuf, w, h, tri, true)
     }
 
-    encode_rgba_png(w.to_u64(), h.to_u64(), pixels.view_of())
+    let (cw, ch) = (whole_blocks(w), whole_blocks(h))
+    // Cut from the middle; KiCad counts its lines from below.
+    let (left, top) = ((w - cw) / 2, h - ch - (h - ch) / 2)
+    let cut = Vec.with_capacity<u32>((cw * ch).to_u64())
+    for y in 0..ch { for x in 0..cw { cut.push(pixels[((top + y) * w + left + x).to_u64()]) } }
+    if o.kind == "jpeg" { return kicad_cli.jpeg_out.encoded(cw.to_u64(), ch.to_u64(), cut.view_of(), 90) }
+    encode_rgba_png(cw.to_u64(), ch.to_u64(), cut.view_of())
+}
+
+/// How much of a side KiCad's ray tracer draws: whole blocks of 8 pixels, in steps of 28 (initializeBlockPositions).
+priv fn whole_blocks(side: i64) -> i64 {
+    // One this small never ends in KiCad.
+    if side <= 36 { return side }
+    let last = (side - 37) / 28 * 28
+    (last + 32) / 8 * 8
 }
 
 // ---- Minimal pure-Blood 8-bit RGBA PNG encoder (color type 6, deflate fixed Huffman + RLE) ----
@@ -819,9 +838,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = stem_of(o.input)
     let out_template = if o.output.is_empty() { "${stem}.png" } else { o.output.clone() }
     let low_out = out_template.lower()
-    if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") {
-        return BRIDGE
-    }
+    if o.kind.is_empty() { o.kind = if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") { "jpeg" } else { "png" } }
     if o.variants.len() > 1 && !out_template.contains(r#"${VARIANT}"#) {
         std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
         return 1
@@ -910,7 +927,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return 2
         }
 
-        let transparent_bg = o.background != "opaque"
+        let transparent_bg = o.background == "transparent" || o.background != "opaque" && o.kind != "jpeg"
         let png = render_scene_png(scene, board, o, transparent_bg)
         let dest = if variant.is_empty() { out_template.clone() } else { out_template.replace(r#"${VARIANT}"#, variant) }
         if !kicad_cli.paths.ensure_parent(dest) {

@@ -52,7 +52,7 @@ assert any(f.endswith(".drl") for f in files), f"no drills in {files}"
 assert "fcc.net" in files and os.path.getsize(os.path.join(out_dir, "fcc.net")) > 1000
 assert "fcc.d356" in files and os.path.getsize(os.path.join(out_dir, "fcc.d356")) > 1000
 
-# 2. Unknown job type MUST fail with non-zero rc (never silently succeed!)
+# 2. An unknown job type fails the run and delivers nothing, as in KiCad.
 bad_js = os.path.join(proj, "bad.kicad_jobset")
 with open(bad_js, "w") as f:
     json.dump({
@@ -61,7 +61,8 @@ with open(bad_js, "w") as f:
         "outputs": [{"id": "o1", "type": "folder", "settings": {"output_path": "bad_out/"}}],
     }, f)
 res_bad = subprocess.run([blood_cli, "jobset", "run", "-f", bad_js, pro_file], env=env, capture_output=True, text=True)
-assert res_bad.returncode != 0, "unknown job type must fail!"
+assert res_bad.returncode == 6, f"unknown job type: exit {res_bad.returncode}, not 6"
+assert not os.path.exists(os.path.join(proj, "bad_out")), "unknown job type: files delivered"
 
 print(f"PASS: native jobset run generated {len(files)} fab files (gerbers+drill+netlist+ipcd356) and rejected unknown job type")
 PY
@@ -71,6 +72,8 @@ KICAD_SRC="${KICAD_SRC:-$ROOT/.ref/Backplane_KiCad}"
 KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
 if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
   KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_settings.py" "$BLOOD_CLI" "$KICAD_SRC/qa/data/pcbnew/variant_test/variant_test.kicad_pro"
+  # Whole jobsets: destinations, names, failures, files copied and commands run.
+  BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_runs.py" "$BLOOD_CLI"
 else
   echo "SKIP: jobset settings, needs kicad-cli and KiCad's test boards"
 fi

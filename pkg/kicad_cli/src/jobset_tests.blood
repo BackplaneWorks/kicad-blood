@@ -7,13 +7,13 @@ test "jobset parse_and_plan rejects unknown job types and missing inputs, plans 
         std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str("(kicad_pcb (version 20261031))")) ?? ()
         std.sys.Fs.write("/proj/demo.kicad_sch", std.bytes.of_str("(kicad_sch (version 20250114))")) ?? ()
 
-        // 1. Unknown job type MUST fail (not silently succeed!)
+        // 1. Unknown job type MUST fail when its turn comes (not silently succeed!)
         let bad_type = r#"{"jobs":[{"id":"j1","type":"special_from_the_future","settings":{}}],"outputs":[{"id":"o1","type":"folder","settings":{"output_path":"out/"}}]}"#
-        assert parse_and_plan(bad_type, "/proj/demo.kicad_pro", "") is .Error { .. }
+        assert fails_alone(bad_type, "/proj/demo.kicad_pro")
 
         // 2. Missing board file MUST fail
         let drc_job = r#"{"jobs":[{"id":"j1","type":"pcb_drc","settings":{"format":"json"}}],"outputs":[{"id":"o1","type":"folder","settings":{"output_path":"out/"}}]}"#
-        assert parse_and_plan(drc_job, "/proj/missing.kicad_pro", "") is .Error { .. }
+        assert fails_alone(drc_job, "/proj/missing.kicad_pro")
 
         // 3. Valid native multi-job jobset plans exact argvs with Windows backslash normalization,
         // Gerber precision/drill-origin, and drill map/format options
@@ -34,10 +34,16 @@ test "jobset parse_and_plan rejects unknown job types and missing inputs, plans 
         let .Ready { jobs } = parse_and_plan(arch, "/proj/demo.kicad_pro", "") else { assert false; return }
         assert jobs[0].archive && jobs[0].out_dir == "/proj/fab.zip"
         let unsafe_name = arch.replace("pcb_export_ipcd356", "pcb_export_pos").replace("{}", r#"{"output_filename":"../outside.csv"}"#)
-        assert parse_and_plan(unsafe_name, "/proj/demo.kicad_pro", "") is .Error { .. }
+        assert fails_alone(unsafe_name, "/proj/demo.kicad_pro")
         let other = arch.replace(r#""output_path""#, r#""format":"tar","output_path""#)
-        assert parse_and_plan(other, "/proj/demo.kicad_pro", "") is .NeedBridge
+        let .Ready { jobs: packed } = parse_and_plan(other, "/proj/demo.kicad_pro", "") else { assert false; return }
+        assert packed[0].archive
     }
+}
+
+priv fn fails_alone(text: str, project: str) -> bool needs { std.sys.Fs } {
+    let .Ready { jobs } = parse_and_plan(text, project, "") else { return false }
+    jobs.len() == 1 && jobs[0].kind == WRONG
 }
 
 priv fn planned(kind: str, settings: str) -> str needs { std.sys.Fs } {
@@ -46,6 +52,7 @@ priv fn planned(kind: str, settings: str) -> str needs { std.sys.Fs } {
         .NeedBridge => "bridge",
         .Error { msg } => "error",
         .Ready { jobs } => {
+            if jobs.len() == 1 && jobs[0].kind == WRONG { return "error" }
             let lines: Vec<str> = []
             for j in jobs { lines.push(std.text.join(j.argv, " ")) }
             std.text.join(lines, "\n")
@@ -94,13 +101,20 @@ test "jobset settings have KiCad's names and defaults, and none is dropped" {
         assert odb.starts_with("pcb export odb -o demo-odb.tgz --compression tgz --precision 4 --units in --origin grid --variant A --variant B --board-metadata no --layer-overrides F.Cu\tno")
         assert planned("special_archive", "{}") == "special_archive --project-dir /proj -o demo.zip"
         assert planned("special_archive", r#"{"include_extra_files":false,"output_filename":"pkg/${PROJECTNAME}-src.zip"}"#) == "special_archive --project-dir /proj -o pkg/demo-src.zip --no-extra-files"
-        assert planned("special_execute", r#"{"command":"echo ${PROJECTNAME} ${KICAD_PROJECT_PCB}"}"#) == "special_execute --command echo demo /proj/demo.kicad_pcb --cwd /proj -o j.log"
-        assert planned("special_execute", r#"{"command":"false","ignore_exit_code":true,"record_output":false}"#) == "special_execute --command false --cwd /proj --ignore-exit-code"
-        assert planned("special_execute", r#"{"command":"echo ${UNKNOWN_VAR}"}"#) == "bridge"
+        assert planned("special_execute", r#"{"command":"echo ${PROJECTNAME} ${KICAD_PROJECT_PCB}"}"#) == "special_execute --command echo demo /proj/demo.kicad_pcb -o j.log"
+        assert planned("special_execute", r#"{"command":"false","ignore_exit_code":true,"record_output":false}"#) == "special_execute --command false --ignore-exit-code"
+        assert planned("special_execute", r#"{"command":"echo ${UNKNOWN_VAR}"}"#) == r"special_execute --command echo ${UNKNOWN_VAR} -o j.log"
         // What the native commands cannot do is KiCad's to do.
-        for row in [("sch_export_plot_pdf", r#"{"page_size":"A4"}"#), ("sch_export_bom", r#"{"output_filename":"${VARIANT}.csv","variant_names":["A","B"]}"#), ("pcb_export_ipcd356", r#"{"output_filename":"${VARIANT}.d356"}"#)] {
+        for row in [("sch_export_plot_pdf", r#"{"page_size":"A4"}"#), ("pcb_export_ipcd356", r#"{"output_filename":"${KICAD10_SYMBOL_DIR}.d356"}"#)] {
             assert planned(row.0, row.1) == "bridge"
         }
+        let each = planned("sch_export_bom", r#"{"output_filename":"${VARIANT}.csv","variant_names":["A","B"]}"#)
+        assert each.contains("--variant=A -o A.csv ") && each.contains("\nsch export bom --variant=B -o B.csv ")
+        assert planned("pcb_drc", r#"{"severity":0}"#).contains(" --severity-none ") && planned("pcb_export_hpgl", "{}") == "error"
+        // One file wants a name; a schematic's takes the usual one, and two kinds go on with an empty one.
+        assert planned("pcb_export_ipcd356", r#"{"output_filename":"a/"}"#) == "error" && planned("sch_export_netlist", r#"{"output_filename":"a/"}"#).contains("-o a/demo.net ")
+        assert planned("pcb_export_idf", r#"{"output_filename":"a/"}"#).contains("-o a/ ") && planned("pcb_export_pos", r#"{"output_filename":"a/"}"#).contains("-o a/-top ")
+        assert planned("special_copyfiles", r#"{"source":"docs/","dest":"a/b"}"#) == "special_copyfiles --source /proj/docs/ -o "
         assert planned("pcb_export_pdf", "{}") == "error" && planned("drill", "{}") == "error" && planned("pcb_drc", r#"{"output_filename":"../x"}"#) == "error"
     }
 }
