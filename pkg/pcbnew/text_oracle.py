@@ -17,7 +17,7 @@ from parity_oracle import q, words
 CELL, SIDE = 90, 7
 NOTES = ["${DRC_ERROR no}", "a${DRC_WARNING  b c}d", "\\\\${DRC_ERROR x}", "${DRC_WARNING}", "${ERC_ERROR e}", "${DRC_ERROR a}${DRC_ERROR b}", "${FILENAME}", "${KIPRJMOD}"]
 
-MARKS = ["~{", "_{", "^{", "}", "{", "{x}", "{a1}", "{1}", "a", "RST", " ", "b c", "http://", "https://x.y", "~", "\t", "\n", "${SHORT_NET_NAME(1)}", "${VALUE}", "µ"]
+MARKS = ["~{", "_{", "^{", "}", "{", "{x}", "{a1}", "{1}", "a", "RST", " ", "b c", "http://", "https://x.y", "~", "\t", "\n", "${SHORT_NET_NAME(1)}", "${REFERENCE}", "µ"]
 
 
 def uid(*n):
