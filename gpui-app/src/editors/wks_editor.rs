@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window, div,
-    px,
+    App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point as GpuiPoint, Render, ScrollDelta, ScrollWheelEvent, SharedString, UTF16Selection,
+    Window, div, px, size,
 };
 
 use crate::canvas::worksheet::{Layout, Template, anchored, margins};
@@ -626,6 +627,7 @@ pub struct WksEditorView {
     focus: FocusHandle,
     selected: Option<usize>,                      // root_idx
     editing: Option<(PropField, String, String)>, // (field, original, current)
+    ime_marked_utf16: usize,
     dragging: Option<[f64; 2]>,
     pulling: Option<(Grip, Point, Sexpr)>,
     variables: String,
@@ -671,6 +673,7 @@ impl WksEditorView {
             focus: cx.focus_handle(),
             selected,
             editing: None,
+            ime_marked_utf16: 0,
             dragging: None,
             pulling: None,
             variables: String::new(),
@@ -906,6 +909,19 @@ impl WksEditorView {
         }
     }
 
+    fn insert_text(&mut self, text: &str) -> bool {
+        let Some((_, _, buf)) = &mut self.editing else {
+            return false;
+        };
+        let clean = filter_wks_input(text);
+        if clean.is_empty() {
+            return false;
+        }
+        buf.push_str(&clean);
+        self.refresh_scene();
+        true
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         let ctrl = m.secondary();
@@ -920,9 +936,16 @@ impl WksEditorView {
         }
         if let Some((_, _, text)) = &mut self.editing {
             match e.keystroke.key.as_str() {
-                "escape" => self.editing = None,
-                "enter" => self.commit_edit(),
+                "escape" => {
+                    self.editing = None;
+                    self.ime_marked_utf16 = 0;
+                }
+                "enter" => {
+                    self.ime_marked_utf16 = 0;
+                    self.commit_edit();
+                }
                 "s" if ctrl => {
+                    self.ime_marked_utf16 = 0;
                     if let Err(err) = self.save(cx) {
                         self.message = Some(err);
                     }
@@ -932,12 +955,12 @@ impl WksEditorView {
                 }
                 "v" if ctrl => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        text.push_str(t.trim());
+                        text.push_str(&filter_wks_input(t.trim()));
                     }
                 }
                 _ if !m.control && !m.alt && !m.platform && !m.function => {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
-                        text.push_str(ch);
+                        text.push_str(&filter_wks_input(ch));
                     }
                 }
                 _ => return,
@@ -989,6 +1012,98 @@ impl WksEditorView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+}
+
+fn filter_wks_input(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+impl EntityInputHandler for WksEditorView {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.editing
+            .as_ref()
+            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (self.editing.is_some() && self.ime_marked_utf16 > 0).then(|| 0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_mark = self.ime_marked_utf16 != 0;
+        self.ime_marked_utf16 = 0;
+        if self.insert_text(text) || had_mark {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_some() {
+            self.ime_marked_utf16 = text.encode_utf16().count();
+            cx.notify();
+        } else if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: GpuiPoint<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -1085,6 +1200,8 @@ impl Render for WksEditorView {
             .collect();
 
         let editing = self.editing.clone();
+        let ime_focus_base = self.focus.clone();
+        let ime_entity_base = cx.entity();
         let prop_row = |id_tag: &'static str,
                         field: PropField,
                         label: &'static str,
@@ -1099,6 +1216,8 @@ impl Render for WksEditorView {
             } else {
                 val.clone()
             };
+            let ime_focus = ime_focus_base.clone();
+            let ime_entity = ime_entity_base.clone();
             div()
                 .flex()
                 .items_center()
@@ -1108,6 +1227,7 @@ impl Render for WksEditorView {
                 .child(
                     div()
                         .id(id_tag)
+                        .relative()
                         .w(px(130.))
                         .px_2()
                         .py(px(2.))
@@ -1118,10 +1238,27 @@ impl Render for WksEditorView {
                         .text_size(px(10.))
                         .text_color(t.text())
                         .child(SharedString::from(shown))
+                        .when(active, |d| {
+                            d.child(
+                                gpui::canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, cx| {
+                                        window.handle_input(
+                                            &ime_focus,
+                                            ElementInputHandler::new(bounds, ime_entity.clone()),
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus.focus(window);
                             this.commit_edit();
                             this.editing = Some((field, val.clone(), val.clone()));
+                            this.ime_marked_utf16 = 0;
                             cx.notify();
                         })),
                 )
@@ -1668,5 +1805,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "SENTINEL");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wks_ime_input_filter_strips_controls_and_preserves_unicode() {
+        assert_eq!(filter_wks_input("Rev 1.0\r\n\t日本語"), "Rev 1.0日本語");
+        assert_eq!(filter_wks_input("\x08\x1b"), "");
     }
 }

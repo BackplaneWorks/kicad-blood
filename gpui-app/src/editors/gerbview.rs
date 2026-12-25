@@ -11,9 +11,10 @@ use crate::{
     ui::{Icon, icon, tooltip},
 };
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window, div,
-    prelude::*, px,
+    App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, UTF16Selection, Window, div,
+    prelude::*, px, size,
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay::Overlay, overlay_rule::OverlayRule},
@@ -2481,6 +2482,7 @@ pub struct GerbView {
     highlight: GerbHighlight,
     highlight_query: String,
     searching_highlight: bool,
+    ime_marked_utf16: usize,
     measuring: bool,
     measure_pts: Option<(XY, XY)>,
     measure_locked: bool,
@@ -2528,6 +2530,7 @@ impl GerbView {
             highlight: GerbHighlight::None,
             highlight_query: String::new(),
             searching_highlight: false,
+            ime_marked_utf16: 0,
             measuring: false,
             measure_pts: None,
             measure_locked: false,
@@ -2704,30 +2707,46 @@ impl GerbView {
         cx.notify();
     }
 
+    fn insert_search_text(&mut self, text: &str) -> bool {
+        if !self.searching_highlight {
+            return false;
+        }
+        let clean = filter_gerb_search_input(text);
+        if clean.is_empty() {
+            return false;
+        }
+        self.highlight_query.push_str(&clean);
+        true
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         if self.searching_highlight {
             let ctrl = m.secondary();
             match e.keystroke.key.as_str() {
                 "escape" => {
+                    self.ime_marked_utf16 = 0;
                     if !self.highlight_query.is_empty() {
                         self.highlight_query.clear();
                     } else {
                         self.searching_highlight = false;
                     }
                 }
-                "enter" => self.searching_highlight = false,
+                "enter" => {
+                    self.ime_marked_utf16 = 0;
+                    self.searching_highlight = false;
+                }
                 "backspace" => {
                     self.highlight_query.pop();
                 }
                 "v" if ctrl => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.highlight_query.push_str(t.trim());
+                        self.highlight_query.push_str(&filter_gerb_search_input(t.trim()));
                     }
                 }
                 _ if !m.control && !m.alt && !m.platform && !m.function => {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
-                        self.highlight_query.push_str(ch);
+                        self.highlight_query.push_str(&filter_gerb_search_input(ch));
                     }
                 }
                 _ => return,
@@ -2768,6 +2787,97 @@ impl GerbView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+}
+
+fn filter_gerb_search_input(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+impl EntityInputHandler for GerbView {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.searching_highlight
+            .then_some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (self.searching_highlight && self.ime_marked_utf16 > 0).then(|| 0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_mark = self.ime_marked_utf16 != 0;
+        self.ime_marked_utf16 = 0;
+        if self.insert_search_text(text) || had_mark {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.searching_highlight {
+            self.ime_marked_utf16 = text.encode_utf16().count();
+            cx.notify();
+        } else if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -3180,9 +3290,12 @@ impl Render for GerbView {
                                                     },
                                                 ),
                                         )
-                                        .child(
+                                        .child({
+                                            let ime_focus = self.focus.clone();
+                                            let ime_entity = cx.entity();
                                             div()
                                                 .id("gv-hl-search")
+                                                .relative()
                                                 .flex_shrink_0()
                                                 .px(px(6.))
                                                 .py(px(3.))
@@ -3213,12 +3326,29 @@ impl Render for GerbView {
                                                         self.highlight_query.clone()
                                                     },
                                                 ))
+                                                .when(self.searching_highlight, |d| {
+                                                    d.child(
+                                                        gpui::canvas(
+                                                            |_, _, _| {},
+                                                            move |bounds, _, window, cx| {
+                                                                window.handle_input(
+                                                                    &ime_focus,
+                                                                    ElementInputHandler::new(bounds, ime_entity.clone()),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    )
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.focus.focus(window);
                                                     this.searching_highlight = true;
+                                                    this.ime_marked_utf16 = 0;
                                                     cx.notify();
-                                                })),
-                                        )
+                                                }))
+                                        })
                                         .child(
                                             div()
                                                 .id("gerb-highlight-list")
@@ -3969,5 +4099,11 @@ M02*
         assert!(out.exists());
         // Second write to same path must refuse to clobber.
         assert!(export_gerbers_to_pcb_file(&[cu, drl], &out).is_err());
+    }
+
+    #[test]
+    fn gerbview_ime_search_filter_strips_controls_and_preserves_unicode() {
+        assert_eq!(filter_gerb_search_input("GND\r\n\t/Net_日本語"), "GND/Net_日本語");
+        assert_eq!(filter_gerb_search_input("\x08\x1b"), "");
     }
 }
