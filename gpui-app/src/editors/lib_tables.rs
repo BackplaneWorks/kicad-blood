@@ -400,7 +400,7 @@ impl Manager {
         let sym = kind(&self.project) == Some(SYM);
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: sym,
-            directories: true,
+            directories: !sym,
             multiple: false,
             prompt: Some("Choose library".into()),
         });
