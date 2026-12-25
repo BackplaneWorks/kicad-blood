@@ -97,7 +97,7 @@ def one(k):
     if not os.path.exists(d + '/drc.json'): return k, None, None, (p.stdout + p.stderr)[-300:], ids
     a = collections.Counter(); b = collections.Counter(); j = json.load(open(d + '/drc.json')); full = collections.Counter(v['type'] for v in j['violations'])
     for v in j['violations']:
-        m = re.search(r'actual (-?[\d.]+) mm', v['description']); q = v.get('pos') or v['items'][0]['pos']
+        m = re.search(r'actual (-?[\d.]+(?:e[-+]?\d+)?) mm', v['description']); q = v.get('pos') or v['items'][0]['pos']
         a[v['type'], v['severity'], tuple(sorted(i['uuid'] for i in v['items'])), round(q['x'] * 1e6), round(q['y'] * 1e6), round(float(m[1]) * 1e4) if m else None] += 1
     o = subprocess.run([P, f], capture_output=True, text=True)
     if o.returncode: return k, None, None, o.stderr[-300:], ids
