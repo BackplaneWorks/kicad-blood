@@ -1680,7 +1680,10 @@ mod tests {
             cfg.join("sym-lib-table"),
             format!(
                 "(sym_lib_table\n  (lib (name \"CustomWin\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n  (lib (name \"TableStock\") (type \"KiCad\") (uri \"${{KICAD10_SYMBOL_DIR}}/Power.kicad_sym\") (options \"\") (descr \"\"))\n)\n",
-                custom_dir.join("CustomWin.kicad_sym").display()
+                custom_dir
+                    .join("CustomWin.kicad_sym")
+                    .to_string_lossy()
+                    .replace('\\', "/")
             ),
         )
         .unwrap();
@@ -1734,7 +1737,10 @@ mod tests {
             prefs.join("sym-lib-table"),
             format!(
                 "(sym_lib_table\n  (lib (name \"MacPref\") (type \"KiCad\") (uri \"{}\") (options \"\") (descr \"\"))\n)\n",
-                extra.join("MacPref.kicad_sym").display()
+                extra
+                    .join("MacPref.kicad_sym")
+                    .to_string_lossy()
+                    .replace('\\', "/")
             ),
         )
         .unwrap();

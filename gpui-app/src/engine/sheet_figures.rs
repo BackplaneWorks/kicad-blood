@@ -47,7 +47,12 @@ fn figure(n: &Sexpr) -> Option<Figure> {
             }
             Figure::Poly(vec![v])
         }
-        "rectangle" => Figure::Rect(n.xy("start")?, n.xy("end")?),
+        "rectangle" => Figure::RoundedRect(
+            n.xy("start")?,
+            n.xy("end")?,
+            n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
+        ),
+        "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
         "circle" => {
             let (c, r) = (n.xy("center")?, n.get("radius")?.num(0)?);
             Figure::Circle(c, [c[0] + r, c[1]])
@@ -85,6 +90,20 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
         Figure::Rect(a, b) => {
             set("start", a);
             set("end", b);
+        }
+        Figure::RoundedRect(a, b, r) => {
+            set("start", a);
+            set("end", b);
+            if *r > 1e-6 {
+                n.set(list("radius", [num(exact(*r))]));
+            } else {
+                n.items_mut().retain(|c| c.key() != "radius");
+            }
+        }
+        Figure::Picture(p) => {
+            let mut p = **p;
+            p.center = p.center.map(exact);
+            pictures::write_box(n, &p);
         }
         Figure::Circle(c, e) => {
             set("center", c);

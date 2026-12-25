@@ -39,7 +39,12 @@ fn figure(n: &Sexpr) -> Option<Figure> {
     Some(match n.key() {
         "dimension" => Figure::Dimension(Box::new(Dimension::read(n)?)),
         "gr_line" => Figure::Line(n.xy("start")?, n.xy("end")?),
-        "gr_rect" => Figure::Rect(n.xy("start")?, n.xy("end")?),
+        "gr_rect" => Figure::RoundedRect(
+            n.xy("start")?,
+            n.xy("end")?,
+            n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.),
+        ),
+        "image" => Figure::Picture(Box::new(pictures::box_of(n)?)),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
         "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
         "gr_curve" => Figure::Curve(corners(n)?.try_into().ok()?),
@@ -68,6 +73,16 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             set("start", a);
             set("end", b);
         }
+        ("gr_rect", Figure::RoundedRect(a, b, r)) => {
+            set("start", a);
+            set("end", b);
+            if *r > 1e-6 {
+                n.set(list("radius", [num(*r)]));
+            } else {
+                n.items_mut().retain(|c| c.key() != "radius");
+            }
+        }
+        ("image", Figure::Picture(p)) => pictures::write_box(n, p),
         ("gr_circle", Figure::Circle(c, e)) => {
             set("center", c);
             set("end", e);
@@ -209,6 +224,35 @@ mod tests {
             assert_eq!(figure(&sexpr::parse(text).unwrap()), None);
         }
         assert!(put(&mut sexpr::parse("(gr_line (start 0 0) (end 1 1))").unwrap(), &Figure::Rect([0.; 2], [1.; 2])).is_err());
+
+        // Corner radius handle updates and removes (radius …) on gr_rect.
+        let mut rect = sexpr::parse(r#"(gr_rect (start 0 0) (end 10 6) (radius 1) (layer "F.SilkS"))"#).unwrap();
+        let f = figure(&rect).unwrap();
+        let bigger = f.moved(Grip::Point(1), [8., 0.]);
+        put(&mut rect, &bigger).unwrap();
+        assert_eq!(rect.get("radius").and_then(|r| r.num(0)), Some(2.));
+        let sharp = bigger.moved(Grip::Point(1), [10., 0.]);
+        put(&mut rect, &sharp).unwrap();
+        assert!(rect.get("radius").is_none());
+
+        // Picture handles read and write (at …) and (scale …).
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(30, 10, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let mut img = sexpr::parse(&format!(r#"(image (at 10 20) (layer "F.SilkS") (data "{b64}"))"#)).unwrap();
+        let pf = figure(&img).unwrap();
+        let moved = pf.moved(Grip::Point(0), [15., 25.]);
+        put(&mut img, &moved).unwrap();
+        assert_eq!(img.xy("at"), Some([15., 25.]));
+        assert!(img.get("scale").is_none());
+        let br = moved.grips()[2].1;
+        let tl = moved.grips()[0].1;
+        let doubled = moved.moved(Grip::Corner(0, 2), [tl[0] + (br[0] - tl[0]) * 2., tl[1] + (br[1] - tl[1]) * 2.]);
+        put(&mut img, &doubled).unwrap();
+        assert!((img.get("scale").and_then(|s| s.num(0)).unwrap() - 2.).abs() < 1e-4);
     }
 
     /// On KICAD_TEST_BOARD: every zone and drawing has a corner moved, some get or lose one, and
