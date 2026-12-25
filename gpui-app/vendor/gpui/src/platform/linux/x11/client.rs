@@ -1961,7 +1961,16 @@ impl LinuxClient for X11Client {
             return;
         };
 
-        event_loop.run(None, &mut self.clone(), |_| {}).log_err();
+        // Backplane: a request that waits for its reply can read events off the socket into xcb's queue. The socket then has nothing to
+        // read, so the event source does not wake for them: a MapNotify left there kept a new window blank. Take what is queued before
+        // every wait, the first one included.
+        let xcb_connection = self.0.borrow().xcb_connection.clone();
+        self.process_x11_events(&xcb_connection).log_err();
+        event_loop
+            .run(None, &mut self.clone(), |client| {
+                client.process_x11_events(&xcb_connection).log_err();
+            })
+            .log_err();
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
