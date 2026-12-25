@@ -100,6 +100,9 @@ pub struct RenderOptions {
     pub focus_bbox: str = ""
     pub margin_mm: f64 = 0.0
     pub zoom: f64 = 1.0
+    pub has_zoom: bool = false
+    pub has_pan: bool = false
+    pub has_pivot: bool = false
     pub pan: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub pivot: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub rotate: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -188,6 +191,8 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         } else if flag == "-w" || flag == "--width" {
             let v = take_val(args, flag, inline, mut i)?
             o.width = std.num.parse_i64(v.trim()) catch { _ => return .Err("Invalid image dimensions") }
+        } else if flag == "--help" || (flag == "-h" && inline.is_none() && (i + 1 >= args.len() || (std.num.parse_i64(args[i + 1].trim()) catch { _ => -1 }) < 0)) {
+            return .Err("__HELP__")
         } else if flag == "-h" || flag == "--height" {
             let v = take_val(args, flag, inline, mut i)?
             o.height = std.num.parse_i64(v.trim()) catch { _ => return .Err("Invalid image dimensions") }
@@ -231,14 +236,17 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
             let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
             if z <= 0.0 { return .Err("Invalid --zoom '$v'") }
             o.zoom = z
+            o.has_zoom = true
         } else if flag == "--pan" {
             let v = take_val(args, flag, inline, mut i)?
             let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pan '$v'") }
             o.pan = vec
+            o.has_pan = true
         } else if flag == "--pivot" {
             let v = take_val(args, flag, inline, mut i)?
             let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pivot '$v'") }
             o.pivot = vec
+            o.has_pivot = true
         } else if flag == "--rotate" {
             let v = take_val(args, flag, inline, mut i)?
             let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --rotate '$v'") }
@@ -280,6 +288,10 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         i += 1
     }
     if o.input.is_empty() { return .Err("Missing input file") }
+    if (!o.focus.is_empty() && !o.focus_bbox.is_empty())
+        || ((!o.focus.is_empty() || !o.focus_bbox.is_empty()) && (o.has_zoom || o.has_pan || o.has_pivot)) {
+        return .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
+    }
     if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
         return .Err("Invalid image dimensions")
     }
@@ -831,6 +843,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let o = match parse_args(args) {
         .Ok(opts) => opts,
         .Err(msg) => {
+            if msg == "__HELP__" {
+                let help = "Usage: pcb render [--help] [--output OUTPUT_FILE] [--define-var KEY=VALUE]... [--variant VAR]... [--width WIDTH] [--height HEIGHT] [--side SIDE] [--background BG] [--quality QUALITY] [--preset PRESET] [--use-board-stackup-colors] [--floor] [--perspective] [--focus REF[,REF...]] [--focus-bbox X0,Y0,X1,Y1] [--margin-mm MM] [--zoom ZOOM] [--pan VECTOR] [--pivot PIVOT] [--rotate ANGLES] [--light-top COLOR] [--light-bottom COLOR] [--light-side COLOR] [--light-camera COLOR] [--light-side-elevation ANGLE] INPUT_FILE\n\nRenders the PCB in 3D view to PNG or JPEG image\n"
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(help))
+                return 0
+            }
             std.sys.Stdio.eprintln(msg)
             return 1
         }
@@ -838,7 +855,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = stem_of(o.input)
     let out_template = if o.output.is_empty() { "${stem}.png" } else { o.output.clone() }
     let low_out = out_template.lower()
-    if o.kind.is_empty() { o.kind = if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") { "jpeg" } else { "png" } }
+    if o.kind.is_empty() {
+        if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") {
+            o.kind = "jpeg"
+        } else if low_out.ends_with(".png") {
+            o.kind = "png"
+        } else {
+            std.sys.Stdio.eprintln("Invalid image format")
+            return 1
+        }
+    }
     if o.variants.len() > 1 && !out_template.contains(r#"${VARIANT}"#) {
         std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
         return 1
@@ -846,8 +872,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let src = std.sys.Fs.read_text(o.input) catch {
         _ => {
-            std.sys.Stdio.eprintln("error: cannot read ${o.input}")
-            return 2
+            std.sys.Stdio.eprintln("Failed to load board")
+            return 3
         }
     }
     let variants: Vec<str> = if o.variants.is_empty() { [""] } else { o.variants.clone() }
@@ -864,6 +890,20 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             kicad_sexpr.Bad { at } => {
                 std.sys.Stdio.eprintln("error: invalid board at byte $at in ${o.input}")
                 return 1
+            }
+        }
+        if !o.focus.is_empty() {
+            for tok in o.focus.split(",") {
+                let want = tok.trim()
+                if want.is_empty() { continue }
+                let found = false
+                for fp in board.footprints {
+                    if fp.refdes == want { found = true; break }
+                }
+                if !found {
+                    std.sys.Stdio.eprintln("Unknown focus reference '$want'.")
+                    return 1
+                }
             }
         }
         kicad_cli.models3d_glb.prepare_body(mut board)
