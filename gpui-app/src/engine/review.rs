@@ -830,6 +830,15 @@ mod tests {
         assert_eq!(ask("NOPE").1, ["NOPE"]);
     }
 
+    #[test]
+    #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+    fn cached_airwires_match_the_first_read() {
+        let mut doc = Document::open(std::path::Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+        let first = doc.unrouted().unwrap();
+        eprintln!("{} airwires", first.iter().map(|net| net.lines.len()).sum::<usize>());
+        assert_eq!(doc.unrouted().unwrap(), first);
+    }
+
     /// KiCad finds nothing unconnected on a finished board, so neither may this, on any net.
     #[test]
     #[ignore = "requires KICAD_TEST_BOARD, finished and filled, and the real Blood library"]
