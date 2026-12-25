@@ -123,19 +123,25 @@ priv fn fresh_id() -> str needs { std.sys.Random } {
 }
 
 /// What a command answers: a message, or a status with its reason.
-priv struct Reply { code: u64, words: str = "", kind: str = "", body: std.bytes.Bytes }
+priv struct Reply { warning: str = "", code: u64, words: str = "", kind: str = "", body: std.bytes.Bytes }
 
 priv fn good(kind: str, move body: std.bytes.Bytes) -> Reply { Reply { code: OK, kind: kind.clone(), body: move body } }
 
 priv fn refuse(code: u64, words: str) -> Reply { Reply { code, words: words.clone(), body: std.bytes.Bytes.new() } }
 
-priv fn done() -> Reply { good("google.protobuf.Empty", std.bytes.Bytes.new()) }
+priv fn done(warning: str = "") -> Reply {
+    let reply = good("google.protobuf.Empty", std.bytes.Bytes.new())
+    reply.warning = warning.clone()
+    reply
+}
 
 priv fn unhandled(kind: str) -> Reply {
     refuse(UNHANDLED, "no handler available for request of type $kind; kiapi.backplane.DescribeApi lists the commands this process serves (a command of an editor needs its document open), kiapi.backplane.SearchApi finds one by a word")
 }
 
 pub struct Answer {
+    /// For the host log only, never part of the protobuf reply.
+    pub warning: str = ""
     pub bytes: std.bytes.Bytes
     /// The standalone server must resolve this task before sending a reply.
     pub contact: Option<ContactTask> = .None
@@ -188,7 +194,7 @@ pub fn handle_with_card(mut s: Server, req: [u8], arrived: u64, now: u64) -> Ans
         refuse(BUSY, "documents here belong to the person's program; only it opens, closes or reverts them, or quits")
     } else if c.kind.starts_with(V2) { run_v2(mut s, c, body, mut again) } else { run_v1(mut s, c, body) }
     for i in 0..s.docs.len() { journal(mut s, i) }
-    Answer { bytes: envelope(s, reply), again }
+    Answer { bytes: envelope(s, reply), again, warning: reply.warning.clone() }
 }
 
 priv fn envelope(s: Server, r: Reply) -> std.bytes.Bytes {
@@ -594,18 +600,22 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
     }
 }
 
-priv fn save_text(d: Open) -> str fails { Failed } {
+priv fn save_text(d: Open) -> (str, str) fails { Failed } {
     let out = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { at } => fail Failed { why: "an edit left the document malformed at byte $at; nothing was saved" } }
     if !d.numbered.is_empty() && (sexpr(d, kicad_doc.section_id("eco_nets")) ?? "").starts_with("(eco_nets named_save") {
-        return kicad_cli.upgrade.upgrade_board(out) catch { _ => out }
+        let upgraded = kicad_cli.upgrade.upgrade_board(out) catch {
+            kicad_cli.upgrade.NoUpgrade { what } => return (move out, "Keeping numbered nets for ${d.file}: cannot convert $what")
+        }
+        return (move upgraded, "")
     }
-    out
+    (move out, "")
 }
 
 /// Write the document over `path`, whole or not at all.
-priv fn save_to(d: Open, path: str) needs { std.sys.Fs } fails { Failed } {
-    let out = save_text(d)?
+priv fn save_to(d: Open, path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let (out, warning) = save_text(d)?
     kicad_cli.paths.save_bytes(path, std.bytes.of_str(out)) catch { _ => fail Failed { why: "could not write $path" } }
+    warning
 }
 
 // ---- edits ----
@@ -728,5 +738,25 @@ test "is_abs_path, cut, and preload accept Windows drive and UNC paths" {
         let s = server("")
         assert preload(mut s, win_path).is_none()
         assert s.docs.len() == 1 && s.docs[0].file == "Test board.kicad_pcb" && s.docs[0].dir == "C:/Users/dev/"
+    }
+}
+
+test "numbered save fallback warns the host without changing the IPC reply" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let board_text = r#"(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (drill_chart))"#
+        let file = "/test.kicad_pcb"
+        std.sys.Fs.write(file, std.bytes.of_str(board_text)) ?? ()
+        let s = server("")
+        assert preload(mut s, file).is_none()
+        let eco = kicad_doc.raw(kicad_doc.section_id("eco_nets"), r#"(eco_nets named_save (net 1 "NEW"))"#)
+        assert commit(mut s.docs[0], "agent", "ImportNetlist", [eco], 0, 0).status == "OK"
+        let body = std.bytes.Bytes.new()
+        put_message(mut body, 1, specifier(s.docs[0], 0))
+        let req = request("agent", "kiapi.common.commands.SaveDocument", body)
+        let result = handle(mut s, req.view_of(), 1, 1)
+        assert result.warning.contains("test.kicad_pcb") && result.warning.contains("drill chart")
+        assert result.bytes.view_of() == envelope(s, done()).view_of()
+        assert (std.sys.Fs.read_text(file) ?? "").contains(r#"(net 1 "NEW")"#)
+        assert handle(mut s, req.view_of(), 2, 2).warning.is_empty()
     }
 }
