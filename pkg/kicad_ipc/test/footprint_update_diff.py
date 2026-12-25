@@ -82,7 +82,8 @@ class Side:
     def __init__(self, argv, board, root):
         root.mkdir()
         for e in (".kicad_pcb", ".kicad_pro"):
-            shutil.copyfile(board.with_suffix(e), root / ("b" + e))
+            if board.with_suffix(e).exists():
+                shutil.copyfile(board.with_suffix(e), root / ("b" + e))
         self.proc = subprocess.Popen(argv + ["--socket", str(root / "s")] + ([] if "api-server" in argv else ["--parent-pid", str(os.getpid())]),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.c = Client(str(root / "s"), wait=40)
