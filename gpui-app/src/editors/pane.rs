@@ -4839,9 +4839,12 @@ fn export_output_target(
 
 fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&'a str> {
     match (domain, verb) {
-        // Left to itself gerbers writes outer copper only; pcb pdf/svg require --layers.
-        ("pcb", "gerbers" | "pdf" | "svg") => vec!["--layers", layers],
-        ("pcb", "dxf") => vec!["--mode-single", "--layers", layers],
+        // Left to itself gerbers writes outer copper only.
+        ("pcb", "gerbers") => vec!["--layers", layers],
+        // PCB PDF writes one inspectable layer per page into a single .pcb.pdf.
+        ("pcb", "pdf") => vec!["--mode-multipage", "--layers", layers],
+        // Explicit --mode-single keeps .pcb.svg / .pcb.dxf as single files rather than directories.
+        ("pcb", "svg" | "dxf") => vec!["--mode-single", "--layers", layers],
         // Boards whose footprints reference .wrl models fail non-mesh STEP/BREP export without --subst-models.
         ("pcb", "step" | "brep") => vec!["--subst-models"],
         _ => vec![],
@@ -6236,8 +6239,14 @@ mod tests {
     fn export_cli_extra_args_passes_required_layers_and_subst_models() {
         let layers = "F.Cu,B.Cu,Edge.Cuts";
         assert_eq!(export_cli_extra_args("pcb", "gerbers", layers), vec!["--layers", layers]);
-        assert_eq!(export_cli_extra_args("pcb", "pdf", layers), vec!["--layers", layers]);
-        assert_eq!(export_cli_extra_args("pcb", "svg", layers), vec!["--layers", layers]);
+        assert_eq!(
+            export_cli_extra_args("pcb", "pdf", layers),
+            vec!["--mode-multipage", "--layers", layers]
+        );
+        assert_eq!(
+            export_cli_extra_args("pcb", "svg", layers),
+            vec!["--mode-single", "--layers", layers]
+        );
         assert_eq!(
             export_cli_extra_args("pcb", "dxf", layers),
             vec!["--mode-single", "--layers", layers]
