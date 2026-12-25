@@ -1,4 +1,4 @@
-/// The layers of a board as KiCad draws them for a DXF file: copper, solder mask and paste, or
+/// The layers of a board as KiCad draws them for a DXF file: copper, solder mask, paste and glue, or
 /// every layer when asked for, as the outlines of all their items joined, the others as the lines,
 /// circles and arcs of their items.
 namespace kicad_plot
@@ -19,7 +19,10 @@ pub fn BoardPlot.dxf_table(b: BoardPlot, layers: [u64]) -> Vec<DxfLayer> {
     move out
 }
 
-fn is_joined(layer: u64) -> bool { is_copper(layer) || layer == F_MASK || layer == B_MASK || layer == F_PASTE || layer == B_PASTE }
+fn is_joined(layer: u64) -> bool { is_copper(layer) || layer == F_MASK || layer == B_MASK || is_stuff(layer) }
+
+// Solder paste and glue.
+fn is_stuff(layer: u64) -> bool { layer == F_PASTE || layer == B_PASTE || layer == 9 || layer == 11 }
 
 /// The outlines of a layer, with the parts drawn for them.
 pub struct DxfOutlines { priv set: PolySet, priv drew: Vec<u64> }
@@ -77,8 +80,9 @@ fn BoardPlot.everything(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsuppo
 /// Draws layers for one file, the drawing sheet first when the board has one, on no layer.
 /// `merged` puts all of them on the first, as a file with common layers has them. Outlines are taken
 /// from `ready` where it has them. Without `webs`, a mask with a least width shows its drill marks
-/// alone, as KiCad has it when it draws graphics by their contours.
-pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64, ready: Map<u64, DxfOutlines>, webs: bool = true) -> Vec<DxfLayer> fails { Unsupported } {
+/// alone, as KiCad has it when it draws graphics by their contours. With `edges` the graphics of the
+/// layers not joined are drawn by both sides of their lines, and with `words` a text of one line is a text.
+pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64, ready: Map<u64, DxfOutlines>, webs: bool = true, edges: bool = false, words: bool = false) -> Vec<DxfLayer> fails { Unsupported } {
     let out: Vec<DxfLayer> = []
     if b.o.frame {
         // Without layers to draw, a page is its frame.
@@ -87,7 +91,7 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
         let sheet = b.page([], b.title_of(run[0]), number, count)?
         b.o.negative = negative
         let flat = Canvas.new(1000000.0)
-        b.plain(sheet, mut flat)?
+        b.plain(sheet, mut flat, words)?
         flat.view = as_drawn()
         if from_drill_origin { flat.view.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
         out.push(DxfLayer { name: "", color: b.theme.frame, canvas: flat })
@@ -126,16 +130,28 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
                 let set = b.everything(layer)?
                 c.outlines(if b.is_webbed(layer) { set.fractured() } else { set.simplified() })
             }
-            // Paste has the drill marks of the page alone, and so has a mask with a least width.
-            if layer != F_PASTE && layer != B_PASTE && !b.is_webbed(layer) { b.hole_marks(mut c, layer) }
+            // Paste and glue have the drill marks of the page alone, and so has a mask with a least width.
+            if !is_stuff(layer) && !b.is_webbed(layer) { b.hole_marks(mut c, layer) }
         } else if clipped {
             let drawn = b.fresh()
             b.layer(mut drawn, layer)?
             b.plain(drawn, mut c)?
-        } else { b.sketches(mut c, layer)? }
+        } else { b.sketches(mut c, layer, edges, words)? }
         // Layers drawn as one have the drill marks once, after the last.
         if merged && k + 1 < run.len() { continue }
-        b.last_marks(mut c, on)
+        let mapped = false
+        let shown: Vec<u64> = if merged { run.to_vec() } else { [layer].to_vec() }
+        for one in shown {
+            if !b.maps.any({ t => t.on.has(one) }) { continue }
+            mapped = true
+            let map = b.fresh()
+            map.raw = words
+            b.drill_maps(mut map, one)?
+            // Drawn by their contours, its lines show both sides on a page of outlines too.
+            if !webs { b.map_sides(map, mut c, words)? } else { b.plain(map, mut c, words)? }
+        }
+        // A page with a drill map has no marks of the holes.
+        if !mapped { b.last_marks(mut c, on) }
         c.view = view
         let first = if merged { run[0] } else { layer }
         let done = b.fresh()
@@ -166,10 +182,10 @@ fn BoardPlot.fresh(b: BoardPlot) -> Canvas {
 }
 
 // The items of a layer, each in the few shapes a DXF file has.
-fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Unsupported } {
+fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64, edges: bool = false, words: bool = false) fails { Unsupported } {
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
-        if b.is_dot(t.node) { continue }
+        if b.is_dot(t.node) && !edges { continue }
         let c = b.fresh()
         if !t.on.has(layer) {
             if b.d.name(t.node) == "drill_chart" {
@@ -178,22 +194,35 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Uns
             }
             continue
         }
-        if b.d.name(t.node) == "gr_text" { b.draw_text(mut c, t.node, b.d.said(t.node, 0), NO_PLACE, layer)? } else { b.shape(mut c, t.node, t.on, NO_PLACE, layer)? }
-        b.plain(c, mut out)?
+        let text = b.d.name(t.node) == "gr_text"
+        c.raw = words && text
+        if text { b.draw_text(mut c, t.node, b.d.said(t.node, 0), NO_PLACE, layer)? } else if edges {
+            b.edged(mut out, t, NO_PLACE, layer)?
+            continue
+        } else { b.shape(mut c, t.node, t.on, NO_PLACE, layer)? }
+        // KiCad draws the texts of tables, boxes and dimensions of the board as lines always.
+        if edges { b.sides(c, mut out, words, false)? } else { b.plain(c, mut out, words && text)? }
     }
     for k in 0..b.parts.len() {
         let c = b.fresh()
+        c.raw = words
         b.part_texts(mut c, k, layer)?
-        b.plain(c, mut out)?
+        if edges { b.sides(c, mut out, words, false)? } else { b.plain(c, mut out, words)? }
     }
     for k in 0..b.parts.len() {
         for x in 0..b.parts[k].shapes.len() {
             let t = b.parts[k].shapes[x]
-            if !t.on.has(layer) || b.parts[k].own.has(layer) || b.parts[k].dnp && b.o.hide_dnp && is_fab(layer) || b.is_dot(t.node) { continue }
+            if !t.on.has(layer) || b.parts[k].own.has(layer) || b.parts[k].dnp && b.o.hide_dnp && is_fab(layer) || b.is_dot(t.node) && !edges { continue }
             b.drew[k] = true
+            if edges {
+                b.edged(mut out, t, k, layer, words)?
+                continue
+            }
             let c = b.fresh()
+            // The words of a dimension in a part can be a text.
+            c.raw = words && b.d.name(t.node) == "dimension"
             b.shape(mut c, t.node, t.on, k, layer)?
-            b.plain(c, mut out)?
+            b.plain(c, mut out, c.raw)?
         }
     }
     let c = b.fresh()
@@ -206,11 +235,137 @@ fn BoardPlot.sketches(mut b: BoardPlot, mut out: Canvas, layer: u64) fails { Uns
         }
         if is_fab(layer) && b.parts[k].back == (layer == B_FAB) && b.parts[k].dnp && b.o.cross_dnp && !b.o.hide_dnp { b.cross_out(mut c, k)? }
     }
-    for x in 0..b.zones.len() {
+    // KiCad leaves out the fills of zones among outlines.
+    if !edges { for x in 0..b.zones.len() {
         let t = b.zones[x]
         if t.on.has(layer) { b.zone(mut c, t.node, layer)? }
+    } }
+    b.plain(c, mut out, words)?
+}
+
+// A graphic by both sides of its lines.
+fn BoardPlot.edged(mut b: BoardPlot, mut out: Canvas, t: Thing, part: u64, layer: u64, words: bool = false) fails { Unsupported } {
+    let i = t.node
+    let kind = b.d.name(i).to_owned()
+    let c = b.fresh()
+    let dashed = is_dashed(b.d.string(b.d.kid(i, "stroke"), "type"))
+    let box = kind == "gr_rect" || kind == "fp_rect"
+    let poly = kind == "gr_poly" || kind == "fp_poly"
+    if kind == "drill_chart" && part == NO_PLACE {
+        b.table(mut c, i, part, layer)?
+        b.sides(c, mut out, false, false)?
+        let marks = b.fresh()
+        b.chart_marks(mut marks, i)?
+        b.plain(marks, mut out)?
+        return
     }
-    b.plain(c, mut out)?
+    c.raw = words && kind == "dimension"
+    b.shape(mut c, i, t.on, part, layer)?
+    if dashed || c.ops.is_empty() || kind == "dimension" {
+        b.sides(c, mut out, words && kind == "dimension", false)?
+        return
+    }
+    let sharp = box && b.d.length(i, "radius") == 0
+    if sharp {
+        let q = if part == NO_PLACE { 0.0 } else { turn(b.parts[part].angle) }
+        if q == 0.0 || q == 90.0 || q == 180.0 || q == 270.0 {
+            let (p, r) = (b.d.spot(i, "start"), b.d.spot(i, "end"))
+            if part != NO_PLACE {
+                p = b.parts[part].world(p)
+                r = b.parts[part].world(r)
+            }
+            let (from, to) = (P { x: low(p.x, r.x), y: low(p.y, r.y) }, P { x: high(p.x, r.x), y: high(p.y, r.y) })
+            let width = c.ops[0].pen.width
+            let half = width / 2
+            for by in [-half, width - half] {
+                let (u, v) = (P { x: from.x + by, y: from.y + by }, P { x: to.x - by, y: to.y - by })
+                out.chain([u, P { x: u.x, y: v.y }, v, P { x: v.x, y: u.y }], false, 0)
+            }
+            c.ops = c.ops.slice(1, c.ops.len())
+            b.sides(c, mut out, false, false)?
+            return
+        }
+    }
+    b.sides(c, mut out, false, poly || sharp || kind == "barcode" || is_text_box(kind))?
+}
+
+// Both sides of every line drawn. With `whole` the first outline is a polygon, whose line is
+// followed outside and inside as one.
+fn BoardPlot.sides(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool, whole: bool) fails { Unsupported } {
+    let i: u64 = 0
+    let whole = whole
+    while i < from.ops.len() {
+        let op = from.ops[i]
+        i += 1
+        c.pen = op.pen
+        let w = op.pen.width
+        match op.shape {
+            .Path(pts) => for k in 1..pts.len() { c.side(pts[k - 1], pts[k], w) },
+            .Poly(pts) if !op.fill => for k in 1..pts.len() { c.side(pts[k - 1], pts[k], w) },
+            .Circle(at, d) => {
+                if op.fill { c.circle(at, d, false, 0) } else {
+                    c.circle(at, d - w, false, 0)
+                    c.circle(at, d + w, false, 0)
+                }
+            }
+            .Arc(at, r, start, sweep) => {
+                c.arc(at, r - (w / 2).to_f64(), start, sweep, false, 0)
+                c.arc(at, r + (w / 2).to_f64(), start, sweep, false, 0)
+            }
+            .Bezier(p, q, r, s) => {
+                let way: Vec<P> = []
+                for v in curve_points(p, q, r, s, b.error) { way.push(P { x: v.x.to_i64(), y: v.y.to_i64() }) }
+                for k in 1..way.len() { c.side(way[k - 1], way[k], w) }
+            }
+            .Chain(pts) if whole && !(op.fill && w > 0) => {
+                whole = false
+                // The middle of a filled one is not drawn.
+                if !op.fill && i < from.ops.len() && from.ops[i].fill { if from.ops[i].shape is .Chain(ring) { if fills(pts, ring) { i += 1 } } }
+                let one = PolySet.new()
+                one.polys.push([pts.clone()])
+                // The bars of a barcode are one polygon to KiCad, which draws the first of them.
+                while op.fill && i < from.ops.len() {
+                    if from.ops[i].shape is .Chain(ring) { one.polys.push([ring.clone()]) }
+                    i += 1
+                }
+                let half = w / 2
+                for by in [half, -half] {
+                    let grown = one.grown(by, .Round, 5080)
+                    if !grown.polys.is_empty() { c.chain(grown.polys[0][0].clone(), false, 0) }
+                }
+            }
+            .Chain(pts) | .Trace(pts) if !op.fill && w > 0 => for k in 0..pts.len() { c.side(pts[k], pts[(k + 1) % pts.len()], w) },
+            _ => {
+                let one = b.fresh()
+                one.raw = from.raw
+                one.ops.push(op.clone())
+                b.plain(one, mut c, words)?
+            }
+        }
+    }
+}
+
+// A drill map by both sides of the lines that have a width, its marks as they are.
+fn BoardPlot.map_sides(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool) fails { Unsupported } {
+    for op in from.ops {
+        let one = b.fresh()
+        one.raw = from.raw
+        one.ops.push(op.clone())
+        if op.tag == WIDE { b.sides(one, mut c, false, false)? } else { b.plain(one, mut c, words)? }
+    }
+}
+
+// The outline of a line with round ends.
+fn Canvas.side(mut c: Canvas, a: P, b: P, width: i64) {
+    let one = PolySet.new()
+    one.oval(a, b, width, 5080, 0)
+    if !one.polys.is_empty() { c.chain(one.polys[0][0].clone(), false, 0) }
+}
+
+// Whether a text can be a text in the file: one line, with nothing raised or lowered and no letter past Latin-1.
+fn is_plain_text(t: str) -> bool {
+    for ch in t.chars() { if ch > 255 { return false } }
+    !t.contains("\n") && !t.contains("^{") && !t.contains("_{")
 }
 
 // Whether a drawing is a line that goes nowhere, which leaves no mark in a DXF file.
@@ -218,8 +373,8 @@ fn BoardPlot.is_dot(b: BoardPlot, i: u64) -> bool {
     (b.d.name(i) == "gr_line" || b.d.name(i) == "fp_line") && is_at(b.d.spot(i, "start"), b.d.spot(i, "end"))
 }
 
-// A drawing in the few shapes a DXF file has.
-fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas) fails { Unsupported } {
+// A drawing in the few shapes a DXF file has. With `words` its texts stay texts where they can.
+fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool = false) fails { Unsupported } {
     let i: u64 = 0
     while i < from.ops.len() {
         let op = from.ops[i]
@@ -230,7 +385,12 @@ fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas) fails { Unsupp
             .Circle(at, d) => c.circle(at, d, op.fill, op.pen.width),
             .Arc(at, r, start, sweep) => c.arc(at, r, start, sweep, false, op.pen.width),
             .Rect(p, q) => c.chain([p, P { x: p.x, y: q.y }, q, P { x: q.x, y: p.y }], false, 0),
-            .Text(t) => for s in b.font.strokes(t, op.pen.width) { c.line(s.a, s.b) },
+            .Text(t) if words && is_plain_text(t.text) => c.text(t.clone(), op.pen.color, op.pen.width),
+            .Text(t) => {
+                let t = t.clone()
+                if from.raw { t.text = b.o.world.work(t.text)? }
+                for s in b.font.strokes(t, op.pen.width) { c.line(s.a, s.b) }
+            }
             .Bezier(p, q, r, s) => {
                 let way: Vec<P> = []
                 for v in curve_points(p, q, r, s, b.error) { way.push(P { x: v.x.to_i64(), y: v.y.to_i64() }) }
@@ -349,12 +509,8 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
     let s = b.read_drawn(t.node, t.on, part, false, true)?
     // A hatch in a part is joined in as it is, one on the board counts as solid.
     if part != NO_PLACE && b.hatch_kind(t.node) is .Some(_) && s.width > 0 { s.solid = false }
-    let more: i64 = 0
-    if !is_copper(layer) && (t.on.has(F_CU) || t.on.has(B_CU)) {
-        if b.margin_rules { fail Unsupported { what: "solder mask rule" } }
-        more = b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin
-    }
-    out.drawn(s, more, b.error, true)?
+    // KiCad opens the mask over copper graphics without their margin here.
+    out.drawn(s, 0, b.error, true)?
 }
 
 // The texts of a part, those left out or marked elsewhere too.
@@ -364,13 +520,7 @@ fn BoardPlot.part_words(mut b: BoardPlot, k: u64, layer: u64, mut out: PolySet) 
         if !t.on.has(layer) { continue }
         let kind = b.d.name(t.node)
         let shut = layer == EDGE_CUTS || b.parts[k].own.has(layer)
-        if kind == "dimension" {
-            let words = b.d.kid(t.node, "gr_text")
-            if words == NO_PLACE || shut { continue }
-            b.drew[k] = true
-            b.text_areas(words, b.dimension_text(t.node), NO_PLACE, layer, mut out)?
-            continue
-        }
+        if kind == "dimension" { continue }
         let role = b.d.word(t.node, 0)
         let (is_ref, is_value) = (role == "Reference" || role == "reference", role == "Value" || role == "value")
         if (kind == "property" || role == "reference" || role == "value") && b.is_hidden(t.node) { continue }
@@ -394,8 +544,10 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
             let t = b.parts[k].shapes[x]
             if !t.on.has(layer) || b.parts[k].own.has(layer) { continue }
             b.drew[k] = true
-            // KiCad has no tables of parts among its outlines.
-            if b.d.name(t.node) == "table" { continue }
+            // KiCad has no tables or dimensions of parts among its outlines.
+            if b.d.name(t.node) == "table" || b.d.name(t.node) == "dimension" { continue }
+            // Nor the mask over their copper.
+            if !is_copper(layer) && (t.on.has(F_CU) || t.on.has(B_CU)) { continue }
             b.item_areas(t, k, layer, mut out)?
             out.append(b.hatch_ink(t.node, t.on, k, false)?)
         }
@@ -569,5 +721,32 @@ test "a DXF file keeps the way a filled polygon joins its hole" {
         let corners: u64 = 0
         for op in c.ops { if op.shape is .Chain(pts) { corners = pts.len(); assert is_at(pts[2], P { x: 2000000, y: 8000000 }) } }
         assert corners == 11
+    }
+}
+
+test "graphics as outlines show both sides of their lines, and a text stays one" {
+    provide { std.sys.MemFs() } {
+        let pen = "(stroke (width 0.2) (type solid))"
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (5 \"F.SilkS\" user))
+            (gr_circle (center 10 10) (end 12 10) $pen (fill no) (layer \"F.SilkS\"))
+            (gr_rect (start 0 0) (end 4 2) $pen (fill no) (layer \"F.SilkS\"))
+            (gr_text \"One\" (at 5 5) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.1)))))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        let c = b.fresh()
+        b.sketches(mut c, F_SILK, true, true)?
+        let (rounds, boxes, words): (Vec<i64>, Vec<P>, u64) = ([], [], 0)
+        for op in c.ops {
+            match op.shape {
+                .Circle(_, d) => rounds.push(d),
+                .Chain(pts) => boxes.push(pts[0]),
+                .Text(t) => { if t.text == "One" { words += 1 } }
+                _ => assert(false)
+            }
+        }
+        assert rounds.len() == 2 && rounds[0] == 3800000 && rounds[1] == 4200000
+        assert boxes.len() == 2 && is_at(boxes[0], P { x: -100000, y: -100000 }) && is_at(boxes[1], P { x: 100000, y: 100000 })
+        assert words == 1
+        // Letters DXF has no code for are drawn.
+        assert is_plain_text("5 \u{b5}m") && !is_plain_text("10 \u{3a9}") && !is_plain_text("x^{2}") && !is_plain_text("a\nb")
     }
 }

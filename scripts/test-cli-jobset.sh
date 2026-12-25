@@ -74,6 +74,8 @@ if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
   KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_settings.py" "$BLOOD_CLI" "$KICAD_SRC/qa/data/pcbnew/variant_test/variant_test.kicad_pro"
   # Whole jobsets: destinations, names, failures, files copied and commands run.
   BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_runs.py" "$BLOOD_CLI"
+  # Board DXF jobs drawn as outlines, or with texts that stay texts, on boards with every kind of graphic.
+  BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_dxf.py" "$BLOOD_CLI" "$ROOT"/test/parity/hatches/hatches.kicad_pcb "$ROOT"/test/parity/pcb_shapes/*/*.kicad_pcb
 else
   echo "SKIP: jobset settings, needs kicad-cli and KiCad's test boards"
 fi
