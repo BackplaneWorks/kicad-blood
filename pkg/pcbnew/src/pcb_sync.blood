@@ -879,7 +879,60 @@ priv fn parse_old_prop(src: str, nodes: Vec<kicad_sexpr.Node>, idx: u64) -> OldP
     p
 }
 
-priv fn merge_property(mod_text: str, mod_nodes: Vec<kicad_sexpr.Node>, mk: u64, old: OldProp, req: UpdateFootprintsRequest) -> str {
+priv fn placement_rotation(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> f64 {
+    if node_head(src,nodes,idx) == "at" {
+        if idx + 4 < nodes[idx].after { return std.num.parse_f64(node_atom(src,nodes,idx + 4)) ?? 0.0 }
+        return 0.0
+    }
+    let i = idx + 2
+    while i < nodes[idx].after {
+        if nodes[i].list && node_head(src,nodes,i) == "rotate" && i + 2 < nodes[i].after {
+            return std.num.parse_f64(node_atom(src,nodes,i + 2)) ?? 0.0
+        }
+        i = nodes[i].after
+    }
+    0.0
+}
+
+// Pad and text coordinates stay local to the footprint, but the file stores
+// their board angles. Only compose fresh library positions, never retained ones.
+priv fn placed_at(src: str, nodes: [kicad_sexpr.Node], i: u64, rot: f64, pad: bool) -> str {
+    let start = nodes[i].start
+    let end = nodes[i].end
+    if rot == 0.0 || i + 3 >= nodes[i].after { return src[start..end].clone() }
+    let y_end = nodes[i + 3].end
+    let tail = y_end
+    let angle = rot
+    if i + 4 < nodes[i].after && !nodes[i + 4].list {
+        if (try std.num.parse_f64(node_atom(src,nodes,i + 4))) is .Ok(local) {
+            angle += local
+            tail = nodes[i + 4].end
+        }
+    }
+    if !std.f64.is_finite(angle) { return src[start..end].clone() }
+    angle -= std.f64.floor(angle / 360.0) * 360.0
+    let degrees = format_num(angle)
+    let token = if pad && degrees == "0" { "" } else { " $degrees" }
+    return "${src[start..y_end]}${token}${src[tail..end]}"
+}
+
+priv fn placed_child(src: str, nodes: [kicad_sexpr.Node], idx: u64, rot: f64) -> str {
+    let start = nodes[idx].start
+    let end = nodes[idx].end
+    let kind = node_head(src,nodes,idx)
+    if rot == 0.0 || !(kind is "property" | "fp_text" | "pad") { return src[start..end].clone() }
+    let i = idx + 2
+    while i < nodes[idx].after {
+        if nodes[i].list && node_head(src,nodes,i) == "at" && i + 3 < nodes[i].after {
+            let at = placed_at(src, nodes, i, rot, kind == "pad")
+            return "${src[start..nodes[i].start]}${at}${src[nodes[i].end..end]}"
+        }
+        i = nodes[i].after
+    }
+    src[start..end].clone()
+}
+
+priv fn merge_property(mod_text: str, mod_nodes: Vec<kicad_sexpr.Node>, mk: u64, old: OldProp, req: UpdateFootprintsRequest, rot: f64) -> str {
     let out = std.bytes.Bytes.new()
     let name_tok = mod_text[mod_nodes[mk + 2].start..mod_nodes[mk + 2].end]
     let val_tok = if !req.reset_text_content && !old.value_raw.is_empty() {
@@ -902,7 +955,8 @@ priv fn merge_property(mod_text: str, mod_nodes: Vec<kicad_sexpr.Node>, mk: u64,
             if ch == "at" {
                 wrote_at = true
                 out.push_str("\n\t\t\t")
-                if !req.reset_text_positions && !old.at.is_empty() { out.push_str(old.at) } else { out.push_str(lib_s) }
+                if !req.reset_text_positions && !old.at.is_empty() { out.push_str(old.at) }
+                else { out.push_str(placed_at(mod_text, mod_nodes, c, rot, false)) }
             } else if ch == "layer" {
                 wrote_layer = true
                 out.push_str("\n\t\t\t")
@@ -1036,6 +1090,7 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
         // Extract preserved board-side metadata from the existing footprint
         let old_layer = ""
         let old_place = ""
+        let fp_rot = 0.0
         let old_attr = ""
         let old_links: Vec<str> = []
         let old_clearances: Vec<str> = []
@@ -1049,7 +1104,10 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
             if nodes[k].list {
                 let kh = node_head(req.pcb, nodes, k)
                 if kh == "layer" { old_layer = req.pcb[nodes[k].start..nodes[k].end].clone() }
-                else if kh == "at" || kh == "transform" { old_place = req.pcb[nodes[k].start..nodes[k].end].clone() }
+                else if kh == "at" || kh == "transform" {
+                    old_place = req.pcb[nodes[k].start..nodes[k].end].clone()
+                    fp_rot = placement_rotation(req.pcb, nodes, k)
+                }
                 else if kh == "attr" { old_attr = req.pcb[nodes[k].start..nodes[k].end].clone() }
                 else if kh is "path" | "sheetname" | "sheetfile" {
                     old_links.push(req.pcb[nodes[k].start..nodes[k].end].clone())
@@ -1131,14 +1189,14 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                         let _ = emitted_props.insert(pn.clone())
                         if (try old_props.get(pn)) is .Ok(op) {
                             rebuilt.push_str("\n\t\t")
-                            rebuilt.push_str(merge_property(mod_text, mod_nodes, mk, op, req))
+                            rebuilt.push_str(merge_property(mod_text, mod_nodes, mk, op, req, fp_rot))
                             mk = mod_nodes[mk].after
                             continue
                         }
                     }
                     if mh == "pad" && mk + 2 < mod_nodes[mk].after {
                         let pnum = node_atom(mod_text, mod_nodes, mk + 2)
-                        let pad_raw = mod_text[mod_nodes[mk].start..mod_nodes[mk].end].trim_end()
+                        let pad_raw = placed_child(mod_text, mod_nodes, mk, fp_rot)
                         if pad_raw.ends_with(")") {
                             rebuilt.push_str("\n\t\t")
                             rebuilt.push_str(pad_raw[0..pad_raw.len() - 1])
@@ -1154,7 +1212,11 @@ pub fn update_footprints_from_library(req: UpdateFootprintsRequest) -> UpdateFoo
                         }
                     }
                     rebuilt.push_str("\n\t\t")
-                    rebuilt.push_str(mod_text[mod_nodes[mk].start..mod_nodes[mk].end])
+                    if mh == "fp_text" || mh == "property" {
+                        rebuilt.push_str(placed_child(mod_text, mod_nodes, mk, fp_rot))
+                    } else {
+                        rebuilt.push_str(mod_text[mod_nodes[mk].start..mod_nodes[mk].end])
+                    }
                 }
                 mk = mod_nodes[mk].after
             }
