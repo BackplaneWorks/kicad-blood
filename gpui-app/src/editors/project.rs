@@ -294,8 +294,21 @@ impl Project {
         Ok(Self { file, entries })
     }
 
+    /// Directory containing this project (or `self.file` itself when opened as a standalone folder).
+    pub fn directory(&self) -> &Path {
+        if self.file.is_dir() {
+            &self.file
+        } else {
+            self.file.parent().unwrap_or(Path::new("."))
+        }
+    }
+
     pub fn name(&self) -> String {
-        stem(&self.file)
+        if self.file.is_dir() {
+            file_name(&self.file)
+        } else {
+            stem(&self.file)
+        }
     }
 
     /// The files in a library folder, one per part.
@@ -461,8 +474,8 @@ pub struct ProjectManager {
     load: u64,
     /// The load that landed last.
     landed: u64,
-    /// When the project's folder last got or lost a file, as listed.
-    changed: Option<std::time::SystemTime>,
+    /// When the project's folder (or its Gerber subfolders) last got or lost a file, as listed.
+    changed: Option<FolderStamp>,
     focus: FocusHandle,
     theme: Theme,
 }
@@ -514,7 +527,7 @@ impl ProjectManager {
     /// Lists the files again when the folder got or lost one. A load under way is left alone.
     fn look_at_folder(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project.as_ref().filter(|_| self.load == self.landed) else { return };
-        let (file, now) = (p.file.clone(), folder_time(&p.file));
+        let (file, now) = (p.file.clone(), folder_stamp(&p.file));
         if now.is_some() && now != self.changed {
             // Also when the reading fails, so that it is not tried again every second.
             self.changed = now;
@@ -528,7 +541,7 @@ impl ProjectManager {
         let load = self.load;
         let work = cx.background_executor().spawn(async move {
             // The time of before the reading, so that a file made during it is seen as a change.
-            let time = if path.is_dir() { folder_time(&path.join("x")) } else { folder_time(&path) };
+            let time = folder_stamp(&path);
             (Project::load(&path), time)
         });
         cx.spawn(async move |this, cx| {
@@ -666,24 +679,37 @@ impl ProjectManager {
     }
 
     fn start_naming(&mut self, cx: &mut Context<Self>) {
-        let beside = self.project.as_ref().and_then(|p| p.file.parent()?.parent());
-        let base = beside
-            .map(Path::to_path_buf)
-            .or_else(user_home_dir)
-            .unwrap_or_default();
+        let base = new_project_base(self.project.as_ref());
         self.naming = Some((New::Project, format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)));
         self.message = None;
         cx.notify();
     }
 }
 
-fn folder_time(file: &Path) -> Option<std::time::SystemTime> {
-    file.parent()?.metadata().and_then(|m| m.modified()).ok()
+fn new_project_base(project: Option<&Project>) -> PathBuf {
+    project
+        .and_then(|p| p.directory().parent())
+        .map(Path::to_path_buf)
+        .or_else(user_home_dir)
+        .unwrap_or_default()
+}
+
+type FolderStamp = [Option<std::time::SystemTime>; 3];
+
+fn folder_stamp(file: &Path) -> Option<FolderStamp> {
+    let dir = if file.is_dir() { file } else { file.parent()? };
+    let mtime = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let root = mtime(dir)?;
+    Some([
+        Some(root),
+        mtime(&dir.join("mfg/gerbers")),
+        mtime(&dir.join("gerbers")),
+    ])
 }
 
 /// Where a new file of the project goes.
 fn here(project: Option<&Project>) -> PathBuf {
-    project.and_then(|p| p.file.parent()).map(Path::to_path_buf).or_else(user_home_dir).unwrap_or_default()
+    project.map(|p| p.directory().to_path_buf()).or_else(user_home_dir).unwrap_or_default()
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
@@ -842,7 +868,7 @@ impl Render for ProjectManager {
                 .child(label)
         };
         let title = self.project.as_ref().map_or("No project is open".into(), |p| p.name());
-        let place = self.project.as_ref().and_then(|p| p.file.parent()).map(|d| d.display().to_string());
+        let place = self.project.as_ref().map(|p| p.directory().display().to_string());
         let has_project = self.project.is_some();
         let list = uniform_list(
             "files",
@@ -1106,13 +1132,24 @@ mod tests {
         );
 
         // Standalone directory with Gerbers only in mfg/gerbers/ and gerbers/ keeps root dir for F5 reload.
-        let sub = dir("gerbers-sub");
+        let sub = dir("gerbers-sub.rev2");
         std::fs::create_dir_all(sub.join("mfg/gerbers")).unwrap();
         std::fs::create_dir_all(sub.join("gerbers")).unwrap();
+        std::fs::create_dir_all(sub.join("x")).unwrap();
         std::fs::write(sub.join("mfg/gerbers/top.gbr"), "M02*\n").unwrap();
         std::fs::write(sub.join("gerbers/holes.drl"), "M30\n").unwrap();
         let sub_p = Project::load(&sub).unwrap();
         assert_eq!(sub_p.file, sub);
+        assert_eq!(sub_p.directory(), sub.as_path());
+        assert_eq!(sub_p.name(), file_name(&sub));
+        assert!(sub_p.name().ends_with(".rev2"), "dotted folder name should not be stripped");
+        assert_eq!(new_project_base(Some(&sub_p)), sub.parent().unwrap().to_path_buf());
+        assert_eq!(here(Some(&sub_p)), sub);
+        // Folder stamp agrees across load(&sub) and look_at_folder(&sub_p.file) even when sub/x exists,
+        // and records mfg/gerbers and gerbers mtimes independently.
+        let stamp_before = folder_stamp(&sub).unwrap();
+        assert_eq!(stamp_before, folder_stamp(&sub_p.file).unwrap());
+        assert!(stamp_before[1].is_some() && stamp_before[2].is_some());
         let sub_gerbs: Vec<_> = sub_p
             .entries
             .iter()
