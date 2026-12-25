@@ -22,6 +22,7 @@ SYMBOL = "kiapi.schematic.types.SchematicSymbolInstance"
 TEXT = "kiapi.schematic.types.SchematicText"
 BOX = "kiapi.schematic.types.SchematicTextBox"
 TABLE = "kiapi.schematic.types.SchematicTable"
+FLAG = "kiapi.schematic.types.DirectiveLabel"
 IMAGE = "kiapi.schematic.types.SchematicImage"
 PIN = "kiapi.schematic.types.SchematicPin"
 
@@ -144,6 +145,13 @@ def image(x, y, data, angle=0, dense=None, scale=2.0):
         spot("position", x, y), scale, "".join("\\%03o" % b for b in data), angle, "opacity: %s" % dense if dense is not None else "")
 
 
+
+def flag(said, x, y, way, form, long=2.54, tall=1.27):
+    return FLAG, '%s text { %s text: "%s" } spin_style: SLSS_%s shape: SLSH_%s %s' % (
+        spot("position", x, y), letters("RIGHT" if way in ("LEFT", "BOTTOM") else "LEFT", "BOTTOM", 90 if way in ("UP", "BOTTOM") else 0, None, tall), said, way, form,
+        size("pin_length", long))
+
+
 RED, GREEN, BLUE = (1, 0, 0, 1), (0, 1, 0, 0.5), (0, 0, 1, 1)
 
 def symbol(ref, x, y, way, mirror, items, dnp=False):
@@ -198,6 +206,9 @@ STACKED = [
 PICTURES = [picture("rgb", 60, 37), picture("rgba", 45, 60), picture("list", 40, 31)]
 
 SHEETS = {
+    "flags": [flag(said, 30.48 + 25.4 * i, 30.48 + 25.4 * j, way, form, 2.54 + 1.27 * i)
+              for j, (said, form) in enumerate([("", "DOT"), ("Flag", "CIRCLE"), ("A{slash}B ~{C}", "DIAMOND"), ("Two words", "RECTANGLE")])
+              for i, way in enumerate(["LEFT", "UP", "RIGHT", "BOTTOM"])],
     "images": [
         *[image(33.02 + 27.94 * i, 33.02 + 33.02 * j, data, angle, dense)
           for j, data in enumerate(PICTURES)
