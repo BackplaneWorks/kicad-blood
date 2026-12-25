@@ -88,6 +88,13 @@ fn verdict(found: &HashMap<String, Found>) -> String {
     }
 }
 
+// Names survive net and layer changes. A renamed zone can still be
+// recognized by its outline, including any holes.
+fn matches_plane(p: &crate::plan::Plane, net: &str, name: &str, zone: &crate::engine::ZoneLine) -> bool {
+    p.net == net && zone.layers.contains(&p.layer)
+        && (name.strip_prefix("plan:") == Some(p.id.as_str()) || zone.outline == p.outline)
+}
+
 /// RoutePlan names each new zone "plan:<plane id>". A zone remains present
 /// even when unfilled. Read all its names at one revision, including unsaved edits.
 fn poured_planes(doc: &mut Document, plan: &crate::plan::Plan) -> Result<HashSet<String>, String> {
@@ -97,14 +104,9 @@ fn poured_planes(doc: &mut Document, plan: &crate::plan::Plan) -> Result<HashSet
         let fields = doc.properties(zone.id)?;
         let name = fields.iter().find(|f| f.0 == "Zone name")
             .ok_or("Cannot check the names of the board's zones")?;
-        if let Some(id) = name.1.strip_prefix("plan:") {
-            ids.insert(id.to_owned());
-        }
-        // A person can rename a zone. Match its footprint too, without
-        // preventing distinct planes of the same net on the same layer.
         if let Some(net) = doc.class_net(zone.id)? {
             for p in &plan.planes {
-                if p.net == net && zone.layers.contains(&p.layer) && zone.outline == p.outline {
+                if matches_plane(p, &net, &name.1, &zone) {
                     ids.insert(p.id.clone());
                 }
             }
@@ -291,6 +293,24 @@ impl KicadBloodPane {
 #[cfg(test)]
 mod tests {
     use super::{Found, Step, Tally, agents, found, verdict};
+
+    #[test]
+    fn plane_identity_requires_net_and_layer_even_when_named() {
+        let plan = crate::plan::Plan::parse(crate::plan::tests::SAMPLE).unwrap();
+        let p = &plan.planes[0];
+        let mut zone = crate::engine::ZoneLine {
+            id: 1, priority: 0, layers: vec![p.layer.clone()], outline: p.outline.clone(),
+            rule: false, filled: false,
+        };
+        assert!(!super::matches_plane(p, "+3V3", "plan:p-1", &zone));
+        zone.layers = vec!["F.Cu".into()];
+        assert!(!super::matches_plane(p, &p.net, "plan:p-1", &zone));
+        zone.layers.push(p.layer.clone());
+        assert!(super::matches_plane(p, &p.net, "renamed", &zone));
+        zone.outline[0][0][0] += 1.;
+        assert!(!super::matches_plane(p, &p.net, "plan:p-2", &zone));
+        assert!(super::matches_plane(p, &p.net, "plan:p-1", &zone));
+    }
 
     #[test]
     #[ignore = "requires Blood and a board with a RoutePlan zone"]
