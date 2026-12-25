@@ -45,7 +45,7 @@ priv fn parse_unit_style(sub_name: str) -> (u64, u64) {
 }
 
 // Resolve the complete inheritance chain before counting units and body styles.
-priv fn symbol_entry(all: [eeschema.symbol_format.Entry], idx: u64) -> Option<SymEntry> {
+priv fn symbol_entry(all: [eeschema.symbol_format.Entry], idx: u64, hidden_pins: bool = false) -> Option<SymEntry> {
     let body = if all[idx].parent.is_empty() { all[idx].body.clone() } else { eeschema.symbol_format.flat(all, idx)? }
     let units: u64 = 1
     let styles: u64 = 1
@@ -61,11 +61,24 @@ priv fn symbol_entry(all: [eeschema.symbol_format.Entry], idx: u64) -> Option<Sy
             props_raw.push(part.pretty())
         }
     }
-    .Some(SymEntry { name: all[idx].name.clone(), raw: body.pretty(), units, styles, props_raw, ref_val })
+    .Some(SymEntry { name: all[idx].name.clone(), raw: if hidden_pins { reveal_pins(body).pretty() } else { body.pretty() }, units, styles, props_raw, ref_val })
 }
 
-priv fn strip_hide(s: str) -> str {
-    s.replace("(hide yes)", "").replace("(hide)", "")
+// Only actual pins become visible. Keep independent visibility settings
+// for pin names, numbers, fields and text.
+priv fn reveal_pins(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.is("pin") {
+        let pin: Vec<kicad_sexpr.Tree> = []
+        for x in t.parts() {
+            if x.is("hide") || (x is .Atom(v) && v == "hide") { continue }
+            pin.push(x.clone())
+        }
+        return .List(move pin)
+    }
+    if !t.is("symbol") { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() { out.push(reveal_pins(x)) }
+    .List(move out)
 }
 
 priv fn negate_num(s: str) -> str {
@@ -93,16 +106,15 @@ priv fn flip_prop_y(prop_raw: str) -> str {
     prop_raw.clone()
 }
 
-priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64, include_hidden_pins: bool, include_hidden_fields: bool) -> str {
+priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64) -> str {
     let o = std.bytes.Bytes.with_capacity(sym.raw.len() + 1024)
     o.push_str("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"00000000-0000-0000-0000-000000000001\")\n")
     o.push_str("  (paper \"A4\")\n  (lib_symbols\n")
-    let s_raw = if include_hidden_pins { strip_hide(sym.raw) } else { sym.raw.clone() }
-    o.push_str("    $s_raw\n  )\n")
+    o.push_str("    ${sym.raw}\n  )\n")
     o.push_str("  (symbol (lib_id ${kicad_sexpr.quote(sym.name)}) (at 0 0 0) (unit $unit) (convert $style) (in_bom yes) (on_board yes) (dnp no)\n")
     o.push_str("    (uuid \"00000000-0000-0000-0000-000000000002\")\n")
     for p in sym.props_raw {
-        let pr = flip_prop_y(if include_hidden_fields { strip_hide(p) } else { p.clone() })
+        let pr = flip_prop_y(p)
         o.push_str("    $pr\n")
     }
     let ref_shown = if !sym.ref_val.starts_with("#") && !sym.ref_val.ends_with("?") { "${sym.ref_val}?" } else { sym.ref_val.clone() }
@@ -231,11 +243,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
 
     let font = kicad_plot.Font.new()
-    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true }
+    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true, library_hidden_fields: hidden_fields }
     let now_date = timestamp()
     let written: u64 = 0
     for idx in selected {
-        let .Some(sym) = symbol_entry(syms, idx) else {
+        let .Some(sym) = symbol_entry(syms, idx, hidden_pins) else {
             std.sys.Fs.remove(tmp_sch) catch { _ => {} }
             std.sys.Stdio.eprintln("Cannot resolve parent of symbol '${syms[idx].name}'")
             return 1
@@ -243,7 +255,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let safe = sanitize_filename(sym.name)
         for u in 1..=sym.units {
             for s in 1..=sym.styles {
-                let sch_text = build_synthetic_sch(sym, u, s, hidden_pins, hidden_fields)
+                let sch_text = build_synthetic_sch(sym, u, s)
                 let item = "symbol '${sym.name}' unit $u style $s"
                 std.sys.write_text(tmp_sch, sch_text) catch { _ => {
                     std.sys.Fs.remove(tmp_sch) catch { _ => {} }
@@ -303,7 +315,7 @@ test "sym export svg parses symbol library units, styles, and generates syntheti
         (symbol "R_Test_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")))))"#
     let .Some(sym) = symbol_entry(eeschema.symbol_format.read(lib)?, 0) else { assert false; return }
     assert sym.name == "R_Test" && sym.units == 1 && sym.styles == 1
-    let sch = build_synthetic_sch(sym, 1, 1, false, false)
+    let sch = build_synthetic_sch(sym, 1, 1)
     assert sch.contains("(lib_id \"R_Test\")") && sch.contains("(unit 1)") && sch.contains("(reference \"R?\")")
     assert sch.contains("(at 0 -2 0)") && sch.contains("(at 0 2 0)")
     assert sanitize_filename("A/B:C") == "A B C"
@@ -330,5 +342,37 @@ test "sym export svg inherits drawings and styles across folder library files" {
         assert named.len() == 1 && others[named[0]].name == "Base"
         std.sys.Fs.remove("$dir/Base.kicad_sym")?
         assert svg_symbols("$dir/A.kicad_sym", "").is_none()
+    }
+}
+
+test "sym export svg keeps pin labels hidden when revealing pins" {
+    let t = reveal_pins(kicad_sexpr.tree(r#"(symbol "A" (pin_numbers (hide yes)) (symbol "A_1_1" (pin passive line (hide yes))))"#)?)
+    assert (t.find("pin_numbers") ?? .List([])).value("hide", 0) == "yes"
+    let sub = t.find("symbol") ?? .List([])
+    assert (sub.find("pin") ?? .List([])).find("hide").is_none()
+}
+
+test "sym export svg hidden fields enlarge the viewport without adding ink" {
+    provide { std.sys.MemFs() } {
+        let lib = r#"(kicad_symbol_lib (version 20241209)
+            (symbol "Block"
+                (property "Reference" "U" (at 0 2 0))
+                (property "Value" "Block" (at 0 -2 0))
+                (property "Description" "Invisible" (at 40 0 0) (effects (font (size 1 1)) (hide yes)))
+                (symbol "Block_0_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0.2))))))"#
+        let .Some(sym) = symbol_entry(eeschema.symbol_format.read(lib)?, 0) else { assert false; return }
+        let file = "/unit.kicad_sch"
+        std.sys.write_text(file, build_synthetic_sch(sym, 1, 1))?
+        let opts = kicad_plot.SchematicOptions { background: false, frame: false, library_unit: true }
+        let normal = kicad_plot.plot_schematic(file, opts)?
+        opts.library_hidden_fields = true
+        let shown = kicad_plot.plot_schematic(file, opts)?
+        let .Some(before) = normal[0].library_box else { assert false; return }
+        let .Some(after) = shown[0].library_box else { assert false; return }
+        assert after.w > before.w
+        let font = kicad_plot.Font.new()
+        let page = kicad_plot.SvgPage { name: "", creator: "", date: "", view: after }
+        let svg = kicad_plot.write_svg(shown[0].canvas, page, mut font).into_str_lossy()
+        assert svg.contains("Block") && !svg.contains("Invisible")
     }
 }
