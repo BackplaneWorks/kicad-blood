@@ -669,7 +669,7 @@ class Draw:
         nets = self.nets(pads)
         buses = []
         for k in range(r.choice([0, 0, 1, 2])):
-            b = O("CBus", style=r.choice(self.lines), filled=False, name=r.choice(["", "DATA", "A-B", "DATA"]), nets=r.sample(nets, min(len(nets), r.randint(0, 3))))
+            b = O("CBus", style=r.choice(self.lines), filled=False, name=r.choice(["", "DATA", "A-B", "DATA", "é²_日½Ω", "Шина 1"]), nets=r.sample(nets, min(len(nets), r.randint(0, 3))))
             b.shape = self.shape(b, 60, "CDesignShape")
             for p in b.shape.points: p.angle = 0
             b.ends = words("CBusTerminalArray", b, [O("CBusTerminal", b, x=x, y=y, x2=x + r.choice([-25400, 25400]), y2=y + r.choice([-25400, 25400, 0])) for x, y in [(self.n(0, 80), self.n(0, 60)) for _ in range(r.randint(0, 2))]])
