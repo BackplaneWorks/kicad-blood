@@ -2277,13 +2277,16 @@ impl KicadBloodPane {
                 let board = viewer3d::Board3dSummary::from_kicad_pcb(&path).map_err(|e| e.to_string())?;
                 return viewer3d::Viewer3dView::new(board).capture_png(&out, 1920, 1200).map(|_| ());
             }
-            let cli = std::env::var_os("KICAD_BLOOD_CLI").map(PathBuf::from).or_else(|| {
-                let beside = std::env::current_exe().ok()?.with_file_name("blood-kicad-cli");
-                beside.is_file().then_some(beside)
-            });
-            let cli = cli.ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+            let cli = find_blood_cli()
+                .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
             let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-            let run = std::process::Command::new(&cli)
+            let mut cmd = std::process::Command::new(&cli);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let run = cmd
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
                 // Left to itself it writes outer copper only.
@@ -5091,6 +5094,67 @@ mod tests {
         let label = json!({ "op": "label", "at": [0.0, 0.0], "text": "VCC", "kind": "global" });
         assert!(matches!(serde_json::from_value(label).unwrap(), Edit::Label { kind: LabelKind::Global, .. }));
     }
+
+    #[test]
+    fn find_blood_cli_discovers_windows_exe_and_runtime_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "kicad-blood-cli-find-{}",
+            crate::editors::library::uuid().text()
+        ));
+        let bin = dir.join("app");
+        let win_exe = bin.join("blood-kicad-cli.exe");
+        let fake_editor = bin.join("kicad-blood.exe");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&win_exe, b"").unwrap();
+
+        let found = find_blood_cli_for(".exe", &|_| None, Some(&fake_editor));
+        assert_eq!(found, Some(win_exe.clone()));
+
+        let root = dir.join("bundle");
+        let bundled = root.join("bin/blood-kicad-cli.exe");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+        let found_bundle = find_blood_cli_for(
+            ".exe",
+            &|k| (k == "BACKPLANE_KICAD_BLOOD").then(|| root.clone()),
+            None,
+        );
+        assert_eq!(found_bundle, Some(bundled));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn find_blood_cli() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    find_blood_cli_for(
+        std::env::consts::EXE_SUFFIX,
+        &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
+        exe.as_deref(),
+    )
+}
+
+fn find_blood_cli_for(
+    exe_suffix: &str,
+    env_get: &dyn Fn(&str) -> Option<PathBuf>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = env_get("KICAD_BLOOD_CLI") {
+        return Some(path);
+    }
+    let name = format!("blood-kicad-cli{exe_suffix}");
+    let mut dirs = Vec::new();
+    if let Some(root) = env_get("BACKPLANE_KICAD_BLOOD") {
+        dirs.extend(["build", "bin", "lib", ""].map(|d| root.join(d)));
+    }
+    if let Some(dir) = env_get("KICAD_BLOOD_LIB").and_then(|p| p.parent().map(Path::to_path_buf)) {
+        dirs.push(dir);
+    }
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        dirs.push(dir.to_path_buf());
+        dirs.push(dir.join("kicad-blood"));
+    }
+    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
 /// The kind of an item as a heading: "no_connect" is "No connect".
