@@ -3,6 +3,7 @@
 //! owns them so Unlock doesn't rewrite an unrelated member property.
 use super::*;
 use super::board_edits::{Batch, identity};
+use std::collections::HashSet;
 use crate::editors::sexpr::{Sexpr, list, quote};
 
 #[derive(Default)]
@@ -145,10 +146,13 @@ impl Doc {
     /// Every group lists what a batch leaves of it: without what goes, and with the new pieces of
     /// what was in it. One that has nothing left goes as well.
     pub(super) fn settle_groups(&self, batch: &mut Batch) -> R<()> {
+        // A piece may have been dropped again, as a loop or a loose end.
+        let there: HashSet<String> = batch.put.iter().filter_map(identity).map(|u| u.arg(0)).collect();
+        batch.born.retain(|b| there.contains(&b.0));
         // One that was to go with all that it had stays for the pieces of it.
         let kept: BTreeSet<u64> = batch.born.iter().filter_map(|b| self.groups.parent.get(&b.1).copied()).collect();
         batch.gone.retain(|t| self.stable.get(&(t.uuid_hi, t.uuid_lo)).is_none_or(|id| !kept.contains(id)));
-        let mut told: BTreeMap<u64, (Vec<(u64, u64)>, Vec<&str>)> = BTreeMap::new();
+        let mut told: BTreeMap<u64, (Vec<(u64, u64)>, Vec<String>)> = BTreeMap::new();
         for t in &batch.gone {
             let key = (t.uuid_hi, t.uuid_lo);
             if let Some(group) = self.stable.get(&key).and_then(|id| self.groups.parent.get(id)) {
@@ -157,10 +161,10 @@ impl Doc {
         }
         for (uuid, from) in &batch.born {
             if let Some(group) = self.groups.parent.get(from) {
-                told.entry(*group).or_default().1.push(uuid);
+                told.entry(*group).or_default().1.push(uuid.clone());
             }
         }
-        for (group, (less, more)) in told {
+        while let Some((group, (less, more))) = told.pop_first() {
             let raw = self.get(group)?;
             let same = |n: &Sexpr| identity(n).and_then(|u| uuid_words(&u.arg(0))) == Some((raw.uuid_hi, raw.uuid_lo));
             let at = batch.put.iter().position(same);
@@ -170,7 +174,7 @@ impl Doc {
             };
             let members = n.get("members").ok_or("A group without members")?;
             let mut all: Vec<String> = (1..members.items().len()).map(|j| members.arg(j - 1)).filter(|m| uuid_words(m).is_none_or(|k| !less.contains(&k))).collect();
-            all.extend(more.into_iter().map(str::to_owned));
+            all.extend(more);
             // As KiCad files them.
             all.sort();
             all.dedup();
@@ -178,6 +182,9 @@ impl Doc {
             if going || all.is_empty() {
                 if !going {
                     batch.gone.push(raw);
+                    if let Some(outer) = self.groups.parent.get(&group) {
+                        told.entry(*outer).or_default().0.push((raw.uuid_hi, raw.uuid_lo));
+                    }
                 }
                 continue;
             }

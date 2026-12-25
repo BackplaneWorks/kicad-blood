@@ -85,6 +85,16 @@ pub(super) struct Block {
     gaps: RefCell<HashMap<String, f64>>,
     /// Selected curved tracks that both ends hold where they are.
     stays: usize,
+    /// How the engine is asked about all that moves as it is, where it can be.
+    rigid: Option<Rigid>,
+}
+/// Pads, vias and tracks that move as they are, those that go for it, and what was too close to
+/// what before anything moved.
+#[derive(Clone, Debug, PartialEq)]
+struct Rigid {
+    moved: Vec<String>,
+    going: Vec<String>,
+    before: HashSet<(String, String)>,
 }
 impl Block {
     pub(super) fn lay(&self, k: usize, run: &Run, to: XY, follow: impl Fn(&Run, XY) -> Vec<XY>) -> Vec<XY> {
@@ -108,7 +118,7 @@ impl Held {
     #[cfg(test)]
     pub fn block_of(moved: Vec<u64>) -> Self {
         let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default() };
-        let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0 };
+        let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
         Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
     }
     pub fn stays(&self) -> usize {
@@ -378,7 +388,15 @@ impl Doc {
             let leg = json!({ "a": super::super::routing::at_nm(w[0])?, "b": super::super::routing::at_nm(w[1])?, "trace": { "net": 1, "width": units(run.width)?, "layers": self.mask(&run.layer)? } });
             let _ = self.ask_route("route.board_hits", &run.net, &[leg], 0.);
         }
-        let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays };
+        let named = |i: usize| Some(&self.items[i]).filter(|t| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|t| uuid_text(t.uuid_hi, t.uuid_lo));
+        let rigid: Option<Vec<String>> = (0..self.items.len()).filter(|i| all.contains(&self.ids[*i]) && matches!(self.items[*i].kind, KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK)).map(named).collect();
+        let going = runs.iter().flat_map(|r| &r.from).map(|id| self.uuid(*id)).collect::<R<Vec<_>>>()?;
+        let mut rigid = rigid.map(|moved| Rigid { moved, going, before: HashSet::new() });
+        rigid = match rigid {
+            Some(r) => self.rigid_hits(&r, [0.; 2])?.map(|before| Rigid { before, ..r }),
+            None => None,
+        };
+        let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays, rigid };
         Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false }))
     }
     fn drawn(&self) -> R<Drawn> {
@@ -471,15 +489,35 @@ impl Doc {
         let of = |k: &str, usual: f64| project.pointer(&format!("/board/design_settings/rules/{k}")).and_then(Value::as_f64).unwrap_or(usual);
         Least { copper: of("min_clearance", 0.), edge: of("min_copper_edge_clearance", 0.5), hole: of("min_hole_clearance", 0.25) }
     }
-    /// Whether pads and vias that move keep away from what stays. The engine only knows the rules for
-    /// tracks at a place that they are not at yet, so this goes by the net classes and the board's limits.
-    fn solid_fits(&mut self, block: &Block, by: XY, near: &dyn Fn(&Stroke) -> Vec<u32>) -> R<bool> {
+    /// What comes too close to what when all of it is moved by this much, by their UUIDs. None where
+    /// the engine cannot say: an older one, a project that it does not read, or pads without a UUID.
+    fn rigid_hits(&mut self, rigid: &Rigid, by: XY) -> R<Option<HashSet<(String, String)>>> {
+        let (project, rules) = self.rules.texts();
+        if project.is_empty() || rigid.moved.is_empty() {
+            return Ok(None);
+        }
+        let ask = json!({
+            "uuids": rigid.moved, "going": rigid.going, "dx": units(by[0])?, "dy": units(by[1])?, "project": project, "rules": rules,
+            "copper": 0, "edge": 0, "hole": 0, "cached_pours": false, "slack": 500,
+        });
+        let Ok(text) = self.zone_read("route.moved_hits", &ask) else { return Ok(None) };
+        let found: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid Blood reply: {e}"))?;
+        let name = |h: &Value, k: &str| h[k].as_str().map(str::to_owned);
+        Ok(found.as_array().and_then(|a| a.iter().map(|h| name(h, "item").zip(name(h, "uuid"))).collect()))
+    }
+    /// Whether what moves as it is keeps away from what stays, by the net classes and the board's
+    /// limits. With `only` it is just about those items.
+    fn solid_fits(&mut self, block: &Block, by: XY, near: &dyn Fn(&Stroke) -> Vec<u32>, only: Option<&HashSet<&str>>) -> R<bool> {
         let least = self.least();
-        for (net, strokes) in &block.solid {
+        let lines = if only.is_some() { &block.lines[..] } else { &[] };
+        for (net, strokes) in block.solid.iter().chain(lines) {
             for was in strokes {
                 let now = was.by(by);
                 for i in near(&now) {
                     let t = self.items[i as usize];
+                    if only.is_some_and(|o| !o.contains(uuid_text(t.uuid_hi, t.uuid_lo).as_str())) {
+                        continue;
+                    }
                     let on_edge = t.kind == KB_ITEM_GRAPHIC;
                     if on_edge && t.layer != self.layers.iter().find(|l| l.name == "Edge.Cuts").map_or(-1, |l| l.id) || !matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_PAD | KB_ITEM_VIA | KB_ITEM_TRACK) {
                         continue;
@@ -554,11 +592,22 @@ impl Doc {
             out.dedup();
             out.into_iter().map(|i| about[i].0).collect()
         };
-        if !self.solid_fits(block, by, &beside)? {
+        let hits = match &block.rigid {
+            Some(r) => self.rigid_hits(r, by)?.map(|h| (h, &r.before)),
+            None => None,
+        };
+        let by_engine = hits.is_some();
+        let fits = match &hits {
+            Some((hits, before)) if !hits.is_subset(before) => false,
+            // Only what was too close from the start is measured here: it may not come closer.
+            Some((hits, _)) => hits.is_empty() || self.solid_fits(block, by, &beside, Some(&hits.iter().map(|h| h.1.as_str()).collect()))?,
+            None => self.solid_fits(block, by, &beside, None)?,
+        };
+        if !fits {
             return Ok(false);
         }
         let mut ask: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for (net, strokes) in drawn() {
+        for (net, strokes) in drawn().skip(if by_engine { tracks.len() } else { 0 }) {
             for s in strokes.iter().filter(|s| close(s)) {
                 let [a, b] = s.ends;
                 let leg = json!({ "a": super::super::routing::at_nm(a)?, "b": super::super::routing::at_nm(b)?, "trace": { "net": 1, "width": units(s.width)?, "layers": s.layers } });
