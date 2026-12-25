@@ -458,11 +458,12 @@ impl KicadBloodPane {
         };
         // What is selected comes first, and the pad under the pointer when it is one of its own.
         let one = sheet.tools.selection.first().copied().filter(|_| sheet.tools.selection.len() == 1);
-        let part = match one {
+        let chosen = one.filter(|id| crate::engine::is_pad(*id)).map(|id| sheet.doc.pad_place(id)).transpose()?;
+        let part = match one.filter(|_| chosen.is_none()) {
             Some(id) => sheet.doc.kind(id)?.0 == "footprint",
             None => false,
         };
-        let (id, pad) = match (one.filter(|_| part), under) {
+        let (id, pad) = match (one.filter(|_| part), chosen.or(under)) {
             (Some(id), Some((of, pad))) if of == id => (id, pad),
             (Some(id), _) => (id, 0),
             (None, Some(found)) => found,
@@ -478,7 +479,9 @@ impl KicadBloodPane {
         let own = sheet.doc.properties(id)?;
         let part = own.into_iter().find(|p| p.0 == "Reference").map(|p| p.1).unwrap_or_default();
         let mut form = Form::new(Kind::Pad, sheet.doc.path().to_owned(), sheet.doc.revision());
-        sheet.tools.selection = [id].into();
+        if chosen.is_none() {
+            sheet.tools.selection = [id].into();
+        }
         form.pads = Pads { id, part, back, looks, nets, copper, now: None, shown: [pad, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
         form.lay_out_pad();
         self.bulk = Some(form);

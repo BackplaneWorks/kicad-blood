@@ -116,6 +116,44 @@ pub fn symbol_order_of(path: str, options: SchematicOptions, model: eeschema.erc
     out
 }
 
+/// The texts of the drawing sheet that have names nobody can fill in, page by page. `model` is of the files at `path`.
+/// Unless `own` the sheet is KiCad's, whatever the project asks for.
+pub fn schematic_frame_notes(path: str, options: SchematicOptions, model: eeschema.erc.Model, own: bool = true) -> Vec<FrameNote> needs { std.sys.Fs } fails { Unsupported } {
+    let (stem, pro, settings, _) = project_of(path, options)?
+    if !own { settings.drawing_sheet = "" }
+    let root = kicad_sexpr.Tree.List([])
+    if settings.drawing_sheet.starts_with("kicad-embed://") {
+        root = kicad_sexpr.tree(std.sys.Fs.read_text(path) ?? "") catch { _ => fail Unsupported { what: "schematic file" } }
+    }
+    let dir = std.path.parent(path) catch { _ => "." }
+    let wks = frame_sheet(settings.drawing_sheet, root, dir, options.vars)?
+    let world = options.world.clone()
+    let words = pro.clone()
+    for sh in model.sheets {
+        let t = title_facts(sh.title_block)
+        for k in t.keys() { words.push(t.lookup(k) ?? "") }
+    }
+    let on_sheet = if settings.drawing_sheet.is_empty() { "" } else { wks.pretty() }
+    world.learn(on_sheet, path)
+    world.learn(words, path)
+    settings.text_vars.insert("PROJECTNAME", if model.root.projectless { "" } else { base_name(stem) })
+    world.add_words(mut settings.text_vars, "", words, on_sheet)?
+    let out: Vec<FrameNote> = []
+    let order = sheet_order(model)
+    for i in 0..model.sheets.len() {
+        let sh = model.sheets[i]
+        let (_, w, h) = paper_size(kicad_sexpr.tree(if sh.paper.is_empty() { "(kicad_sch)" } else { "(kicad_sch (version 20260306) (paper \"${sh.paper}\" ${sh.paper_rest}))" }) catch { _ => fail Unsupported { what: "paper" } })?
+        let above = step_names(model, i)
+        let facts = PageFacts {
+            number: sh.page.clone(), count: model.sheets.len(), name: if above.len() > 0 { above[above.len() - 1].clone() } else { top_name(model, i) }
+            path: eeschema.erc.unescape(shown_path(model, i)), file: sh.file.clone(), paper: "", w, h, first: i == order[0], version: options.version.clone()
+            title: title_facts(sh.title_block), vars: settings.text_vars.clone(), world: world.clone()
+        }
+        frame_notes(wks, facts, i, mut out)
+    }
+    out
+}
+
 /// The format a file says it is written in, 0 when it does not.
 fn written_by(text: str) -> u64 {
     let at = text.find("(version ") catch { _ => return 0 }
@@ -218,17 +256,6 @@ struct Plotter {
     about: Option<PageFacts> = .None
     world: World = World {}
 }
-
-// What a symbol says beyond its fields, which only the model knows.
-fn asks_model(s: str) -> bool {
-    if !s.contains("$${") { return false }
-    let said = [
-        "DNP", "UNIT", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME", "SHORT_NET_NAME", "NET_CLASS", "PIN_NAME", "REFERENCE("
-        "FOOTPRINT_", "PROPERTY."
-    ]
-    said.any({ k => s.contains("$${$k") }) || s.contains(":")
-}
-
 
 fn paper_size(t: kicad_sexpr.Tree) -> (str, f64, f64) fails { Unsupported } {
     // The first files called the paper a page.
@@ -407,39 +434,8 @@ fn Plotter.mark_dnp(mut p: Plotter, s: Placed) {
 fn Plotter.body_words(p: Plotter, raw: str, s: Placed) -> str fails { Unsupported } {
     let text = eeschema.erc.unescape(raw)
     if !text.contains("$${") { return p.world.drawn(text)? }
-    if text.contains("\\$${") {
-        // KiCad puts the opened text in a copy of the part and fills in that again.
-        let .Some(k) = s.body else { return text }
-        let .Some(part) = p.bodies[k].part else { fail Unsupported { what: "variable in a symbol text" } }
-        let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
-        let now = part_words(part, open_names(said), 0)
-        if now.contains("$${") { fail Unsupported { what: "variable after a backslash in a symbol text" } }
-        return p.world.drawn(now)?
-    }
-    if asks_model(text) {
-        let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
-        return p.world.drawn(said)?
-    }
-    let facts = PageFacts {
-        number: "", count: 0, name: "", path: "", file: "", paper: "", w: 0.0, h: 0.0, first: false, version: "", title: Map.new(), vars: Map.new()
-    }
-    if p.about is .Some(k) { facts = k.clone() }
-    for k in ["DEVICE", "TYPE", "PINS", "PARAMS", "LIBRARY", "NAME"] { facts.vars.insert("SIM.$k", "") }
-    // A field is found whatever the case of its name.
-    let out = ""
-    let rest = text.clone()
-    while rest.contains("$${") {
-        let from = (try rest.find("$${")).ok() ?? 0
-        let end = (try std.text.find_from(rest, "}", from)).ok() ?? rest.len()
-        if end >= rest.len() { break }
-        let name = rest[(from + 2)..end].clone()
-        out.push(rest[0..from])
-        let said: Option<str> = .None
-        for f in s.says { if said.is_none() && eeschema.erc.lower(f.0) == eeschema.erc.lower(name) { said = .Some(f.1.clone()) } }
-        if said is .Some(v) { out.push(v) } else { out.push(expand("$${$name}", facts)) }
-        rest = rest[(end + 1)..rest.len()].clone()
-    }
-    p.world.drawn("$out$rest")?
+    let .Some(said) = p.texts.lookup("${p.sheet}|${s.id}|$raw") else { fail Unsupported { what: "variable in a symbol text" } }
+    p.world.drawn(said)?
 }
 
 fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
@@ -695,6 +691,23 @@ fn step_names(model: eeschema.erc.Model, at: u64) -> Vec<str> {
         out = grown
         i = up
     }
+    out
+}
+
+// The same as the files have them, with nothing filled in.
+fn written_names(model: eeschema.erc.Model, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = at
+    while i < model.sheets.len() && model.sheets[i].parent < model.sheets.len() {
+        let up = model.sheets[i].parent
+        for y in model.sheet_symbols {
+            if y.sheet != up || y.id != model.sheets[i].id { continue }
+            for f in y.fields { if f.name == "Sheetname" || f.name == "Sheet name" { out.push(f.text.trim().clone()) } }
+            break
+        }
+        i = up
+    }
+    out.reverse()
     out
 }
 
@@ -1023,11 +1036,10 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
 }
 
 /// A net label, global label, hierarchical label or sheet pin.
-fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model: eeschema.erc.Model) fails { Unsupported } {
+fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, at: P, up: str, model: eeschema.erc.Model) fails { Unsupported } {
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let (look, bundle) = p.net(id, model)?
     let fx = effects_of(x, p.version, p.font)?
-    let at = point(x, "at")
     let way = way_of(x.value("at", 2))
     let shape = if kind == "pin" { x.arg(1) } else { x.value("shape", 0) }
     // A sheet pin points into the sheet from the edge it sits on.
@@ -1119,7 +1131,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     if back && !(dnp && p.d.dnp_marks) { return }
     let .List(items) = x else { return }
     for f in items {
-        if !back && f is .List(_) && f.head() == "pin" { p.label(f, "pin", if p.links { page.clone() } else { "" }, model)? }
+        if !back && f is .List(_) && f.head() == "pin" { p.label(f, "pin", sheet_pin_at(x, f), if p.links { page.clone() } else { "" }, model)? }
     }
     let n: u64 = 0
     for f in items {
@@ -1141,7 +1153,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
             let b = p.font.text_box(l, d.fx.pen(0), false)
             let a = spin_about(P { x: b.x, y: b.y }, d.at, d.angle)
             area = area.join(box_of(a, spin_about(P { x: b.right(), y: b.bottom() }, d.at, d.angle)))
-            if !back { p.c.text(l, if dnp { faded(d.color, p.t.page) } else { d.color }, field_pen(d, p.look.line)) }
+            if !back && !d.text.is_empty() { p.c.text(l, if dnp { faded(d.color, p.t.page) } else { d.color }, field_pen(d, p.look.line)) }
         }
     }
     p.dim = false
@@ -1151,7 +1163,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
         let way = way_of(f.value("at", 2))
         way = if way == 0 { 2 } else if way == 2 { 0 } else if way == 1 { 3 } else { 1 }
         if f.find("effects").is_some() { way = told_way(way, fx) }
-        let pin = point(f, "at")
+        let pin = sheet_pin_at(x, f)
         let says = eeschema.erc.unescape(f.arg(0))
         if says.contains("$${") {
             if p.facts.lookup("${p.sheet}|${eeschema.erc.lower(f.value("uuid", 0))}") is .Some(i) { says = model.facts[i].shown.clone() }
@@ -1570,9 +1582,10 @@ fn Plotter.adopt(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], model: e
 // What the texts of a model show.
 fn Plotter.learn_texts(mut p: Plotter, model: eeschema.erc.Model) {
     for t in model.texts {
-        p.texts.insert("${t.sheet}|${t.item}", t.shown.clone())
-        if !t.text.is_empty() { p.texts.insert("${t.sheet}|${eeschema.erc.lower(t.item)}|${t.text}", t.shown.clone()) }
-        if t.assertion_item != t.item { p.texts.insert("${t.sheet}|${t.assertion_item}", t.shown.clone()) }
+        let shown = (t.drawn ?? t.shown).clone()
+        p.texts.insert("${t.sheet}|${t.item}", shown.clone())
+        if !t.text.is_empty() { p.texts.insert("${t.sheet}|${eeschema.erc.lower(t.item)}|${t.text}", shown.clone()) }
+        if t.assertion_item != t.item { p.texts.insert("${t.sheet}|${t.assertion_item}", shown) }
     }
 }
 
@@ -1657,7 +1670,7 @@ fn Plotter.draw_page(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], mode
             if o.0 == 1 {
                 p.symbol(placed[s])?
                 s += 1
-            } else if o.0 == 13 { p.class_flag(x, model)? } else if o.0 >= 2 && o.0 <= 4 { p.label(x, kind, if kind == "hierarchical_label" && p.links { above.clone() } else { "" }, model)? } else if o.0 == 5 { p.free_text(x)? } else if o.0 >= 7 && o.0 <= 10 {
+            } else if o.0 == 13 { p.class_flag(x, model)? } else if o.0 >= 2 && o.0 <= 4 { p.label(x, kind, point(x, "at"), if kind == "hierarchical_label" && p.links { above.clone() } else { "" }, model)? } else if o.0 == 5 { p.free_text(x)? } else if o.0 >= 7 && o.0 <= 10 {
                 p.wire(x, kind, model)?
             } else if o.0 == 11 {
                 let a = point(x, "at")
@@ -2313,8 +2326,8 @@ fn plot_model(
         while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
         // The names of the sheets below it, which name its file.
         let below = "/"
-        for n in steps {
-            let one = std.text.replace(n, "/", "_")
+        for n in written_names(model, i) {
+            let one = std.text.replace(std.text.replace(n, "/", "_"), "\\", "_")
             below = if below == "/" { "/$one" } else { "$below-$one" }
         }
         if below != "/" { below = "$below/" }

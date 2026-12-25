@@ -68,7 +68,7 @@ impl KicadBloodPane {
     fn sheet_for_pins(&mut self) -> Result<(u64, Sexpr), String> {
         self.schematic_only()?;
         let s = self.sheet()?;
-        let chosen: Vec<u64> = s.tools.selection.iter().copied().filter(|&id| s.doc.kind(id).is_ok_and(|k| k.0 == "sheet")).collect();
+        let chosen: Vec<u64> = s.whole_selection().into_iter().filter(|&id| s.doc.kind(id).is_ok_and(|k| k.0 == "sheet")).collect();
         let tree = sexpr::parse(&s.doc.text()?).map_err(|e| e.to_string())?;
         let uuid = |n: &Sexpr| n.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
         let id = match chosen[..] {

@@ -24,9 +24,17 @@ impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
+        // As in KiCad one locked item keeps all from being cut, before anything is copied.
+        if cut && !filter.is_enabled(ui::FilterCategory::LockedItems) {
+            for id in sheet.tools.ordered() {
+                if sheet.doc.kind(id)?.1 {
+                    return Err("Nothing was cut, as some of it is locked. L unlocks it".into());
+                }
+            }
+        }
         let _turn = sheet.doc.turn()?;
         let (tools, mut pick) = sheet.picking(filter);
-        let ids = tools.chosen(&mut pick);
+        let ids = tools.asked(&mut pick);
         if ids.is_empty() {
             return Err(format!("Select what to {}", if cut { "cut" } else { "copy" }));
         }
@@ -36,13 +44,41 @@ impl KicadBloodPane {
         let middle = [(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.];
         let from = sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle));
         let text = sheet.doc.copy_out(&ids, from)?;
-        let ids = if cut { sheet.doc.cut_ids(&text, &ids)? } else { ids };
+        // As in KiCad a pad is copied and stays in its footprint.
+        let (pads, others): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_pad(**id));
+        let ids = match cut {
+            true if pads.is_empty() => sheet.doc.cut_ids(&text, &ids)?,
+            true if others.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                sheet.tools.selection.clear();
+                self.message = Some(format!("Copied {}. A pad cannot be cut out of its footprint", count(pads.len())));
+                return Ok(());
+            }
+            true => {
+                let theirs = sheet.doc.copy_out(&others, from)?;
+                sheet.doc.cut_ids(&theirs, &others)?
+            }
+            false => ids,
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         if cut {
             sheet.tools.selection.clear();
             self.apply(&[Edit::Delete { ids: ids.clone() }])?;
         }
         self.message = Some(format!("{} {}", if cut { "Cut" } else { "Copied" }, count(ids.len())));
+        Ok(())
+    }
+    /// The words of what is chosen, for other programs.
+    pub(super) fn copy_text(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let _turn = sheet.doc.turn()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        let ids = tools.asked(&mut pick);
+        if ids.is_empty() {
+            return Err("Select what to copy".into());
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(sheet.doc.said(&ids)?));
+        self.message = Some("Copied as text".into());
         Ok(())
     }
     /// What is on the clipboard follows the cursor until a click.

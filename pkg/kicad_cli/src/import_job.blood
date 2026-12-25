@@ -151,6 +151,11 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
+    if a.format == "fabmaster" || (a.format == "auto" && (lower(a.file).ends_with(".txt") || lower(a.file).ends_with(".fab"))) {
+        let data = std.sys.Fs.read(path) catch { _ => return 254 }
+        if kicad_import.is_fabmaster(data) { return run_plain(a, move data, map, Plain.Fab) }
+        if a.format == "fabmaster" { return 254 }
+    }
     // P-CAD's boards are known by what they hold, whatever their name; those of the usual names are looked at below.
     let usual: [str; 6] = [".pcb", ".asc", ".pcbdoc", ".lay6", ".lay", ".kicad_pcb"]
     if a.format == "pcad" || (a.format == "auto" && !usual.any({ e => lower(a.file).ends_with(e) }) && !kicad_import.is_easy_name(a.file)) {
@@ -239,7 +244,7 @@ fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
         let shown = with_ending(a.file, "kicad_dru")
         let rules = kicad_cli.paths.portable(shown)
         if (try std.sys.Fs.stat(rules)).ok().is_some() { b.tell(1, "Design rules for the imported differential pairs were not written; '$shown' already exists.") }
-        else { std.sys.Fs.write(rules, std.bytes.of_str(b.dru)) catch { _ => b.tell(1, "Could not write design rules to '$shown'.") } }
+        else { kicad_cli.paths.put_bytes(rules, std.bytes.of_str(b.dru)) catch { _ => b.tell(1, "Could not write design rules to '$shown'.") } }
         b.dru = ""
     }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
@@ -247,18 +252,19 @@ fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
 }
 
 @derive(Copy, Eq)
-enum Plain { Geda, Trax, Sprint, Pcad }
+enum Plain { Geda, Trax, Sprint, Pcad, Fab }
 
 /// A board of a program without layer maps. 254 for what only KiCad reads.
 fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    let kind = match of { .Geda => "gEDA / Lepton EDA", .Trax => "Protel Autotrax", .Sprint => "Sprint Layout", .Pcad => "P-Cad" }
+    let kind = match of { .Geda => "gEDA / Lepton EDA", .Trax => "Protel Autotrax", .Sprint => "Sprint Layout", .Pcad => "P-Cad", .Fab => "Fabmaster" }
     let start = "Importing '${a.file}' using $kind format...\n"
     let told: Vec<kicad_import.Note> = []
     let b = plain_board(move data, a.file, of, mut told) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
+        if of == Plain.Fab { std.sys.Stdio.eprintln("Failed to load board: $what") }
         for n in told { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else if n.weight == 1 { say("${n.text}\n") } }
-        std.sys.Stdio.eprintln("Failed to load board: $what")
+        if of != Plain.Fab { std.sys.Stdio.eprintln("Failed to load board: $what") }
         return 3
     } }
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
@@ -267,7 +273,7 @@ fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u
 }
 
 fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board fails { kicad_import.Broken } {
-    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)? }
+    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)? }
 }
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
@@ -309,13 +315,13 @@ fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, ki
     if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, whole, .None, [], true) is .Some(t) { board = t }
     say(start)
     for n in made { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else { say("${n.text}\n") } }
-    std.sys.Fs.write_atomic(out, std.bytes.of_str(board)) catch { _ => {
+    kicad_cli.paths.save_bytes(out, std.bytes.of_str(board)) catch { _ => {
         std.sys.Stdio.eprintln("Error during import: Cannot create file '$shown'.")
         return 2
     } }
     if !b.dru.is_empty() {
         let rules = with_ending(out, "kicad_dru")
-        std.sys.Fs.write(rules, std.bytes.of_str(b.dru)) catch { _ => say("Could not write imported design rules to '$rules'\n") }
+        kicad_cli.paths.put_bytes(rules, std.bytes.of_str(b.dru)) catch { _ => say("Could not write imported design rules to '$rules'\n") }
     }
     say("Successfully saved imported board to '$shown'\n")
     for n in pens.font.notes { std.sys.Stdio.eprintln(n.replace("font '", "Font '").replace("' is not installed: drawn in ", "' not found; substituting '").replace(", as KiCad does", "'.")) }
@@ -336,7 +342,7 @@ fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, ki
     }
     let report = if a.report == "json" { report_json(facts) } else { report_text(facts) }
     if a.report_file.is_empty() { say("$report\n"); return 0 }
-    std.sys.Fs.write(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
+    kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
         std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
         return 4
     } }

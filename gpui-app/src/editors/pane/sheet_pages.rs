@@ -41,6 +41,7 @@ pub(super) fn place(tree: &HierarchyTree, instance: &str) -> Option<Place> {
         name: node.variable_name.clone(),
         file: node.variable_file.clone(),
         projectless: tree.projectless,
+        project_file: Some(tree.root_file.with_extension("kicad_pro")),
         path: tree.name_path(instance),
         inner: tree.children_of(instance).into_iter().map(|n| (n.sheet_uuid.clone(), page(n), n.variable_name.clone(), n.variable_file.clone())).collect(),
     })
@@ -51,7 +52,7 @@ impl KicadBloodPane {
     pub(super) fn ask_page(&mut self, instance: Option<String>) -> Result<(), String> {
         let mut selected = || -> Option<String> {
             let sheet = self.sheets.get_mut(&EditorMode::Schematic)?;
-            let id = Some(*sheet.tools.selection.first()?).filter(|_| sheet.tools.selection.len() == 1)?;
+            let &[id] = &sheet.whole_selection()[..] else { return None };
             (sheet.doc.kind(id).ok()?.0 == "sheet").then(|| sheet.doc.uuid(id).ok())?
         };
         let instance = match (instance, selected()) {
@@ -343,4 +344,35 @@ fn separate_project_roots_resolve_cross_sheet_fields() {
     }
     assert_eq!(values[key], "C1");
     assert_eq!(values["C1:VALUE"], "C_Small_US");
+}
+
+#[core::prelude::v1::test]
+fn place_carries_root_project_file_for_subfolder_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let root = dir.path().join("demo.kicad_sch");
+    let child = sub.join("demo.kicad_sch");
+    std::fs::write(
+        dir.path().join("demo.kicad_pro"),
+        r#"{"meta":{"filename":"demo.kicad_pro","version":3}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &root,
+        r#"(kicad_sch (version 20260306) (uuid "00000000-0000-4000-8000-000000000001")
+            (sheet (at 20 20) (size 10 10) (uuid "00000000-0000-4000-8000-000000000002")
+                (property "Sheetname" "Sub" (at 20 19 0))
+                (property "Sheetfile" "sub/demo.kicad_sch" (at 20 31 0))))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        r#"(kicad_sch (version 20260306) (uuid "00000000-0000-4000-8000-000000000003"))"#,
+    )
+    .unwrap();
+
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    let child_place = place(&tree, "/00000000-0000-4000-8000-000000000002").unwrap();
+    assert_eq!(child_place.project_file, Some(dir.path().join("demo.kicad_pro")));
 }

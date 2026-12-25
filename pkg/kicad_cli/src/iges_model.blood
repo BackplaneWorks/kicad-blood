@@ -1,0 +1,822 @@
+/// 3D models in IGES files, told as STEP: solids with their shells, and trimmed surfaces as faces that stand alone.
+namespace kicad_cli.step
+
+pub struct NotIges { why: str }
+
+/// Three rows of a turn and a place. It puts what an entity says of itself where the whole file has it.
+priv struct Put { x: [f64; 4], y: [f64; 4], z: [f64; 4] }
+
+priv fn Put.spot(m: Put, p: [f64; 3]) -> [f64; 3] { plus(m.way(p), [m.x[3], m.y[3], m.z[3]]) }
+priv fn Put.way(m: Put, p: [f64; 3]) -> [f64; 3] {
+    [m.x[0] * p[0] + m.x[1] * p[1] + m.x[2] * p[2], m.y[0] * p[0] + m.y[1] * p[1] + m.y[2] * p[2], m.z[0] * p[0] + m.z[1] * p[1] + m.z[2] * p[2]]
+}
+/// How much longer things get.
+priv fn Put.size(m: Put) -> f64 { long3(m.way([1.0, 0.0, 0.0])) }
+priv fn Put.after(m: Put, n: Put) -> Put {
+    let (a, b, c, t) = (m.way([n.x[0], n.y[0], n.z[0]]), m.way([n.x[1], n.y[1], n.z[1]]), m.way([n.x[2], n.y[2], n.z[2]]), m.spot([n.x[3], n.y[3], n.z[3]]))
+    Put { x: [a[0], b[0], c[0], t[0]], y: [a[1], b[1], c[1], t[1]], z: [a[2], b[2], c[2], t[2]] }
+}
+
+/// Whether left becomes right.
+priv fn Put.mirrors(m: Put) -> bool { dot3(cross3(m.way([1.0, 0.0, 0.0]), m.way([0.0, 1.0, 0.0])), m.way([0.0, 0.0, 1.0])) < 0.0 }
+
+priv fn long3(v: [f64; 3]) -> f64 { std.f64.sqrt(dot3(v, v)) }
+
+/// An entity: what the directory says of it and its numbers, with 0 for a text.
+priv struct Entity { kind: u64, form: u64, place: u64 = 0, color: i64 = 0, v: Vec<f64> = [] }
+
+priv fn Entity.count(e: Entity, i: u64) -> u64 { if i < e.v.len() && e.v[i] > 0.0 { std.f64.round(e.v[i]).to_u64() } else { 0 } }
+priv fn Entity.num(e: Entity, i: u64) -> f64 { if i < e.v.len() { e.v[i] } else { 0.0 } }
+priv fn Entity.three(e: Entity, i: u64) -> [f64; 3] { [e.num(i), e.num(i + 1), e.num(i + 2)] }
+
+/// A piece of an edge as a curve of the STEP file, from `a` to `b`.
+priv struct Strand { curve: u64, a: [f64; 3], b: [f64; 3], mid: [f64; 3] }
+
+priv struct IgesReader {
+    all: Vec<Entity>, mm: f64 = 1.0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(), next: u64 = 1
+    /// The edges and corners of the solid at hand, by list and number.
+    edges: Map<(u64, u64), u64> = Map.new(), corners: Map<(u64, u64), u64> = Map.new()
+    /// Whether the curve at hand comes back to the corner it starts from, however its ends are rounded.
+    whole: bool = false
+    /// Solids and faces alone, and their colours.
+    solids: Vec<u64> = [], sheets: Vec<u64> = [], painted: Vec<(u64, [f64; 3])> = []
+}
+
+/// A number the way FORTRAN writes it.
+priv fn iges_number(word: str) -> f64 {
+    let t = word.trim().upper().replace("D", "E")
+    if t.starts_with("+") { t = t[1..t.len()].clone() }
+    if t.starts_with(".") { t = "0$t" }
+    if t.starts_with("-.") { t = "-0${t[1..t.len()]}" }
+    t = t.replace(".E", ".0E").replace("E+", "E")
+    if t.ends_with(".") { t = "${t}0" }
+    std.num.parse_f64(t) ?? 0.0
+}
+
+/// The fields of a record. A text is a count, an H and that many characters.
+priv fn iges_fields(text: str, sep: u8, stop: u8, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < text.len() {
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        let start = i
+        let n: u64 = 0
+        while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' && n < 100000000 { n = n * 10 + (text.byte(i) - '0').to_u64(); i += 1 }
+        if i > start && i < text.len() && text.byte(i) == 'H' {
+            let end = std.num.min(i + 1 + n, text.len())
+            out.push(text[i + 1..end].clone())
+            i = end
+            while i < text.len() && text.byte(i) != sep && text.byte(i) != stop { i += 1 }
+        } else {
+            while i < text.len() && text.byte(i) != sep && text.byte(i) != stop { i += 1 }
+            out.push(text[start..i].trim().clone())
+        }
+        if i >= text.len() || text.byte(i) == stop { break }
+        i += 1
+    }
+    out
+}
+
+priv fn iges_reader(text: str) -> IgesReader fails { NotIges } {
+    let global = std.bytes.Bytes.new()
+    let directory: Vec<(u64, u64)> = []
+    let data: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let last = if end > i && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        if last - i >= 73 {
+            let part = text.byte(i + 72)
+            if part == 'G' { global.push_str(text[i..i + 72]) }
+            if part == 'D' { directory.push((i, last)) }
+            if part == 'P' { data.push((i, last)) }
+            if part == 'C' || part == 'B' { fail NotIges { why: "a packed file" } }
+        }
+        i = end + 1
+    }
+    let g = global.into_str_lossy()
+    let sep: u8 = ','
+    let stop: u8 = ';'
+    let at: u64 = 0
+    if g.starts_with("1H") && g.len() > 4 { sep = g.byte(2); at = 3 }
+    if at < g.len() { at += 1 }
+    if at + 3 < g.len() && g.byte(at) == '1' && g.byte(at + 1) == 'H' { stop = g.byte(at + 2); at += 3 }
+    if at < g.len() { at += 1 }
+    // The third on.
+    let said = iges_fields(g, sep, stop, at)
+    let unit = if said.len() > 11 && !said[11].is_empty() { iges_number(said[11]).to_u64() } else { 1u64 }
+    if unit == 3 && said.len() > 12 {
+        let name = said[12].upper()
+        unit = if name == "MM" { 2 } else if name == "FT" { 4 } else if name == "MI" { 5 } else if name == "M" { 6 } else if name == "KM" { 7 } else if name == "MIL" { 8 } else if name == "UM" { 9 } else if name == "CM" { 10 } else if name == "UIN" { 11 } else { 1 }
+    }
+    let sizes: [f64; 12] = [25.4, 25.4, 1.0, 25.4, 304.8, 1609344.0, 1000.0, 1000000.0, 0.0254, 0.001, 10.0, 0.0000254]
+    let q = IgesReader { all: [], mm: if unit < 12 { sizes[unit] } else { 25.4 } }
+    for k in 0..directory.len() / 2 {
+        let (one, two) = (directory[k * 2], directory[k * 2 + 1])
+        let e = Entity {
+            kind: std.num.max(iges_int(text, one, 0), 0).to_u64(), form: std.num.max(iges_int(text, two, 4), 0).to_u64()
+            place: std.num.max(iges_int(text, one, 6), 0).to_u64(), color: iges_int(text, two, 2)
+        }
+        let (first, lines) = (iges_int(text, one, 1), std.num.max(iges_int(text, two, 3), 1).to_u64())
+        if first > 0 {
+            let words = std.bytes.Bytes.new()
+            for n in first.to_u64() - 1..std.num.min(first.to_u64() - 1 + lines, data.len()) { words.push_str(text[data[n].0..data[n].0 + 64]) }
+            for f in iges_fields(words.into_str_lossy(), sep, stop, 0) { e.v.push(iges_number(f)) }
+            // The first is the kind again.
+            if !e.v.is_empty() { let _ = try e.v.remove(0) }
+        }
+        q.all.push(e)
+    }
+    q
+}
+
+/// One of the eight-letter fields of a directory line.
+priv fn iges_int(text: str, line: (u64, u64), k: u64) -> i64 {
+    let word = text[line.0 + k * 8..line.0 + k * 8 + 8].trim()
+    if word.is_empty() { return 0 }
+    std.f64.round(iges_number(word)).to_i64()
+}
+
+priv fn IgesReader.at(q: IgesReader, pointer: u64) -> Entity fails { NotIges } {
+    if pointer == 0 || (pointer - 1) / 2 >= q.all.len() { fail NotIges { why: "an entity that is not there" } }
+    q.all[(pointer - 1) / 2].clone()
+}
+
+/// Where an entity ends up that stands in something put at `m`.
+priv fn IgesReader.put(q: IgesReader, m: Put, e: Entity, depth: u64 = 0) -> Put fails { NotIges } {
+    if e.place == 0 { return Put { ..m.clone() } }
+    let t = q.at(e.place)?
+    if t.kind != 124 || t.v.len() < 12 || depth > 16 { fail NotIges { why: "a turn of an unknown kind" } }
+    let one = Put { x: [t.v[0], t.v[1], t.v[2], t.v[3]], y: [t.v[4], t.v[5], t.v[6], t.v[7]], z: [t.v[8], t.v[9], t.v[10], t.v[11]] }
+    q.put(m, t, depth + 1)?.after(one)
+}
+
+priv fn IgesReader.say(mut q: IgesReader, words: str) -> u64 {
+    let id = q.next
+    q.next += 1
+    q.out.push_byte(35)
+    q.out.push_u64(id)
+    q.out.push_byte(61)
+    q.out.push_str(words)
+    q.out.push_str(";\n")
+    id
+}
+
+priv fn real(v: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_real(mut out, v)
+    out.into_str_lossy()
+}
+
+priv fn IgesReader.spot(mut q: IgesReader, p: [f64; 3]) -> u64 { q.say("CARTESIAN_POINT('',(${real(p[0])},${real(p[1])},${real(p[2])}))") }
+priv fn IgesReader.way(mut q: IgesReader, v: [f64; 3]) -> u64 { let u = unit3(v); q.say("DIRECTION('',(${real(u[0])},${real(u[1])},${real(u[2])}))") }
+
+/// A place with an axis. `x` need not stand quite square to it.
+priv fn IgesReader.frame(mut q: IgesReader, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u64 {
+    let up = unit3(z)
+    let side = plus(x, up, -dot3(x, up))
+    if long3(side) < 1e-9 {
+        let other: [f64; 3] = if std.f64.abs(up[0]) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+        side = plus(other, up, -dot3(other, up))
+    }
+    let (p, a, b) = (q.spot(at), q.way(up), q.way(side))
+    q.say("AXIS2_PLACEMENT_3D('',#$p,#$a,#$b)")
+}
+
+priv fn IgesReader.straight(mut q: IgesReader, a: [f64; 3], b: [f64; 3]) -> Strand {
+    let (p, d) = (q.spot(a), q.way(plus(b, a, -1.0)))
+    let v = q.say("VECTOR('',#$d,1.)")
+    Strand { curve: q.say("LINE('',#$p,#$v)"), a, b, mid: times(plus(a, b), 0.5) }
+}
+
+/// Knots told as values and how often each comes.
+priv fn knots_told(list: [f64]) -> (str, str) {
+    let (values, times_) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let i: u64 = 0
+    while i < list.len() {
+        let n: u64 = 1
+        while i + n < list.len() && std.f64.abs(list[i + n] - list[i]) <= 1e-12 * std.num.max(1.0, std.f64.abs(list[i])) { n += 1 }
+        if i > 0 { values.push_byte(44); times_.push_byte(44) }
+        push_real(mut values, list[i])
+        times_.push_u64(n)
+        i += n
+    }
+    (values.into_str_lossy(), times_.into_str_lossy())
+}
+
+/// The spot of a spline at `t`, of weighted poles.
+priv fn spline_spot(knots: [f64], degree: u64, poles: [[f64; 4]], t: f64) -> [f64; 3] {
+    let k = degree
+    while k + 1 < poles.len() && t >= knots[k + 1] { k += 1 }
+    let d: Vec<[f64; 4]> = []
+    for j in 0..degree + 1 { let p = poles[k - degree + j]; d.push([p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]) }
+    for r in 1..degree + 1 {
+        let j = degree
+        while j >= r {
+            let (lo, hi) = (knots[k - degree + j], knots[j + 1 + k - r])
+            let f = if hi > lo { (t - lo) / (hi - lo) } else { 0.0 }
+            for c in 0..4 { d[j][c] = d[j - 1][c] * (1.0 - f) + d[j][c] * f }
+            j -= 1
+        }
+    }
+    [d[degree][0] / d[degree][3], d[degree][1] / d[degree][3], d[degree][2] / d[degree][3]]
+}
+
+priv fn IgesReader.spline(mut q: IgesReader, knots: [f64], degree: u64, poles: [[f64; 4]], from: f64, to: f64) -> Strand fails { NotIges } {
+    if degree == 0 || poles.len() <= degree || knots.len() != poles.len() + degree + 1 { fail NotIges { why: "a spline whose knots don't fit" } }
+    let ids: Vec<u64> = []
+    let even = true
+    let weights: Vec<str> = []
+    for p in poles {
+        ids.push(q.spot([p[0], p[1], p[2]]))
+        weights.push(real(p[3]))
+        if std.f64.abs(p[3] - poles[0][3]) > 1e-12 { even = false }
+    }
+    let (values, times_) = knots_told(knots)
+    let curve = if even { q.say("B_SPLINE_CURVE_WITH_KNOTS('',$degree,(${listed(ids)}),.UNSPECIFIED.,.F.,.F.,($times_),($values),.UNSPECIFIED.)") }
+        else { q.say("(BOUNDED_CURVE()B_SPLINE_CURVE($degree,(${listed(ids)}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(($times_),($values),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((${std.text.join(weights, ",")}))REPRESENTATION_ITEM(''))") }
+    Strand { curve, a: spline_spot(knots, degree, poles, from), b: spline_spot(knots, degree, poles, to), mid: spline_spot(knots, degree, poles, (from + to) * 0.5) }
+}
+
+/// An ellipse or circle about `c` with the half axes `a` along `x` and `b` along `y`, from the angle `s` against the clock to `e`.
+priv fn IgesReader.round(mut q: IgesReader, m: Put, c: [f64; 3], x: [f64; 3], y: [f64; 3], a: f64, b: f64, s: f64, e: f64) -> Strand {
+    let mid = if e > s { (s + e) * 0.5 } else { (s + e) * 0.5 + 3.141592653589793 }
+    let (px, py) = (m.way(x), m.way(y))
+    let k = m.size()
+    let here = m.spot(c)
+    let curve = if std.f64.abs(a - b) < 1e-12 * a { let f = q.frame(here, cross3(px, py), px); q.say("CIRCLE('',#$f,${real(a * k)})") }
+        else if a > b { let f = q.frame(here, cross3(px, py), px); q.say("ELLIPSE('',#$f,${real(a * k)},${real(b * k)})") }
+        else { let f = q.frame(here, cross3(px, py), py); q.say("ELLIPSE('',#$f,${real(b * k)},${real(a * k)})") }
+    Strand { curve, a: round_spot(m, c, x, y, a, b, s), b: round_spot(m, c, x, y, a, b, e), mid: round_spot(m, c, x, y, a, b, mid) }
+}
+
+priv fn round_spot(m: Put, c: [f64; 3], x: [f64; 3], y: [f64; 3], a: f64, b: f64, t: f64) -> [f64; 3] { m.spot(plus(plus(c, x, a * std.f64.cos(t)), y, b * std.f64.sin(t))) }
+
+/// A curve as pieces one after the other.
+priv fn IgesReader.strands(mut q: IgesReader, m: Put, pointer: u64, depth: u64 = 0) -> Vec<Strand> fails { NotIges } {
+    let e = q.at(pointer)?
+    let own = q.put(m, e)?
+    if depth > 32 { fail NotIges { why: "a curve inside itself" } }
+    let out: Vec<Strand> = []
+    if e.kind == 102 {
+        for i in 1..e.count(0) + 1 { for s in q.strands(own, e.count(i), depth + 1)? { out.push(s.clone()) } }
+        return out
+    }
+    if e.kind == 110 {
+        let (a, b) = (own.spot(e.three(0)), own.spot(e.three(3)))
+        if far3(a, b) > 1e-9 { out.push(q.straight(a, b)) }
+        return out
+    }
+    if e.kind == 100 {
+        let c = [e.num(1), e.num(2), e.num(0)]
+        let (sx, sy, ex, ey) = (e.num(3) - e.num(1), e.num(4) - e.num(2), e.num(5) - e.num(1), e.num(6) - e.num(2))
+        let r = std.f64.hypot(sx, sy)
+        if r <= 0.0 { return out }
+        let (s, t) = (std.f64.atan2(sy, sx), std.f64.atan2(ey, ex))
+        if std.f64.hypot(ex - sx, ey - sy) <= 1e-9 * std.num.max(r, 1.0) { t = s } else {
+            // Left over between two others.
+            let far = if t > s { t - s } else { t - s + 6.283185307179586 }
+            if far * r < 1e-7 { if q.whole { t = s } else { return out } }
+        }
+        out.push(q.round(own, c, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], r, r, s, t))
+        return out
+    }
+    if e.kind == 104 {
+        // A x2 + B x y + C y2 + D x + E y + F = 0.
+        let (a, b, c, d, f, g) = (e.num(0), e.num(1), e.num(2), e.num(3), e.num(4), e.num(5))
+        let det = 4.0 * a * c - b * b
+        if det <= 0.0 { fail NotIges { why: "a conic that is not closed" } }
+        let (cx, cy) = ((b * f - 2.0 * c * d) / det, (b * d - 2.0 * a * f) / det)
+        let left = -(g + (d * cx + f * cy) * 0.5)
+        let turn = if b == 0.0 { 0.0 } else { 0.5 * std.f64.atan2(b, a - c) }
+        let (co, si) = (std.f64.cos(turn), std.f64.sin(turn))
+        let (p, r) = (a * co * co + b * co * si + c * si * si, a * si * si - b * co * si + c * co * co)
+        if left / p <= 0.0 || left / r <= 0.0 { fail NotIges { why: "an ellipse without a size" } }
+        let (wide, high) = (std.f64.sqrt(left / p), std.f64.sqrt(left / r))
+        let (x1, y1, x2, y2) = (e.num(7) - cx, e.num(8) - cy, e.num(9) - cx, e.num(10) - cy)
+        let s = std.f64.atan2((-x1 * si + y1 * co) / high, (x1 * co + y1 * si) / wide)
+        let t = std.f64.atan2((-x2 * si + y2 * co) / high, (x2 * co + y2 * si) / wide)
+        if std.f64.hypot(x2 - x1, y2 - y1) <= 1e-9 * std.num.max(wide, 1.0) { t = s }
+        out.push(q.round(own, [cx, cy, e.num(6)], [co, si, 0.0], [-si, co, 0.0], wide, high, s, t))
+        return out
+    }
+    if e.kind == 106 {
+        // Copious data: spots in a row.
+        let how = e.count(0)
+        let n = e.count(1)
+        let line: Vec<[f64; 3]> = []
+        for i in 0..n { line.push(own.spot(if how == 1 { [e.num(3 + i * 2), e.num(4 + i * 2), e.num(2)] } else { e.three(2 + i * (if how == 3 { 6 } else { 3 })) })) }
+        if e.form == 63 && n > 0 && far3(line[0], line[n - 1]) > 1e-9 { line.push(line[0]) }
+        for i in 1..line.len() { if far3(line[i - 1], line[i]) > 1e-9 { out.push(q.straight(line[i - 1], line[i])) } }
+        return out
+    }
+    if e.kind == 112 {
+        // Pieces of the third degree, each by its powers.
+        let n = e.count(3)
+        for i in 0..n {
+            let long = e.num(5 + i) - e.num(4 + i)
+            if long <= 0.0 { continue }
+            let c: [[f64; 4]; 3] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+            for k in 0..3 { let w = 1.0f64; for j in 0..4 { c[k][j] = e.num(5 + n + i * 12 + k * 4 + j) * w; w *= long } }
+            let poles: Vec<[f64; 4]> = []
+            for p in 0..4u64 {
+                let at: [f64; 3] = [0.0, 0.0, 0.0]
+                for k in 0..3 { at[k] = if p == 0 { c[k][0] } else if p == 1 { c[k][0] + c[k][1] / 3.0 } else if p == 2 { c[k][0] + c[k][1] * 2.0 / 3.0 + c[k][2] / 3.0 } else { c[k][0] + c[k][1] + c[k][2] + c[k][3] } }
+                let w = own.spot(at)
+                poles.push([w[0], w[1], w[2], 1.0])
+            }
+            out.push(q.spline([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3, poles, 0.0, 1.0)?)
+        }
+        return out
+    }
+    if e.kind == 126 {
+        let (k, degree) = (e.count(0), e.count(1))
+        if e.v.len() < 6 + k + degree + 2 + (k + 1) * 4 + 2 { fail NotIges { why: "a spline that is cut short" } }
+        let knots = e.v[6..6 + k + degree + 2].to_vec()
+        let w = 6 + k + degree + 2
+        let poles: Vec<[f64; 4]> = []
+        for i in 0..k + 1 { let p = own.spot(e.three(w + k + 1 + i * 3)); poles.push([p[0], p[1], p[2], e.num(w + i)]) }
+        let end = w + (k + 1) * 4
+        out.push(q.spline(knots, degree, poles, e.num(end), e.num(end + 1))?)
+        return out
+    }
+    fail NotIges { why: "a curve of kind ${e.kind}" }
+}
+
+/// What a straight line or an arc makes when it turns about an axis, if that has a name.
+/// A whole circle about a spot on the axis would cover its ball twice.
+priv fn IgesReader.turned_simply(mut q: IgesReader, m: Put, pointer: u64, from: [f64; 3], z: [f64; 3]) -> Option<(u64, bool)> fails { NotIges } {
+    let e = q.at(pointer)?
+    let own = q.put(m, e)?
+    if e.kind == 110 {
+        let (a, b) = (own.spot(e.three(0)), own.spot(e.three(3)))
+        let (pa, pb) = (plus(a, from, -1.0), plus(b, from, -1.0))
+        let (ha, hb) = (dot3(pa, z), dot3(pb, z))
+        let (ra, rb) = (plus(pa, z, -ha), plus(pb, z, -hb))
+        let (la, lb) = (long3(ra), long3(rb))
+        let wide = if la > lb { ra } else { rb }
+        if long3(wide) < 1e-7 || std.f64.abs(hb - ha) < 1e-7 { return .None }
+        // Both ends have to lie on one side in one plane with the axis.
+        if long3(cross3(ra, rb)) > 1e-9 * long3(wide) * long3(wide) || dot3(ra, rb) < -1e-12 { return .None }
+        if std.f64.abs(la - lb) < 1e-9 { let f = q.frame(from, z, wide); return .Some((q.say("CYLINDRICAL_SURFACE('',#$f,${real(la)})"), (hb > ha) != m.mirrors())) }
+        // It gets wider along the way it is told.
+        let up = (lb > la) == (hb > ha)
+        let (h, r) = if la > lb { (ha, la) } else { (hb, lb) }
+        let f = q.frame(plus(from, z, h), if up { z } else { times(z, -1.0) }, wide)
+        return .Some((q.say("CONICAL_SURFACE('',#$f,${real(r)},${real(std.f64.atan2(std.f64.abs(lb - la), std.f64.abs(hb - ha)))})"), (hb > ha) != m.mirrors()))
+    }
+    if e.kind == 100 {
+        let c = own.spot([e.num(1), e.num(2), e.num(0)])
+        let r = std.f64.hypot(e.num(3) - e.num(1), e.num(4) - e.num(2)) * own.size()
+        let square = unit3(cross3(own.way([1.0, 0.0, 0.0]), own.way([0.0, 1.0, 0.0])))
+        let p = plus(c, from, -1.0)
+        let h = dot3(p, z)
+        let out = plus(p, z, -h)
+        if std.f64.abs(dot3(square, z)) > 1e-9 || std.f64.abs(dot3(out, square)) > 1e-7 { return .None }
+        // The front of a surface in IGES is where STEP has its back: the curve comes first and the turn second.
+        // Which way the arc goes round says which side of the surface is its front.
+        let way = out
+        if long3(out) < 1e-7 {
+            let (s, t) = (std.f64.atan2(e.num(4) - e.num(2), e.num(3) - e.num(1)), std.f64.atan2(e.num(6) - e.num(2), e.num(5) - e.num(1)))
+            let turn = if t > s { (s + t) * 0.5 } else { (s + t) * 0.5 + 3.141592653589793 }
+            let to = own.way([std.f64.cos(turn), std.f64.sin(turn), 0.0])
+            way = plus(to, z, -dot3(to, z))
+        }
+        if long3(out) < 1e-7 { let f = q.frame(c, z, [0.0, 0.0, 0.0]); return .Some((q.say("SPHERICAL_SURFACE('',#$f,${real(r)})"), (dot3(square, cross3(way, z)) > 0.0) != m.mirrors())) }
+        if long3(out) <= r { return .None }
+        let f = q.frame(plus(from, z, h), z, out)
+        return .Some((q.say("TOROIDAL_SURFACE('',#$f,${real(long3(out))},${real(r)})"), (dot3(square, cross3(way, z)) > 0.0) != m.mirrors()))
+    }
+    .None
+}
+
+/// A surface, and whether it looks the other way than the file has it.
+priv fn IgesReader.surface(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool) fails { NotIges } {
+    let e = q.at(pointer)?
+    let own = q.put(m, e)?
+    let k = own.size()
+    if e.kind == 108 {
+        let n = e.three(0)
+        let len = dot3(n, n)
+        if len <= 0.0 { fail NotIges { why: "a plane without a side" } }
+        let f = q.frame(own.spot(times(n, e.num(3) / len)), own.way(n), [0.0, 0.0, 0.0])
+        return (q.say("PLANE('',#$f)"), false)
+    }
+    if e.kind == 190 || e.kind == 192 || e.kind == 194 || e.kind == 196 || e.kind == 198 {
+        let p = q.at(e.count(0))?
+        let at = q.put(m, p)?.spot(p.three(0))
+        // The numbers between the place and the axis come after it but for the ball.
+        let ball = e.kind == 196
+        let axis = e.count(if ball { 2 } else { 1 })
+        let side = e.count(if e.kind == 190 { 2 } else if e.kind == 192 || ball { 3 } else { 4 })
+        let z: [f64; 3] = [0.0, 0.0, 1.0]
+        if axis > 0 { let a = q.at(axis)?; z = q.put(m, a)?.way(a.three(0)) }
+        let x: [f64; 3] = [0.0, 0.0, 0.0]
+        if e.form == 1 && side > 0 { let a = q.at(side)?; x = q.put(m, a)?.way(a.three(0)) }
+        let f = q.frame(at, z, x)
+        let id = if e.kind == 190 { q.say("PLANE('',#$f)") }
+            else if e.kind == 192 { q.say("CYLINDRICAL_SURFACE('',#$f,${real(e.num(2) * k)})") }
+            else if e.kind == 194 { q.say("CONICAL_SURFACE('',#$f,${real(e.num(2) * k)},${real(e.num(3) * 3.141592653589793 / 180.0)})") }
+            else if ball { q.say("SPHERICAL_SURFACE('',#$f,${real(e.num(1) * k)})") }
+            else { q.say("TOROIDAL_SURFACE('',#$f,${real(e.num(2) * k)},${real(e.num(3) * k)})") }
+        return (id, false)
+    }
+    if e.kind == 120 {
+        let axis = q.at(e.count(0))?
+        if axis.kind != 110 { fail NotIges { why: "a surface that turns about a curve" } }
+        let a = q.put(own, axis)?
+        let (from, to) = (a.spot(axis.three(0)), a.spot(axis.three(3)))
+        if q.turned_simply(own, e.count(1), from, unit3(plus(to, from, -1.0)))? is .Some(found) { return found }
+        let line = q.strands(own, e.count(1))?
+        if line.len() != 1 { fail NotIges { why: "a surface turned from ${line.len()} curves" } }
+        let (p, d) = (q.spot(from), q.way(plus(to, from, -1.0)))
+        let round = q.say("AXIS1_PLACEMENT('',#$p,#$d)")
+        return (q.say("SURFACE_OF_REVOLUTION('',#${line[0].curve},#$round)"), !own.mirrors())
+    }
+    if e.kind == 122 {
+        let line = q.strands(own, e.count(0))?
+        if line.len() != 1 { fail NotIges { why: "a surface drawn from ${line.len()} curves" } }
+        let way = plus(own.spot(e.three(1)), line[0].a, -1.0)
+        let d = q.way(way)
+        let v = q.say("VECTOR('',#$d,${real(long3(way))})")
+        return (q.say("SURFACE_OF_LINEAR_EXTRUSION('',#${line[0].curve},#$v)"), false)
+    }
+    if e.kind == 128 {
+        let (k1, k2, m1, m2) = (e.count(0), e.count(1), e.count(2), e.count(3))
+        let many = (k1 + 1) * (k2 + 1)
+        let (s, t) = (9u64, 9 + k1 + m1 + 2)
+        let w = t + k2 + m2 + 2
+        if e.v.len() < w + many * 4 { fail NotIges { why: "a surface that is cut short" } }
+        let rows: Vec<str> = []
+        let heavy: Vec<str> = []
+        let even = true
+        let ids: Vec<u64> = []
+        for i in 0..many { ids.push(q.spot(own.spot(e.three(w + many + i * 3)))) }
+        for i in 0..k1 + 1 {
+            let (row, own_weights): (Vec<u64>, Vec<str>) = ([], [])
+            for j in 0..k2 + 1 {
+                let n = i + j * (k1 + 1)
+                row.push(ids[n])
+                own_weights.push(real(e.v[w + n]))
+                if std.f64.abs(e.v[w + n] - e.v[w]) > 1e-12 { even = false }
+            }
+            rows.push("(${listed(row)})")
+            heavy.push("(${std.text.join(own_weights, ",")})")
+        }
+        let ((us, un), (vs, vn)) = (knots_told(e.v[s..t]), knots_told(e.v[t..w]))
+        let net = std.text.join(rows, ",")
+        let id = if even { q.say("B_SPLINE_SURFACE_WITH_KNOTS('',$m1,$m2,($net),.UNSPECIFIED.,.F.,.F.,.F.,($un),($vn),($us),($vs),.UNSPECIFIED.)") }
+            else { q.say("(BOUNDED_SURFACE()B_SPLINE_SURFACE($m1,$m2,($net),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(($un),($vn),($us),($vs),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE((${std.text.join(heavy, ",")}))REPRESENTATION_ITEM('')SURFACE())") }
+        return (id, false)
+    }
+    fail NotIges { why: "a surface of kind ${e.kind}" }
+}
+
+/// Corners and edges of a face that stands alone.
+priv struct Alone { corners: Vec<([f64; 3], u64)> = [], edges: Vec<(u64, u64, [f64; 3], u64)> = [] }
+
+priv fn IgesReader.corner(mut q: IgesReader, p: [f64; 3], near: f64, mut own: Alone) -> u64 {
+    for (at, id) in own.corners { if far3(at, p) < near { return id } }
+    let s = q.spot(p)
+    let id = q.say("VERTEX_POINT('',#$s)")
+    own.corners.push((p, id))
+    id
+}
+
+/// How far apart two pieces of an outline are that follow each other.
+priv fn widest_gap(pieces: [Strand], ways: [bool]) -> f64 {
+    let out = 0.0f64
+    for i in 0..pieces.len() {
+        let k = (i + 1) % pieces.len()
+        out = std.num.max(out, far3(if ways[i] { pieces[i].b } else { pieces[i].a }, if ways[k] { pieces[k].a } else { pieces[k].b }))
+    }
+    out
+}
+
+/// An outline of a face that stands alone. Its pieces follow each other; those that a file has the other way are turned.
+priv fn IgesReader.loop_of(mut q: IgesReader, pieces: [Strand], mut own: Alone) -> u64 fails { NotIges } {
+    if pieces.is_empty() { fail NotIges { why: "an outline without a curve" } }
+    let n = pieces.len()
+    let ways: Vec<bool> = Vec.filled(n, true)
+    if widest_gap(pieces, ways) > 1e-4 {
+        // Not all of them run the way of the outline: the start of the first one is as good as its end.
+        let best = widest_gap(pieces, ways)
+        for first in [true, false] {
+            let tried: Vec<bool> = [first]
+            let end = if first { pieces[0].b } else { pieces[0].a }
+            for i in 1..n {
+                let ahead = far3(end, pieces[i].a) <= far3(end, pieces[i].b)
+                end = if ahead { pieces[i].b } else { pieces[i].a }
+                tried.push(ahead)
+            }
+            let gap = widest_gap(pieces, tried)
+            if gap < best { best = gap; ways = tried }
+        }
+    }
+    // Pieces meet as well as the worst two of them do.
+    let near = std.num.max(1e-5, widest_gap(pieces, ways) * 1.01)
+    if near > 0.1 { fail NotIges { why: "an outline that is ${near} mm open" } }
+    let corners: Vec<u64> = []
+    for i in 0..n { corners.push(q.corner(if ways[i] { pieces[i].a } else { pieces[i].b }, near, mut own)) }
+    let ring: Vec<u64> = []
+    for i in 0..n {
+        let s = pieces[i]
+        let (from, to) = (corners[i], corners[(i + 1) % n])
+        let (a, b) = if ways[i] { (from, to) } else { (to, from) }
+        // A seam comes twice.
+        let found: Option<(u64, bool)> = .None
+        for (c, d, mid, id) in own.edges { if far3(mid, s.mid) < std.num.max(near, 1e-4) && (c == a && d == b || c == b && d == a) { found = .Some((id, c == a)) } }
+        let (id, along) = found ?? (0, true)
+        if found is .None {
+            id = q.say("EDGE_CURVE('',#$a,#$b,#${s.curve},.T.)")
+            own.edges.push((a, b, s.mid, id))
+        }
+        ring.push(q.say("ORIENTED_EDGE('',*,*,#$id,.${if ways[i] == along { "T" } else { "F" }}.)"))
+    }
+    q.say("EDGE_LOOP('',(${listed(ring)}))")
+}
+
+/// The curve in space of a curve on a surface.
+priv fn IgesReader.on_surface(mut q: IgesReader, m: Put, pointer: u64) -> Vec<Strand> fails { NotIges } {
+    let e = q.at(pointer)?
+    if e.kind != 142 { return q.strands(m, pointer)? }
+    if e.count(3) == 0 { fail NotIges { why: "an outline that is only told on its surface" } }
+    let own = q.put(m, e)?
+    q.strands(own, e.count(3))?
+}
+
+priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity) fails { NotIges } {
+    let own = q.put(m, e)?
+    let kept = Alone {}
+    let bounds: Vec<u64> = []
+    let (surface, flipped) = (0u64, false)
+    if e.kind == 144 {
+        let (id, other) = q.surface(own, e.count(0))?
+        surface = id
+        flipped = other
+        if e.count(1) == 0 { fail NotIges { why: "a surface without an outline" } }
+        for i in 0..e.count(2) + 1 {
+            let line = q.on_surface(own, e.count(3 + i))?
+            let ring = q.loop_of(line, mut kept)?
+            bounds.push(q.say("${if i == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$ring,.T.)"))
+        }
+    } else {
+        let (id, other) = q.surface(own, e.count(1))?
+        surface = id
+        flipped = other
+        for i in 0..e.count(2) {
+            let b = q.at(e.count(3 + i))?
+            if b.kind != 141 { fail NotIges { why: "an outline of kind ${b.kind}" } }
+            let within = q.put(own, b)?
+            let line: Vec<Strand> = []
+            let at: u64 = 4
+            for _ in 0..b.count(3) {
+                for s in q.strands(within, b.count(at))? { line.push(s.clone()) }
+                at += 3 + b.count(at + 2)
+            }
+            let ring = q.loop_of(line, mut kept)?
+            bounds.push(q.say("FACE_BOUND('',#$ring,.T.)"))
+        }
+        if bounds.is_empty() { fail NotIges { why: "a surface without an outline" } }
+    }
+    let face = q.say("ADVANCED_FACE('',(${listed(bounds)}),#$surface,.${if flipped { "F" } else { "T" }}.)")
+    if q.color_of(e) is .Some(c) { q.painted.push((face, c)) }
+    let shell = q.say("OPEN_SHELL('',(#$face))")
+    q.sheets.push(q.say("SHELL_BASED_SURFACE_MODEL('',(#$shell))"))
+}
+
+priv fn IgesReader.solid_corner(mut q: IgesReader, m: Put, list: u64, n: u64) -> u64 fails { NotIges } {
+    if q.corners.lookup((list, n)) is .Some(id) { return id }
+    let e = q.at(list)?
+    if e.kind != 502 || n == 0 || n > e.count(0) { fail NotIges { why: "a corner that is not there" } }
+    let p = q.put(m, e)?.spot(e.three(1 + (n - 1) * 3))
+    let s = q.spot(p)
+    let id = q.say("VERTEX_POINT('',#$s)")
+    q.corners.insert((list, n), id)
+    id
+}
+
+priv fn IgesReader.solid_edge(mut q: IgesReader, m: Put, list: u64, n: u64) -> u64 fails { NotIges } {
+    if q.edges.lookup((list, n)) is .Some(id) { return id }
+    let e = q.at(list)?
+    if e.kind != 504 || n == 0 || n > e.count(0) { fail NotIges { why: "an edge that is not there" } }
+    let own = q.put(m, e)?
+    let k = 1 + (n - 1) * 5
+    q.whole = e.count(k + 1) == e.count(k + 3) && e.count(k + 2) == e.count(k + 4)
+    let line = q.strands(own, e.count(k))?
+    q.whole = false
+    if line.is_empty() { return 0 }
+    if line.len() != 1 { fail NotIges { why: "an edge of ${line.len()} curves" } }
+    let (a, b) = (q.solid_corner(own, e.count(k + 1), e.count(k + 2))?, q.solid_corner(own, e.count(k + 3), e.count(k + 4))?)
+    let id = q.say("EDGE_CURVE('',#$a,#$b,#${line[0].curve},.T.)")
+    q.edges.insert((list, n), id)
+    id
+}
+
+priv fn IgesReader.shell(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool) fails { NotIges } {
+    let e = q.at(pointer)?
+    if e.kind != 514 { fail NotIges { why: "a shell of kind ${e.kind}" } }
+    let own = q.put(m, e)?
+    let faces: Vec<u64> = []
+    for i in 0..e.count(0) {
+        let f = q.at(e.count(1 + i * 2))?
+        let same = e.count(2 + i * 2) != 0
+        if f.kind != 510 { fail NotIges { why: "a face of kind ${f.kind}" } }
+        let here = q.put(own, f)?
+        let (surface, flipped) = q.surface(here, f.count(0))?
+        let bounds: Vec<u64> = []
+        for k in 0..f.count(1) {
+            let l = q.at(f.count(3 + k))?
+            if l.kind != 508 { fail NotIges { why: "an outline of kind ${l.kind}" } }
+            let within = q.put(here, l)?
+            let ring: Vec<u64> = []
+            let lone: u64 = 0
+            let at: u64 = 1
+            for _ in 0..l.count(0) {
+                // A corner alone is where a surface comes to a tip.
+                if l.count(at) == 1 { lone = q.solid_corner(within, l.count(at + 1), l.count(at + 2))? } else {
+                    let id = q.solid_edge(within, l.count(at + 1), l.count(at + 2))?
+                    if id > 0 { ring.push(q.say("ORIENTED_EDGE('',*,*,#$id,.${if l.count(at + 3) != 0 { "T" } else { "F" }}.)")) }
+                }
+                at += 5 + l.count(at + 4) * 2
+            }
+            let line = if ring.is_empty() && lone > 0 { q.say("VERTEX_LOOP('',#$lone)") } else { q.say("EDGE_LOOP('',(${listed(ring)}))") }
+            bounds.push(q.say("${if k == 0 && f.count(2) != 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$line,.${if same { "T" } else { "F" }}.)"))
+        }
+        if bounds.is_empty() { fail NotIges { why: "a face without an outline" } }
+        let face = q.say("ADVANCED_FACE('',(${listed(bounds)}),#$surface,.${if same != flipped { "T" } else { "F" }}.)")
+        if q.color_of(f) is .Some(c) { q.painted.push((face, c)) }
+        faces.push(face)
+    }
+    (q.say("${if e.form == 2 { "OPEN_SHELL" } else { "CLOSED_SHELL" }}('',(${listed(faces)}))"), e.form != 2)
+}
+
+priv fn IgesReader.color_of(q: IgesReader, e: Entity) -> Option<[f64; 3]> {
+    if e.color < 0 {
+        let c = (try q.at((-e.color).to_u64())).ok() ?? return .None
+        if c.kind != 314 { return .None }
+        return .Some([c.num(0) / 100.0, c.num(1) / 100.0, c.num(2) / 100.0])
+    }
+    let known: [[f64; 3]; 9] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+    if e.color > 0 && e.color < 9 { .Some(known[e.color.to_u64()]) } else { .None }
+}
+
+/// What an entity adds to the model. Curves and spots by themselves add nothing.
+priv fn IgesReader.take(mut q: IgesReader, m: Put, pointer: u64, depth: u64) fails { NotIges } {
+    let e = q.at(pointer)?
+    if depth > 32 { fail NotIges { why: "a part inside itself" } }
+    if e.kind == 144 || e.kind == 143 { return q.face_alone(m, e)? }
+    if e.kind == 402 && (e.form == 1 || e.form == 7 || e.form == 14 || e.form == 15) {
+        let own = q.put(m, e)?
+        for i in 1..e.count(0) + 1 { q.take(own, e.count(i), depth + 1)? }
+    }
+    if e.kind == 408 {
+        // A figure put somewhere: its number, the place, and how much larger.
+        let own = q.put(m, e)?
+        let k = if e.v.len() > 4 && e.num(4) != 0.0 { e.num(4) } else { 1.0 }
+        let own2 = own.after(Put { x: [k, 0.0, 0.0, e.num(1)], y: [0.0, k, 0.0, e.num(2)], z: [0.0, 0.0, k, e.num(3)] })
+        let f = q.at(e.count(0))?
+        let inner = q.put(own2, f)?
+        for i in 0..f.count(2) { q.take(inner, f.count(3 + i), depth + 1)? }
+    }
+    if e.kind == 430 { let own = q.put(m, e)?; q.take(own, e.count(0), depth + 1)? }
+    if e.kind == 514 {
+        q.edges.clear()
+        q.corners.clear()
+        let (shell, _shut) = q.shell(m, pointer)?
+        q.sheets.push(q.say("SHELL_BASED_SURFACE_MODEL('',(#$shell))"))
+    }
+    if e.kind == 186 {
+        let own = q.put(m, e)?
+        q.edges.clear()
+        q.corners.clear()
+        let (outer, _shut) = q.shell(own, e.count(0))?
+        let hollow: Vec<u64> = []
+        for i in 0..e.count(2) {
+            let (one, _s) = q.shell(own, e.count(3 + i * 2))?
+            hollow.push(q.say("ORIENTED_CLOSED_SHELL('',*,#$one,.${if e.count(4 + i * 2) != 0 { "T" } else { "F" }}.)"))
+        }
+        let solid = if hollow.is_empty() { q.say("MANIFOLD_SOLID_BREP('',#$outer)") } else { q.say("BREP_WITH_VOIDS('',#$outer,(${listed(hollow)}))") }
+        if q.color_of(e) is .Some(c) { q.painted.push((solid, c)) }
+        q.solids.push(solid)
+    }
+}
+
+/// `text`, an IGES file, as STEP with one product called `name`.
+pub fn iges_step(text: str, name: str) -> str fails { NotIges } {
+    let q = iges_reader(text)?
+    // What others are made of comes with them.
+    let used: Set<u64> = Set.new()
+    for e in q.all {
+        let from: u64 = if e.kind == 402 { 1 } else if e.kind == 308 { 3 } else { 0 }
+        let n = if e.kind == 402 { e.count(0) } else if e.kind == 308 { e.count(2) } else if e.kind == 430 || e.kind == 186 { 1 } else { 0 }
+        for i in from..from + n { used.insert(e.count(i)) }
+        if e.kind == 186 { for i in 0..e.count(2) { used.insert(e.count(3 + i * 2)) } }
+    }
+    let start = Put { x: [q.mm, 0.0, 0.0, 0.0], y: [0.0, q.mm, 0.0, 0.0], z: [0.0, 0.0, q.mm, 0.0] }
+    for k in 0..q.all.len() { if !used.contains(k * 2 + 1) { q.take(start, k * 2 + 1, 0)? } }
+    if q.solids.is_empty() && q.sheets.is_empty() { fail NotIges { why: "no solid and no face" } }
+    let length = q.say("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+    let angle = q.say("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.))")
+    let round = q.say("(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT())")
+    let near = q.say("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#$length,'distance_accuracy_value','confusion accuracy')")
+    let ctx = q.say("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$near))GLOBAL_UNIT_ASSIGNED_CONTEXT((#$length,#$angle,#$round))REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))")
+    let axis = q.frame([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+    let items = q.solids.clone()
+    for s in q.sheets { items.push(s) }
+    let kind = if q.sheets.is_empty() { "ADVANCED_BREP_SHAPE_REPRESENTATION" } else if q.solids.is_empty() { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" } else { "SHAPE_REPRESENTATION" }
+    let rep = q.say("$kind('',(#$axis,${listed(items)}),#$ctx)")
+    let app = q.say("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    let _protocol = q.say("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$app)")
+    let about = q.say("PRODUCT_CONTEXT('',#$app,'mechanical')")
+    let title = name.replace("'", "''")
+    let product = q.say("PRODUCT('$title','$title','',(#$about))")
+    let form = q.say("PRODUCT_DEFINITION_FORMATION('','',#$product)")
+    let stage = q.say("PRODUCT_DEFINITION_CONTEXT('part definition',#$app,'design')")
+    let pd = q.say("PRODUCT_DEFINITION('design','',#$form,#$stage)")
+    let shape = q.say("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+    let _rep = q.say("SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
+    let looks: Map<(i64, i64, i64), u64> = Map.new()
+    let styled: Vec<u64> = []
+    for (id, c) in q.painted.clone() {
+        let key = (std.f64.round(c[0] * 1e6).to_i64(), std.f64.round(c[1] * 1e6).to_i64(), std.f64.round(c[2] * 1e6).to_i64())
+        if !looks.contains(key) {
+            let rgb = q.say("COLOUR_RGB('',${real(c[0])},${real(c[1])},${real(c[2])})")
+            let fill = q.say("FILL_AREA_STYLE_COLOUR('',#$rgb)")
+            let area = q.say("FILL_AREA_STYLE('',(#$fill))")
+            let one = q.say("SURFACE_STYLE_FILL_AREA(#$area)")
+            let side = q.say("SURFACE_SIDE_STYLE('',(#$one))")
+            let usage = q.say("SURFACE_STYLE_USAGE(.BOTH.,#$side)")
+            looks.insert(key, q.say("PRESENTATION_STYLE_ASSIGNMENT((#$usage))"))
+        }
+        styled.push(q.say("STYLED_ITEM('color',(#${looks.lookup(key) ?? 0}),#$id)"))
+    }
+    if !styled.is_empty() { let _shown = q.say("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${listed(styled)}),#$ctx)") }
+    let data = q.out.into_str_lossy()
+    "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('IGES model'),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n${data}ENDSEC;\nEND-ISO-10303-21;\n"
+}
+
+/// An IGES file in inches with these entities: kind, form and words.
+priv fn told_iges(all: [(u64, u64, str)]) -> str {
+    let (directory, data) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (lines, k) = (0u64, 0u64)
+    for (kind, form, words) in all {
+        let rows = (words.len() + 63) / 64
+        for (row, number) in [([kind, lines + 1, 0, 0, 0, 0, 0, 0, 0], k * 2 + 1), ([kind, 0, 0, rows, form, 0, 0, 0, 0], k * 2 + 2)] {
+            for v in row { let t = "$v"; directory.push_str(" ".repeat(8 - t.len())); directory.push_str(t) }
+            directory.push_str("D")
+            directory.push_str("$number\n")
+        }
+        for i in 0..rows {
+            let part = words[i * 64..std.num.min(words.len(), i * 64 + 64)]
+            data.push_str(part)
+            data.push_str(" ".repeat(72 - part.len()))
+            data.push_str("P1\n")
+        }
+        lines += rows
+        k += 1
+    }
+    let global = "1H,,1H;,4Ha;,b,1Hf,1Hs,1Hp,32,38,6,308,15,1Hx,1.,1,4HINCH,1,0.;"
+    "${" ".repeat(72)}S1\n$global${" ".repeat(72 - global.len())}G1\n${directory.into_str_lossy()}${data.into_str_lossy()}"
+}
+
+test "a trimmed plane in IGES becomes a face with shared corners, in mm" {
+    let text = told_iges([
+        (144, 0, "144,3,1,0,5;"), (108, 0, "108,0.,0.,1.,0.,0,0.,0.,0.,0.;"), (142, 0, "142,0,3,0,7,2;")
+        (102, 0, "102,4,9,11,13,15;"), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, "110,1.,0.,0.,1.,2.D0,0.;"), (110, 0, "110,0.,2.,0.,1.,2.,0.;"), (110, 0, "110,0.,2.,0.,0.,0.,0.;")
+    ])
+    let out = iges_step(text, "it's") catch { NotIges { why } => { assert why == ""; "" } }
+    let many = [("=VERTEX_POINT(", 4u64), ("=EDGE_CURVE(", 4), ("=ADVANCED_FACE(", 1), ("=OPEN_SHELL(", 1), ("(25.4,50.8,0.)", 1)]
+    for (what, n) in many { assert out.split(what).len() == n + 1 }
+    // The third line of the file runs against the outline.
+    assert out.split(",.F.);").len() == 2
+    assert out.contains("PRODUCT('it''s'")
+    let brep = step_brep(out) catch { NotDrawn { why } => { assert why == ""; "" } }
+    assert brep.contains("\nSurfaces 1\n") && brep.contains("\nCurves 4\n")
+}
+
+test "an arc that turns about its own middle makes a ball, and another one a ring" {
+    let all: Vec<(u64, u64, str)> = [(120, 0, "120,3,5,0.,6.28;"), (110, 0, "110,0.,0.,0.,0.,1.,0.;"), (100, 0, "100,0.,0.,0.,0.,-1.,0.,1.;")]
+    let q = iges_reader(told_iges(all)) catch { NotIges { why } => { assert why == ""; return } }
+    let one = Put { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] }
+    let _ball = q.surface(one, 1) ?? (0, false)
+    let ball = q.out.to_str() ?? ""
+    assert ball.contains("SPHERICAL_SURFACE('',") && ball.contains(",1.)")
+    q.all[2].v = [0.0, 3.0, 0.0, 3.0, -1.0, 3.0, 1.0]
+    let _ring = q.surface(one, 1) ?? (0, false)
+    let ring = q.out.to_str() ?? ""
+    assert ring.contains("TOROIDAL_SURFACE('',") && ring.contains(",3.,1.)")
+}
+
+test "numbers and texts of IGES files" {
+    assert iges_number("1.") == 1.0 && iges_number("-.5D+01") == -5.0 && iges_number("2.5E-1") == 0.25 && iges_number("1.D-5") == 0.00001 && iges_number("") == 0.0
+    let sep: u8 = ','
+    let stop: u8 = ';'
+    let got = iges_fields("7, 3Ha,;,2.5,,x;rest", sep, stop, 0)
+    assert got.len() == 5 && got[0] == "7" && got[1] == "a,;" && got[2] == "2.5" && got[3] == "" && got[4] == "x"
+    let why = ""
+    let _ = iges_step(told_iges([(110, 0, "110,0.,0.,0.,1.,0.,0.;")]), "a") catch { NotIges { why: w } => { why = w; "" } }
+    assert why == "no solid and no face"
+}

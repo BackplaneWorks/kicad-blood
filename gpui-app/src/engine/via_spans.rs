@@ -142,6 +142,9 @@ impl Doc {
         Ok(sexpr::list("via", n))
     }
     pub(super) fn file_version(&self) -> R<i64> {
+        if self.h == 0 {
+            return Err("There is no board".into());
+        }
         let mut info = kicad_ffi_Info::default();
         status("board version", unsafe { api().kb_doc_info(self.h, &mut info) })?;
         Ok(info.file_version)

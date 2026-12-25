@@ -34,9 +34,9 @@ fn away(p: At, [a, b]: [At; 2]) -> f64 {
     (wx - vx * t).hypot(wy - vy * t)
 }
 
-/// `shown`: the name of a label as the person sees it.
+/// `shown`: the name of a label as the person sees it, that of a sheet's pin in its sheet.
 /// Each free end with the place of its item in the sheet; for a pin of a sheet the place of that pin in it too.
-fn free(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32, shown: impl Fn(&Sexpr) -> String) -> Vec<((usize, Option<usize>), XY, Starts)> {
+fn free(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32, shown: impl Fn(&Sexpr, Option<&str>) -> String) -> Vec<((usize, Option<usize>), XY, Starts)> {
     let pins = drawn(sheet, unit);
     let (mut ends, mut lines, mut buses): (HashMap<At, Vec<(usize, End)>>, _, _) = (HashMap::new(), vec![], vec![]);
     // Items by a number of their own, so that one does not count as connected to itself.
@@ -59,7 +59,7 @@ fn free(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32, shown: impl Fn(&Sexpr) -> S
             ("label" | "global_label" | "hierarchical_label" | "netclass_flag" | "directive_label", Some(at)) => {
                 put(at, own, End::Label);
                 if n.key().ends_with("label") && n.key() != "directive_label" {
-                    open.push((own, (i, None), at, End::Label, sheet_drag::names_bus(&shown(n))));
+                    open.push((own, (i, None), at, End::Label, sheet_drag::names_bus(&shown(n, None))));
                 }
             }
             ("junction", Some(at)) => put(at, own, End::Dot),
@@ -74,7 +74,7 @@ fn free(sheet: &Sexpr, unit: impl Fn(&Sexpr) -> u32, shown: impl Fn(&Sexpr) -> S
                 let Some(at) = pin.xy("at") else { continue };
                 own += 1;
                 put(at, own, End::Label);
-                open.push((own, (i, Some(k)), at, End::Label, sheet_drag::names_bus(&shown(pin))));
+                open.push((own, (i, Some(k)), at, End::Label, sheet_drag::names_bus(&shown(pin, Some(&word(n, "uuid"))))));
             },
             ("wire" | "bus" | "polyline", _) => {
                 let points: Vec<XY> = n.get("pts").into_iter().flat_map(|p| p.all("xy")).filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect();
@@ -136,7 +136,7 @@ impl Doc {
         let ids: HashMap<(u64, u64), u64> = self.items.iter().zip(&self.ids).map(|(t, id)| ((t.uuid_hi, t.uuid_lo), *id)).collect();
         let id = |n: &Sexpr| ids.get(&uuid_words(&word(n, "uuid"))?).copied();
         let vars = std::cell::OnceCell::new();
-        let shown = |n: &Sexpr| self.spelled(&n.arg(0), "", None, &vars);
+        let shown = |n: &Sexpr, sheet: Option<&str>| self.spelled(&n.arg(0), "", sheet, &vars);
         Ok(free(&sheet, |n| self.unit_here(n).1, shown).into_iter().filter_map(|((i, pin), at, starts)| {
             let n = &sheet.items()[i];
             Some(LooseEnd { owner: id(pin.map_or(n, |k| &n.items()[k]))?, at, starts })
@@ -152,7 +152,7 @@ mod tests {
 
     /// The part of the helper has pins at x 94.92 and 105.08, on y 50 and 80.
     fn found(items: &str) -> Vec<(f64, f64, Starts)> {
-        let mut all: Vec<_> = free(&sexpr::parse(&sheet(items)).unwrap(), |n| word(n, "unit").parse().unwrap(), |n| n.arg(0).replace("${DATA}", "D[0..7]")).into_iter().map(|f| (f.1[0], f.1[1], f.2)).collect();
+        let mut all: Vec<_> = free(&sexpr::parse(&sheet(items)).unwrap(), |n| word(n, "unit").parse().unwrap(), |n, _| n.arg(0).replace("${DATA}", "D[0..7]")).into_iter().map(|f| (f.1[0], f.1[1], f.2)).collect();
         all.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
         all
     }
@@ -194,7 +194,7 @@ mod tests {
     fn hidden_and_unconnected_pins_start_nothing() {
         let text = sheet("(polyline (pts (xy 1 1) (xy 5 1)) (stroke (width 0) (type default)) (uuid \"40000000-0000-4000-8000-000000000070\"))");
         let text = text.replacen("(pin passive line", "(pin no_connect line", 1).replacen("(length 1.27) (name \"P2\"", "(length 1.27) (hide yes) (name \"P2\"", 1);
-        let all = free(&sexpr::parse(&text).unwrap(), |n| word(n, "unit").parse().unwrap(), |n| n.arg(0));
+        let all = free(&sexpr::parse(&text).unwrap(), |n| word(n, "unit").parse().unwrap(), |n, _| n.arg(0));
         assert_eq!(all.iter().map(|f| (f.1[1], f.2)).collect::<Vec<_>>(), [(1., Line), (1., Line), (80., Wire), (80., Wire)]);
     }
 }

@@ -478,6 +478,8 @@ trait Session {
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
     /// The items as text for the clipboard, held by `from`.
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
+    /// What the items say, in plain words.
+    fn said(&mut self, ids: &[u64]) -> Result<String, String>;
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
@@ -499,6 +501,7 @@ trait Session {
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn pad_place(&self, id: u64) -> Result<(u64, usize), String>;
     fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn stack_at(&mut self, ids: &[u64]) -> Result<Option<via_stacks::Placed>, String>;
     fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> Result<via_stacks::Footing, String>;
@@ -1107,6 +1110,10 @@ impl Document {
         self.engine.mending(ids, how)
     }
     /// These with the rest of every microvia stack that one of them belongs to.
+    /// The footprint of a chosen pad, and which of its pads it is.
+    pub fn pad_place(&self, id: u64) -> Result<(u64, usize), String> {
+        self.engine.pad_place(id)
+    }
     pub fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         self.engine.whole_stacks(ids)
@@ -1221,6 +1228,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.copy_out(ids, from)
     }
+    /// What the texts among the items say, as they are shown: a line for each.
+    pub fn said(&mut self, ids: &[u64]) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.said(ids)
+    }
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
         let _turn = self.turn_for(edit)?;
         self.mutate(Actor::Person, Step::Edit, |engine, id| {
@@ -1318,7 +1330,7 @@ pub(crate) use blood::dimensions;
 pub(crate) use blood::ellipses;
 pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
-pub use blood::pieces::is_piece;
+pub use blood::pieces::{is_pad, is_piece, is_sheet_field};
 pub use blood::pivots::Pivot;
 pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::Pulled;

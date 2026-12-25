@@ -15,11 +15,8 @@ fn font(size: f64) -> Sexpr {
 }
 /// Where a pin at `p` sits on the edge of a box, and the angle that says which edge.
 fn on_edge(at: XY, size: XY, p: XY) -> (XY, f64) {
-    let far = [at[0] + size[0], at[1] + size[1]];
-    let q = [p[0].clamp(at[0], far[0]), p[1].clamp(at[1], far[1])];
-    let off = |x: XY| (x[0] - p[0]).hypot(x[1] - p[1]);
-    let sides = [([at[0], q[1]], 180.), ([far[0], q[1]], 0.), ([q[0], at[1]], 90.), ([q[0], far[1]], 270.)];
-    sides.into_iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).expect("four sides")
+    let (p, side) = sheet_pin_slide::Frame { at, size }.nearest(p);
+    (p, side.angle())
 }
 fn pin(name: &str, shape: &str, at: XY, angle: f64, size: f64) -> Sexpr {
     let side = if matches!(angle as i64, 0 | 90) { "right" } else { "left" };

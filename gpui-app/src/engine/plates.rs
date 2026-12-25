@@ -21,7 +21,10 @@ pub(crate) fn choices(key: &str) -> Vec<String> {
         "Error correction" => of(&LEVELS),
         "Show text" | "Knockout" | "Border" | "Outer border" | "Header line" | "Row lines" | "Column lines" => vec!["yes".into(), "no".into()],
         "Target shape" => vec!["plus".into(), "x".into()],
-        _ => words::choices(key),
+        _ => {
+            let zone = zone_settings::choices(key);
+            if zone.is_empty() { words::choices(key) } else { zone }
+        }
     }
 }
 /// What to call such an item. The engine only says text or graphic.

@@ -643,6 +643,7 @@ impl KicadBloodPane {
         let path = sheet.doc.path().to_owned();
         let mut ground = arrange::Ground::default();
         if kind.places() {
+            sheet.for_pads_their_parts()?;
             let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
             if ids.is_empty() {
                 return Err("Select something first".into());

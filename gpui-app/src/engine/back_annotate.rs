@@ -633,7 +633,7 @@ impl Copy {
 }
 
 /// The footprints take the links of the symbols that have their references.
-fn links(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], tree: &HierarchyTree) {
+fn links(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], tree: &HierarchyTree, project: &Project) {
     let folder = tree.root_file.parent().unwrap_or(Path::new(""));
     for p in parts {
         let own = word(p.fp, "path");
@@ -646,15 +646,17 @@ fn links(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], tree: &HierarchyT
         let file = node.file.strip_prefix(folder).unwrap_or(&node.file).to_string_lossy().into_owned();
         let mut fp = p.fp.clone();
         link(&mut fp, "path", &copies[first].link);
-        link(&mut fp, "sheetname", &tree.name_path(&node.instance_path));
+        let path = text_vars::expand(&tree.name_path(&node.instance_path), &|key| project.variables.get(key).cloned());
+        link(&mut fp, "sheetname", &path);
         link(&mut fp, "sheetfile", &file);
         sheets.out.board.push(fp);
-        sheets.tell(BackKind::Link, &p.reference, format!("the footprint is linked to the symbol on {}", tree.name_path(&node.instance_path)));
+        sheets.tell(BackKind::Link, &p.reference, format!("the footprint is linked to the symbol on {path}"));
     }
 }
 
 /// The parts of a project's settings that count here.
 struct Project {
+    variables: BTreeMap<String, String>,
     suffixes: bool,
     /// The height of new labels, in mm.
     text: f64,
@@ -664,6 +666,7 @@ fn settings(root: &Path) -> Project {
     let all: serde_json::Value = read.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let schematic = &all["schematic"];
     Project {
+        variables: text_vars::of_project(&all).into_iter().collect(),
         suffixes: schematic["annotation"]["reused_sheet_suffixes"].as_bool().unwrap_or(false),
         text: schematic["drawing"]["default_text_size"].as_f64().filter(|v| *v > 0.).unwrap_or(50.) * 0.0254,
     }
@@ -689,7 +692,7 @@ fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes
     let mut sheets = Sheets { files, touched: BTreeSet::new(), added: vec![], out: SchematicUpdate::default() };
     let parts = matched(board, &copies, options, &mut sheets);
     if options.relink {
-        links(&mut sheets, &copies, &parts, tree);
+        links(&mut sheets, &copies, &parts, tree, project);
     }
     let swapped = if options.units { units(&mut sheets, &copies, &parts, nodes, &name) } else { BTreeSet::new() };
     if options.nets {

@@ -798,10 +798,12 @@ impl Doc {
             } else { id }
         };
         match edit {
+            Edit::Flip { ids, .. } if self.are_sheet_pins(ids) => batch.put = self.staged_pieces(ids, edit)?,
+            Edit::Drag { ids, delta } if self.are_sheet_pins(ids) => batch = self.drag_on_sheet(ids, *delta)?,
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
                 let (pieces, whole) = self.split_pieces(ids)?;
-                let ids = &if board { self.drawn_items(&whole)? } else { ids.clone() };
+                let ids = &if board { self.drawn_items(&whole)? } else { whole };
                 for t in if ids.is_empty() && !pieces.is_empty() { vec![] } else { self.owners(ids)? } {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {
@@ -816,6 +818,9 @@ impl Doc {
                         _ => mirror_symbolic(&mut n, *center, *mirror)?,
                     }
                     batch.put.push(n);
+                }
+                if !board {
+                    batch.put.extend(self.staged_pieces(&pieces, edit)?);
                 }
                 if board {
                     batch.made = (0..batch.put.len()).collect();
@@ -1243,6 +1248,12 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
+        if kind == "zone" {
+            let all: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+            if zone_settings::set(n, key, value, &all, self.file_version()?)? {
+                return Ok(());
+            }
+        }
         if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
@@ -1287,9 +1298,6 @@ impl Doc {
                 // Whether it is cut out of a block stands behind the layer's name.
                 let cut = n.get("layer").filter(|l| l.flag("knockout")).map(|_| atom("knockout"));
                 n.set(list("layer", std::iter::once(quote(value)).chain(cut)));
-                if kind == "zone" {
-                    without_net(n);
-                }
                 if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
                     t.set(list("layer", [quote(value)]));
                 }
@@ -1303,7 +1311,7 @@ impl Doc {
                 };
                 exposed::lay(n, &copper, open, margin);
             }
-            "Net" if kind == "zone" && !is_poured(n) => return Err("Only a zone on copper has a net".into()),
+            "Net" if kind == "zone" && !zone_settings::has_net(n) => return Err("Only a zone of copper that is no thieving has a net".into()),
             "Net" => {
                 if kind != "zone" {
                     self.named_nets()?;
@@ -1438,7 +1446,10 @@ impl Doc {
             let a = n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2));
             add("Angle", num(a.unwrap_or(0.)).text());
         }
-        if kind != "footprint" && kind != "via" {
+        if kind == "zone" {
+            let (key, on) = zone_settings::where_it_is(n);
+            add(key, on);
+        } else if kind != "footprint" && kind != "via" {
             let track = matches!(kind, "segment" | "arc");
             if let Some(l) = if track { exposed::copper(n) } else { of(n, "layer") } {
                 add("Layer", l.clone());
@@ -1450,7 +1461,7 @@ impl Doc {
                 }
             }
         }
-        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && is_poured(n) {
+        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && zone_settings::has_net(n) {
             add("Net", of(n, "net").unwrap_or_default());
         }
         if let Some(d) = dimensions::Dimension::read(n) {
@@ -1489,11 +1500,19 @@ impl Doc {
                         Some("thru_hole_only") => "thermal for through holes",
                         _ => "thermal",
                     };
-                    add("Pad connection", how.into());
-                    if let Some(fill) = n.get("fill") {
+                    // Thieving joins nothing.
+                    let joins = zone_settings::has_net(n);
+                    if joins {
+                        add("Pad connection", how.into());
+                    }
+                    if let Some(fill) = n.get("fill").filter(|_| joins) {
                         add("Thermal gap", of(fill, "thermal_gap").unwrap_or_default());
                         add("Thermal spoke width", of(fill, "thermal_bridge_width").unwrap_or_default());
                     }
+                }
+                let all: Vec<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+                for (key, value) in zone_settings::properties(n, &all) {
+                    add(&key, value);
                 }
             }
             k if k.starts_with("gr_") => {

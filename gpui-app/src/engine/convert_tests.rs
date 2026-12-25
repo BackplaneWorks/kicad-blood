@@ -216,7 +216,7 @@ fn letters_of_a_footprint_become_a_part_of_it() {
         assert!(parsed(&doc.text().unwrap()).get("gr_poly").is_none());
         // They are where the letters were.
         let scene = doc.scene().unwrap();
-        assert!(scene.items().len() < old + 8 && scene.pieces.is_empty());
+        assert!(scene.items().len() < old + 8 && scene.pieces.iter().all(|p| crate::engine::is_pad(p.1)));
         let shapes = scene.items().iter().filter(|i| matches!(&i.shape, crate::canvas::Shape::Polygon(v, _) if v.len() > 8));
         let now = shapes.map(|i| i.bounds()).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
         (0..4).for_each(|i| assert!((was[i] - now[i]).abs() < 0.01, "{place}: {was:?} {now:?}"));

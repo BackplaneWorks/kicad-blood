@@ -686,3 +686,89 @@ fn a_pasted_item_goes_down_again() {
     let label = doc.find("90000000-0000-4000-8000-000000000002").unwrap();
     assert!(!is_symbol_clip(&doc.copy_out(&[label], [0.; 2]).unwrap()));
 }
+
+/// Texts of a footprint go onto the clipboard as texts of the board that look the same, as KiCad copies them.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_text_of_a_footprint_is_copied_by_itself() {
+    let folder = std::env::temp_dir().join(format!("kb-copy-text-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("c.kicad_pcb");
+    let text = |head: &str, n: usize, y: usize, angle: i32, more: &str| format!(
+        r#"({head} (at 0 {y} {angle}) {more} (layer "F.SilkS") (uuid "11111111-0000-4000-8000-0000000000{n:02}") (effects (font (size 1 1) (thickness 0.15))))"#);
+    let cell = |s: &str, x: usize, y: usize| format!(r#"(table_cell "{s}" (start {x} {y}) (end {} {}) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-0000000001{x}{y}") (effects (font (size 1 1) (thickness 0.15))))"#, x + 4, y + 3);
+    let board = format!(
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user)) (setup (pad_to_mask_clearance 0))
+        (footprint "a:b" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") (at 40 50) {} {} {} {} {}
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "11111111-0000-4000-8000-000000000008")))
+        (table (column_count 2) (uuid "11111111-0000-4000-8000-000000000009") (layer "F.SilkS") (border (external yes) (header no)) (separators (rows no) (cols no)) (column_widths 4 4) (row_heights 3 3) (cells {} {} {} {})))"#,
+        text(r#"property "Reference" "R7""#, 2, 3, 120, ""), text(r#"property "Value" "10k""#, 3, 6, 270, ""),
+        text(r#"fp_text user "${REFERENCE}""#, 4, 9, 120, "(unlocked yes)"), text(r#"fp_text user "Ref ${REFERENCE}""#, 5, 12, -45, ""),
+        text(r#"fp_text user "locked""#, 6, 15, 180, r#"(render_cache "locked" 0 (polygon (pts (xy 38 64) (xy 41 64) (xy 41 66))))"#),
+        cell(" A ", 1, 1), cell("", 5, 1), cell("", 1, 4), cell(" B ", 5, 4),
+    );
+    std::fs::write(&file, board).unwrap();
+    let mut doc = crate::engine::Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+    let id = |doc: &mut crate::engine::Document, n: usize| doc.find(&format!("11111111-0000-4000-8000-0000000000{n:02}")).unwrap();
+    let [part, name, value, free, longer, word, table] = [1, 2, 3, 4, 5, 6, 9].map(|n| id(&mut doc, n));
+    let copied = |doc: &mut crate::engine::Document, ids: &[u64]| sexpr::parse(&doc.copy_out(ids, [40., 50.]).unwrap()).unwrap();
+    let clip = copied(&mut doc, &[name, value, free, longer, word]);
+    let texts: Vec<_> = clip.all("gr_text").map(|n| (n.arg(0), n.get("at").unwrap().compact())).collect();
+    let want = [("R7", "(at 0 3 300)"), ("10k", "(at 0 6 90)"), ("R7", "(at 0 9 120)"), ("Ref ${REFERENCE}", "(at 0 12 -45)"), ("locked", "(at 0 15 0)")];
+    assert_eq!(texts, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    assert!(clip.all("gr_text").all(|n| !n.flag("unlocked")), "{}", clip.compact());
+    // With its footprint it goes once.
+    let clip = copied(&mut doc, &[name, part]);
+    assert!(clip.get("gr_text").is_none() && clip.all("footprint").count() == 1);
+    // Letters that the file has are drawn as they are there.
+    assert_eq!(doc.scene().unwrap().bounds_of(&[word]).unwrap(), [38., 64., 41., 66.]);
+    // Also when they are gone for a while.
+    doc.apply(&Edit::SetProperty { id: word, key: "Bold".into(), value: "yes".into() }).unwrap();
+    assert_ne!(doc.scene().unwrap().bounds_of(&[word]).unwrap(), [38., 64., 41., 66.]);
+    doc.undo().unwrap();
+    assert_eq!(doc.scene().unwrap().bounds_of(&[word]).unwrap(), [38., 64., 41., 66.]);
+    // It looks alike where it is put down.
+    let looks = |doc: &mut crate::engine::Document, id: u64| {
+        let s = doc.scene().unwrap();
+        s.bounds_of(&[id]).unwrap()
+    };
+    for one in [name, value, free, word] {
+        let text = doc.copy_out(&[one], [0., 0.]).unwrap();
+        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None }).unwrap();
+        let (a, b) = (looks(&mut doc, one), looks(&mut doc, made[0]));
+        assert!((0..4).all(|i| (a[i] - b[i]).abs() < 1e-5), "{a:?} {b:?}");
+        doc.undo().unwrap();
+    }
+    assert!(doc.text().unwrap() == before);
+    // Cut, only the text goes.
+    let text = doc.copy_out(&[free], [0., 0.]).unwrap();
+    assert_eq!(doc.cut_ids(&text, &[free]).unwrap(), [free]);
+    // In plain words.
+    assert_eq!(doc.said(&[free, table, name, longer]).unwrap(), "R7\nA \t\n\t B\nR7\nRef R7");
+    assert!(doc.said(&[part]).unwrap_err().contains("text to copy"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Copy as Text on a sheet: names and words as they are read, not the parts and wires.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_sheet_is_copied_in_plain_words() {
+    let file = std::env::temp_dir().join(format!("kb-said-{}.kicad_sch", std::process::id()));
+    let u = |n: usize| format!(r#"(uuid "11111111-0000-4000-8000-0000000000{n:02}")"#);
+    let font = "(effects (font (size 1.27 1.27)) (justify left bottom))";
+    std::fs::write(&file, format!(
+        r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "11111111-1111-4111-8111-111111111111") (paper "A4") (title_block (title "T1")) (lib_symbols)
+        (label "A{{slash}}B" (at 20 20 0) {font} {}) (global_label "~{{RST}}" (shape input) (at 30 20 0) {font} {}) (hierarchical_label "IN" (shape input) (at 40 20 0) {font} {})
+        (text "of ${{TITLE}}\ntwo" (at 50 30 0) {font} {}) (wire (pts (xy 60 60) (xy 70 60)) (stroke (width 0) (type default)) {})
+        (sheet (at 100 50) (size 20 20) (stroke (width 0.1) (type solid)) (fill (color 0 0 0 0)) {} (property "Sheetname" "S" (at 100 49 0) {font}) (property "Sheetfile" "s.kicad_sch" (at 100 71 0) {font})
+        (pin "D{{slash}}1" input (at 100 55 180) {} {font}))
+        (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#,
+        u(1), u(2), u(3), u(4), u(5), u(6), u(7))).unwrap();
+    let mut doc = crate::engine::Document::open(&file).unwrap();
+    let all = [1, 2, 3, 4, 5, 6, 7].map(|n| doc.find(&format!("11111111-0000-4000-8000-0000000000{n:02}")).unwrap());
+    assert_eq!(doc.said(&all).unwrap(), "A/B\n~{RST}\nIN\nof T1\ntwo\nD/1");
+    assert!(doc.said(&all[4..6]).is_err());
+    std::fs::remove_file(&file).unwrap();
+}

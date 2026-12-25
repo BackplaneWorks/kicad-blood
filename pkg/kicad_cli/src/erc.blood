@@ -74,7 +74,7 @@ priv fn home_with(packaged: str, stock_fallback: bool = true) -> eeschema.erc.Li
     h
 }
 
-priv fn check(path: str, name: str, defines: [(str,str)]) -> eeschema.erc.ErcRun
+priv fn check(path: str, name: str, defines: [(str,str)], unit: str = "mm") -> eeschema.erc.ErcRun
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let home = packaged_home()
     let lack = lacks_libraries(home)
@@ -89,12 +89,18 @@ priv fn check(path: str, name: str, defines: [(str,str)]) -> eeschema.erc.ErcRun
             eeschema.erc.Settings.new()
         } }
     }
+    settings.shown_in = unit.clone()
     for pair in defines { settings.text_vars.insert(pair.0.clone(), pair.1.clone()) }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings)?
     settings.world = kicad_cli.drc.world_here()
     let here = path.clone()
     if !kicad_cli.paths.absolute(here) { if (try std.sys.Fs.resolve(".")).ok() is .Some(dir) { here = kicad_cli.paths.join(dir, here) } }
+    kicad_cli.plot.add_world_words(mut settings.text_vars, kicad_cli.plot.world_here(), here, eeschema.erc.mentions(screens, settings, "VCS"))
+    let folder = kicad_cli.paths.parent(here)
+    settings.environment = kicad_cli.plot.environment(folder)
     let model = eeschema.erc.Model.build(screens.clone(), settings, name)
+    settings.varied = kicad_cli.netlist.asked_variants(model, Map.new(), file ?? "", path, .Some(home.clone()))
+    if !settings.varied.is_empty() { model = eeschema.erc.Model.build(screens.clone(), settings, name) }
     if !model.asks_units.is_empty() {
         settings.drawn = (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, model.asks_units)).ok() ?? Map.new()
         if !settings.drawn.is_empty() { model = eeschema.erc.Model.build(screens.clone(), settings, name) }
@@ -109,52 +115,26 @@ priv fn check(path: str, name: str, defines: [(str,str)]) -> eeschema.erc.ErcRun
         if !news { break }
         model = eeschema.erc.Model.build(screens.clone(), settings, name)
     }
-    let folder = kicad_cli.paths.parent(path)
-    let dir = if folder.is_empty() { "." } else { folder.clone() }
+    let near = kicad_cli.paths.parent(path)
+    let dir = if near.is_empty() { "." } else { near.clone() }
     model.check_libraries(home, dir, file.is_some(), settings.symbol_parity)
-    if !settings.drawing_sheet.is_empty() { model.check_drawing_sheet(home, dir, settings.drawing_sheet, settings) }
+    let how = kicad_plot.SchematicOptions { vars: settings.environment.clone(), world: kicad_cli.plot.world_here() }
+    for pair in defines { how.defined.insert(pair.0.clone(), pair.1.clone()) }
+    // KiCad's command never loads the project's drawing sheet.
+    let notes = kicad_plot.schematic_frame_notes(path, how, model, false) catch { kicad_plot.Unsupported { what } => {
+        std.sys.Stdio.eprintln("warning: the drawing sheet is not checked: $what")
+        []
+    } }
+    for n in notes {
+        let at = eeschema.erc.Point { x: n.x, y: n.y }
+        model.texts.push(eeschema.erc.TextCheck { sheet: n.sheet, item: "~wks", assertion_item: "~wks", text: n.said.clone(), shown: n.said.clone(), at, assertion_at: at })
+    }
     let report = eeschema.erc.report(model, settings, eeschema.erc.check(model, settings))
     eeschema.erc.ErcRun { model, settings, report }
 }
 
 // The report writer prints coordinates in millionths. Scale the display
 // items only, leaving the checked model and absolute violation keys intact.
-priv fn units(nm: i64, unit: str) -> i64 {
-    if unit == "mm" { return nm }
-    let factor: i64 = if unit == "in" { 5 } else { 5000 }
-    (nm * factor + (if nm < 0 { -63 } else { 63 })) / 127
-}
-
-priv fn coord(text: str, unit: str) -> str {
-    let digits: u64 = if unit == "mils" { 0 } else { 3 }
-    let value = kicad_cli.model.mm_to_nm(text)
-    let formatted = kicad_cli.model.nm_to_mm_fixed(value, digits)
-    if unit == "mm" && formatted.ends_with("0") { return formatted[0..formatted.len()-1].clone() }
-    formatted
-}
-
-// Only rewrite the coordinate prefix, never the symbol name or message.
-priv fn format_report(raw: str, labels: str, unit: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let lines = raw.split("\n")
-    for i in 0..lines.len() {
-        if i != 0 { out.push_byte(10) }
-        let line = lines[i]
-        if i == 1 {
-            out.push_str("Report includes: $labels")
-        } else if line.starts_with("    @( ") {
-            let fields = line.split(" ")
-            if fields.len() >= 10 && fields[6] == "mm," && fields[8] == "mm" && fields[9] == "):" {
-                let x = coord(fields[5], unit)
-                let y = coord(fields[7], unit)
-                out.push_str("    @($x $unit, $y $unit):")
-                for j in 10..fields.len() { out.push_byte(32); out.push_str(fields[j]) }
-            } else { out.push_str(line) }
-        } else { out.push_str(line) }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(msg)
     1
@@ -202,7 +182,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if dest.is_empty() { dest = if fmt == "json" { "$stem-erc.json" } else { "$stem-erc.rpt" } }
     // The project's own library tables are beside the schematic, also when only a file name is given.
     let from = if kicad_cli.paths.parent(path).is_empty() { "./$path" } else { path.clone() }
-    let result = check(from, stem, defines) catch {
+    let result = check(from, stem, defines, unit) catch {
         eeschema.erc.BadSheet { file, at } => {
             std.sys.Stdio.eprintln("Failed to load schematic $file at byte $at")
             return 3
@@ -217,10 +197,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         if report.rows[k].excluded { report.exclusions += 1 }
         else if report.rows[k].severity is .Error { report.errors += 1 }
         else { report.warnings += 1 }
-        for j in 0..report.rows[k].items.len() {
-            let at = report.rows[k].items[j].at
-            report.rows[k].items[j].at = eeschema.erc.Point { x: units(at.x, unit), y: units(at.y, unit) }
-        }
     }
     let keys: Vec<str> = []
     let labels = ""
@@ -230,15 +206,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let date = timestamp()
     let text = if fmt == "json" {
         let raw = report.json(result.model, result.settings, source, date, "10.99.0")
-        raw.replace("[\"error\", \"warning\", \"exclusion\"]", std.json.encode(keys))
-            .replace("\"coordinate_units\": \"mm\"", "\"coordinate_units\": \"$unit\"")
+        kicad_cli.report_json.laid_out(raw.replace("[\"error\", \"warning\", \"exclusion\"]", std.json.encode(keys)))
     } else {
-        let raw = report.rpt(result.model, result.settings, date)
-        format_report(raw, labels, unit)
+        report.rpt(result.model, result.settings, date, labels)
     }
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Stdio.eprintln("Failed to create $dir"); return 4 } } }
-    std.sys.write_text(dest, text) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 4 } }
+    kicad_cli.paths.put_bytes(dest, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 4 } }
     let count = violation_count(report.rows)
     std.sys.Stdio.write_out("Found $count violations\nSaved ERC Report to $dest\n") catch { _ => return 4 }
     if exit_code && count != 0 { 5 } else { 0 }
@@ -261,13 +235,6 @@ test "ERC violation count skips lost missing-sheet exclusions" {
         assert !res.report.rows[0].lost.is_none()
         assert violation_count(res.report.rows) == 0
     }
-}
-
-test "ERC report units apply to positions only" {
-    let raw = "header\nReport includes: Errors, Warnings, Exclusions\n    @( 1.2 mm, 1.55 mm ): Symbol 1 mm, test\n"
-    assert format_report(raw, "Errors", "in") == "header\nReport includes: Errors\n    @(1.200 in, 1.550 in): Symbol 1 mm, test\n"
-    assert units(-25400000, "in") == -1000000
-    assert units(25400000, "mils") == 1000000000
 }
 
 test "the library folders packaged with a program are beside it or one folder up" {

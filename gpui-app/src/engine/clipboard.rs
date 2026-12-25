@@ -3,7 +3,7 @@
 use super::*;
 use crate::canvas::Item;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
-use crate::editors::tools::Numbers;
+use crate::editors::{text_style, tools::Numbers};
 use super::board_edits::identity;
 use std::collections::{HashMap, HashSet};
 
@@ -613,12 +613,96 @@ impl Doc {
     }
 
     /// The items as KiCad copies them. `from` is the place on a board they will be held by.
+    /// A text of a footprint as one of the board's own, looking as it did: those know no upright.
+    fn copied_piece(&self, id: u64) -> R<Sexpr> {
+        if pieces::is_pad(id) {
+            return self.copied_pad(id);
+        }
+        let mut n = self.node_of(id)?;
+        plates::words::disown(&mut n);
+        if !text_style::is_free(&n)
+            && let Some(at) = n.get_mut("at")
+        {
+            let angle = at.num(2).unwrap_or(0.).rem_euclid(360.);
+            if angle > 90. && angle <= 270. {
+                at.items_mut().truncate(3);
+                at.items_mut().push(num((angle + 180.) % 360.));
+            }
+        }
+        text_style::stand(&mut n, true);
+        text_style::show(&mut n, true, false);
+        let name = match n.arg(0).as_str() {
+            "${REFERENCE}" => "REFERENCE",
+            "${VALUE}" => "VALUE",
+            _ => return Ok(n),
+        };
+        let owner = self.expression(self.get(self.owner(id)?)?)?;
+        if let Some(said) = text_vars::of_part(&owner, None, name) {
+            n.items_mut()[1] = quote(&said);
+        }
+        Ok(n)
+    }
+
+    /// What these say as they are shown, a line for each, as KiCad's Copy as Text has it. The cells of a
+    /// table are parted by tabs. What says nothing is left out.
+    pub(super) fn said(&mut self, ids: &[u64]) -> R<String> {
+        let vars = std::cell::OnceCell::new();
+        // What is drawn has these filled in, and lines broken where a box ends.
+        let mut prims = vec![];
+        read_into(&mut prims, 1, |p, n, r| unsafe { api().kb_scene_prims(self.h, p, n, r) })?;
+        prims.retain(|p: &kicad_scene_Prim| p.kind == KB_PRIM_TEXT);
+        let mut out = vec![];
+        for &id in ids {
+            let t = self.raw(id)?;
+            if t.kind == KB_ITEM_PAD {
+                continue;
+            }
+            let text = if matches!(t.kind, KB_ITEM_PIN | KB_ITEM_SHEET_PIN) {
+                Session::properties(self, id)?.into_iter().find(|p| p.0 == "Name").map(|p| p.1).filter(|n| n != "~").unwrap_or_default()
+            } else if pieces::is_piece(id) {
+                self.lettered(&prims, self.pieces.of.iter().position(|p| *p == id), &vars)?
+            } else {
+                let n = self.expression(t)?;
+                match n.key() {
+                    "table" | "drill_chart" | "stackup_table" => {
+                        let across = n.get("column_count").and_then(|c| c.num(0)).map_or(1, |c| (c as usize).max(1));
+                        let cells: Vec<String> = n.get("cells").into_iter().flat_map(|c| c.all("table_cell"))
+                            .map(|c| self.spelled(&text_vars::plain(&c.arg(0)), &c.get("layer").map(|l| l.arg(0)).unwrap_or_default(), None, &vars)).collect();
+                        cells.chunks(across).map(|row| row.join("\t")).collect::<Vec<_>>().join("\n")
+                    }
+                    "gr_text" | "gr_text_box" | "dimension" | "text" | "text_box" | "label" | "global_label" | "hierarchical_label" => {
+                        self.lettered(&prims, self.index.get(&id).copied(), &vars)?
+                    }
+                    _ => continue,
+                }
+            };
+            out.push(text.trim().to_owned());
+        }
+        out.retain(|t| !t.is_empty());
+        if out.is_empty() { Err("Nothing selected has a text to copy".into()) } else { Ok(out.join("\n")) }
+    }
+    /// The words drawn for the item at this place.
+    fn lettered(&self, prims: &[kicad_scene_Prim], at: Option<usize>, vars: &std::cell::OnceCell<text_vars::Vars>) -> R<String> {
+        let mut lines: Vec<String> = vec![];
+        for p in prims.iter().filter(|p| Some(p.item as usize) == at) {
+            let text = text_vars::plain(self.text_at(p.first, p.count)?);
+            let text = self.spelled(&text, self.layer_name(p.layer), self.sheet_symbol(p.item).as_deref(), vars);
+            // One on several layers is drawn once on each.
+            if !lines.contains(&text) {
+                lines.push(text);
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
     pub(super) fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
-        let mut items = vec![];
-        for &id in ids {
+        // A text goes with its footprint when that is chosen too.
+        let (alone, whole) = if self.kind == KB_DOC_BOARD { self.split_pieces(ids)? } else { (vec![], ids.to_vec()) };
+        let mut items = alone.into_iter().map(|id| self.copied_piece(id)).collect::<R<Vec<_>>>()?;
+        for id in whole {
             let mut n = self.expression(self.get(id)?)?;
             match n.key() {
                 "group" if self.kind != KB_DOC_BOARD => return Err("Only board groups can be copied".into()),
@@ -691,6 +775,8 @@ impl Doc {
                     fill::unstroked(n);
                 }
             }
+            let version = self.file_version()?;
+            clip.items.iter().try_for_each(|n| zone_settings::fits(n, version))?;
             self.fit_board(&mut clip.items)?;
         } else {
             for (name, def) in self.fit_sheet(&mut clip, numbers, &original_sheets)? {

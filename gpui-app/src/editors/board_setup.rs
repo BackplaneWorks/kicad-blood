@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::sexpr::{self, Sexpr, atom, list, quote};
 use crate::engine::{Document, dimensions, persist, teardrops};
 
+pub(crate) mod offsets;
 mod text_box;
 mod view;
 pub use text_box::{Clip, TextBox};
@@ -23,13 +24,14 @@ pub enum Tab {
     Stacks,
     Dimensions,
     Teardrops,
+    Zones,
     Severity,
     Rules,
 }
 impl Tab {
-    pub const ALL: [Self; 10] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Stacks, Self::Dimensions, Self::Teardrops, Self::Severity, Self::Rules];
+    pub const ALL: [Self; 11] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Stacks, Self::Dimensions, Self::Teardrops, Self::Zones, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Microvia Stacks", "Dimensions", "Teardrops", "Zones", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 
@@ -52,6 +54,8 @@ pub enum Table {
     Name,
     /// Teardrops of each kind.
     Drop,
+    /// Where the pattern of a fill starts on each copper layer.
+    Offset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,6 +85,8 @@ pub enum Kind {
     Size,
     /// A length that may be zero.
     Length,
+    /// A length to either side.
+    Shift,
     Count,
     Number,
     /// A share, stored as a part of one.
@@ -138,6 +144,7 @@ const DROP: &[Column] = &[
     col("prefer_zone", "Prefer zone", YES),
     col("curved", "Curved", YES),
 ];
+const OFFSET: &[Column] = &[col("", "Copper layer", Text), col("x", "Offset X", Shift), col("y", "Offset Y", Shift)];
 const PATTERN: &[Column] = &[col("pattern", "Nets named", Text), col("netclass", "Net class", Text)];
 const TRACK: &[Column] = &[col("", "Track width", Size)];
 const VIA: &[Column] = &[col("diameter", "Via size", Size), col("drill", "Via hole", Size)];
@@ -226,6 +233,7 @@ impl Table {
             Self::Stack => STACK,
             Self::Name => NAME,
             Self::Drop => DROP,
+            Self::Offset => OFFSET,
             Self::Drc | Self::Erc => &[],
         }
     }
@@ -244,7 +252,7 @@ impl Table {
             Self::Erc => "/erc/rule_severities",
             Self::Dimension => "/board/design_settings/defaults",
             Self::Limit => "/board/design_settings/rules",
-            Self::Layer | Self::Board | Self::Name | Self::Drop => "",
+            Self::Layer | Self::Board | Self::Name | Self::Drop | Self::Offset => "",
         }
     }
     /// The first entry of the size lists stands for "from the net class" and is not shown.
@@ -306,6 +314,8 @@ pub struct BoardSetup {
     project_file: Source,
     rules_was: String,
     rules_file: Source,
+    /// That of the board's file.
+    version: Option<i64>,
     /// `general`, `layers` and `setup`.
     board: Vec<Sexpr>,
     board_was: Vec<Sexpr>,
@@ -338,6 +348,7 @@ impl BoardSetup {
             rules: TextBox::lines(rules.clone()),
             rules_was: rules,
             rules_file,
+            version: version_of(doc.path()),
             board_was: board.clone(),
             board,
             ..Self::default()
@@ -403,6 +414,7 @@ impl BoardSetup {
             Table::Name => self.part("layers").items().len() - 1,
             Table::Limit => LIMIT.len(),
             Table::Drop => teardrops::TARGETS.len(),
+            Table::Offset => self.copper().len(),
             Table::Dimension => DIMENSION.len(),
             Table::Drc => self.checks[0].len(),
             Table::Erc => self.checks[1].len(),
@@ -420,7 +432,7 @@ impl BoardSetup {
     }
     fn json_at(&self, Cell(table, row, column): Cell) -> Option<&Value> {
         match table {
-            Table::Layer | Table::Board | Table::Name | Table::Drop => None,
+            Table::Layer | Table::Board | Table::Name | Table::Drop | Table::Offset => None,
             Table::Limit => self.project.pointer(&self.limit_path(LIMIT[row].key)),
             Table::Drc => self.project.pointer(table.path())?.get(self.stored(table.path(), self.check_name(table, row))),
             Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
@@ -465,6 +477,11 @@ impl BoardSetup {
                 _ => teardrops::TARGETS[cell.1].1.into(),
             });
         }
+        if let Table::Offset = cell.0 {
+            let layer = self.copper().get(cell.1)?.clone();
+            let by = self.part("setup").get("zone_defaults").and_then(|d| offsets::of(d, &layer));
+            return Some(if cell.2 == 0 { layer } else { by.and_then(|xy| xy.num(cell.2 - 1)).map_or("0".into(), plain) });
+        }
         if let Table::Name = cell.0 {
             // `(0 "F.Cu" signal "Top")`
             return self.part("layers").items().get(cell.1 + 1)?.items().get(cell.2 + 1).map(Sexpr::text);
@@ -482,7 +499,7 @@ impl BoardSetup {
     pub fn text(&self, cell: Cell) -> String {
         let raw = self.raw(cell).unwrap_or_default();
         match (kind_of(cell), raw.parse::<f64>()) {
-            (Size | Length, Ok(v)) if self.mils => trim(format!("{:.3}", v / 0.0254)),
+            (Size | Length | Shift, Ok(v)) if self.mils => trim(format!("{:.3}", v / 0.0254)),
             _ => raw,
         }
     }
@@ -492,6 +509,7 @@ impl BoardSetup {
             // KiCad finds the default class by its name.
             Cell(Table::Class, row, 0) => !self.is_default(row),
             Cell(Table::Layer, ..) => self.layer_has(cell),
+            Cell(Table::Offset, _, 0) => false,
             // A track's have no zone to prefer, and a fillet has one stem.
             Cell(Table::Drop, row, column) => !matches!((row, DROP[column].key), (_, "") | (teardrops::TRACK.., "prefer_zone") | (teardrops::JUNCTION, "two_tracks")),
             Cell(Table::Name, row, column) => column == 2 || column == 1 && self.text(Cell(Table::Name, row, 0)).ends_with(".Cu"),
@@ -532,6 +550,9 @@ impl BoardSetup {
         };
         if table == Table::Name {
             return self.name_layer(row, column, value);
+        }
+        if table == Table::Offset {
+            return self.set_offset(row, column - 1, value.and_then(|v| v.parse().ok()).unwrap_or(0.));
         }
         if table == Table::Drop {
             return self.set_teardrop(row, DROP[column].key, &value.unwrap_or_default());
@@ -630,12 +651,26 @@ impl BoardSetup {
         style.put_in_project(&mut self.project, target);
         Ok(())
     }
+    fn set_offset(&mut self, row: usize, axis: usize, v: f64) -> Result<(), String> {
+        if self.version.is_some_and(|v| v < offsets::SINCE) {
+            return Err(offsets::OLDER.into());
+        }
+        let layer = self.copper()[row].clone();
+        let setup = self.part_mut("setup");
+        let mut all = setup.get("zone_defaults").cloned().unwrap_or_else(|| list("zone_defaults", []));
+        let mut by = [0, 1].map(|i| offsets::of(&all, &layer).and_then(|xy| xy.num(i)).unwrap_or(0.));
+        by[axis] = v;
+        offsets::set(&mut all, &layer, (by != [0.; 2]).then_some(by), <[Sexpr]>::len);
+        put_defaults(setup, all);
+        Ok(())
+    }
     /// In mm for lengths. A unit may be written behind the figure.
     fn number(&self, typed: &str, kind: Kind) -> Result<f64, String> {
-        let length = matches!(kind, Size | Length);
+        let length = matches!(kind, Size | Length | Shift);
         let v = self.figure(typed, kind)?;
         match kind {
-            _ if v < 0. => Err("This cannot be below zero".into()),
+            Shift if v.abs() > 1000. => Err("That is more than a metre".into()),
+            _ if v < 0. && kind != Shift => Err("This cannot be below zero".into()),
             Size if v < 1e-6 => Err("This must be above zero".into()),
             _ if length && v > 1000. => Err("That is more than a metre".into()),
             Count if v.fract() != 0. || v > 1000. => Err("This is a whole number".into()),
@@ -643,7 +678,7 @@ impl BoardSetup {
         }
     }
     fn figure(&self, typed: &str, kind: Kind) -> Result<f64, String> {
-        let length = matches!(kind, Size | Length);
+        let length = matches!(kind, Size | Length | Shift);
         let lower = typed.to_lowercase();
         let units = [("mils", 0.0254), ("mil", 0.0254), ("um", 1e-3), ("µm", 1e-3), ("mm", 1.), ("in", 25.4), ("\"", 25.4)];
         let unit = units.iter().find_map(|(u, k)| lower.strip_suffix(u).map(|n| (n.trim_end(), *k)));
@@ -984,6 +1019,10 @@ impl BoardSetup {
         } else {
             layers.retain(|n| !gone.contains(&n.arg(0)));
         }
+        if let Some(mut all) = self.part("setup").get("zone_defaults").cloned() {
+            gone.iter().for_each(|l| offsets::set(&mut all, l, None, <[Sexpr]>::len));
+            put_defaults(self.part_mut("setup"), all);
+        }
         let Some(stackup) = self.part_mut("setup").get_mut("stackup") else { return Ok(()) };
         let rows = stackup.items_mut();
         if more {
@@ -1235,6 +1274,25 @@ pub fn sizes(board: &Path, setting: &str) -> Vec<Vec<f64>> {
     all.iter().filter_map(of).filter(|s| s.iter().all(|v| *v > 0.)).collect()
 }
 
+fn version_of(board: &Path) -> Option<i64> {
+    use std::io::Read;
+    let mut head = vec![];
+    std::fs::File::open(board).ok()?.take(1000).read_to_end(&mut head).ok()?;
+    String::from_utf8_lossy(&head).split_once("(version")?.1.split(')').next()?.trim().parse().ok()
+}
+/// Puts these where KiCad has them in `setup`, or nothing when they say nothing.
+fn put_defaults(setup: &mut Sexpr, all: Sexpr) {
+    let items = setup.items_mut();
+    let was = items.iter().position(|n| n.key() == "zone_defaults");
+    if let Some(at) = was {
+        items.remove(at);
+    }
+    if all.items().len() > 1 {
+        let after = |n: &Sexpr| matches!(n.key(), "aux_axis_origin" | "grid_origin" | "pcbplotparams");
+        let at = was.or_else(|| items.iter().position(after)).unwrap_or(items.len());
+        items.insert(at, all);
+    }
+}
 fn copper_row(name: &str) -> Sexpr {
     Sexpr::List(vec![atom("layer"), quote(name), list("type", [quote("copper")]), list("thickness", [atom("0.035")])])
 }

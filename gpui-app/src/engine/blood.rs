@@ -65,6 +65,8 @@ mod stackup_table;
 pub mod statistics;
 #[path = "pads.rs"]
 pub mod pads;
+#[path = "pad_pieces.rs"]
+mod pad_pieces;
 #[path = "padstack.rs"]
 pub mod padstack;
 #[path = "teardrops.rs"]
@@ -79,6 +81,8 @@ pub(crate) mod ellipses;
 pub mod pivots;
 #[path = "sheet_drag.rs"]
 pub mod sheet_drag;
+#[path = "sheet_pin_slide.rs"]
+pub mod sheet_pin_slide;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]
@@ -91,6 +95,8 @@ pub mod via_stacks;
 pub mod outset;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
+#[path = "zone_settings.rs"]
+mod zone_settings;
 #[path = "zone_shapes.rs"]
 pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
@@ -128,6 +134,8 @@ mod sheet_rule_area;
 pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
+#[path = "sheet_fields.rs"]
+mod sheet_fields;
 #[path = "sheet_settings.rs"]
 pub(crate) mod sheet_settings;
 #[path = "autoplace.rs"]
@@ -962,9 +970,11 @@ impl Doc {
         }
     }
 
-    fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
+    pub(super) fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
         let project = self.copy().0.to_owned();
-        let config: Value = fs::read(self.folder.join(format!("{project}.kicad_pro"))).ok()
+        let pro_file = self.project_file();
+        let pro_dir = pro_file.parent().unwrap_or(&self.folder);
+        let config: Value = fs::read(&pro_file).ok()
             .and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         let key = if schematic { "schematic" } else { "pcbnew" };
         let name = config[key]["page_layout_descr_file"].as_str().unwrap_or_default();
@@ -977,7 +987,7 @@ impl Doc {
                 Some(reply["worksheet"].as_str()?.to_string())
             })
         } else {
-            let path = self.folder.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
+            let path = pro_dir.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
             path.extension().is_some_and(|x| x=="kicad_wks").then(||fs::read_to_string(path).ok()).flatten()
         };
         let template = source.and_then(|src| sexpr::parse(&src).ok())
@@ -1434,8 +1444,12 @@ impl Session for Doc {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
             return Ok(false);
         }
+        let project_changed = self.place.project_file != place.project_file;
         self.place = place;
-        if !self.placed.get() {
+        if project_changed {
+            self.layout = None;
+        }
+        if !project_changed && !self.placed.get() {
             return Ok(false);
         }
         self.refresh().map(|()| true)
@@ -1859,6 +1873,9 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn pad_place(&self, id: u64) -> R<(u64, usize)> {
+        Doc::pad_place(self, id)
+    }
     fn whole_stacks(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::whole_stacks(self, ids)
     }
@@ -1932,6 +1949,9 @@ impl Session for Doc {
     }
     fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
         Doc::copy_out(self, ids, from)
+    }
+    fn said(&mut self, ids: &[u64]) -> R<String> {
+        Doc::said(self, ids)
     }
     fn render(&mut self) -> R<Vec<u8>> {
         self.written_out()
@@ -2136,7 +2156,10 @@ impl Session for Doc {
         }
         if let Some(mut batch) = self.rewrite(edit)? {
             let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
-            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. });
+            // A field is written with its symbol, but no pin goes anywhere.
+            let ids = crate::editors::shared::touches(edit).0;
+            let fields = !ids.is_empty() && ids.iter().all(|id| pieces::is_sheet_field(*id));
+            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
@@ -2238,7 +2261,13 @@ impl Session for Doc {
         self.try_properties(id, changes)
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
+        if pieces::is_pad(id) {
+            return self.pad_properties(id);
+        }
         let t = self.raw(id)?;
+        if pieces::is_sheet_field(id) {
+            return self.field_properties(id);
+        }
         if pieces::is_piece(id) && self.kind == KB_DOC_SCHEMATIC {
             let say = |k: &str, v: &str| (k.to_owned(), v.to_owned(), false);
             let place = [say("X", &mm(t.at_x).to_string()), say("Y", &mm(t.at_y).to_string())];

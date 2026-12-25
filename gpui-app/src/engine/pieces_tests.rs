@@ -58,7 +58,7 @@ fn a_text_is_picked_moved_turned_and_deleted_by_itself() {
         let on = scene.bounds_of(&[words]).unwrap();
         let hits: Vec<Vec<u64>> = [[on[0], on[1]], [on[0], on[3]], [on[2], on[1]], [on[2], on[3]], [(on[0] + on[2]) / 2., (on[1] + on[3]) / 2.]].map(|p| doc.hits_seen(p, 0.6, &scene).unwrap()).into();
         assert!(hits.iter().any(|h| h.starts_with(&[words, part])), "{hits:?}");
-        assert_eq!(doc.hits_seen([40., 50.], 0.1, &scene).unwrap().first(), Some(&part));
+        assert!(matches!(doc.hits_seen([40., 50.], 0.1, &scene).unwrap()[..], [pad, whole, ..] if is_pad(pad) && whole == part));
 
         // Together with something else, in one step.
         doc.apply(&Edit::Move { ids: vec![words, line], delta: [2., -3.] }).unwrap();
@@ -105,7 +105,7 @@ fn a_text_is_picked_moved_turned_and_deleted_by_itself() {
         for edit in [Edit::Duplicate { ids: vec![words], delta: [1., 1.], numbers: None }, Edit::Convert { ids: vec![words], to: Form::Lines, layer: "F.SilkS".into(), keep: false, around: None }] {
             assert!(doc.apply(&edit).is_err());
         }
-        assert!(doc.copy_out(&[words], [0., 0.]).is_err() && doc.text().unwrap() == before);
+        assert!(doc.text().unwrap() == before);
         // What holds its footprint holds the text too.
         doc.apply(&Edit::SetProperty { id: part, key: "Locked".into(), value: "yes".into() }).unwrap();
         assert!(doc.kind(words).unwrap().1 && doc.kind(part).unwrap().1);
@@ -125,7 +125,7 @@ fn a_text_box_stays_with_its_footprint() {
     std::fs::write(&file, text).unwrap();
     let mut doc = Document::open(&file).unwrap();
     let scene = doc.scene().unwrap();
-    let mut picked: Vec<String> = scene.pieces.iter().map(|p| doc.uuid(p.1).unwrap()).collect();
+    let mut picked: Vec<String> = scene.pieces.iter().filter(|p| !is_pad(p.1)).map(|p| doc.uuid(p.1).unwrap()).collect();
     picked.sort();
     picked.dedup();
     assert_eq!(picked.iter().map(|u| &u[35..]).collect::<Vec<_>>(), ["2", "3", "4"]);

@@ -34,7 +34,7 @@ impl KicadBloodPane {
             return Err("This works on boards. On a schematic, change the Footprint field".into());
         }
         let sheet = self.sheet()?;
-        let mut ids: Vec<u64> = sheet.tools.selection.iter().copied().chain(sheet.children.iter().map(|c| c.parent)).collect();
+        let mut ids = sheet.whole_parts();
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|&id| sheet.doc.kind(id).is_ok_and(|k| k.0 == "footprint"));
