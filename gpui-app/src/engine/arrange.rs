@@ -45,33 +45,10 @@ fn position(n: &Sexpr) -> Option<XY> {
     let three = || Some(centre(n.xy("start")?, n.xy("mid")?, n.xy("end")?));
     // The first corner of an outline. One of arcs starts with the first arc's start.
     let corner = |n: &Sexpr| n.get("pts").and_then(|p| p.items().get(1)?.xy("start").or_else(|| p.xy("xy")));
-    own.or_else(three).or_else(|| n.xy("start")).or_else(|| corner(n)).or_else(|| corner(n.get("polygon")?))
-}
-
-/// A rectangle as the outline that KiCad makes of it before turning it by other than quarters.
-fn outline(n: &mut Sexpr) -> Option<()> {
-    let (a, b) = (n.xy("start")?, n.xy("end")?);
-    let (x0, y0, x1, y1) = (a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1]));
-    let r = n.get("radius").and_then(|r| r.num(0)).unwrap_or(0.).min((x1 - x0) / 2.).min((y1 - y0) / 2.);
-    let mut points: Vec<XY> = vec![];
-    if r > 0. {
-        // Near enough that no line is more than 5 um inside its arc.
-        let steps = (std::f64::consts::FRAC_PI_2 / (2. * (1. - (0.005 / r).min(0.5)).acos())).ceil().max(1.) as usize;
-        for (k, (cx, cy)) in [(x0 + r, y0 + r), (x1 - r, y0 + r), (x1 - r, y1 - r), (x0 + r, y1 - r)].into_iter().enumerate() {
-            for i in 0..=steps {
-                let turn = std::f64::consts::FRAC_PI_2 * (k as f64 + 2. + i as f64 / steps as f64);
-                points.push([cx + r * turn.cos(), cy + r * turn.sin()]);
-            }
-        }
-    } else {
-        points = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    }
-    let items = n.items_mut();
-    items.retain(|c| !matches!(c.key(), "end" | "radius"));
-    let at = items.iter().position(|c| c.key() == "start")?;
-    items[at] = list("pts", points.into_iter().map(|p| list("xy", p.map(num))));
-    items[0] = crate::editors::sexpr::atom("gr_poly");
-    Some(())
+    own.or_else(three).or_else(|| n.xy("start")).or_else(|| corner(n)).or_else(|| corner(n.get("polygon")?)).or_else(|| {
+        let cell = n.at(&["cells", "table_cell"])?;
+        cell.xy("start").or_else(|| corner(cell))
+    })
 }
 
 /// `C7` as `C` and 7. KiCad counts a name without a number from 1.
@@ -136,14 +113,6 @@ impl Doc {
                     return Err("Copy the group's items, not the group".into());
                 }
                 let at = position(&n).ok_or("One of the items has no position")?;
-                let quarter = units(place.degrees)? % 90_000_000 == 0;
-                let shaped = !quarter && n.key() == "gr_rect";
-                if shaped {
-                    outline(&mut n).ok_or("A rectangle has no corners")?;
-                }
-                if !quarter && matches!(n.key(), "gr_text_box" | "dimension" | "table") {
-                    return Err("Text boxes, dimensions and tables only turn by 90 degrees".into());
-                }
                 if copy {
                     placement::renew(&mut n);
                     if n.key() == "footprint" {
@@ -172,7 +141,7 @@ impl Doc {
                     }
                 }
                 places.push((key, at, place, pictured));
-                if copy || shaped || pictured {
+                if copy || pictured {
                     batch.put.push(n);
                 }
             }
@@ -312,20 +281,9 @@ mod tests {
         assert_eq!(at("(arc (start 1 0) (mid 0 1) (end -1 0))"), [0., 0.]);
         assert_eq!(at("(gr_poly (pts (xy 7 8) (xy 9 9)))"), [7., 8.]);
         assert_eq!(at("(zone (polygon (pts (arc (start 5 5) (mid 6 6) (end 7 5)) (xy 9 9))) (filled_polygon (pts (xy 0 0))))"), [5., 5.]);
-    }
-    #[test]
-    fn a_rectangle_becomes_an_outline() {
-        let turned = |text: &str| {
-            let mut n = sexpr::parse(text).unwrap();
-            outline(&mut n).unwrap();
-            n
-        };
-        let n = turned(r#"(gr_rect (start 4 3) (end 0 0) (stroke (width 0.1)) (layer "F.SilkS"))"#);
-        assert_eq!(n.compact(), r#"(gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 3) (xy 0 3)) (stroke (width 0.1)) (layer "F.SilkS"))"#);
-        let n = turned("(gr_rect (start 0 0) (end 4 3) (radius 1))");
-        let points: Vec<XY> = n.get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
-        assert!(points.len() > 12 && points.iter().all(|p| (0. ..=4.).contains(&p[0]) && (0. ..=3.).contains(&p[1])));
-        assert!(n.get("radius").is_none() && n.get("end").is_none());
+        // A table goes by the first corner of its first cell, turned or not.
+        assert_eq!(at("(table (column_widths 4) (cells (table_cell \"A\" (start 2 3) (end 6 5)) (table_cell \"B\" (start 6 3) (end 9 5))))"), [2., 3.]);
+        assert_eq!(at("(table (cells (table_cell \"A\" (pts (xy 4 5) (xy 7 6) (xy 6 8) (xy 3 7)) (angle 20))))"), [4., 5.]);
     }
     #[test]
     fn copies_take_the_next_free_names() {
