@@ -5,6 +5,7 @@ use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
 use super::multiboard_view::{MultiBoardEvent, MultiBoardView, same_place};
 use super::pane::KicadBloodPane;
+use super::pcb_calculator::PcbCalculatorView;
 use crate::theme::Theme;
 use crate::ui::icons::{self, Icon};
 use gpui::{prelude::*, *};
@@ -97,6 +98,37 @@ impl Guest for Entity<GerbView> {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+}
+impl Guest for Entity<PcbCalculatorView> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, _: &App) -> PathBuf {
+        PathBuf::from("PCB Calculator")
+    }
+    fn unsaved(&self, _: &App) -> bool {
+        false
+    }
+    fn save(&self, _: &mut App) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    fn hide(&self, _: &mut App) {}
+}
+
+pub(super) fn calculator_guest(theme: Theme, cx: &mut Context<KicadBloodPane>) -> Rc<dyn Guest> {
+    let view = cx.new(PcbCalculatorView::new);
+    view.update(cx, |v, cx| v.set_theme(theme, cx));
+    cx.observe(&view, |_, _, cx| cx.notify()).detach();
+    Rc::new(view)
 }
 
 /// Whether a file is shown by a guest and not by an editor of ours.

@@ -186,6 +186,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         ),
         CommandEntry::new("tools.update_schematic", "Update Schematic from PCB (Back-Annotate)", "Tools", ""),
         CommandEntry::new("tools.spice", "SPICE Simulator — Run ngspice Circuit Simulation", "Tools", ""),
+        CommandEntry::new("tools.pcb_calculator", "PCB Calculator — Track Width, Impedance, Via, Spacing, RF", "Tools", ""),
         CommandEntry::new("file.page_settings", "Page Settings — Paper and Title Block", "File", ""),
         CommandEntry::new("file.editing_options", "Editing Options: Rotation Step, Flip Direction, Wire Starting", "File", ""),
         CommandEntry::new("file.board_setup", "Board Setup: Stackup, Net Classes, Constraints, Custom Rules", "File", ""),
@@ -480,6 +481,7 @@ fn command_icon(id: &str) -> Icon {
         "tools.update_pcb" => Icon::UpdatePcb,
         "tools.update_schematic" => Icon::UpdateSchematic,
         "tools.spice" => Icon::Simulate,
+        "tools.pcb_calculator" => Icon::Rules,
         "edit.replace" | "edit.change_symbol" | "tools.update_symbols" | "edit.change_footprint" | "tools.update_footprints" => Icon::Replace,
         "align.left"
         | "align.right"

@@ -3558,6 +3558,15 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::Calculator) => {
+                        self.refocus = false;
+                        let guest = crate::editors::split::calculator_guest(self.theme, cx);
+                        self.group.put(self.id(), false, crate::editors::split::Leaf::Guest(guest), cx);
+                        let (group, shown) = (self.group.clone(), self.group.active.get());
+                        window.defer(cx, move |window, cx| group.focus(shown, window, cx));
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Statistics) => {
                         let opened = self.open_statistics(cx);
                         self.say(opened);
@@ -4534,6 +4543,7 @@ enum Entry {
     Fields,
     Assign,
     OlderVersion,
+    Calculator,
     Statistics,
     Bulk(bulk::Kind),
     Variables,
@@ -4564,6 +4574,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
         "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
+        "tools.pcb_calculator" => return Some(Calculator),
         "edit.sheet_page" => return Some(SheetPage),
         "file.print" => Command::Print,
         "file.export" => Command::Export,
