@@ -317,3 +317,30 @@ fn teardrops_have_kicads_limits_and_stay_shares_in_the_project() {
     assert_eq!(saved["net_settings"], project()["net_settings"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_stack_is_saved_only_when_its_hole_fits() {
+    let (dir, mut doc, mut s) = board(project());
+    let cell = |column| Cell(Table::Stack, 0, column);
+    s.act(Action::Add(Table::Stack), &mut doc);
+    s.entries_mut(Table::Stack)[0]["use_netclass"] = json!(false);
+    assert_eq!(put(&mut s, &mut doc, cell(6), "0.3"), None);
+    assert_eq!(put(&mut s, &mut doc, cell(7), "0.4"), None);
+    s.act(Action::Save, &mut doc);
+    assert!(s.is_open && s.tab == Tab::Stacks && s.error.as_deref().unwrap().contains("does not fit"), "{:?}", s.error);
+    // Without a size of its own there is nothing to compare, nor with the sizes of the class.
+    assert_eq!(put(&mut s, &mut doc, cell(6), "0"), None);
+    assert!(s.wrong().is_none());
+    assert_eq!(put(&mut s, &mut doc, cell(6), "0.3"), None);
+    assert!(s.wrong().is_some());
+    s.entries_mut(Table::Stack)[0]["use_netclass"] = json!(true);
+    assert!(s.wrong().is_none());
+    s.entries_mut(Table::Stack)[0]["use_netclass"] = json!(false);
+    assert_eq!(put(&mut s, &mut doc, cell(7), "0.1"), None);
+    s.act(Action::Save, &mut doc);
+    assert!(!s.is_open, "{:?}", s.error);
+    let saved = crate::editors::via_stacks::Stack::presets(&dir.join("a.kicad_pcb"));
+    assert_eq!(saved.iter().map(|s| (s.size, s.drill, s.by_class)).collect::<Vec<_>>(), [(0.3, 0.1, false)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

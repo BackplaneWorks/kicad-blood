@@ -146,7 +146,7 @@ impl KicadBloodPane {
         }
         // The one chosen last, or the only one that starts or ends here.
         let here: Vec<&Stack> = presets.iter().filter(|s| s.ends.contains(&now)).collect();
-        let chosen = here.iter().find(|s| s.preset == self.stack_kept).or(here.first().filter(|_| here.len() == 1));
+        let chosen = here.iter().find(|s| s.named(&self.stack_kept)).or(here.first().filter(|_| here.len() == 1));
         match (chosen, here.len()) {
             (Some(stack), _) => self.stack_through((*stack).clone(), raw, at),
             (None, 0) => Err(format!("The track is on {now}. No microvia stack in Board Setup starts or ends there")),
@@ -167,7 +167,7 @@ impl KicadBloodPane {
         error.map_or(Ok(()), Err)
     }
     pub(in super::super) fn stack_answer(&mut self, routed: Option<(XY, XY)>, name: &str) -> Result<(), String> {
-        let stack = self.board_presets()?.into_iter().find(|s| s.preset.eq_ignore_ascii_case(name)).ok_or_else(|| format!("Board Setup has no microvia stack {name}"))?;
+        let stack = self.board_presets()?.into_iter().find(|s| s.named(name)).ok_or_else(|| format!("Board Setup has no microvia stack {name}"))?;
         match routed {
             Some((raw, at)) => self.stack_through(stack, raw, at),
             None => self.stack_in_hand(stack),

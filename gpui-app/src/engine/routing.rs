@@ -315,7 +315,7 @@ impl Doc {
         let mut out = vec![];
         for s in found["displaced"].as_array().ok_or("Invalid shove")?.iter().chain(reshaped(found)) {
             let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
-            let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
+            let layer = self.layers.iter().find(|l| l.copper && (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
             let layer = layer.ok_or("Invalid shove layer")?;
             let width = mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?);
             let (from, to) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
@@ -454,14 +454,15 @@ impl Doc {
                 put.push(via);
                 continue;
             }
-            let layer = self.layers.iter().find(|l| (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
+            let layer = self.layers.iter().find(|l| l.copper && (0..64).contains(&l.id) && bits & (1 << l.id) != 0);
             let layer = layer.ok_or("Invalid shove layer")?.name.clone();
             like.retain(|(_, n)| {
                 n.key() == "segment"
-                    && n.get("layer").is_some_and(|l| l.arg(0) == layer)
+                    && super::exposed::copper(n).is_some_and(|l| l == layer)
                     && n.get("width").and_then(|w| w.num(0)).is_some_and(|w| (w - width).abs() < 2e-6)
             });
-            let mut track = like.first().ok_or("Blood pushed an unknown track")?.1.clone();
+            // Of several the one that ran nearest: the solder mask may be open over some of them.
+            let mut track = super::exposed::nearest([a, b], like.iter().map(|l| &l.1)).ok_or("Blood pushed an unknown track")?.clone();
             for (key, value) in [("start", place("start", a)), ("end", place("end", b))] {
                 *track.get_mut(key).ok_or("A track without ends")? = value;
             }

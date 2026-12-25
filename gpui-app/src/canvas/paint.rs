@@ -875,7 +875,8 @@ fn off(p: XY, a: XY, b: XY) -> f64 {
 fn disk([x, y]: XY, r: f64) -> Vec<XY> {
     // Few corners for a dot, as large as the circle: one with less in it looks fainter. Off by 0.11 pixels at most.
     let (n, r) = match r {
-        _ if r < 0.75 => (6, r * 1.0996),
+        _ if r < 0.434 => (4, r * 1.2533),
+        _ if r < 1.1 => (6, r * 1.0996),
         _ if r < 2. => (8, r * 1.0539),
         _ => (segments(r), r),
     };
@@ -1704,7 +1705,7 @@ fn dots_and_round_ends_keep_their_size() {
         assert!((0..v.len()).all(|i| turn(v[i], v[(i + 1) % v.len()], v[(i + 2) % v.len()]) > -1e-9));
         v[1..].windows(2).map(|w| turn(v[0], w[0], w[1])).sum::<f64>() * 0.5
     };
-    for r in [0.2, 0.74, 0.76, 1.4, 1.99] {
+    for r in [0.2, 0.4339, 0.434, 0.439, 1.0999, 1.1, 1.9999] {
         let dot = disk([50., 50.], r);
         assert!((area(&dot) / (PI * r * r) - 1.).abs() < 1e-3 && dot.len() <= 8, "{r}");
         assert!(dot.iter().all(|p| (p[0] - 50.).hypot(p[1] - 50.) < r + 0.11));
@@ -1723,7 +1724,7 @@ fn dots_and_round_ends_keep_their_size() {
         batch.flush();
         batch.vertices()
     };
-    assert_eq!((drawn(vec![[5., 5.]], 1.), drawn(vec![[5., 5.]], 2.), drawn(vec![], 2.)), (12, 18, 0));
+    assert_eq!((drawn(vec![[5., 5.]], 1.), drawn(vec![[5., 5.]], 3.), drawn(vec![], 2.)), (12, 18, 0));
     assert_eq!(drawn(vec![[0., 0.], [0.05, 0.], [3., 0.]], 1.), 6);
     assert_eq!(drawn(vec![[0., 0.], [3., 0.], [1., 0.]], 1.), 12, "a line back over itself");
     assert_eq!(drawn(vec![[0., 0.], [3., 0.], [3., 3.], [0., 0.]], 1.), 18);

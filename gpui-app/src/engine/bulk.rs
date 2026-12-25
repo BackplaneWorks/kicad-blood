@@ -100,7 +100,14 @@ pub struct NetSizes {
 /// The names of the layers with others in their place. `F&B.Cu` and `*.Cu` stand for several.
 /// False when nothing changed.
 fn swap(n: &mut Sexpr, to: &BTreeMap<String, String>, copper: &[String]) -> bool {
-    let via = n.key() == "via";
+    let (via, open) = (n.key() == "via", super::exposed::is_open(n) && matches!(n.key(), "segment" | "arc"));
+    if open {
+        // The mask over it goes along with its copper.
+        let Some(new) = super::exposed::copper(n).and_then(|l| to.get(&l).filter(|t| **t != l)) else { return false };
+        let margin = super::exposed::margin(n);
+        super::exposed::lay(n, new, true, margin);
+        return true;
+    }
     let Sexpr::List(items) = n else { return false };
     let mut changed = false;
     for c in items.iter_mut() {

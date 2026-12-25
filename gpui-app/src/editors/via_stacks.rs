@@ -13,6 +13,8 @@ pub const TYPE: &str = "via_stack";
 pub const PRESETS: &str = "/board/design_settings/via_stack_presets";
 /// The most that KiCad takes for the distance between two steps, in mm.
 pub const FARTHEST: f64 = 25.;
+/// The longest that KiCad counts, in mm.
+const LONGEST: f64 = i32::MAX as f64 / 1e6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
@@ -42,6 +44,10 @@ pub struct Stack {
 fn away(a: XY, b: XY) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
+fn is_copper(layer: &str) -> bool {
+    let inner = || layer.strip_prefix("In")?.strip_suffix(".Cu")?.parse::<u8>().ok();
+    layer == "F.Cu" || layer == "B.Cu" || inner().is_some_and(|n| (1..=30).contains(&n) && layer == format!("In{n}.Cu"))
+}
 fn nm(p: XY) -> XY {
     p.map(|v| (v * 1e6).round() / 1e6)
 }
@@ -65,26 +71,43 @@ impl Default for Stack {
 }
 
 impl Stack {
+    /// As KiCad takes an entry: what is missing or no use is as in a new preset.
     fn of_preset(v: &Value) -> Option<Self> {
-        let word = |k: &str| v[k].as_str().map(str::to_owned);
-        let (yes, size) = (|k: &str| v[k].as_bool().unwrap_or(false), |k: &str| v[k].as_f64().unwrap_or(0.).max(0.));
+        let new = Self::default();
+        let copper = |k: &str, other: &str| v[k].as_str().filter(|l| is_copper(l)).unwrap_or(other).to_owned();
+        let yes = |k: &str, other: bool| v[k].as_bool().unwrap_or(other);
+        let size = |k: &str| v[k].as_f64().filter(|v| (0. ..=LONGEST).contains(v)).unwrap_or(0.);
         Some(Self {
-            preset: word("name").filter(|n| !n.is_empty())?,
-            ends: [word("start_layer")?, word("end_layer")?],
-            staggered: yes("staggered"),
-            by_class: yes("use_netclass"),
+            preset: v["name"].as_str().filter(|n| !n.is_empty())?.to_owned(),
+            ends: [copper("start_layer", &new.ends[0]), copper("end_layer", &new.ends[1])],
+            staggered: yes("staggered", new.staggered),
+            by_class: yes("use_netclass", new.by_class),
             size: size("via_size"),
             drill: size("via_drill"),
-            filled: v["filled"].as_bool().unwrap_or(true),
-            capped: yes("capped"),
-            pitch: size("pitch"),
+            filled: yes("filled", new.filled),
+            capped: yes("capped", new.capped),
+            pitch: v["pitch"].as_f64().unwrap_or(0.).clamp(0., FARTHEST),
             hops: vec![],
         })
+    }
+    /// Of several with one name only the first counts, however it is written.
+    fn of_presets(all: &[Value]) -> Vec<Self> {
+        let mut out: Vec<Self> = vec![];
+        for s in all.iter().filter_map(Self::of_preset) {
+            if !out.iter().any(|o| o.named(&s.preset)) {
+                out.push(s);
+            }
+        }
+        out
+    }
+    /// Whether this is the preset of that name. Capitals make no difference, as in KiCad.
+    pub fn named(&self, name: &str) -> bool {
+        self.preset.to_lowercase() == name.to_lowercase()
     }
     /// The presets in the project of this board.
     pub fn presets(board: &std::path::Path) -> Vec<Self> {
         let project = std::fs::read(board.with_extension("kicad_pro")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        project.as_ref().and_then(|p| p.pointer(PRESETS)).and_then(Value::as_array).map_or(vec![], |all| all.iter().filter_map(Self::of_preset).collect())
+        project.as_ref().and_then(|p| p.pointer(PRESETS)).and_then(Value::as_array).map_or(vec![], |all| Self::of_presets(all))
     }
     /// The same with a size of its own where it has none, and room between its steps.
     #[must_use]
@@ -232,5 +255,23 @@ mod tests {
         let s = Stack { staggered: true, ..Stack::default() }.sized(0.3, 0.1);
         assert_eq!((s.size, s.drill, s.pitch), (0.3, 0.1, 0.6));
         assert!(s.check().is_ok() && Stack { pitch: 26., ..s.clone() }.check().is_err() && Stack { drill: 0.3, ..s }.check().is_err());
+    }
+    #[test]
+    fn presets_are_taken_as_kicad_takes_them() {
+        let all = serde_json::json!([
+            {"name": "HDI", "start_layer": "F.Cu", "end_layer": "In2.Cu", "pitch": 0.4, "via_size": 0.3, "via_drill": 0.1},
+            {"name": "hdi", "start_layer": "F.Cu", "end_layer": "In3.Cu", "pitch": 0.9},
+            {"name": "No end", "start_layer": "B.Cu", "pitch": 99, "via_size": -1, "via_drill": 1e9, "filled": "?"},
+            {"name": "Odd", "start_layer": "F.SilkS", "end_layer": "In31.Cu", "pitch": -3, "filled": false},
+            {"start_layer": "F.Cu"}, 7,
+        ]);
+        let got = Stack::of_presets(all.as_array().unwrap());
+        assert_eq!(got.iter().map(|s| (s.preset.as_str(), [s.ends[0].as_str(), s.ends[1].as_str()], s.pitch, s.filled)).collect::<Vec<_>>(), [
+            ("HDI", ["F.Cu", "In2.Cu"], 0.4, true),
+            ("No end", ["B.Cu", "In1.Cu"], FARTHEST, true),
+            ("Odd", ["F.Cu", "In1.Cu"], 0., false),
+        ]);
+        assert_eq!([got[1].size, got[1].drill], [0., 0.]);
+        assert!(got[0].named("hDi") && !got[0].named("HDI 2"));
     }
 }

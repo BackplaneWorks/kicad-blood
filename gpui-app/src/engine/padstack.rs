@@ -92,8 +92,13 @@ pub(super) fn set_mode(n: &mut Sexpr, to: usize, copper: &[String]) {
 /// After its layers have got the names of the other side: the back's copper is the front's now.
 pub(super) fn turn_over(n: &mut Sexpr) {
     let Some(mut stack) = n.get("padstack").cloned() else { return };
-    let Some(at) = stack.items().iter().position(|l| l.key() == "layer" && l.arg(0) == "F.Cu") else { return };
-    let new = stack.items_mut().remove(at);
+    // An omitted back inherits Inner. A via layer without a size is omitted too.
+    // Keep Inner in the stack as it still supplies the internal layers after flipping.
+    let front = stack.items().iter().position(|l| l.key() == "layer" && l.arg(0) == "F.Cu");
+    let usable = |l: &Sexpr| n.key() == "pad" || l.get("size").is_some();
+    let new = front.map(|at| stack.items_mut().remove(at)).filter(usable)
+        .or_else(|| stack.all("layer").find(|l| l.arg(0) == INNER && usable(l)).cloned());
+    let Some(new) = new else { return };
     // Some files name the front in it as well, which is now the back.
     stack.items_mut().retain(|l| l.key() != "layer" || l.arg(0) != "B.Cu");
     stack.items_mut().push(front_as(n, "B.Cu"));

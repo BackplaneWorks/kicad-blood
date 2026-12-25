@@ -639,3 +639,67 @@ fn what_is_nearby_is_found() {
     // More squares than there are pads: all of them.
     assert_eq!(nearby.about([0, 0, 99 * mm, 99 * mm]), [0, 1, 2, 3]);
 }
+
+/// Tracks that the solder mask leaves open come along with a via, keep their opening and their margin,
+/// and are not taken for the covered ones beside them.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn exposed_tracks_are_dragged_and_pushed_as_they_are() {
+    let id = |n: u32| format!("22222222-2222-4222-8222-2222222222{n:02}");
+    let track = |n: u32, net: &str, a: XY, b: XY, finish: &str| format!(r#"(segment (start {} {}) (end {} {}) (width 0.2) {finish} (net "{net}") (uuid "{}"))"#, a[0], a[1], b[0], b[1], id(n));
+    let (covered, open, tight) = (r#"(layer "F.Cu")"#, r#"(layers "F.Cu" "F.Mask")"#, r#"(layers "F.Cu" "F.Mask") (solder_mask_margin -0.05)"#);
+    let items = [
+        format!(r#"(via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, id(1)),
+        // One line, open at first and covered after.
+        track(2, "A", [10., 10.], [15., 10.], tight),
+        track(3, "A", [15., 10.], [20., 15.], covered),
+        // Two of one net: the covered one comes first in the file, the open one is pushed.
+        track(4, "B", [30., 30.], [40., 30.], covered),
+        track(5, "B", [30., 20.5], [40., 20.5], open),
+        track(6, "C", [33., 20.], [37., 20.], covered),
+    ].concat();
+    let edge = r#"(gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+    let path = std::env::temp_dir().join(format!("open-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {items})"#)).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let of = |doc: &mut Document, net: &str| -> Vec<([XY; 2], bool, Option<f64>)> {
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        tree.all("segment").filter(|n| n.get("net").unwrap().arg(0) == net).map(|n| ([n.xy("start").unwrap(), n.xy("end").unwrap()], exposed::is_open(n), exposed::margin(n))).collect()
+    };
+    let at = |t: &[XY; 2], p: XY| t.iter().any(|q| away(*q, p) < 1e-6);
+    // The via takes its open track along.
+    let via = doc.find(&id(1)).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![via], from: [10., 10.], to: [10., 12.], way: Way::Walk, free: false, alone: false }).unwrap();
+    let now = of(&mut doc, "A");
+    assert!(now.iter().any(|t| at(&t.0, [10., 12.]) && t.1 && t.2 == Some(-0.05)), "{now:?}");
+    assert!(now.iter().any(|t| at(&t.0, [20., 15.]) && !t.1 && t.2.is_none()), "{now:?}");
+    doc.undo().unwrap();
+    // Dragged itself.
+    let own = doc.find(&id(2)).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![own], from: [12., 10.], to: [12., 11.], way: Way::Walk, free: false, alone: false }).unwrap();
+    let now = of(&mut doc, "A");
+    assert!(now.iter().any(|t| at(&t.0, [10., 10.]) && t.1) && now.iter().any(|t| !t.1), "{now:?}");
+    doc.undo().unwrap();
+    // Pushed by its neighbour.
+    let pushes = doc.find(&id(6)).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![pushes], from: [35., 20.], to: [35., 20.3], way: Way::Shove, free: false, alone: false }).unwrap();
+    let now = of(&mut doc, "B");
+    assert!(now.len() > 2, "{now:?}");
+    assert!(now.iter().all(|t| t.1 == (t.0[0][1] < 25.)), "{now:?}");
+    doc.undo().unwrap();
+    // As properties: covered, open, and on another layer.
+    let mut set = |key: &str, value: &str| doc.apply(&Edit::SetProperties { changes: vec![(own, key.into(), value.into())] });
+    set("Layer", "B.Cu").unwrap();
+    set("Soldermask margin", "0.1").unwrap();
+    set("Layer", "In1.Cu").unwrap();
+    assert!(set("Soldermask opening", "yes").is_err());
+    set("Layer", "F.Cu").unwrap();
+    set("Soldermask opening", "yes").unwrap();
+    assert_eq!(of(&mut doc, "A")[0].1, true);
+    for _ in 0..5 {
+        doc.undo().unwrap();
+    }
+    assert!(doc.text().unwrap() == was);
+}

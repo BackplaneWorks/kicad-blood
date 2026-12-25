@@ -90,6 +90,27 @@ fn turned_over_all_of_it_changes_sides() {
     assert_eq!(pad, first);
 }
 
+#[test]
+fn flipping_an_inherited_back_keeps_inner_and_moves_front_to_back() {
+    let mut pad = sexpr::parse(r#"(pad "1" thru_hole rect (at 0 0) (size 2 3) (drill 1) (layers "*.Cu") (padstack (mode front_inner_back) (layer "Inner" (shape oval) (size 1 2))))"#).unwrap();
+    flip_layers(&mut pad, 4);
+    assert_eq!(pad.arg(2), "oval");
+    assert_eq!(pad.get("size").unwrap().compact(), "(size 1 2)");
+    assert_eq!(pad.get("padstack").unwrap().compact(), r#"(padstack (mode front_inner_back) (layer "Inner" (shape oval) (size 1 2)) (layer "B.Cu" (shape rect) (size 2 3)))"#);
+    flip_layers(&mut pad, 4);
+    assert_eq!(pad.arg(2), "rect");
+    assert_eq!(pad.get("size").unwrap().compact(), "(size 2 3)");
+
+    for back in ["", r#"(layer "B.Cu")"#] {
+        let mut via = sexpr::parse(&format!(r#"(via (at 0 0) (size 0.8) (drill 0.3) (layers "F.Cu" "B.Cu") (padstack (mode front_inner_back) (layer "Inner" (size 0.5)) {back}))"#)).unwrap();
+        flip_layers(&mut via, 4);
+        assert_eq!(via.get("size").unwrap().arg(0), "0.5");
+        assert_eq!(via.get("padstack").unwrap().compact(), r#"(padstack (mode front_inner_back) (layer "Inner" (size 0.5)) (layer "B.Cu" (size 0.8)))"#);
+        flip_layers(&mut via, 4);
+        assert_eq!(via.get("size").unwrap().arg(0), "0.8");
+    }
+}
+
 /// `KICAD_TEST_BOARDS`, `:` between them: each kind of change on vias all over the board, saved into
 /// `KICAD_TEST_OUT` for `KiCad` to write again, and undone to the byte.
 #[test]

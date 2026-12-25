@@ -4,6 +4,7 @@
 use super::arc_drag::{Bend, Bent};
 use super::board_edits::Batch;
 use super::drag_shapes::{self, nm, plain};
+use super::exposed;
 use super::routing::place;
 use super::*;
 use crate::editors::sexpr::Sexpr;
@@ -529,9 +530,9 @@ impl Doc {
                 continue;
             }
             let n = self.expression(t)?;
-            let (Some(a), Some(b), Some(l)) = (n.xy("start"), n.xy("end"), n.get("layer")) else { continue };
+            let (Some(a), Some(b), Some(l)) = (n.xy("start"), n.xy("end"), exposed::copper(&n)) else { continue };
             let width = n.get("width").and_then(|w| w.num(0)).unwrap_or(0.);
-            out.tracks.push(Strip { id, layer: l.arg(0), ends: [a, b], mid: n.xy("mid").filter(|_| n.key() == "arc"), width });
+            out.tracks.push(Strip { id, layer: l, ends: [a, b], mid: n.xy("mid").filter(|_| n.key() == "arc"), width });
         }
         Ok(out)
     }
@@ -639,7 +640,7 @@ impl Doc {
         let net = self.text_at(t.net_off, t.net_len)?.to_owned();
         let held = match (t.kind, n.key()) {
             (KB_ITEM_TRACK, "segment") => {
-                let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+                let layer = exposed::copper(&n).unwrap_or_default();
                 let copper = self.copper_of(&net)?;
                 let (pieces, stops) = copper.pieces(&layer);
                 let far = |p: &Piece| away(at, nearest(at, p.ends[0], p.ends[1]));
@@ -678,7 +679,7 @@ impl Doc {
                 Held { net, runs, grip, own: vec![], gaps: HashMap::new(), free, stack: false }
             }
             (KB_ITEM_TRACK, "arc") => {
-                let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+                let layer = exposed::copper(&n).unwrap_or_default();
                 let (Some(a), Some(m), Some(b), Some(width)) = (n.xy("start"), n.xy("mid"), n.xy("end"), n.get("width").and_then(|w| w.num(0))) else { return Ok(None) };
                 // The one straight track that goes on from an end, where nothing else is joined.
                 let mut next: [Option<(u64, XY)>; 2] = [None, None];
@@ -691,7 +692,7 @@ impl Doc {
                             continue;
                         }
                         let n = self.expression(*t)?;
-                        if t.kind == KB_ITEM_TRACK && n.get("layer").is_none_or(|l| l.arg(0) != layer) {
+                        if t.kind == KB_ITEM_TRACK && exposed::copper(&n).is_none_or(|l| l != layer) {
                             continue;
                         }
                         let ends = n.xy("start").zip(n.xy("end")).filter(|_| n.key() == "segment" && n.get("width").and_then(|w| w.num(0)).is_some_and(|w| (w - width).abs() < 1e-6));
@@ -744,7 +745,7 @@ impl Doc {
             if t.kind != KB_ITEM_TRACK || n.key() != "segment" {
                 return Ok(None);
             }
-            let place = (self.text_at(t.net_off, t.net_len)?.to_owned(), n.get("layer").map(|l| l.arg(0)).unwrap_or_default());
+            let place = (self.text_at(t.net_off, t.net_len)?.to_owned(), exposed::copper(&n).unwrap_or_default());
             if !known.contains_key(&place) {
                 known.insert(place.clone(), self.copper_of(&place.0)?.pieces(&place.1));
             }
@@ -1140,6 +1141,8 @@ impl Doc {
                 Some(i) => { wanted.swap_remove(i); false }
                 None => true,
             });
+            // Which of them the solder mask leaves open, a new piece has from the one that ran nearest.
+            let finish: Vec<Sexpr> = old.iter().map(|o| o.1.clone()).collect();
             let like = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
                 (Some(o), _) => o.1.clone(),
                 (None, Some(id)) => straight(self.expression(self.get(id)?)?),
@@ -1158,6 +1161,9 @@ impl Doc {
                 let mut n = old.next().map_or_else(|| { let mut n = like.clone(); super::placement::renew(&mut n); n }, |o| o.1);
                 n.set(place("start", a));
                 n.set(place("end", b));
+                if let Some(was) = exposed::nearest([a, b], &finish) {
+                    exposed::wear(&mut n, was);
+                }
                 put.push(n);
             }
             for o in old {

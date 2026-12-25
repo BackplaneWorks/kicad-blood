@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "drag_shapes.rs"]
 mod drag_shapes;
+#[path = "exposed.rs"]
+mod exposed;
 #[path = "routing.rs"]
 mod routing;
 #[path = "arc_drag.rs"]

@@ -42,7 +42,8 @@ pub struct Report {
     pair_hits: Vec<PairHit> = []
 }
 
-struct Slot { item: u64, span: pcbnew.geom.Span }
+/// `piece` is the one of several shapes of an edge that stands here, `NONE` if it is the whole.
+struct Slot { item: u64, span: pcbnew.geom.Span, piece: u64 = NONE }
 
 /// Lookup tables shared by all checks of one board state.
 pub struct State {
@@ -499,9 +500,9 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
                     b.geo.prims[id].bb = pcbnew.geom.box_add(pcbnew.geom.box_empty(), q.c, pcbnew.geom.round(q.r) + r)
                 }
                 if in_pieces(p) {
-                    for bb in pieces_of(b, i, p, r) {
-                        es.push(entry(bb, s.edges.len()))
-                        s.edges.push(Slot { item: i, span: pcbnew.geom.Span { first: id, len: 1 } })
+                    for q in pieces_of(mut b, i, p, r) {
+                        es.push(entry(q.0, s.edges.len()))
+                        s.edges.push(Slot { item: i, span: pcbnew.geom.Span { first: id, len: 1 }, piece: q.1 })
                     }
                     continue
                 }
@@ -541,28 +542,42 @@ fn area_box(geo: pcbnew.geom.Geo, sp: pcbnew.geom.Span) -> pcbnew.geom.Box2 {
 priv fn in_pieces(p: pcbnew.geom.Prim) -> bool { p.len > 2 && p.bow == NONE && (p.fill || !p.closed) }
 
 /// A filled outline stands in KiCad's tree with its area and with each side of its line, a curve with its chords.
-priv fn pieces_of(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.Prim, r: i64) -> Vec<pcbnew.geom.Box2> {
+priv fn pieces_of(mut b: pcbnew.board.Board, i: u64, p: pcbnew.geom.Prim, r: i64) -> Vec<(pcbnew.geom.Box2, u64)> {
+    let out: Vec<(pcbnew.geom.Box2, u64)> = []
     if !p.closed {
-        let chords: Vec<pcbnew.geom.Box2> = []
-        for e in 1..p.len { chords.push(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.geo.pts[p.first + e - 1], r), b.geo.pts[p.first + e], r)) }
-        return chords
+        for e in 1..p.len { out.push(side_piece(mut b, b.geo.pts[p.first + e - 1], b.geo.pts[p.first + e], r)) }
+        return out
     }
+    let it = b.items[i].clone()
+    let form = b.shapes[it.sub].form
+    let radius = b.shapes[it.sub].radius
+    let round = form == .Rect && radius > 0 && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, radius))
+    let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
+    let corner = std.num.min(radius, std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2)
+    // A round box is as wide as the corners KiCad collides it by.
+    let ring: Vec<pcbnew.geom.P> = if round { pcbnew.parts.box_outline(bb, corner, 5000) } else { [] }
+    if !round { for e in 0..p.len { ring.push(b.geo.pts[p.first + e]) } }
     let area = pcbnew.geom.box_empty()
-    for e in 0..p.len { area = pcbnew.geom.box_add(area, b.geo.pts[p.first + e], 0) }
-    let out: Vec<pcbnew.geom.Box2> = [area]
+    let first = b.geo.pts.len()
+    for q in ring {
+        area = pcbnew.geom.box_add(area, q, 0)
+        b.geo.pts.push(q)
+    }
+    out.push((area, b.geo.seal(first, 0, true, true)))
     if r <= 0 { return out }
-    let it = b.items[i]
-    let form = b.shapes[it.sub]
-    if form.form == .Rect && form.radius > 0 && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, form.radius)) {
-        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
-        for side in pcbnew.parts.box_sides(bb, std.num.min(form.radius, std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2)) {
-            out.push(if side.1 is .Some(m) { pcbnew.parts.arc_frame(side.0, m, side.2, 2 * r) }
-                else { pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), side.0, r), side.2, r) })
+    if round {
+        for side in pcbnew.parts.box_sides(bb, corner) {
+            out.push(if side.1 is .Some(m) { (pcbnew.parts.arc_frame(side.0, m, side.2, 2 * r), b.geo.drawn_arc(side.0, m, side.2, r)) }
+                else { side_piece(mut b, side.0, side.2, r) })
         }
         return out
     }
-    for e in 0..p.len { out.push(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.geo.pts[p.first + e], r), b.geo.pts[p.first + (e + 1) % p.len], r)) }
+    for e in 0..p.len { out.push(side_piece(mut b, b.geo.pts[p.first + e], b.geo.pts[p.first + (e + 1) % p.len], r)) }
     out
+}
+
+priv fn side_piece(mut b: pcbnew.board.Board, a: pcbnew.geom.P, z: pcbnew.geom.P, r: i64) -> (pcbnew.geom.Box2, u64) {
+    (pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, r), z, r), b.geo.seg(a, z, r))
 }
 
 priv fn add_edge(mut s: State, mut es: Vec<pcbnew.boxes.Entry>, b: pcbnew.board.Board, item: u64, prim: u64) {
@@ -2361,8 +2376,12 @@ priv fn silk_middle(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
     if it.kind is .Text | .Field | .Dimension && !(b.texts[it.sub].outline_font && b.texts[it.sub].cache.len > 0) {
         let level = pcbnew.board.level_box(b, pcbnew.stroke.Font.new(), i)
         if it.kind != .Dimension {
-            let c = silk_box_center(level)
-            return pcbnew.geom.rotate_about(c, it.at, b.texts[it.sub].style.deg)
+            // The middle of the upright box round its turned corners, each rounded by itself.
+            let around = pcbnew.geom.box_empty()
+            for x in [level.x0, level.x1] { for y in [level.y0, level.y1] {
+                around = pcbnew.geom.box_add(around, pcbnew.geom.rotate_about(pcbnew.geom.pt(x, y), it.at, b.texts[it.sub].style.deg), 0)
+            } }
+            return silk_box_center(around)
         }
         // Its lines count with their pen, its text as if it lay level.
         let t = b.texts[it.sub]
@@ -2448,6 +2467,11 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                         else if it.kind == .Zone || pcbnew.knockout.is_one(b, i) { pcbnew.geom.gap(b.geo, part.span, g.span, std.num.max(0i64, c - EPS)) }
                         else { settled_hit(b, i, part.span, g.item, g.span, c, pcbnew.geom.gap(b.geo, part.span, g.span, c + NIGH)) }
                     if !(h.d < pcbnew.geom.FAR && hit(h, c)) { continue }
+                    // An edge of several shapes is met at the first of them that is near enough itself.
+                    if g.piece != NONE {
+                        let reach = std.num.max(0i64, s.far.edge)
+                        if !hits(pcbnew.geom.gap(b.geo, part.span, pcbnew.geom.Span { first: g.piece, len: 1 }, reach), reach) { continue }
+                    }
                     // KiCad can miss a curve that only grazes such a text by a nanometre.
                     if pcbnew.knockout.is_one(b, i) && pcbnew.parts.marker(b, i, part.span, g.item, g.span, std.num.max(0i64, c - EPS)) is .None { continue }
                     h.at = boundary_marker(b,i,part.span,g.item,g.span,c,h)
@@ -3158,6 +3182,11 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     // each pad layer. A small or offset land need not cover it.
                     if o.kind == .Pad && o.hole.len > 0 && !hits(h, c) {
                         h = pcbnew.geom.hole_gap(b.geo, face(s, b, i, first), o.hole, c)
+                    }
+                    // So does the drill of a pad on the silkscreen itself.
+                    if it.kind == .Pad && it.hole.len > 0 && !hits(h, c) {
+                        h = swollen(pcbnew.geom.hole_gap(b.geo, sh, it.hole, std.num.max(0, c + extra)), extra)
+                        if o.kind == .Pad && o.hole.len > 0 && !hits(h, c) { h = pcbnew.geom.gap(b.geo, it.hole, o.hole, c) }
                     }
                     if hits(h, c) {
                         // For capsule pairs the silk marker lies on the silk

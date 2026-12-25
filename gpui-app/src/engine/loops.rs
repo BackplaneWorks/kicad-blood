@@ -297,14 +297,14 @@ impl Doc {
                 lands.push(Land { at, area: [x - r, y - r, x + r, y + r], layers: vec![] });
                 continue;
             }
-            let (Some(a), Some(b), Some(layer), Some(width)) = (n.xy("start"), n.xy("end"), n.get("layer"), n.get("width").and_then(|w| w.num(0))) else { continue };
+            let (Some(a), Some(b), Some(layer), Some(width)) = (n.xy("start"), n.xy("end"), exposed::copper(n), n.get("width").and_then(|w| w.num(0))) else { continue };
             let known = tracks.iter().any(known);
             let new = batch.made.contains(&i) && !known;
             // The pieces of a track that was cut follow each other, and the first has its UUID.
             if new || known {
                 cut = (!new).then_some(i);
             }
-            wires.push(Wire { layer: layer.arg(0), ends: [a, b], mid: n.xy("mid").filter(|_| n.key() == "arc"), width, locked: n.get("locked").is_some_and(|l| l.arg(0) != "no"), new, cut });
+            wires.push(Wire { layer, ends: [a, b], mid: n.xy("mid").filter(|_| n.key() == "arc"), width, locked: n.get("locked").is_some_and(|l| l.arg(0) != "no"), new, cut });
             whose.push(Err(i));
         }
         let put: HashSet<String> = batch.put.iter().filter_map(|n| Some(n.get("uuid")?.arg(0))).collect();
