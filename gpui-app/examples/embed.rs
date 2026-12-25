@@ -2,12 +2,13 @@
 //! cargo run --example embed -- FILE.kicad_pcb GND
 //! Use a disposable board or schematic. The smoke test changes only the
 //! camera and review state, then exits. Set KB_EMBED_HOLD_MS for screenshots.
+//! The comment key (;) prints what the host is handed.
 use gpui::{
     App, Application, Bounds, Context, Entity, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, size,
 };
 use kicad_blood_gpui::{
-    editors::pane::{KicadBloodPane, Options},
+    editors::pane::{KicadBloodPane, Options, comment::CommentKey},
     ipc::{IpcClient, IpcCommand, IpcContext},
     ui::icons::Assets,
 };
@@ -130,6 +131,7 @@ fn main() -> Result<(), String> {
                     timings: false,
                 };
                 let pane = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                cx.subscribe(&pane, |_, key: &CommentKey, _| eprintln!("Comment key: {}", json!(key))).detach();
                 let client = pane.read(cx).client();
                 // Calls wait for the pane's UI thread. Run them on a separate
                 // thread, leaving GPUI and its background workers free to draw.

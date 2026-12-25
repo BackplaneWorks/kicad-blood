@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 mod notices;
 #[path = "pane/actions.rs"]
 mod actions;
+#[path = "pane/comment.rs"]
+pub mod comment;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
 #[path = "pane/back_annotate.rs"]
@@ -3317,7 +3319,7 @@ impl KicadBloodPane {
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
-            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin);
+            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment);
         if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
             sheet.tools.cancel();
         }
@@ -3476,6 +3478,7 @@ impl KicadBloodPane {
             UpdatePcb => self.open_update_pcb_dialog(),
             UpdateSchematic => self.open_back_annotation(),
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
+            Comment => self.comment_key(cx)?,
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
             Replace => self.open_replace()?,

@@ -53,6 +53,7 @@ const COMMON: &[(&str, Does)] = {
         ("Control.updatePcbFromSchematic", Run(UpdatePcb)),
         ("Control.updateSchematicFromPCB", Run(UpdateSchematic)),
         ("SuiteControl.commandPalette", Run(Palette)),
+        ("Control.commentToBackplane", Run(Comment)),
         ("Interactive.undo", Run(Undo)),
         ("Interactive.redo", Run(Redo)),
         ("Interactive.cut", Run(Cut)),

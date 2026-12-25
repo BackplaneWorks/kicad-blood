@@ -168,6 +168,8 @@ pub enum Command {
     NextTab,
     PreviousTab,
     CloseTab,
+    /// The host opens its comment window, see `pane::comment`.
+    Comment,
 }
 impl Command {
     /// These work on every page.
@@ -234,6 +236,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "m") => Measure,
         (true, true, false, "h") if kind == Pcb => Dimension,
         (false, false, false, "`") => Highlight,
+        // Shift is how some keyboards type it.
+        (false, _, false, ";") => Comment,
         (true, false, false, "f") => Find,
         (false, false, false, "f3") => FindNext,
         (true, false, true, "f") if kind == Schematic => Replace,

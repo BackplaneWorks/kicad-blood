@@ -44,6 +44,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
         for (n, name, wanted) in [
             (5, "plan-select", true),
             (5, "runaction-frame", true),
+            (5, "comment-key-63", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
         ] {
@@ -241,6 +242,7 @@ mod tests {
                 existing,
                 field(5, b"plan-select"),
                 field(5, b"runaction-frame"),
+                field(5, b"comment-key-63"),
                 field(6, action::RUN.as_bytes())
             ]
             .concat()
