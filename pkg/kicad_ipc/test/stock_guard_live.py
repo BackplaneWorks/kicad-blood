@@ -79,6 +79,25 @@ def run(server, tables):
             st, why2, _, _ = c.send("kiapi.backplane.SaveFootprintToLibrary", ld(1, doc) + ld(2, ld(1, uid)) + ld(3, str(prj / "Own.pretty")) + ld(4, "New") + b"\x28\x01\x30\x01")
             if st != "AS_OK" or not (prj / "Own.pretty/New.kicad_mod").exists():
                 bad.append(("own library", st, why2))
+            # Same import payloads must work for project libraries. Check the
+            # exact refusal too, so a broken source or missing nickname fails.
+            for typ, table, src, target in [
+                (1, "sym-lib-table", share / "symbols/Stock.kicad_sym", prj / "Own.kicad_sym"),
+                (2, "fp-lib-table", share / "footprints/Stock.pretty/Old.kicad_mod", prj / "Own.pretty/Imported.kicad_mod"),
+            ]:
+                uri = "Own.kicad_sym" if typ == 1 else "Own.pretty"
+                root = "sym_lib_table" if typ == 1 else "fp_lib_table"
+                (prj / table).write_text(f'({root} (version 7) (lib (name "Own")(type "KiCad")'
+                                         f'(uri "${{KIPRJMOD}}/{uri}")(options "")(descr "")))\n')
+                source = src.read_text().replace('"Old"', '"Imported"')
+                for nickname in ("Stock", "Own"):
+                    body = b"\x08" + varint(typ) + ld(3, source) + ld(7, nickname)
+                    st, why, _, _ = c.send("kiapi.backplane.ImportLibraryItems", body)
+                    if nickname == "Stock":
+                        assert st == "AS_BAD_REQUEST" and "installed KiCad" in why, (typ, st, why)
+                    else:
+                        assert st == "AS_OK" and '"Imported"' in target.read_text(), (typ, st, why)
+                    assert files(share) == before, (typ, nickname)
         finally:
             proc.kill()
             proc.wait(timeout=10)
