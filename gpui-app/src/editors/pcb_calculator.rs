@@ -16,7 +16,8 @@ use std::f64::consts::PI;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, Render, SharedString, Window, div, px,
+    App, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    KeyDownEvent, Pixels, Point, Render, SharedString, UTF16Selection, Window, div, px, size,
 };
 
 use crate::theme::Theme;
@@ -1164,6 +1165,18 @@ impl PcbCalculatorView {
         }
     }
 
+    fn insert_text(&mut self, text: &str) -> bool {
+        let Some(field) = self.active_field else {
+            return false;
+        };
+        let filtered = filter_calc_input(field, text);
+        if filtered.is_empty() {
+            return false;
+        }
+        self.field_mut(field).push_str(&filtered);
+        true
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.active_field else {
             return;
@@ -1184,20 +1197,89 @@ impl PcbCalculatorView {
             }
             _ if !m.control && !m.alt && !m.platform && !m.function => {
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
-                    let allowed = if field == FieldId::SmdCode {
-                        ch.chars().all(|c| c.is_ascii_alphanumeric())
-                    } else {
-                        ch.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
-                    };
-                    if allowed {
-                        self.field_mut(field).push_str(ch);
-                    }
+                    self.insert_text(ch);
                 }
             }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
+    }
+}
+
+fn filter_calc_input(field: FieldId, text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            if field == FieldId::SmdCode {
+                c.is_ascii_alphanumeric()
+            } else {
+                c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')
+            }
+        })
+        .collect()
+}
+
+impl EntityInputHandler for PcbCalculatorView {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.active_field
+            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.insert_text(text) {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
     }
 }
 
@@ -1830,14 +1912,31 @@ impl Render for PcbCalculatorView {
             }
         };
 
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .size_full();
+
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.panel())
             .text_color(t.text())
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()
@@ -1896,6 +1995,13 @@ impl Render for PcbCalculatorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_calc_input_handles_unicode_and_control_chars_for_ime() {
+        assert_eq!(filter_calc_input(FieldId::TwCurrent, "3.5\r\nA"), "3.5");
+        assert_eq!(filter_calc_input(FieldId::TwCurrent, "-1.2e+3"), "-1.2e+3");
+        assert_eq!(filter_calc_input(FieldId::SmdCode, "01C\r\n!"), "01C");
+    }
 
     #[test]
     fn ipc2152_track_width_and_current_round_trip_matches_kicad() {

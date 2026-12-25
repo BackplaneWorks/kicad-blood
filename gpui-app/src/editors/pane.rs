@@ -2943,6 +2943,63 @@ impl KicadBloodPane {
         }).detach();
     }
 
+    fn accepts_text_input(&self) -> bool {
+        self.page_settings.is_some()
+            || self.variables.is_some()
+            || self.bulk.is_some()
+            || self.prompt.is_some()
+            || self.ui.command_palette.is_open
+            || self.symbol_browser.is_open
+            || (self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb)
+            || self.fields.is_some()
+            || self.assign.is_some()
+            || self.printing.is_some()
+            || self.board_setup.is_open
+            || self.sheets.get(&self.mode()).is_some_and(|s| s.tools.turning().is_some())
+    }
+
+    /// Routes committed text from GPUI's platform input handler (`WM_CHAR` / `VK_PACKET` on
+    /// Windows, IME / key-repeat / dictation on macOS & Linux) into the active chooser or dialog.
+    fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let clean = filter_ime_text(text);
+        if clean.is_empty() || !self.accepts_text_input() {
+            return false;
+        }
+        for ch in clean.chars() {
+            let s = ch.to_string();
+            if self.page_settings.is_some() {
+                self.page_key("", false, false, Some(&s), cx);
+            } else if self.variables.is_some() {
+                self.variables_key("", false, false, Some(&s), cx);
+            } else if self.bulk.is_some() {
+                self.bulk_key("", false, false, Some(&s), cx);
+            } else if self.prompt.is_some() {
+                self.prompt_key("", Some(s), window, cx);
+            } else if self.ui.command_palette.is_open {
+                self.palette_key("", Some(s), window, cx);
+            } else if self.symbol_browser.is_open {
+                self.symbol_browser_key("", Some(s), window, cx);
+            } else if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb {
+                let _ = self.ui.nets.key("", Some(&s));
+            } else if self.fields.is_some() {
+                self.fields_key("", false, false, Some(&s), cx);
+            } else if self.assign.is_some() {
+                self.assign_key("", false, false, Some(&s), cx);
+            } else if self.printing.is_some() {
+                self.print_key("", false, false, Some(&s), cx);
+            } else if self.board_setup.is_open {
+                let (action, _) = self.board_setup.key("", false, false, Some(&s));
+                if let Some(action) = action {
+                    self.handle_board_setup(action, cx);
+                }
+            } else {
+                let _ = self.turn_key("", false, false, Some(&s));
+            }
+        }
+        cx.notify();
+        true
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -5034,6 +5091,72 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
     })
 }
 
+impl EntityInputHandler for KicadBloodPane {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.accepts_text_input()
+            .then_some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_text(text, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+fn filter_ime_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 impl Render for KicadBloodPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.draw_group(window, cx)
@@ -5365,6 +5488,21 @@ impl KicadBloodPane {
             let _ = weak_spice.update(cx, |this, cx| this.handle_spice_action(action, window, cx));
         });
 
+        let ime_focus = self.focus.clone();
+        let ime_entity = cx.entity();
+        let ime_hook = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(
+                    &ime_focus,
+                    ElementInputHandler::new(bounds, ime_entity.clone()),
+                    cx,
+                );
+            },
+        )
+        .absolute()
+        .size_full();
+
         div()
             .size_full()
             .relative()
@@ -5374,6 +5512,7 @@ impl KicadBloodPane {
             .text_color(theme.text())
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let [x, y] = [e.position.x, e.position.y].map(|p| f32::from(p) as f64);
@@ -6265,6 +6404,13 @@ mod tests {
         assert_eq!(found_bundle, Some(bundled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_ime_text_drops_control_chars_and_preserves_unicode() {
+        assert_eq!(filter_ime_text("R\r\n10\tμΩ\x1b\x08"), "R10μΩ");
+        assert_eq!(filter_ime_text("\r\n\x08"), "");
+        assert_eq!(filter_ime_text("STM32F4"), "STM32F4");
     }
 
     #[test]
