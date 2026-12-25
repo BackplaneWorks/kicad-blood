@@ -19,11 +19,14 @@ cat > "$ISO/workspace.blood" <<'EOF'
 Workspace { members: ["pkg/*"] }
 EOF
 cp -r "$ROOT/pkg/kicad_sexpr" "$ISO/pkg/"
+cp -r "$ROOT/pkg/kicad_geom" "$ISO/pkg/"
 cp -r "$ROOT/pkg/kicad_doc" "$ISO/pkg/"
+cp -r "$ROOT/pkg/pcbnew" "$ISO/pkg/"
+cp -r "$ROOT/pkg/eeschema" "$ISO/pkg/"
 cp -r "$ROOT/pkg/kicad_coedit_test" "$ISO/pkg/"
 
 echo "==> Running kicad_doc unit tests (incl. multi-actor leases & undo)..."
-(cd "$ISO" && blood --db "$DB" test kicad_doc --show-output)
+(cd "$ISO" && blood --db "$DB" test pkg/kicad_doc --show-output)
 
 echo "==> Building release kicad_coedit_test..."
 (cd "$ISO" && blood --db "$DB" build kicad_coedit_test.main.main --release -o "$BIN")
