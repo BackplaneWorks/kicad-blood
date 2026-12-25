@@ -1,0 +1,379 @@
+/// Native `sch import`: schematics of other tools, saved as KiCad's. Readers in `kicad_import` give a `SchDesign`.
+namespace kicad_cli.sch_import
+
+/// The formats in the order KiCad tries them: the word for `--format`, and what KiCad calls them.
+const KINDS: [(str, str); 14] = [
+    ("altium", "Altium"), ("cadstar", "CADSTAR Schematic Archive"), ("eagle", "EAGLE"), ("easyeda", "EasyEDA (JLCEDA) Std"),
+    ("easyedapro", "EasyEDA (JLCEDA) Pro"), ("", "EasyEDA (JLCEDA) Pro v3"), ("", "gEDA / Lepton EDA"), ("ltspice", "LTspice"),
+    ("pads", "PADS Logic"), ("diptrace", "DipTrace"), ("pcad", "P-CAD"), ("orcad", "OrCAD"), ("easypc", "Easy-PC"), ("target3001", "TARGET 3001!"),
+]
+
+/// What a reader gets: the file as it was asked for, its full path, what is in it, and the name of the schematic to be made.
+struct Source { path: str, data: Vec<u8>, stem: str }
+
+/// The design in a file of format `kind`. A failure without words leaves the file to KiCad.
+fn read_design(kind: str, move s: Source) -> kicad_import.SchDesign needs { std.sys.Fs } fails { kicad_import.Broken } {
+    match kind {
+        _ => fail kicad_import.Broken { what: "" },
+    }
+}
+
+/// What `auto` finds: a format, none, or that only KiCad can tell.
+enum Found { Kind(str), Nothing, Unsure }
+
+/// `d` as text, whatever it is.
+fn as_text(d: [u8]) -> str { let out = std.bytes.Bytes.new(); for c in d { out.push_byte(c) }; out.into_str_lossy() }
+
+fn first_line(d: [u8]) -> str {
+    let end: u64 = 0
+    while end < d.len() && d[end] != '\n' { end += 1 }
+    as_text(d[0..end])
+}
+
+fn begins(d: [u8], word: str) -> bool {
+    if d.len() < word.len() { return false }
+    for i in 0..word.len() { if d[i] != word.byte(i) { return false } }
+    true
+}
+
+fn find_kind(name: str, data: [u8]) -> Found {
+    let low = kicad_cli.import_job.lower(kicad_cli.paths.leaf(name))
+    let dot = low.len()
+    while dot > 0 && low.byte(dot - 1) != '.' { dot -= 1 }
+    let ending = if dot == 0 { "" } else { low[dot..low.len()].clone() }
+    let boxed = kicad_import.is_compound(data)
+    let line = first_line(data)
+    if ending == "schdoc" && (boxed || line.starts_with("|HEADER=")) { return .Kind("Altium") }
+    if ending == "csa" { return .Kind("CADSTAR Schematic Archive") }
+    if ending == "sch" {
+        if kicad_import.is_binary_eagle(data) { return .Kind("EAGLE") }
+        let text = as_text(data[0..std.num.min(data.len(), 65536)])
+        if kicad_import.is_eagle(text) { return .Kind("EAGLE") }
+    }
+    if ending == "json" || ending == "zip" { return .Unsure }
+    if ending == "epro" { return .Kind("EasyEDA (JLCEDA) Pro") }
+    if ending == "epro2" { return if kicad_import.is_zip(data) { .Unsure } else { .Nothing } }
+    if ending == "sch" {
+        let words = line.trim().split(" ")
+        if line.trim_start().starts_with("v ") && words.len() > 1 && words[1].len() == 8 && (std.text.parse_u64(words[1]) ?? 0) >= 19700101 { return .Kind("gEDA / Lepton EDA") }
+    }
+    if ending == "asc" {
+        // Also in two bytes a letter.
+        let head = std.bytes.Bytes.new()
+        for i in 0..std.num.min(data.len(), 24) { let c = data[i]; if c != 0 && c < 128 { head.push_byte(c) } }
+        if kicad_cli.import_job.lower(head.into_str_lossy()).starts_with("version") { return .Kind("LTspice") }
+    }
+    if ending == "asc" || ending == "txt" || ending == "sch" {
+        if line.contains("*PADS-POWERLOGIC") || line.contains("*PADS-LOGIC") || (data.len() >= 2 && data[0] == 0 && data[1] == 0xfe) { return .Kind("PADS Logic") }
+    }
+    if ending == "dch" && (begins(data, "\u{7}DTSCH") || begins(data, "\u{b}DTSCH")) { return .Kind("DipTrace") }
+    if begins(data, "ACCEL_ASCII") {
+        let at: u64 = 11
+        let start = true
+        while at < data.len() {
+            if start && begins(data[at..std.num.min(data.len(), at + 20)], "(schematicDesign") { return .Kind("P-CAD") }
+            if start && begins(data[at..std.num.min(data.len(), at + 20)], "(pcbDesign") { break }
+            start = data[at] == '\n' || (start && data[at] == '\r')
+            at += 1
+        }
+    }
+    if ending == "dsn" && boxed { return .Unsure }
+    if ending == "prj" || (ending == "sch" && boxed) { return .Unsure }
+    if ending == "t3001" && data.len() >= 8 {
+        if (data[0] != 0 || data[1] != 0) && data[2] == 0 && data[3] == 0 && data[5] == 0 && data[6] == 0 && data[7] == 0 { return .Kind("TARGET 3001!") }
+    }
+    .Nothing
+}
+
+/// Whether `s` is an id as it stands.
+fn is_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != '-' { return false } }
+        else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn id_of(word: str, stem: str) -> str { if is_id(word) || word.is_empty() { word.clone() } else { kicad_cli.upgrade.id_from("$stem\n$word") } }
+
+/// The reader's own words for ids replaced by ids.
+fn with_ids(t: kicad_sexpr.Tree, stem: str) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let items = t.items()
+    if t.is("uuid") || t.is("members") {
+        for i in 1..items.len() { items[i] = kicad_sexpr.quoted(id_of(items[i].text(), stem)) }
+        return .List(move items)
+    }
+    let from: u64 = 1
+    if t.is("path") && items.len() > 1 && t.arg(0).starts_with("/") {
+        let out = ""
+        let way = t.arg(0)
+        for w in way.split("/") { if w.is_empty() { continue }; out.push("/${id_of(w, stem)}") }
+        items[1] = kicad_sexpr.quoted(out)
+        from = 2
+    }
+    for i in from..items.len() { if items[i] is .List(_) { items[i] = with_ids(items[i], stem) } }
+    .List(move items)
+}
+
+fn property(t: kicad_sexpr.Tree, name: str) -> str {
+    for x in t.parts() { if x.is("property") && x.arg(0) == name { return x.arg(1) } }
+    ""
+}
+
+/// Every way to the sheet file `at` and the ones in it.
+fn walk(d: kicad_import.SchDesign, files: Map<str, u64>, at: u64, path: str, depth: u64, mut ways: Vec<Vec<str>>) {
+    if depth > 64 { return }
+    ways[at].push(path.clone())
+    for x in d.sheets[at].items {
+        if !x.is("sheet") { continue }
+        if files.lookup(property(x, "Sheetfile")) is .Some(to) { walk(d, files, to, "$path/${x.value("uuid", 0)}", depth + 1, mut ways) }
+    }
+}
+
+/// Ids, places and numbers of the sheets.
+fn settle(mut d: kicad_import.SchDesign, out_leaf: str, stem: str, seed: str) {
+    let files: Map<str, u64> = Map.new()
+    d.sheets[0].file = out_leaf.clone()
+    for s in 0..d.sheets.len() {
+        files.insert(d.sheets[s].file.clone(), s)
+        let known = false
+        for i in 0..d.sheets[s].items.len() {
+            let t = with_ids(d.sheets[s].items[i], seed)
+            if t.is("uuid") { known = true }
+            if t.is("sheet") && t.find("uuid") is .None {
+                let items = t.items()
+                items.push(kicad_sexpr.strings("uuid", [kicad_cli.upgrade.id_from("$seed\n$s/sheet/$i")]))
+                t = .List(move items)
+            }
+            d.sheets[s].items[i] = t
+        }
+        if !known { d.sheets[s].items.push(kicad_sexpr.strings("uuid", [kicad_cli.upgrade.id_from("$seed\n$s")])) }
+        if d.sheets[s].top || s == 0 {
+            if d.sheets[s].page.is_empty() { continue }
+            d.sheets[s].items.push(.List([kicad_sexpr.atom("sheet_instances"), .List([kicad_sexpr.atom("path"), kicad_sexpr.quoted("/"), kicad_sexpr.strings("page", [d.sheets[s].page.clone()])])]))
+        }
+    }
+    let ways: Vec<Vec<str>> = []
+    for _ in d.sheets { ways.push([]) }
+    for s in 0..d.sheets.len() {
+        if !d.sheets[s].top && s != 0 { continue }
+        let id = ""
+        for x in d.sheets[s].items { if x.is("uuid") { id = x.arg(0) } }
+        walk(d, files, s, "/$id", 0, mut ways)
+    }
+    for s in 0..d.sheets.len() {
+        for i in 0..d.sheets[s].items.len() {
+            let t = d.sheets[s].items[i]
+            if !t.is("symbol") && !t.is("sheet") { continue }
+            let places: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("project"), kicad_sexpr.quoted(stem)]
+            let given = t.find("instances").is_some()
+            if !given {
+                if t.is("sheet") && t.find("page") is .None { continue }
+                for w in ways[s] {
+                    let head: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("path"), kicad_sexpr.quoted(w)]
+                    if t.is("sheet") {
+                        head.push(kicad_sexpr.strings("page", [t.value("page", 0)]))
+                    } else {
+                        let unit = t.value("unit", 0)
+                        head.push(kicad_sexpr.strings("reference", [property(t, "Reference")]))
+                        head.push(kicad_sexpr.atoms("unit", [if unit.is_empty() { "1" } else { unit }]))
+                    }
+                    places.push(.List(move head))
+                }
+            }
+            let items = t.without(["page"]).items()
+            if !given && places.len() > 2 { items.push(.List([kicad_sexpr.atom("instances"), .List(move places)])) }
+            d.sheets[s].items[i] = .List(move items)
+        }
+    }
+}
+
+fn spot_text(x: i64, y: i64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("xy", [kicad_sexpr.unfixed(x, 6), kicad_sexpr.unfixed(y, 6)]) }
+
+/// `text` of a sheet file without junctions that join nothing, and with one wire for those that lie in one line.
+fn tidied(text: str) -> str {
+    let s = eeschema.erc.Screen.parse("", text) catch { _ => return text.clone() }
+    let count = s.lines.len() + s.marks.len()
+    let before: Map<str, (i64, i64, i64, i64)> = Map.new()
+    for l in s.lines { before.insert(l.id.clone(), (l.a.x, l.a.y, l.b.x, l.b.y)) }
+    s.repair(false)
+    let ends: Map<str, (i64, i64, i64, i64)> = Map.new()
+    for l in s.lines { ends.insert(l.id.clone(), (l.a.x, l.a.y, l.b.x, l.b.y)) }
+    if s.lines.len() + s.marks.len() == count { return text.clone() }
+    let marks: Set<str> = Set.new()
+    for m in s.marks { marks.insert(m.id.clone()) }
+    let whole = kicad_sexpr.tree(text) catch { _ => return text.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in whole.parts() {
+        let id = x.value("uuid", 0)
+        if (x.is("junction") || x.is("no_connect")) && !marks.contains(id) { continue }
+        if x.is("wire") || x.is("bus") {
+            let now = ends.lookup(id) ?? continue
+            if before.lookup(id) != .Some(now) {
+                out.push(x.with("pts", .List([kicad_sexpr.atom("pts"), spot_text(now.0, now.1), spot_text(now.2, now.3)])))
+                continue
+            }
+        }
+        out.push(x.clone())
+    }
+    kicad_sexpr.Tree.List(move out).pretty()
+}
+
+/// The texts of all sheet files, and how many symbols are on them.
+fn written(d: kicad_import.SchDesign, stem: str, seed: str) -> (Vec<str>, u64) fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<str> = []
+    let symbols: u64 = 0
+    for s in 0..d.sheets.len() {
+        for x in d.sheets[s].items { if x.is("symbol") { symbols += 1 } }
+        let text = tidied(kicad_cli.upgrade.fresh_sheet(d.sheets[s].items, stem, "$seed\n$s/")?)
+        if s == 0 {
+            let end = text.len()
+            while end > 0 && text.byte(end - 1) != ')' { end -= 1 }
+            end -= 1
+            // Files come after it.
+            if (try text.rfind("\n\t(embedded_files")).ok() is .Some(at) { end = at + 1 }
+            text = "${text[0..end]}\t(embedded_fonts no)\n${text[end..text.len()]}"
+        }
+        out.push(text)
+    }
+    (out, symbols)
+}
+
+fn sch_report(json: bool, source: str, format: str, output: str, counts: [u64; 3], warnings: Vec<str>, errors: Vec<str>) -> str {
+    if json {
+        return "{\n${kicad_cli.import_job.json_list("errors", errors)},\n  \"output_file\": ${kicad_cli.import_job.json_text(output)},\n  \"source_file\": ${kicad_cli.import_job.json_text(source)},\n  \"source_format\": ${kicad_cli.import_job.json_text(format)},\n  \"statistics\": {\n    \"renamed_board_nets\": ${counts[2]},\n    \"sheets\": ${counts[1]},\n    \"symbols\": ${counts[0]}\n  },\n${kicad_cli.import_job.json_list("warnings", warnings)}\n}"
+    }
+    let out = "Import Report\n=============\n\nSource file: $source\nSource format: $format\nOutput file: $output\n\nStatistics:\n  Symbols: ${counts[0]}\n  Sheets: ${counts[1]}\n  Renamed_board_nets: ${counts[2]}\n"
+    if !warnings.is_empty() { out.push("\nWarnings:\n"); for w in warnings { out.push("  - $w\n") } }
+    if !errors.is_empty() { out.push("\nErrors:\n"); for w in errors { out.push("  - $w\n") } }
+    out
+}
+
+/// The full path of a file that need not be there yet.
+fn full_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if kicad_cli.paths.absolute(path) { return kicad_cli.paths.normalize(path) }
+    let folder = kicad_cli.paths.parent(path)
+    kicad_cli.paths.normalize(kicad_cli.paths.join(kicad_cli.paths.from_root(if folder.is_empty() { "." } else { folder }), kicad_cli.paths.leaf(path)))
+}
+
+/// 254 leaves the file to KiCad; nothing was written or said then.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let a = kicad_cli.import_job.read_args(args)
+    if a.file.is_empty() { return 254 }
+    if a.format != "auto" && !KINDS.any({ k => k.0 == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return 1 }
+    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return 1 }
+    let path = full_path(kicad_cli.paths.portable(a.file))
+    let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
+    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
+    let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    let kind = ""
+    if a.format == "auto" {
+        match find_kind(path, data) {
+            .Kind(k) => { kind = k }
+            .Unsure => return 254,
+            .Nothing => { kicad_cli.import_job.say("No schematic importer recognizes the file format of '${a.file}'\n"); return 3 }
+        }
+    } else { for k in KINDS { if k.0 == a.format { kind = k.1.clone() } } }
+    let out = full_path(kicad_cli.paths.portable(if a.out.is_empty() { kicad_cli.import_job.with_ending(a.file, "kicad_sch") } else { a.out.clone() }))
+    let folder = kicad_cli.paths.parent(out)
+    let stem = kicad_cli.import_job.stem_of(out)
+    let start = "Importing '$path' using $kind format...\n"
+    let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone() }) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { return 254 }
+        kicad_cli.import_job.say(start)
+        std.sys.Stdio.eprintln("Error during import: $what")
+        return 3
+    } }
+    if d.sheets.is_empty() { kicad_cli.import_job.say(start); std.sys.Stdio.eprintln("Failed to load schematic"); return 3 }
+    let seed = "import ${kicad_cli.import_job.stem_of(path)}"
+    settle(mut d, kicad_cli.paths.leaf(out), stem, seed)
+    let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return 254 }
+    let (texts, symbols) = written(d, stem, seed) catch { _ => return 254 }
+
+    kicad_cli.import_job.say(start)
+    for t in d.said { std.sys.Stdio.eprintln(t) }
+    for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(text)) catch { _ => {
+        std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")
+        return 1
+    } } }
+    if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(shelves.table)) catch { _ => {
+        std.sys.Stdio.eprintln("Error saving project symbol library table; imported symbols left unresolved.")
+        return 1
+    } } }
+    for (weight, text) in shelves.notes { if weight == 2 { std.sys.Stdio.eprintln(text) } else { kicad_cli.import_job.say("$text\n") } }
+    let tops: u64 = 0
+    for s in 0..texts.len() {
+        if s == 0 || d.sheets[s].top { tops += 1 }
+        let to = if s == 0 { out.clone() } else { kicad_cli.paths.join(folder, d.sheets[s].file) }
+        kicad_cli.paths.save_bytes(to, std.bytes.of_str(texts[s])) catch { _ => {
+            std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '$to'.")
+            return 1
+        } }
+    }
+    kicad_cli.import_job.say("Successfully saved imported schematic to '$out'\n")
+    if tops > 1 { kicad_cli.import_job.say("${texts.len()} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
+    if a.report == "none" {
+        for w in d.warnings { kicad_cli.import_job.say("${kicad_cli.import_job.trimmed(w)}\n") }
+        for e in d.errors { std.sys.Stdio.eprintln(kicad_cli.import_job.trimmed(e)) }
+        return 0
+    }
+    let warnings: Vec<str> = []
+    let errors: Vec<str> = []
+    for w in d.warnings { warnings.push(kicad_cli.import_job.trimmed(w)) }
+    for e in d.errors { errors.push(kicad_cli.import_job.trimmed(e)) }
+    let report = sch_report(a.report == "json", kicad_cli.paths.leaf(path), kind, kicad_cli.paths.leaf(out), [symbols, texts.len(), d.renamed], warnings, errors)
+    if a.report_file.is_empty() { kicad_cli.import_job.say("$report\n"); return 0 }
+    kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
+        return 4
+    } }
+    0
+}
+
+fn found(name: str, text: str) -> str { match find_kind(name, std.bytes.of_str(text)) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
+
+test "formats by name and by what is in the file" {
+    assert found("a.sch", "<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<eagle version=\"6\">") == "EAGLE"
+    assert found("a.sch", "v 20130925 2\n") == "gEDA / Lepton EDA" && found("a.sch", "v 2013 2\n") == "-" && found("a.sch", "EESchema Schematic File Version 4\n") == "-"
+    assert found("a.txt", "*PADS-LOGIC-V9.0*\r\n") == "PADS Logic" && found("a.asc", "Version 4\n") == "LTspice" && found("a.asc", "!PADS-LOGIC") == "-"
+    assert found("a.b", "ACCEL_ASCII \"x\"\r\n(schematicDesign") == "P-CAD" && found("a.sch", "ACCEL_ASCII \"x\"\n(pcbDesign") == "-"
+    assert found("a.csa", "") == "CADSTAR Schematic Archive" && found("a.SchDoc", "|HEADER=x") == "Altium" && found("a.dch", "\u{b}DTSCH") == "DipTrace" && found("a", "") == "-"
+}
+
+fn rows_of(text: str) -> Vec<kicad_sexpr.Tree> { let t = kicad_sexpr.tree(text) catch { _ => .List([]) }; t.items() }
+
+/// A sheet with a resistor, two wires in a line and a junction that joins nothing; and one below it.
+fn sample() -> kicad_import.SchDesign {
+    let d = kicad_import.SchDesign.new()
+    d.looks.insert("a:R", kicad_sexpr.tree("(symbol \"R\" (property \"Reference\" \"R\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)) (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"1\") (number \"1\"))))") catch { _ => .List([]) })
+    d.sheets.push(kicad_import.SchSheet { file: "", items: rows_of("((paper \"A4\") (wire (pts (xy 0 0) (xy 5 0)) (uuid \"w1\")) (wire (pts (xy 5 0) (xy 9 0)) (uuid \"w2\")) (junction (at 5 0) (uuid \"j\")) (sheet (at 20 20) (size 10 10) (uuid \"s\") (page \"2\") (property \"Sheetname\" \"x\" (at 0 0 0)) (property \"Sheetfile\" \"x.kicad_sch\" (at 0 0 0))))") })
+    d.sheets.push(kicad_import.SchSheet { file: "x.kicad_sch", items: rows_of("((paper \"A4\") (symbol (lib_id \"a:R\") (at 0 0 0) (uuid \"r\") (property \"Reference\" \"R7\" (at 0 0 0)) (property \"Value\" \"1k\" (at 0 0 0))))") })
+    d
+}
+
+test "sheets, links and libraries of an imported design" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/p") catch { _ => {} }
+        let d = sample()
+        settle(mut d, "out.kicad_sch", "out", "import t")
+        let shelves = shelve(mut d, "/p", "/q/t.sch", eeschema.erc.LibraryHome.new("/c", "/s")) catch { _ => { assert false; Shelves { files: [], table: "", notes: [] } } }
+        assert shelves.files.len() == 1 && shelves.files[0].0 == "t-import-syms.kicad_sym" && shelves.notes.is_empty()
+        assert shelves.table == "(sym_lib_table\n\t(version 7)\n\t(lib (name \"t-import-syms\") (type \"KiCad\") (uri \"$${KIPRJMOD}/t-import-syms.kicad_sym\") (options \"kicad_import_cache=1\") (descr \"\"))\n)\n"
+        let none: Vec<str> = []
+        let zero: u64 = 0
+        let (texts, symbols) = written(d, "out", "import t") catch { _ => (none, zero) }
+        assert texts.len() == 2 && symbols == 1
+        let root = kicad_sexpr.tree(texts[0]) catch { _ => .List([]) }
+        let leaf = kicad_sexpr.tree(texts[1]) catch { _ => .List([]) }
+        assert root.find("junction") is .None && root.value("embedded_fonts", 0) == "no" && leaf.find("embedded_fonts") is .None
+        let wires: u64 = 0
+        for x in root.parts() { if x.is("wire") { wires += 1; assert x.find("pts") is .Some(p) && p.parts()[1].arg(0) == "0" && p.parts()[2].arg(0) == "9" } }
+        assert wires == 1
+        let sheet = root.value("uuid", 0)
+        assert root.find("sheet") is .Some(c) && is_id(c.value("uuid", 0)) && texts[1].contains("(path \"/$sheet/${c.value("uuid", 0)}\"")
+        assert texts[1].contains("(reference \"R7\")") && texts[1].contains("(lib_id \"t-import-syms:R\")") && texts[1].contains("(symbol \"t-import-syms:R\"") && texts[1].contains("(project \"out\"")
+    }
+}

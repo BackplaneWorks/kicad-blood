@@ -1,0 +1,284 @@
+/// The symbols of an imported schematic: how each sheet keeps them, the project's library for them, and the links.
+namespace kicad_cli.sch_import
+
+/// What marks a library of the project as one that an import made and may make again.
+const MANAGED: str = "kicad_import_cache"
+
+fn listed(t: kicad_sexpr.Tree, name: str) -> bool { t.is(name) }
+
+/// The library and the name in `nick:name`.
+fn split_id(id: str) -> (str, str) {
+    for i in 0..id.len() { if id.byte(i) == ':' { return (id[0..i].clone(), id[i + 1..id.len()].clone()) } }
+    ("", id.clone())
+}
+
+/// A symbol that goes by `full`; its units by the name in that.
+fn named_part(t: kicad_sexpr.Tree, full: str) -> kicad_sexpr.Tree {
+    let item = split_id(full).1
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(full)]
+    let items = t.items()
+    for i in 2..items.len() {
+        if !listed(items[i], "symbol") { out.push(items[i].clone()); continue }
+        let bits = items[i].arg(0).split("_")
+        let unit = items[i].items()
+        if bits.len() > 2 && unit.len() > 1 { unit[1] = kicad_sexpr.quoted("${item}_${bits[bits.len() - 2]}_${bits[bits.len() - 1]}") }
+        out.push(.List(move unit))
+    }
+    .List(move out)
+}
+
+/// The numbers of all pins with how many units there are: what two symbols of one part have in common.
+fn interface(t: kicad_sexpr.Tree) -> str {
+    let units: u64 = 1
+    let pins: Vec<str> = []
+    for u in t.parts() {
+        if !listed(u, "symbol") { continue }
+        let bits = u.arg(0).split("_")
+        if bits.len() > 2 { units = std.num.max(units, std.text.parse_u64(bits[bits.len() - 2]) ?? 0) }
+        for p in u.parts() { if listed(p, "pin") { pins.push(p.value("number", 0)) } }
+    }
+    pins.sort()
+    let out = "$units"
+    for p in pins { out.push("\n$p") }
+    out
+}
+
+fn pins_and_units(t: kicad_sexpr.Tree) -> str {
+    let all = interface(t).split("\n")
+    "${all.len()}:${all[0]}"
+}
+
+/// The symbols one sheet file keeps, by name.
+struct Kept { trees: Map<str, kicad_sexpr.Tree>, texts: Map<str, str> }
+
+fn is_count(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// Keeps `look` for a symbol that is linked to `id` and goes by `own` when that is not empty.
+/// The name it goes by from then on; empty when that is `id`.
+fn Kept.add(mut k: Kept, look: kicad_sexpr.Tree, text: str, id: str, own: str) -> str {
+    let key = if own.is_empty() { id.clone() } else { own.clone() }
+    let there = k.texts.lookup(key)
+    if there is .None {
+        k.trees.insert(key.clone(), named_part(look, key))
+        k.texts.insert(key, text.clone())
+        return own.clone()
+    }
+    if there == .Some(text.clone()) { return own.clone() }
+    if k.texts.lookup(id) == .Some(text.clone()) { return "" }
+    let item = split_id(id).1
+    let names: Vec<str> = []
+    for n in k.texts.keys() { if n.starts_with("${item}_") && is_count(n[item.len() + 1..n.len()]) { names.push(n.clone()) } }
+    names.sort()
+    for n in names { if k.texts.lookup(n) == .Some(text.clone()) { return n.clone() } }
+    let count: u64 = 1
+    while k.texts.contains("${item}_$count") { count += 1 }
+    let name = "${item}_$count"
+    k.trees.insert(name.clone(), named_part(look, name))
+    k.texts.insert(name.clone(), text.clone())
+    name
+}
+
+/// A name that a library may hold.
+fn legal_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push_byte(if c == '<' || c == '>' || c == '"' || c == '\\' || c == ':' || c == '\t' || c == '\n' || c == '\r' { '_' } else { c })
+    }
+    out.into_str_lossy()
+}
+
+/// The name of the library an import makes for the file `source`.
+fn cache_name(source: str) -> str {
+    let stem = kicad_cli.import_job.stem_of(source)
+    let out = std.bytes.Bytes.new()
+    for i in 0..stem.len() { let c = stem.byte(i); out.push_byte(if c < ' ' || c == ':' || c == '\\' { '_' } else { c }) }
+    out.push_str("-import-syms")
+    out.into_str_lossy()
+}
+
+/// A placed symbol: which sheet file, which of its items, its link and its look.
+struct Placed { sheet: u64, item: u64, id: str, look: kicad_sexpr.Tree, text: str, own: str }
+
+/// The library files and table of an import, worked out before anything is written.
+struct Shelves { files: Vec<(str, str)>, table: str, notes: Vec<(u64, str)> }
+
+/// The symbol `name` of the library at `uri`, with the pins of the one it derives from.
+fn library_symbol(uri: str, name: str, mut read: Map<str, Map<str, kicad_sexpr.Tree>>, depth: u64 = 0) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } {
+    let path = if uri.ends_with(".kicad_symdir") { "$uri/$name.kicad_sym" } else { uri.clone() }
+    if !read.contains(path) {
+        let all: Map<str, kicad_sexpr.Tree> = Map.new()
+        let t = kicad_sexpr.tree(std.sys.Fs.read_text(kicad_cli.paths.portable(path)) ?? "") catch { _ => .List([]) }
+        for x in t.parts() { if listed(x, "symbol") { all.insert(x.arg(0), x.clone()) } }
+        read.insert(path.clone(), all)
+    }
+    let own = (read.lookup(path) ?? Map.new()).lookup(name)?
+    let up = own.value("extends", 0)
+    if up.is_empty() || depth > 20 { .Some(own) } else { library_symbol(uri, up, mut read, depth + 1) }
+}
+
+/// Makes the libraries for the symbols of `d`, links the placed ones to them and gives each sheet file its `lib_symbols`.
+fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschema.erc.LibraryHome) -> Shelves needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let out = Shelves { files: [], table: "", notes: [] }
+    let table_path = kicad_cli.paths.join(folder, "sym-lib-table")
+    let table = std.sys.Fs.read_text(table_path) ?? ""
+    let rows = kicad_sexpr.read_table(table) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a library table that cannot be read" } }
+
+    // What the reader saves by itself.
+    let own: Map<str, kicad_sexpr.Tree> = Map.new()
+    let mine: Vec<kicad_sexpr.Tree> = []
+    if !d.shelf.is_empty() {
+        for p in d.parts { if p.library == d.shelf && !own.contains(p.name) { mine.push(named_part(p.tree, p.name)); own.insert(p.name.clone(), p.tree.clone()) } }
+        if !mine.is_empty() {
+            out.files.push(("${d.shelf}.kicad_sym", kicad_cli.upgrade.fresh_library(mine)?))
+            if kicad_sexpr.table_row(rows, d.shelf) is .None {
+                table = kicad_sexpr.add_row(table, "sym_lib_table", kicad_sexpr.LibraryRow { name: d.shelf.clone(), uri: "$${KIPRJMOD}/${d.shelf}.kicad_sym" }) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a library table that cannot be read" } }
+            }
+        }
+    }
+
+    // Each placed symbol as its sheet first keeps it.
+    let made: Map<str, (kicad_sexpr.Tree, str)> = Map.new()
+    let placed: Vec<Placed> = []
+    for s in 0..d.sheets.len() {
+        let kept = Kept { trees: Map.new(), texts: Map.new() }
+        for i in 0..d.sheets[s].items.len() {
+            let t = d.sheets[s].items[i]
+            if !listed(t, "symbol") { continue }
+            let id = t.value("lib_id", 0)
+            let key = t.value("lib_name", 0)
+            if key.is_empty() { key = id.clone() }
+            if !made.contains(key) {
+                let raw = d.looks.lookup(key) ?? fail kicad_cli.upgrade.NoUpgrade { what: "a symbol without its look" }
+                let one = kicad_cli.upgrade.fresh_part(named_part(raw, "X"))?
+                made.insert(key.clone(), (one, one.pretty()))
+            }
+            let (look, text) = made.lookup(key) ?? continue
+            let name = kept.add(look, text, id, "")
+            placed.push(Placed { sheet: s, item: i, id: id, look, text, own: name })
+        }
+    }
+
+    // Where the parts of each kind of symbol go.
+    let by_id: Map<str, Vec<u64>> = Map.new()
+    let ids: Vec<(str, str)> = []
+    for i in 0..placed.len() {
+        if split_id(placed[i].id).1.is_empty() { continue }
+        if !by_id.contains(placed[i].id) { ids.push(split_id(placed[i].id)) }
+        Map.push_entry(mut by_id, placed[i].id.clone(), i)
+    }
+    ids.sort_by() { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let part_at: Map<str, u64> = Map.new()
+    let alike: Map<str, Vec<u64>> = Map.new()
+    for i in 0..d.parts.len() {
+        let key = "${d.parts[i].library}\n${d.parts[i].name}"
+        if !part_at.contains(key) { part_at.insert(key, i) }
+        Map.push_entry(mut alike, d.parts[i].name.clone(), i)
+    }
+    let libraries = eeschema.erc.symbol_library_files(home, if folder.is_empty() { "." } else { folder.clone() })
+    let read: Map<str, Map<str, kicad_sexpr.Tree>> = Map.new()
+    let taken: Set<str> = Set.new()
+    let names: Map<str, str> = Map.new()
+    let part_names: Map<u64, str> = Map.new()
+    let cache: Vec<(str, kicad_sexpr.Tree)> = []
+    let parents: Vec<(u64, str)> = []
+    let renames: Vec<str> = []
+    let kinds: Vec<str> = []
+    for (nick, name) in ids {
+        let id = if nick.is_empty() { name.clone() } else { "$nick:$name" }
+        let first = (by_id.lookup(id) ?? [])[0]
+        let def: Option<u64> = part_at.lookup("$nick\n$name")
+        if def is .None { if alike.lookup(name) is .Some(all) { if all.len() == 1 { def = .Some(all[0]) } } }
+        let shape = if def is .Some(at) { d.parts[at].tree.clone() } else { placed[first].look.clone() }
+        // A library the project knows by this name takes the link when it holds the same part.
+        if nick == d.shelf && own.lookup(name) is .Some(t) { if interface(t) == interface(shape) { continue } }
+        else if libraries.lookup(nick) is .Some(uri) {
+            if library_symbol(uri, name, mut read) is .Some(t) { if interface(t) == interface(shape) { continue } }
+        }
+        kinds.push(id.clone())
+        if def is .Some(at) { if part_names.lookup(at) is .Some(known) { names.insert(id, known); continue } }
+        else {
+            for i in by_id.lookup(id) ?? [] {
+                if pins_and_units(placed[i].look) == pins_and_units(placed[first].look) { continue }
+                out.notes.push((1, "Imported symbol '$name' has conflicting placed definitions; keeping the first."))
+                break
+            }
+        }
+        let legal = legal_name(name)
+        let free = legal.clone()
+        let count: u64 = 1
+        while !taken.insert(free.clone()) { free = "${legal}_$count"; count += 1 }
+        names.insert(id.clone(), free.clone())
+        if def is .Some(at) { part_names.insert(at, free.clone()) }
+        if !shape.value("extends", 0).is_empty() { let up = shape.value("extends", 0); parents.push((cache.len(), if nick.is_empty() { up } else { "$nick:$up" })) }
+        cache.push((free.clone(), named_part(shape, free)))
+        if free != name { renames.push("Imported symbol '$name' from '$nick' was renamed to '$free' in the import cache.") }
+    }
+    for (at, up) in parents { if names.lookup(up) is .Some(to) { cache[at].1 = cache[at].1.with("extends", kicad_sexpr.strings("extends", [to])) } }
+
+    let nick = cache_name(source)
+    let linked = !cache.is_empty()
+    if linked {
+        let row = kicad_sexpr.table_row(rows, nick)
+        let managed = if row is .Some(r) { r.options.contains(MANAGED) } else { false }
+        let file = kicad_cli.paths.join(folder, "$nick.kicad_sym")
+        if row.is_some() && !managed {
+            out.notes.push((2, "A symbol library named '$nick' is already registered; leaving imported symbols unresolved."))
+            linked = false
+        } else if !managed && (std.sys.Fs.exists(file) ?? false) {
+            out.notes.push((2, "A library already exists at '$file'; leaving imported symbols unresolved."))
+            linked = false
+        }
+    }
+    if linked {
+        let trees: Vec<kicad_sexpr.Tree> = []
+        for c in cache { trees.push(c.1.clone()) }
+        out.files.push(("$nick.kicad_sym", kicad_cli.upgrade.fresh_library(trees)?))
+        if kicad_sexpr.table_row(rows, nick) is .None {
+            table = kicad_sexpr.add_row(table, "sym_lib_table", kicad_sexpr.LibraryRow { name: nick.clone(), uri: "$${KIPRJMOD}/$nick.kicad_sym", options: "$MANAGED=1" }) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a library table that cannot be read" } }
+        }
+        for r in renames { out.notes.push((1, r.clone())) }
+        for id in kinds {
+            let to = names.lookup(id) ?? continue
+            for i in by_id.lookup(id) ?? [] { placed[i].id = "$nick:$to" }
+        }
+    }
+    if !out.files.is_empty() { out.table = table }
+
+    // The sheets keep the symbols under the names they are linked by now.
+    let kept: Vec<Kept> = []
+    for _ in d.sheets { kept.push(Kept { trees: Map.new(), texts: Map.new() }) }
+    for p in placed {
+        let name = kept[p.sheet].add(p.look, p.text, p.id, p.own)
+        let rest = d.sheets[p.sheet].items[p.item].without(["lib_id", "lib_name"]).items()
+        let items: Vec<kicad_sexpr.Tree> = [rest[0].clone()]
+        if !name.is_empty() { items.push(kicad_sexpr.strings("lib_name", [name])) }
+        items.push(kicad_sexpr.strings("lib_id", [p.id.clone()]))
+        for i in 1..rest.len() { items.push(rest[i].clone()) }
+        d.sheets[p.sheet].items[p.item] = .List(move items)
+    }
+    for s in 0..d.sheets.len() {
+        let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+        for name in kept[s].trees.keys() { if kept[s].trees.lookup(name) is .Some(t) { all.push(t) } }
+        d.sheets[s].items.push(.List(move all))
+    }
+    out
+}
+
+test "a sheet keeps symbols that look different under names of their own" {
+    let k = Kept { trees: Map.new(), texts: Map.new() }
+    let t = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\"))")?
+    assert k.add(t, "a", "l:R", "") == "" && k.add(t, "a", "l:R", "") == ""
+    assert k.add(t, "b", "l:R", "") == "R_1" && k.add(t, "c", "l:R", "") == "R_2" && k.add(t, "b", "l:R", "") == "R_1"
+    assert k.trees.lookup("l:R") is .Some(x) && x.parts()[2].arg(0) == "R_1_1"
+    assert k.trees.lookup("R_2") is .Some(x) && x.arg(0) == "R_2" && x.parts()[2].arg(0) == "R_2_1_1"
+}
+
+test "library names" {
+    assert cache_name("/a/b c.d.sch") == "b c.d-import-syms" && legal_name("CAP\\POL-V:<1>") == "CAP_POL-V__1_"
+    assert split_id("a:b:c").1 == "b:c" && split_id("b").0 == ""
+}
