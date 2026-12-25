@@ -655,6 +655,135 @@ priv fn render_visual_diff(raw_a: str, raw_b: str, changes: [ItemChange], svg: b
     if bytes.is_empty() { .None } else { .Some(move bytes) }
 }
 
+priv fn scene_bounds_mm(scene: kicad_scene.Scene) -> Option<(f64, f64, f64, f64)> {
+    let x0: f64 = 1e30
+    let y0: f64 = 1e30
+    let x1: f64 = -1e30
+    let y1: f64 = -1e30
+    for item in scene.items {
+        if item.x1 < item.x0 || item.y1 < item.y0 { continue }
+        x0 = std.f64.min(x0, item.x0.to_f64() / 1000000.0)
+        y0 = std.f64.min(y0, item.y0.to_f64() / 1000000.0)
+        x1 = std.f64.max(x1, item.x1.to_f64() / 1000000.0)
+        y1 = std.f64.max(y1, item.y1.to_f64() / 1000000.0)
+    }
+    if x0 <= x1 && y0 <= y1 { .Some((x0, y0, x1, y1)) } else { .None }
+}
+
+priv struct DiffCell {
+    kind: str
+    a: Option<kicad_scene.Scene>
+    b: Option<kicad_scene.Scene>
+}
+
+priv fn render_grid_diff(cells: [DiffCell], svg: bool) -> Option<std.bytes.Bytes> {
+    let n = cells.len()
+    let cols: u64 = if n <= 1 { 1 } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 }
+    let rows: u64 = if n == 0 { 1 } else { (n + cols - 1) / cols }
+    let cell_w: u64 = if n <= 1 { 640 } else { 320 }
+    let cell_h: u64 = if n <= 1 { 480 } else { 240 }
+    let total_w = cols * cell_w
+    let total_h = rows * cell_h
+    let c = kicad_scene.review_canvas.new(total_w, total_h, 0x0f141dff, svg)
+    if c.width == 0 { return .None }
+    for idx in 0..n {
+        let col = idx % cols
+        let row = idx / cols
+        let ox = (col * cell_w).to_f64()
+        let oy = (row * cell_h).to_f64()
+        let cell = cells[idx]
+        let x0: f64 = 1e30
+        let y0: f64 = 1e30
+        let x1: f64 = -1e30
+        let y1: f64 = -1e30
+        if cell.a is .Some(sa) {
+            if scene_bounds_mm(sa) is .Some((ax0, ay0, ax1, ay1)) {
+                x0 = std.f64.min(x0, ax0); y0 = std.f64.min(y0, ay0)
+                x1 = std.f64.max(x1, ax1); y1 = std.f64.max(y1, ay1)
+            }
+        }
+        if cell.b is .Some(sb) {
+            if scene_bounds_mm(sb) is .Some((bx0, by0, bx1, by1)) {
+                x0 = std.f64.min(x0, bx0); y0 = std.f64.min(y0, by0)
+                x1 = std.f64.max(x1, bx1); y1 = std.f64.max(y1, by1)
+            }
+        }
+        if x0 > x1 || y0 > y1 { x0 = -5.0; y0 = -5.0; x1 = 5.0; y1 = 5.0 }
+        let pad = std.f64.max(1.0, std.f64.max(x1 - x0, y1 - y0) * 0.12)
+        x0 -= pad; y0 -= pad; x1 += pad; y1 += pad
+        let sx = std.f64.max(1.0, x1 - x0)
+        let sy = std.f64.max(1.0, y1 - y0)
+        let scale = std.f64.min(cell_w.to_f64() / sx, cell_h.to_f64() / sy)
+        let cam = DiffCam {
+            x: ox + (cell_w.to_f64() - sx * scale) * 0.5 - x0 * scale,
+            y: oy + (cell_h.to_f64() - sy * scale) * 0.5 - y0 * scale,
+            scale: scale / 1000000.0,
+        }
+        if cell.a is .Some(sa) {
+            let col_a: u32 = if cell.kind == "removed" { 0xff5555ee } else if cell.kind == "modified" { 0xffaa33cc } else { 0x7a889999 }
+            for p in sa.prims { draw_scene_prim(mut c, cam, sa, p, col_a, cell.kind != "unchanged") }
+        }
+        if cell.b is .Some(sb) {
+            let col_b: u32 = if cell.kind == "added" { 0x33dd77ff } else if cell.kind == "modified" { 0x55ccffff } else { 0x7a889999 }
+            for p in sb.prims { draw_scene_prim(mut c, cam, sb, p, col_b, cell.kind != "unchanged") }
+        }
+    }
+    let bytes = kicad_scene.review_canvas.finish(mut c)
+    if bytes.is_empty() { .None } else { .Some(move bytes) }
+}
+
+priv fn sym_scene(name: str, sym_raw: str) -> Option<kicad_scene.Scene> {
+    let wrapped = "(kicad_sch (version 20241209) (lib_symbols $sym_raw) (symbol (lib_id \"$name\") (at 0 0 0) (unit 1) (uuid \"00000000-0000-4000-8000-000000000001\")))"
+    (try kicad_scene.build(wrapped)).ok()
+}
+
+priv fn fp_scene(mod_raw: str) -> Option<kicad_scene.Scene> {
+    let wrapped = "(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user) (39 \"F.Fab\" user) (44 \"Edge.Cuts\" user)) $mod_raw)"
+    (try kicad_scene.build(wrapped)).ok()
+}
+
+priv fn render_sym_visual_diff(raw_a: str, raw_b: str, changes: [ItemChange], svg: bool) -> Option<std.bytes.Bytes> {
+    let (ord_a, map_a) = parse_sym_lib(raw_a)
+    let (_, map_b) = parse_sym_lib(raw_b)
+    let cells: Vec<DiffCell> = []
+    if !changes.is_empty() {
+        for ch in changes {
+            if cells.len() >= 16 { break }
+            let sa: Option<kicad_scene.Scene> = if map_a.lookup(ch.id) is .Some((ra, _)) { sym_scene(ch.id, ra) } else { .None }
+            let sb: Option<kicad_scene.Scene> = if map_b.lookup(ch.id) is .Some((rb, _)) { sym_scene(ch.id, rb) } else { .None }
+            cells.push(DiffCell { kind: ch.kind.clone(), a: sa, b: sb })
+        }
+    } else {
+        for name in ord_a {
+            if cells.len() >= 16 { break }
+            let sb: Option<kicad_scene.Scene> = if map_b.lookup(name) is .Some((rb, _)) { sym_scene(name, rb) } else { .None }
+            cells.push(DiffCell { kind: "unchanged", a: .None, b: sb })
+        }
+    }
+    render_grid_diff(cells.view_of(), svg)
+}
+
+priv fn render_fp_visual_diff(dir_a: str, dir_b: str, changes: [ItemChange], svg: bool) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let cells: Vec<DiffCell> = []
+    if !changes.is_empty() {
+        for ch in changes {
+            if cells.len() >= 16 { break }
+            let fname = "${ch.id}.kicad_mod"
+            let sa: Option<kicad_scene.Scene> = if (try std.sys.Fs.read_text(kicad_cli.paths.join(dir_a, fname))).ok() is .Some(ra) { fp_scene(ra) } else { .None }
+            let sb: Option<kicad_scene.Scene> = if (try std.sys.Fs.read_text(kicad_cli.paths.join(dir_b, fname))).ok() is .Some(rb) { fp_scene(rb) } else { .None }
+            cells.push(DiffCell { kind: ch.kind.clone(), a: sa, b: sb })
+        }
+    } else {
+        let fa = list_kicad_mods(dir_a)
+        for f in fa {
+            if cells.len() >= 16 { break }
+            let sb: Option<kicad_scene.Scene> = if (try std.sys.Fs.read_text(kicad_cli.paths.join(dir_b, f))).ok() is .Some(rb) { fp_scene(rb) } else { .None }
+            cells.push(DiffCell { kind: "unchanged", a: .None, b: sb })
+        }
+    }
+    render_grid_diff(cells.view_of(), svg)
+}
+
 pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fmt = "json"
     let out_path = ""
@@ -685,7 +814,6 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("Invalid diff format: $fmt")
         return 1
     }
-    if (fmt == "png" || fmt == "svg") && (domain == "sym" || domain == "fp") { return 254 }
     if files.len() != 2 {
         std.sys.Stdio.eprintln("Expected two input files")
         return 1
@@ -708,7 +836,15 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let rc: u8 = if changes.is_empty() { 0 } else { 5 }
     if exit_only { return rc }
     if fmt == "png" || fmt == "svg" {
-        let .Some(bytes) = render_visual_diff(raw_a, raw_b, changes.view_of(), fmt == "svg") else { return 254 }
+        let is_svg = fmt == "svg"
+        let rendered = if domain == "sym" {
+            render_sym_visual_diff(raw_a, raw_b, changes.view_of(), is_svg)
+        } else if domain == "fp" {
+            render_fp_visual_diff(files[0], files[1], changes.view_of(), is_svg)
+        } else {
+            render_visual_diff(raw_a, raw_b, changes.view_of(), is_svg)
+        }
+        let .Some(bytes) = rendered else { return 254 }
         if !kicad_cli.paths.ensure_parent(out_path) {
             std.sys.Stdio.eprintln("error: cannot create directory for $out_path")
             return 1
@@ -801,5 +937,35 @@ test "pcb diff and sch diff render native svg and png visual diffs" {
         assert run("sch", ["--format", "svg", "-o", "/p/s.svg", "/p/a.kicad_sch", "/p/b.kicad_sch"]) == 5
         assert run("sch", ["--format", "png", "-o", "/p/s.png", "/p/a.kicad_sch", "/p/b.kicad_sch"]) == 5
         assert std.sys.Fs.read("/p/s.png")?.view_of()[0] == 137
+
+        // Symbol library visual SVG + PNG diff
+        let sym_a = r#"(kicad_symbol_lib (version 20241209)
+          (symbol "R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_0_1" (rectangle (start -1 -2) (end 1 2) (stroke (width 0.25)) (fill (type none))))))"#
+        let sym_b = r#"(kicad_symbol_lib (version 20241209)
+          (symbol "R" (property "Reference" "R") (property "Value" "RES")
+            (symbol "R_0_1" (rectangle (start -1.5 -2) (end 1.5 2) (stroke (width 0.25)) (fill (type none))))))"#
+        std.sys.Fs.write("/p/a.kicad_sym", std.bytes.of_str(sym_a))?
+        std.sys.Fs.write("/p/b.kicad_sym", std.bytes.of_str(sym_b))?
+        assert run("sym", ["--format", "svg", "-o", "/p/sym.svg", "/p/a.kicad_sym", "/p/b.kicad_sym"]) == 5
+        let sym_svg = std.sys.Fs.read_text("/p/sym.svg")?
+        assert sym_svg.starts_with("<svg ") && sym_svg.contains("#ffaa33") && sym_svg.contains("#55ccff")
+        assert run("sym", ["--format", "png", "-o", "/p/sym.png", "/p/a.kicad_sym", "/p/b.kicad_sym"]) == 5
+        assert std.sys.Fs.read("/p/sym.png")?.view_of()[0] == 137
+        assert run("sym", ["--format", "png", "-o", "/p/sym0.png", "/p/a.kicad_sym", "/p/a.kicad_sym"]) == 0
+
+        // Footprint library visual SVG + PNG diff
+        std.sys.Fs.make_dir_all("/p/a.pretty")?
+        std.sys.Fs.make_dir_all("/p/b.pretty")?
+        let fp_a = r#"(footprint "R1" (version 20241229) (layer "F.Cu") (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu")))"#
+        let fp_b = r#"(footprint "R1" (version 20241229) (layer "F.Cu") (pad "1" smd rect (at -1.0 0) (size 0.9 1.0) (layers "F.Cu")))"#
+        std.sys.Fs.write("/p/a.pretty/R1.kicad_mod", std.bytes.of_str(fp_a))?
+        std.sys.Fs.write("/p/b.pretty/R1.kicad_mod", std.bytes.of_str(fp_b))?
+        assert run("fp", ["--format", "svg", "-o", "/p/fp.svg", "/p/a.pretty", "/p/b.pretty"]) == 5
+        let fp_svg = std.sys.Fs.read_text("/p/fp.svg")?
+        assert fp_svg.starts_with("<svg ") && fp_svg.contains("#ffaa33") && fp_svg.contains("#55ccff")
+        assert run("fp", ["--format", "png", "-o", "/p/fp.png", "/p/a.pretty", "/p/b.pretty"]) == 5
+        assert std.sys.Fs.read("/p/fp.png")?.view_of()[0] == 137
+        assert run("fp", ["--format", "png", "-o", "/p/fp0.png", "/p/a.pretty", "/p/a.pretty"]) == 0
     }
 }
