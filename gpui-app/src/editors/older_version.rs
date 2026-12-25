@@ -203,6 +203,7 @@ pub struct OlderVersion {
     variant: TextBox,
     editing_variant: bool,
     folder: TextBox,
+    picked_folder: Option<PathBuf>,
     step: Step,
     /// Counts what is being worked out, so that an answer for an earlier question is let go.
     turn: usize,
@@ -228,7 +229,11 @@ fn documents() -> PathBuf {
     if inner.is_dir() { inner } else { home }
 }
 /// What was typed as a folder: `~` and variables stand for what they do elsewhere.
-fn folder(text: &str, project: &Path, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+fn folder(text: &str, picked: Option<&Path>, project: &Path, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    // The chooser returns a literal path. Only interpret variables in typed input.
+    if let Some(p) = picked.filter(|p| p.is_absolute() && p.to_string_lossy() == text) {
+        return Ok(p.to_owned());
+    }
     let (mut out, mut rest) = (String::new(), text.trim());
     if rest.is_empty() {
         return Err("Choose a folder for the copy".into());
@@ -264,7 +269,7 @@ impl OlderVersion {
     pub fn new(what: What, path: PathBuf, theme: Theme, unsaved: Unsaved, save: SaveAll, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             variants: variants(what, &path), variant: TextBox::default(), editing_variant: false,
-            what, path, target: 0, drop: false, folder: TextBox::line(documents().to_string_lossy().into_owned()), step: Step::Choose, turn: 0, busy: false, message: None,
+            what, path, target: 0, drop: false, picked_folder: None, folder: TextBox::line(documents().to_string_lossy().into_owned()), step: Step::Choose, turn: 0, busy: false, message: None,
             left: vec![], unsaved, save, theme, focus: cx.focus_handle(),
         };
         let (f, folder) = (this.unsaved.clone(), this.reads());
@@ -297,7 +302,7 @@ impl OlderVersion {
         cx.notify();
     }
     fn pass(&self) -> Result<Pass, String> {
-        let folder = folder(&self.folder.text, self.path.parent().unwrap_or(Path::new("")), |v| std::env::var(v).ok())?;
+        let folder = folder(&self.folder.text, self.picked_folder.as_deref(), self.path.parent().unwrap_or(Path::new("")), |v| std::env::var(v).ok())?;
         let pass = Pass { what: self.what, path: self.path.clone(), target: self.target, variant: self.variant.text.clone(), drop: self.drop, to: self.what.place(&self.path, &folder) };
         pass.free()?;
         Ok(pass)
@@ -366,7 +371,12 @@ impl OlderVersion {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
                 match answer {
-                    Ok(Ok(Some(paths))) => if let Some(p) = paths.first() { this.folder = TextBox::line(p.to_string_lossy().into_owned()) },
+                    Ok(Ok(Some(paths))) => if let Some(p) = paths.first() {
+                        this.folder = TextBox::line(p.to_string_lossy().into_owned());
+                        this.picked_folder = Some(p.clone());
+                        this.editing_variant = false;
+                        this.message = None;
+                    },
                     Ok(Ok(None)) => {}
                     _ => this.message = Some((true, "No file chooser is available. Type the folder".into())),
                 }
@@ -406,11 +416,16 @@ impl OlderVersion {
             "escape" if matches!(self.step, Step::Look(..)) => self.back(cx),
             "escape" => cx.emit(Close),
             "enter" => self.go(cx),
-            key if matches!(self.step, Step::Choose) && !self.busy => match field.key(key, cmd, k.modifiers.shift, k.key_char.as_deref().filter(|_| !cmd)) {
-                Some(Clip::Copy(t)) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
-                Some(Clip::Paste) => if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { field.insert(&t) },
-                None => {}
-            },
+            key if matches!(self.step, Step::Choose) && !self.busy => {
+                match field.key(key, cmd, k.modifiers.shift, k.key_char.as_deref().filter(|_| !cmd)) {
+                    Some(Clip::Copy(t)) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
+                    Some(Clip::Paste) => if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { field.insert(&t) },
+                    None => {}
+                }
+                if !self.editing_variant && self.picked_folder.as_ref().is_some_and(|p| p.to_string_lossy() != field.text) {
+                    self.picked_folder = None;
+                }
+            }
             _ => {}
         }
     }
@@ -430,7 +445,7 @@ impl OlderVersion {
     }
     fn render_choice(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let to = folder(&self.folder.text, self.path.parent().unwrap_or(Path::new("")), |v| std::env::var(v).ok()).map(|f| self.what.place(&self.path, &f));
+        let to = folder(&self.folder.text, self.picked_folder.as_deref(), self.path.parent().unwrap_or(Path::new("")), |v| std::env::var(v).ok()).map(|f| self.what.place(&self.path, &f));
         let names: Vec<String> = self.left.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
         div().p_3().gap_2().flex().flex_col()
             .child(self.line("Copy of", div().min_w_0().truncate().child(self.path.display().to_string())))
@@ -574,10 +589,20 @@ mod tests {
     fn a_folder_may_be_written_with_variables() {
         let var = |v: &str| (v == "HOME" || v == "USERPROFILE" || v == "OUT").then(|| if cfg!(windows) { "C:\\out".to_owned() } else { "/out".to_owned() });
         let base = var("OUT").unwrap();
-        let get = |t: &str| folder(t, Path::new(&base), var);
+        let get = |t: &str| folder(t, None, Path::new(&base), var);
         assert_eq!(get("~/a").unwrap(), PathBuf::from(format!("{base}/a")));
         assert_eq!(get("${OUT}/a").unwrap(), get("${KIPRJMOD}/a").unwrap());
         assert!(get("").is_err() && get("a/b").is_err() && get("${NOPE}/a").is_err() && get("~other/a").is_err());
+    }
+
+    #[test]
+    fn browsed_folder_names_are_literal_until_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let picked = dir.path().join("0-${NOT_SET} ");
+        let get = |text: &str| folder(text, Some(&picked), dir.path(), |_| None);
+        assert_eq!(get(&picked.to_string_lossy()).unwrap(), picked);
+        assert_eq!(get("${KIPRJMOD}/copy").unwrap(), dir.path().join("copy"));
+        assert!(get("${NOT_SET}/copy").is_err());
     }
 
     #[test]
