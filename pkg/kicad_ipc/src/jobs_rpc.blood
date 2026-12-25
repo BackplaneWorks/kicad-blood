@@ -524,124 +524,8 @@ priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8],
         }
         return encode_job_response(JS_SUCCESS, written.view_of(), "")
     }
-    if kind == "kiapi.board.jobs.RunBoardJobExport3D" {
-        let fmt = uint(body, 3)
-        // 0/1=STEP, 2=STPZ, 3=BREP, 4=XAO, 5=GLB, 6=VRML, 7=PLY, 8=STL
-        let use_drill_origin = uint(body, 10) != 0
-        let no_dnp = has(body, 14) && uint(body, 14) == 0
-        let subst_models = uint(body, 15) != 0
-        let board_only = uint(body, 17) != 0 || (has(body, 20) && uint(body, 20) == 0)
-        let cut_vias = uint(body, 18) != 0
-        let no_board_body = has(body, 19) && uint(body, 19) == 0
-        let sopts = kicad_cli.step.StepOptions {
-            drill_origin: use_drill_origin,
-            infer_outline: true,
-        }
-        let bdir = std.path.parent(board_path) catch { _ => "." }
-        let sel = kicad_cli.models3d_glb.Selection {}
-        if folded && fmt > 2 { return job_err("a folded board can only be exported to STEP so far") }
-        if fmt == 0 || fmt == 1 || fmt == 2 {
-            let file = kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(out_path), timestamp: kicad_cli.plot.timestamp() }
-            let layout = kicad_cli.gerber.load_structure(board_path) ?? pcbnew.structure.Structure {}
-            let flex: Option<kicad_cli.step.FlexBoard> = .None
-            if folded || !pcbnew.structure.is_empty(layout) {
-                flex = .Some(kicad_cli.step.flex_board(model, raw, layout, if folded { .Some(1.0) } else { .None }, use_drill_origin) catch {
-                    pcbnew.structure.Bad { why } => return job_err(why)
-                })
-            }
-            let step = if board_only && flex is .Some(made) {
-                kicad_cli.step.export_solids(model.name, made.solids, file)
-            } else if board_only {
-                kicad_cli.step.export_step(model, sopts, file)
-            } else {
-                provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
-                    let (txt, _) = kicad_cli.step.assembly_step(model, raw, bdir, no_dnp, subst_models, use_drill_origin, no_board_body, sel, file, false, flex)
-                    if txt.is_empty() {
-                        let why = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-                        if !why.trim().is_empty() { return job_err(why.trim()) }
-                    }
-                    txt
-                }
-            }
-            if step.is_empty() { return job_err("STEP export produced empty output") }
-            if fmt == 2 {
-                let packed = kicad_cli.step.gzip_step(step)
-                std.sys.Fs.write_atomic(out_path, packed.view_of()) catch { _ => return job_err("failed to write $out_path") }
-            } else {
-                std.sys.Fs.write_atomic(out_path, std.bytes.of_str(step)) catch { _ => return job_err("failed to write $out_path") }
-            }
-            return job_ok(out_path)
-        }
-        if fmt == 3 {
-            let content = kicad_cli.brep.export_brep(model, sopts)
-            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
-            return job_ok(out_path)
-        }
-        if fmt == 4 {
-            let content = kicad_cli.brep.export_xao(model, sopts, kicad_cli.paths.leaf(board_path))
-            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content)) catch { _ => return job_err("failed to write $out_path") }
-            return job_ok(out_path)
-        }
-        if fmt == 5 {
-            let ox = if use_drill_origin { model.aux_x } else { 0 }
-            let oy = if use_drill_origin { model.aux_y } else { 0 }
-            let glb_opts = kicad_cli.mesh3d.GlbOptions {
-                include_tracks: uint(body, 21) != 0,
-                include_pads: uint(body, 22) != 0,
-                include_zones: uint(body, 23) != 0,
-                include_silkscreen: uint(body, 25) != 0,
-                include_soldermask: uint(body, 26) != 0,
-                cut_vias,
-            }
-            let overlays = if no_board_body { [] } else {
-                provide { std.sys.Process.Test } {
-                    kicad_cli.mesh3d.glb_overlays(model, raw, board_path, ox, oy, glb_opts) catch { _ => [] }
-                }
-            }
-            let glb = provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
-                if no_board_body {
-                    kicad_cli.models3d_glb.export_components_glb(raw, bdir, model.aux_x, model.aux_y, no_dnp, subst_models, use_drill_origin, sel)
-                } else if board_only {
-                    kicad_cli.mesh3d.export_glb_with_opts(model, ox, oy, glb_opts, overlays)
-                } else {
-                    kicad_cli.models3d_glb.export_assembly_glb(model, raw, bdir, no_dnp, subst_models, use_drill_origin, sel, glb_opts, overlays)
-                }
-            }
-            if glb.len() < 20 { return job_err("GLB export produced empty mesh") }
-            std.sys.Fs.write_atomic(out_path, glb.view_of()) catch { _ => return job_err("failed to write $out_path") }
-            return job_ok(out_path)
-        }
-        if fmt == 6 {
-            let argv: Vec<str> = ["pcb", "export", "vrml", "-o", out_path.clone()]
-            if use_drill_origin { argv.push("--drill-origin") }
-            if no_dnp { argv.push("--no-dnp") }
-            if subst_models { argv.push("--subst-models") }
-            let vu = uint(body, 31)
-            if vu == 1 { argv.push("--units"); argv.push("in") }
-            else if vu == 2 { argv.push("--units"); argv.push("mm") }
-            let mdir = text(body, 32)
-            if !mdir.is_empty() { argv.push("--models-dir"); argv.push(mdir) }
-            if uint(body, 33) != 0 { argv.push("--models-relative") }
-            argv.push(board_path.clone())
-            provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
-                let rc = kicad_cli.models3d_glb.run_vrml(argv.view_of())
-                let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-                return job_from_rc(rc, out_path, err.trim())
-            }
-        }
-        if fmt == 7 || fmt == 8 {
-            let fmt_str = if fmt == 7 { "ply" } else { "stl" }
-            let ox = if use_drill_origin { model.aux_x } else { 0 }
-            let oy = if use_drill_origin { model.aux_y } else { 0 }
-            let bbody: Option<kicad_cli.models3d_glb.GlbPrim> = if no_board_body { .None } else { kicad_cli.mesh3d.board_body_prim(model, ox, oy) }
-            let data = provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
-                kicad_cli.models3d_glb.export_glb_assembly_inner(bbody, if board_only { "" } else { raw.clone() }, bdir, ox, oy, no_dnp, subst_models, use_drill_origin, sel, fmt_str)
-            }
-            if data.len() == 0 { return job_err("$fmt_str export produced empty mesh") }
-            std.sys.Fs.write_atomic(out_path, data.view_of()) catch { _ => return job_err("failed to write $out_path") }
-            return job_ok(out_path)
-        }
-        return job_err("3D export format $fmt is not supported headless")
+    if kind == BOARD_3D {
+        provide { std.sys.Process.Test } { return export_3d(model, raw, board_path, out_path, body, folded) }
     }
     job_err("unsupported board export job: $kind")
 }
@@ -653,7 +537,7 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let settings = part(inner, 1)
         let out_path = text(settings, 2)
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
-        return .Some(run_board_fab_job("kiapi.board.jobs.RunBoardJobExport3D", bp, out_path, inner, uint(body, 2) != 0))
+        return .Some(run_board_fab_job(BOARD_3D, bp, out_path, inner, uint(body, 2) != 0))
     }
     if c.kind.starts_with("kiapi.board.jobs.RunBoardJobExport") {
         let settings = part(body, 1)

@@ -2,6 +2,8 @@
 #include <BRepBndLib.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Reader.hxx>
@@ -9,8 +11,10 @@
 #include <TopExp_Explorer.hxx>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
 #include <string>
 #include <stdexcept>
 
@@ -44,17 +48,35 @@ Measurements measure(const char *path) {
     return m;
 }
 
+// STEP, or OpenCASCADE's own text, which XAO files wrap.
+TopoDS_Shape solidsOf(const std::string &path) {
+    const auto kind = path.substr(path.rfind('.') + 1);
+    if (kind == "brep" || kind == "xao") {
+        std::stringstream all;
+        all << std::ifstream(path).rdbuf();
+        auto text = all.str();
+        if (const auto at = text.find("<![CDATA["); at != std::string::npos)
+            text = text.substr(at + 9, text.find("]]>", at) - at - 9);
+        std::istringstream in(text);
+        TopoDS_Shape shape;
+        BRepTools::Read(shape, in, BRep_Builder());
+        if (shape.IsNull()) throw std::runtime_error("cannot read B-rep");
+        return shape;
+    }
+    STEPControl_Reader reader;
+    // Use the same transfer precision as STEP_PCB_MODEL::readSTEP.
+    if (reader.ReadFile(path.c_str()) != IFSelect_RetDone ||
+        !Interface_Static::SetIVal("read.precision.mode", 1) ||
+        !Interface_Static::SetRVal("read.precision.val", 1.e-4) ||
+        reader.TransferRoots() < 1)
+        throw std::runtime_error("cannot import STEP");
+    return reader.OneShape();
+}
+
 int main(int argc, char **argv) try {
     if (argc != 3) return 2;
     if (std::string(argv[1]) == "--solids") {
-        STEPControl_Reader reader;
-        // Use the same transfer precision as STEP_PCB_MODEL::readSTEP.
-        if (reader.ReadFile(argv[2]) != IFSelect_RetDone ||
-            !Interface_Static::SetIVal("read.precision.mode", 1) ||
-            !Interface_Static::SetRVal("read.precision.val", 1.e-4) ||
-            reader.TransferRoots() < 1)
-            throw std::runtime_error("cannot import STEP");
-        const auto shape = reader.OneShape();
+        const auto shape = solidsOf(argv[2]);
         std::cout << std::setprecision(15);
         for (TopExp_Explorer it(shape, TopAbs_SOLID); it.More(); it.Next()) {
             Bnd_Box box;
@@ -66,6 +88,7 @@ int main(int argc, char **argv) try {
             std::cout << "SOLID " << props.Mass();
             for (auto x : v) std::cout << ' ' << x;
             std::cout << '\n';
+            if (!BRepCheck_Analyzer(it.Current()).IsValid()) std::cerr << "invalid solid\n";
         }
         return 0;
     }

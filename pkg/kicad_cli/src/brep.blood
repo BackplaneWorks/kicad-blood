@@ -416,6 +416,62 @@ pub fn export_brep(board: kicad_cli.model.BoardModel, opts: kicad_cli.step.StepO
     w.finish()
 }
 
+/// Flat-faced solids, for flex and rigid-flex boards.
+pub fn solids_brep(solids: [pcbnew.fold_body.Solid]) -> str {
+    let w = BrepWriter {}
+    let whole = "Co\n\n1100000\n"
+    for x in solids {
+        let corners: Map<(i64, i64, i64), u64> = Map.new()
+        let edges: Map<(u64, u64), u64> = Map.new()
+        let shell = "Sh\n\n0101100\n"
+        for f in x.faces {
+            let wires: Vec<str> = []
+            for r in f.rings {
+                let ids: Vec<u64> = []
+                for p in r {
+                    let key = (pcbnew.geom.round(p.x * 1000000000.0), pcbnew.geom.round(p.y * 1000000000.0), pcbnew.geom.round(p.z * 1000000000.0))
+                    if !corners.contains(key) { corners.insert(key, w.add_ts("Ve\n1e-07\n${fmt_f(p.x)} ${fmt_f(p.y)} ${fmt_f(p.z)}\n0 0\n\n0101101\n*\n")) }
+                    ids.push(corners.lookup(key) ?? 0)
+                }
+                let turn: Vec<str> = []
+                for i in 0..r.len() {
+                    let j = (i + 1) % r.len()
+                    if edges.lookup((ids[j], ids[i])) is .Some(e) {
+                        turn.push(tref("-", e))
+                        continue
+                    }
+                    let (dx, dy, dz) = (r[j].x - r[i].x, r[j].y - r[i].y, r[j].z - r[i].z)
+                    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                    let curve = w.add_c3d("1 ${fmt_f(r[i].x)} ${fmt_f(r[i].y)} ${fmt_f(r[i].z)} ${fmt_f(dx / len)} ${fmt_f(dy / len)} ${fmt_f(dz / len)} ")
+                    let e = w.add_ts("Ed\n 1e-07 1 1 0\n1  $curve 0 0 ${fmt_f(len)}\n0\n\n0101000\n${tref("+", ids[i])} 0 ${tref("-", ids[j])} 0 *\n")
+                    edges.insert((ids[i], ids[j]), e)
+                    turn.push(tref("+", e))
+                }
+                wires.push(tref("+", w.wire(turn)))
+            }
+            let r = f.rings[0]
+            let n = kicad_cli.step.across(r)
+            let far = 1u64
+            let reach = 0.0f64
+            for i in 1..r.len() {
+                let d = (r[i].x - r[0].x) * (r[i].x - r[0].x) + (r[i].y - r[0].y) * (r[i].y - r[0].y) + (r[i].z - r[0].z) * (r[i].z - r[0].z)
+                if d > reach { reach = d; far = i }
+            }
+            let size = std.f64.sqrt(reach)
+            let (ax, ay, az) = ((r[far].x - r[0].x) / size, (r[far].y - r[0].y) / size, (r[far].z - r[0].z) / size)
+            let surf = w.add_surf("1 ${fmt_f(r[0].x)} ${fmt_f(r[0].y)} ${fmt_f(r[0].z)} ${fmt_f(n[0])} ${fmt_f(n[1])} ${fmt_f(n[2])} ${fmt_f(ax)} ${fmt_f(ay)} ${fmt_f(az)} ${fmt_f(n[1] * az - n[2] * ay)} ${fmt_f(n[2] * ax - n[0] * az)} ${fmt_f(n[0] * ay - n[1] * ax)} ")
+            shell.push("${tref("+", w.face(surf, wires))} 0 ")
+        }
+        shell.push("*\n")
+        let closed = w.add_ts(shell)
+        let solid = w.add_ts("So\n\n0100000\n${tref("+", closed)} 0 *\n")
+        whole.push("${tref("+", solid)} 0 ")
+    }
+    whole.push("*\n")
+    let _ = w.add_ts(whole)
+    w.finish()
+}
+
 priv fn xml_escape(s: str) -> str {
     let o = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -431,7 +487,10 @@ priv fn xml_escape(s: str) -> str {
 
 /// Export board substrate + drills as an XAO 1.0 XML file embedding the BREP shape.
 pub fn export_xao(board: kicad_cli.model.BoardModel, opts: kicad_cli.step.StepOptions, geom_name: str) -> str {
-    let brep = export_brep(board, opts)
+    wrap_xao(export_brep(board, opts), geom_name)
+}
+
+pub fn wrap_xao(brep: str, geom_name: str) -> str {
     let gname = xml_escape(if geom_name.is_empty() { "board" } else { geom_name })
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XAO version=\"1.0\" author=\"KiCad\">\n  <geometry name=\"$gname\">\n    <shape format=\"BREP\"><![CDATA[$brep]]></shape>\n  </geometry>\n  <groups count=\"0\">\n  </groups>\n  <fields count=\"0\"/>\n</XAO>\n"
 }
@@ -455,7 +514,8 @@ test "brep and xao export valid CASCADE Topology V1 with hole and XAO XML wrappe
     assert xao.contains("<shape format=\"BREP\"><![CDATA[")
 }
 
-priv fn has_active_models(board: kicad_cli.model.BoardModel, no_dnp: bool, no_unspec: bool) -> bool {
+/// Parts with a model that KiCad would have in the file.
+pub fn has_active_models(board: kicad_cli.model.BoardModel, no_dnp: bool, no_unspec: bool) -> bool {
     for fp in board.footprints {
         if no_dnp && fp.dnp { continue }
         if fp.has_shown_model { return true }
@@ -473,6 +533,7 @@ pub fn run(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let no_dnp = false
     let no_unspec = false
     let drill_origin = false
+    let fold: Option<f64> = .None
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -493,6 +554,13 @@ pub fn run(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         } else if a == "--drill-origin" {
             drill_origin = true
             i += 1
+        } else if a == "--folded" || a == "--fold-percent" || a.starts_with("--fold-percent=") {
+            let (share, used) = kicad_cli.step.fold_asked(args, i) ?? {
+                std.sys.Stdio.eprintln("--fold-percent must be between 0 and 100")
+                return 1
+            }
+            if a != "--folded" || fold.is_none() { fold = .Some(share) }
+            i += used
         } else if a == "-f" || a == "--force" || a == "--subst-models" || a == "--grid-origin" || a == "--no-optimize-step" {
             i += 1
         } else if a == "-h" || a == "--help" {
@@ -513,11 +581,15 @@ pub fn run(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let board = kicad_cli.model.checked_board(raw, stem) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
     // Bridge to KiCad if 3D component models are requested and present on the board.
     if !bare && (raw.contains("(type extruded)") || has_active_models(board, no_dnp, no_unspec)) { return 254 }
-    // Emit rigid-flex and malformed-outline warnings on stdout (matching STEP/GLB).
-    if kicad_cli.gerber.load_structure(input_path) is .Some(layout) && !pcbnew.structure.is_empty(layout) {
-        std.sys.Stdio.write_out("Warning: $input_path has rigid-flex layers that are left out of this export.\n") ?? ()
+    let layout = kicad_cli.gerber.load_structure(input_path) ?? pcbnew.structure.Structure {}
+    let flex: Option<kicad_cli.step.FlexBoard> = .None
+    if fold.is_some() || !pcbnew.structure.is_empty(layout) {
+        flex = .Some(kicad_cli.step.flex_board(board, raw, layout, fold, drill_origin) catch { pcbnew.structure.Bad { why } => {
+            std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
+            return 2
+        } })
     }
-    if kicad_cli.step.profiles(board, 32).is_empty() {
+    if flex.is_none() && kicad_cli.step.profiles(board, 32).is_empty() {
         std.sys.Stdio.write_out("Warning: Board outline is malformed. Run DRC for a full analysis.\n") ?? ()
     }
     let opts = kicad_cli.step.StepOptions {
@@ -525,13 +597,11 @@ pub fn run(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         arc_segments: 32,
         infer_outline: true,
     }
+    let shape = if flex is .Some(f) { solids_brep(f.solids) } else { export_brep(board, opts) }
     let out_text = if fmt == "xao" {
         let gstem = kicad_cli.paths.leaf(dest)
-        let gname = if gstem.ends_with(".xao") { gstem[0..gstem.len() - 4].clone() } else { gstem }
-        export_xao(board, opts, gname)
-    } else {
-        export_brep(board, opts)
-    }
+        wrap_xao(shape, if gstem.ends_with(".xao") { gstem[0..gstem.len() - 4].clone() } else { gstem })
+    } else { shape }
     if !kicad_cli.paths.write_export(dest, out_text) { return 1 }
     0
 }
