@@ -32,8 +32,9 @@ struct Ask<'a> {
     sizes: PairSizes,
     /// The vias that it ends on.
     span: Option<&'a Span>,
-    /// Those that it began with.
-    began: Option<(Two, f64, f64)>,
+    before: &'a Before,
+    /// What the board asks for from a hole to copper and to another hole.
+    holes: [f64; 2],
 }
 
 fn sizes_of(s: PairSizes) -> Sizes {
@@ -113,19 +114,58 @@ impl Doc {
         Ok(out)
     }
 
-    /// Whether each trace keeps off the via of the other, of this size and hole: the board does not have them yet.
-    fn keeps_off(&self, sizes: &PairSizes, vias: Option<(Two, f64, f64)>, traces: &Two<Vec<XY>>) -> bool {
-        let Some((at, size, drill)) = vias else { return true };
-        let least = (size / 2. + sizes.gap).max(drill / 2. + self.least_rule("min_hole_clearance")) + sizes.width / 2. - 3e-6;
-        (0..2).all(|i| apart(&[at[i], at[i]], &traces[1 - i]) >= least)
+    /// Whether these traces, and the vias they end on, keep off what was drawn of the pair before:
+    /// the board does not have that yet. Copper of its own net may touch, but no two holes.
+    fn keeps_off(&self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
+        let PairSizes { width, gap, .. } = ask.sizes;
+        let [hole, holes] = ask.holes;
+        if vias.is_none() && ask.before == &Before::default() {
+            return Ok(true);
+        }
+        // From the middle of a via to the edge of what is beside it.
+        let room = |s: &Span| (s.size / 2. + gap).max(s.drill / 2. + hole) - 3e-6;
+        let off = |at: &Two, run: &Two<Vec<XY>>| (0..2).map(|i| apart(&[at[i], at[i]], &run[1 - i])).fold(f64::MAX, f64::min);
+        let layers = |s: &Span| -> R<Vec<String>> { Ok(self.spanned(s)?.iter().map(|l| l.1.to_owned()).collect()) };
+        let new = match vias.zip(ask.span) {
+            Some((at, span)) => Some((at, span, layers(span)?)),
+            None => None,
+        };
+        if new.as_ref().is_some_and(|(at, span, _)| off(at, traces) < room(span) + width / 2.) {
+            return Ok(false);
+        }
+        for (at, span) in &ask.before.vias {
+            let on = layers(span)?;
+            if on.iter().any(|l| l == ask.layer) && off(at, traces) < room(span) + width / 2. {
+                return Ok(false);
+            }
+            let Some((to, other, _)) = new.as_ref().filter(|n| n.2.iter().any(|l| on.contains(l))) else { continue };
+            // The hole of either keeps off the copper of the other, and off its hole.
+            let copper = (room(span) + other.size / 2.).max(room(other) + span.size / 2.);
+            // Only two holes that are both made by laser may be closer, as in KiCad.
+            let drills = if span.micro && other.micro { 0. } else { (span.drill + other.drill) / 2. + holes };
+            for i in 0..2 {
+                if far(at[i], to[1 - i]) < copper || at.iter().any(|a| nearer(*a, to[i], drills)) {
+                    return Ok(false);
+                }
+            }
+        }
+        for (layer, was) in &ask.before.traces {
+            if layer == ask.layer && (0..2).any(|i| apart(&was[i], &traces[1 - i]) < width + gap - 3e-6) {
+                return Ok(false);
+            }
+            if new.as_ref().is_some_and(|(at, span, on)| on.contains(layer) && off(at, was) < room(span) + width / 2.) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
-    fn least_rule(&self, key: &str) -> f64 {
+    fn hole_rules(&self) -> [f64; 2] {
         let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
-        project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.)
+        ["min_hole_clearance", "min_hole_to_hole"].map(|key| project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.))
     }
 
     fn pair_clear(&mut self, ask: &Ask, traces: &Two<Vec<XY>>) -> R<bool> {
-        if !self.keeps_off(&ask.sizes, ask.began, traces) {
+        if !self.keeps_off(ask, None, traces)? {
             return Ok(false);
         }
         let mask = self.mask(ask.layer)?;
@@ -140,8 +180,7 @@ impl Doc {
 
     /// What gives way to both traces, and the vias they end on.
     fn pair_push(&mut self, ask: &Ask, traces: &Two<Vec<XY>>, vias: Option<Two>) -> R<Option<Vec<Pushed>>> {
-        let ends = vias.map(|at| (at, ask.sizes.via, ask.sizes.drill));
-        if !self.keeps_off(&ask.sizes, ask.began, traces) || !self.keeps_off(&ask.sizes, ends, traces) {
+        if !self.keeps_off(ask, vias, traces)? {
             return Ok(None);
         }
         let mask = self.mask(ask.layer)?;
@@ -160,7 +199,7 @@ impl Doc {
 
     /// The nearest clear way off two pads in each of the eight directions.
     fn fans(&mut self, ask: &Ask, ends: Two, way: Way) -> R<Vec<Fan>> {
-        let key = format!("{} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.began);
+        let key = format!("{} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.before);
         if let Some(known) = self.fans.0.iter().find(|f| f.0 == key) {
             return Ok(known.1.clone());
         }
@@ -207,18 +246,19 @@ impl Doc {
     ) -> R<PairLead> {
         // Vias of another kind have a size of their own.
         let sizes = vias.map_or(sizes, |s| PairSizes { via: s.size, drill: s.drill, ..sizes });
-        let lead = self.pair_lead_to(nets, leg, sizes, to, raw, straight, way, reach, vias)?;
+        let holes = self.hole_rules();
+        let lead = self.pair_lead_to(nets, leg, sizes, to, raw, straight, way, reach, vias, holes)?;
         if lead.clear || way == Way::Free {
             return Ok(lead);
         }
-        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, before: &leg.before, holes };
         if let Some(end) = lead.end.filter(|_| vias.is_none()) {
             return Ok(self.finish_alone(&ask, leg, end)?.unwrap_or(lead));
         }
         if vias.is_some() {
             let began = std::time::Instant::now();
             for near in around(to) {
-                let other = self.pair_lead_to(nets, leg, sizes, near, raw, straight, way, reach, vias)?;
+                let other = self.pair_lead_to(nets, leg, sizes, near, raw, straight, way, reach, vias, holes)?;
                 if other.clear {
                     return Ok(other);
                 }
@@ -235,7 +275,7 @@ impl Doc {
             return Ok(self.start_alone(&ask, leg.from, near)?.unwrap_or(lead));
         }
         if far(near, to) > 1e-6 {
-            let other = self.pair_lead_to(nets, leg, sizes, near, raw, straight, way, reach, vias)?;
+            let other = self.pair_lead_to(nets, leg, sizes, near, raw, straight, way, reach, vias, holes)?;
             if other.clear {
                 return Ok(other);
             }
@@ -248,7 +288,7 @@ impl Doc {
             if began.elapsed() > PATIENCE * 3 {
                 break;
             }
-            let other = self.pair_lead_to(nets, &moved, sizes, near, raw, straight, way, reach, vias)?;
+            let other = self.pair_lead_to(nets, &moved, sizes, near, raw, straight, way, reach, vias, holes)?;
             if other.clear {
                 return Ok(other);
             }
@@ -326,7 +366,7 @@ impl Doc {
                 let cost = span(p) + span(n);
                 if best.as_ref().is_none_or(|b| cost < b.0) && apart(p, n) >= least {
                     let both = [p.clone(), n.clone()];
-                    if self.keeps_off(&ask.sizes, ask.began, &both) {
+                    if self.keeps_off(ask, None, &both)? {
                         best = Some((cost, both));
                     }
                 }
@@ -342,7 +382,7 @@ impl Doc {
         if far(from, to) < ask.sizes.pitch() {
             return Ok(None);
         }
-        let key = format!("{} start {pads:?} {to:?} {} {:?}", self.rev, ask.layer, ask.sizes);
+        let key = format!("{} start {pads:?} {to:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.before);
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
@@ -528,9 +568,9 @@ impl Doc {
 
     #[allow(clippy::too_many_arguments)]
     fn pair_lead_to(
-        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>, holes: [f64; 2],
     ) -> R<PairLead> {
-        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, before: &leg.before, holes };
         let pitch = sizes.pitch();
         let mut end = None;
         for (i, net) in nets.iter().enumerate().filter(|_| vias.is_none()) {
@@ -564,7 +604,7 @@ impl Doc {
             }
             None => vec![vec![to]],
         };
-        let between = self.between_vias(&sizes);
+        let between = between_vias(&sizes, holes);
         let shape = |line: &[XY]| -> Option<(Two<Vec<XY>>, Option<Two>)> {
             // It leaves its pads the way it came off them.
             let there = if vias.is_some() {
@@ -715,20 +755,8 @@ impl Doc {
         }
         Ok(None)
     }
-    /// From the copper of one via of a pair to that of the other: the pair's gap, or more where the holes
-    /// have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
-    /// off the other trace, which comes in beside it and turns off at 45 degrees just before its own via.
-    fn between_vias(&self, sizes: &PairSizes) -> f64 {
-        let least = |key: &str| self.least_rule(key);
-        let ring = (sizes.via - sizes.drill) / 2.;
-        let off = least("min_hole_clearance");
-        let (reach, beside) = (sizes.drill / 2. + off + sizes.width / 2., sizes.pitch() / 2.);
-        // Up to the nanometre, so that rounding does not eat into it.
-        let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
-        sizes.gap.max(least("min_hole_to_hole") - 2. * ring).max(off - ring).max(turned)
-    }
     fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
-        if !self.keeps_off(&ask.sizes, vias.map(|at| (at, ask.sizes.via, ask.sizes.drill)), traces) {
+        if !self.keeps_off(ask, vias, traces)? {
             return Ok(false);
         }
         for (net, at) in ask.nets.iter().zip(vias.into_iter().flatten()) {
@@ -766,6 +794,16 @@ impl Doc {
         Ok(batch)
     }
 }
+/// From the copper of one via of a pair to that of the other: the pair's gap, or more where the holes
+/// have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
+/// off the other trace, which comes in beside it and turns off at 45 degrees just before its own via.
+fn between_vias(sizes: &PairSizes, [off, holes]: [f64; 2]) -> f64 {
+    let ring = (sizes.via - sizes.drill) / 2.;
+    let (reach, beside) = (sizes.drill / 2. + off + sizes.width / 2., sizes.pitch() / 2.);
+    // Up to the nanometre, so that rounding does not eat into it.
+    let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
+    sizes.gap.max(holes - 2. * ring).max(off - ring).max(turned)
+}
 /// Places near `at`, the nearest first.
 fn around(at: XY) -> impl Iterator<Item = XY> {
     [0.05, 0.1, 0.2, 0.3, 0.45].into_iter().flat_map(move |r| ring(at, r))
@@ -775,6 +813,12 @@ fn ring(at: XY, r: f64) -> impl Iterator<Item = XY> {
         let angle = f64::from(i) * std::f64::consts::FRAC_PI_4;
         snapped([at[0] + r * angle.cos(), at[1] + r * angle.sin()])
     })
+}
+/// Whether two vias are nearer than this, in whole nanometres as the board has them.
+fn nearer(a: XY, b: XY, least: f64) -> bool {
+    let nm = |v: f64| (v * 1e6).round() as i128;
+    let [x, y] = [0, 1].map(|k| nm(a[k]) - nm(b[k]));
+    x * x + y * y < nm(least).pow(2)
 }
 /// On the nanometre, where vias sit.
 fn snapped(p: XY) -> XY {
