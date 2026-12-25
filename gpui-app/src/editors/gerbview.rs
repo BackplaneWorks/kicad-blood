@@ -1664,13 +1664,23 @@ impl GerbView {
     /// Opens a `.gbr`, `.gbrjob`, or `.drl` file as a standalone or embedded GPUI view.
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
         let layers = load_gerber_path(&path)?;
+        Ok(Self::from_layers(path, layers, cx))
+    }
+
+    /// Opens a Gerber/drill file directly as a GPUI `Entity`, parsing the file once.
+    pub fn open_entity(path: PathBuf, cx: &mut App) -> Result<gpui::Entity<Self>, String> {
+        let layers = load_gerber_path(&path)?;
+        Ok(cx.new(|cx| Self::from_layers(path, layers, cx)))
+    }
+
+    fn from_layers(path: PathBuf, layers: Vec<GerbLayer>, cx: &mut Context<Self>) -> Self {
         let theme = Theme::default();
         let scene = build_scene(&layers, true, theme.canvas_bg);
         let mut viewport = Viewport::default();
         if let Some(b) = combined_bounds(&layers) {
             viewport.fit(b);
         }
-        Ok(Self {
+        Self {
             path,
             layers,
             scene,
@@ -1681,7 +1691,7 @@ impl GerbView {
             highlight: GerbHighlight::None,
             dragging: None,
             message: None,
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {
