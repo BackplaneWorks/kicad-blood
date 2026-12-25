@@ -479,3 +479,40 @@ fn all_items_of_a_real_board_turn() {
     }
     doc.save().unwrap();
 }
+
+/// Everything on KICAD_TEST_BOARD that has a place of its own is flipped from top to bottom about KICAD_TEST_TURNS, `x,y`, and
+/// saved to compare with KiCad; with KICAD_TEST_ACROSS from left to right. Down is the same as across and half a turn, in one step.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_TURNS and the real Blood library"]
+fn a_real_board_flips_from_top_to_bottom() {
+    let mut doc = Document::open(&std::path::PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let [x, y] = std::env::var("KICAD_TEST_TURNS").unwrap().split(',').map(|v| v.parse().unwrap()).collect::<Vec<f64>>()[..] else { panic!() };
+    let mut ids: Vec<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|&id| doc.uuid(id).is_ok());
+    let before = doc.text().unwrap();
+    let flip = |mirror| Edit::Flip { ids: ids.clone(), center: [x, y], mirror };
+    doc.apply(&flip(Mirror::Horizontal)).unwrap();
+    doc.apply(&Edit::Rotate { ids: ids.clone(), center: [x, y], degrees: 180. }).unwrap();
+    // But for the text of dimensions, which KiCad does not put upside down.
+    let plain = |doc: &mut Document| {
+        let mut tree = crate::editors::sexpr::parse(&doc.text().unwrap()).unwrap();
+        tree.items_mut().iter_mut().filter(|n| n.key() == "dimension").for_each(|n| n.items_mut().retain(|c| c.key() != "gr_text"));
+        tree.compact()
+    };
+    let both = plain(&mut doc);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    doc.apply(&flip(Mirror::Vertical)).unwrap();
+    assert!(plain(&mut doc) == both);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    doc.redo().unwrap();
+    if std::env::var_os("KICAD_TEST_ACROSS").is_some() {
+        doc.undo().unwrap();
+        doc.apply(&flip(Mirror::Horizontal)).unwrap();
+    }
+    doc.save().unwrap();
+}

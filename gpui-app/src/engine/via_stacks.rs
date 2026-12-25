@@ -124,9 +124,9 @@ impl Doc {
         all.iter_mut().for_each(|(_, n)| board_edits::move_to(n, to));
         Ok(all.into_iter().map(|s| s.1).collect())
     }
-    /// The same turned over with the board at `x`.
-    pub(super) fn stacks_flipped(&self, ids: &[u64], x: f64, copper: usize) -> R<Vec<Sexpr>> {
-        let mut all = self.stacks_moved(ids, &|p| [2. * x - p[0], p[1]])?;
+    /// The same turned over with the board, which `over` does to points.
+    pub(super) fn stacks_flipped(&self, ids: &[u64], over: &dyn Fn(XY) -> XY, copper: usize) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_moved(ids, over)?;
         for n in &mut all {
             board_edits::flip_layers(n, copper);
             for key in ["start_layer", "end_layer"] {

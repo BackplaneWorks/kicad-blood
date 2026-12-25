@@ -7,6 +7,19 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Rgba, rgb, rgba};
 
+/// One of the files with what the person has chosen.
+pub(crate) fn settings_file(name: &str) -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(target_os = "windows") {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))
+    };
+    Some(base?.join("kicad-blood").join(name))
+}
+
 /// Built-in UI + canvas theme presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
@@ -44,15 +57,7 @@ impl ThemePreset {
     }
     /// Where the person's choice is kept.
     fn file() -> Option<PathBuf> {
-        let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let base = if cfg!(target_os = "windows") {
-            var("APPDATA")
-        } else if cfg!(target_os = "macos") {
-            var("HOME").map(|h| h.join("Library/Application Support"))
-        } else {
-            var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))
-        };
-        Some(base?.join("kicad-blood").join("theme"))
+        settings_file("theme")
     }
     fn read(file: &Path) -> Option<Self> {
         Self::from_key(&std::fs::read_to_string(file).ok()?)

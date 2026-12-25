@@ -5,12 +5,12 @@ use super::corners::{Figure, Grip, Left, Oval};
 use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
-use crate::editors::rotation::{self, Rotation};
+use crate::editors::rotation::{self, Rotation, Twist};
 use crate::editors::tune::{TuneSpec, Tuned};
 use crate::editors::via_stacks::Stack;
 use crate::engine::via_stacks::Footing;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// What stands for a layer when something is drawn on a sheet.
 pub const NOTES: &str = "Notes";
@@ -674,6 +674,7 @@ pub trait Picker {
 
 const PAIR_BLOCKED: &str = "The pair cannot get here within the rules";
 const BLOCK_BLOCKED: &str = "There is no room for it there. Ctrl+click puts it down anyway";
+const TRACKS_ALONG: &str = "What takes its tracks along cannot turn or flip on the way";
 const NO_ROOM: &str = "There is no room for this stack here";
 const BLOCKED: &str = "The track cannot get here within the rules";
 
@@ -722,11 +723,26 @@ enum Phase {
     Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
 }
 
+/// What `R` and `F` find in the hand.
+enum Hand<'a> {
+    /// Nothing that is put down later, so they change the document.
+    Empty,
+    /// It cannot turn there.
+    Stuck,
+    Holds(&'a mut Twist),
+}
+
 pub struct Tools {
     mode: Mode,
     phase: Phase,
     /// The mouse drags with wires joined, as KiCad does on sheets, instead of moving.
     pub keeps_wires: bool,
+    /// How what is carried or pasted is held, once `R` or `F` changed that.
+    twist: Option<Twist>,
+    /// What a paste stands at, on a board.
+    clip_angle: Option<f64>,
+    /// By layer, the colour of the one on the other side.
+    pub far: HashMap<i32, u32>,
     /// What comes along with the selection that is dragged.
     pulled: Option<Pulled>,
     /// The track or via that is dragged, once looked up, where it was taken hold of, and where it
@@ -827,6 +843,9 @@ impl Default for Tools {
             part: Part::default(),
             all_units: true,
             ghost: vec![],
+            twist: None,
+            clip_angle: None,
+            far: HashMap::new(),
             straight_first: true,
             cursor: [0.; 2],
             any_way: false,
@@ -1030,6 +1049,7 @@ impl Tools {
     /// Escape: drop the operation, then the tool, then the selection, one per press.
     pub fn cancel(&mut self) {
         self.each = None;
+        self.twist = None;
         (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.busy() {
             self.leave_steps();
@@ -1079,6 +1099,7 @@ impl Tools {
         self.free = false;
         self.grabbed = self.cursor;
         self.set_mode(Mode::Select);
+        self.twist = None;
         (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.ensure_selection(doc) {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
@@ -1096,6 +1117,7 @@ impl Tools {
         each.next += 1;
         {
             self.selection = [id].into_iter().collect();
+            self.twist = None;
             // It comes to the cursor, wherever that is first seen.
             self.seen = true;
             self.phase = Phase::Carry { from, to: self.cursor, drag: false, picked: true, copy: false };
@@ -1125,6 +1147,8 @@ impl Tools {
     /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
         self.set_mode(Mode::Select);
+        self.twist = None;
+        self.clip_angle = if self.keeps_wires { None } else { crate::engine::clip_angle(&text) };
         self.phase = Phase::Paste { text: text.into(), shapes: shapes.into(), from };
     }
     /// A wire is being broken and has corners already: these stay when the rest is given up.
@@ -1156,6 +1180,15 @@ impl Tools {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
         }
+        let from = if self.holding() { self.clip_angle } else { from };
+        match self.twisted(center, doc) {
+            Hand::Empty => {}
+            Hand::Stuck => return vec![],
+            Hand::Holds(twist) => {
+                twist.turn(from.map_or(degrees, |at| rotation::to_next(twist.stands(at), degrees)));
+                return vec![];
+            }
+        }
         if self.holding() || !self.ensure_selection(doc) {
             return vec![];
         }
@@ -1182,7 +1215,64 @@ impl Tools {
         self.phase = Phase::Idle;
         edit.into_iter().collect()
     }
+    /// What `R` and `F` do to what is in the hand becomes part of putting it down, as in KiCad. One item is
+    /// held by its own place, several by the cursor.
+    fn twisted(&mut self, center: Option<XY>, doc: &mut dyn Picker) -> Hand<'_> {
+        let about = match &self.phase {
+            Phase::Paste { from, .. } => *from,
+            Phase::Carry { copy: false, .. } if self.has_hold().is_some() => {
+                doc.refuse(TRACKS_ALONG);
+                return Hand::Stuck;
+            }
+            // On a sheet the wires that come along are looked up from what is in the file.
+            Phase::Carry { drag: true, copy: false, .. } if self.keeps_wires => return Hand::Empty,
+            Phase::Carry { from, .. } => center.filter(|_| self.selection.len() == 1).unwrap_or(*from),
+            _ => return Hand::Empty,
+        };
+        Hand::Holds(self.twist.get_or_insert(Twist::new(about)))
+    }
+    /// Where a point of what is carried would be put down.
+    pub fn lands(&self, p: XY) -> XY {
+        let p = self.twist.map_or(p, |t| t.point(p));
+        self.carried().map_or(p, |d| [p[0] + d[0], p[1] + d[1]])
+    }
+    /// Shapes in the hand, `d` from where they were.
+    fn held_shapes<'a>(&'a self, items: impl Iterator<Item = &'a Item> + 'a, d: XY) -> impl Iterator<Item = Item> + 'a {
+        items.map(move |i| {
+            let color = if self.twist.is_some_and(|t| t.over) { *self.far.get(&i.layer).unwrap_or(&i.color) } else { i.color };
+            let shape = match (&self.twist, &i.shape) {
+                (None, shape) => shifted(shape, d),
+                // On a sheet text is never upside down.
+                (Some(t), Shape::Text(p, s, h, a)) if self.keeps_wires => {
+                    let turn = if t.turn.rem_euclid(180.) == 90. { 90. - a.rem_euclid(180.) } else { *a };
+                    shifted(&Shape::Text(t.point(*p), s.clone(), *h, turn), d)
+                }
+                (Some(t), shape) => shifted(&t.shape(shape), d),
+            };
+            Item { id: 0, shape, color: (color & !0xff) | 0xb0, ..*i }
+        })
+    }
+    /// The same for the document, once it is `d` away.
+    fn untwist(twist: Option<Twist>, ids: &[u64], d: XY) -> impl Iterator<Item = Edit> + use<> {
+        let ids = ids.to_vec();
+        twist.into_iter().flat_map(move |t| {
+            let center = [t.about[0] + d[0], t.about[1] + d[1]];
+            let down = t.over && t.turn.abs() == 180.;
+            let mirror = if down { Mirror::Vertical } else { Mirror::Horizontal };
+            let flip = t.over.then(|| Edit::Flip { ids: ids.clone(), center, mirror });
+            let turn = (!down && t.turn.abs() > 5e-7).then(|| Edit::Rotate { ids: ids.clone(), center, degrees: t.turn });
+            flip.into_iter().chain(turn)
+        })
+    }
     pub fn flip(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> Vec<Edit> {
+        match self.twisted(center, doc) {
+            Hand::Empty => {}
+            Hand::Stuck => return vec![],
+            Hand::Holds(twist) => {
+                twist.flip(mirror);
+                return vec![];
+            }
+        }
         if self.holding() || !self.ensure_selection(doc) {
             return vec![];
         }
@@ -1288,6 +1378,7 @@ impl Tools {
     /// What was picked up stays where it is.
     pub fn let_go(&mut self) {
         (self.pulled, self.held, self.dragged) = (None, None, None);
+        self.twist = None;
         self.phase = Phase::Idle;
     }
     pub fn at(&self) -> XY {
@@ -1650,6 +1741,7 @@ impl Tools {
             Phase::Pressed { at: from, hit, with, mods } if dist(*from, at) > threshold => {
                 let (from, hit, with, mods) = (*from, *hit, std::mem::take(with), *mods);
                 (self.pulled, self.held, self.dragged) = (None, None, None);
+                self.twist = None;
                 self.free = false;
                 self.phase = match hit {
                     Some(id) => {
@@ -1690,9 +1782,11 @@ impl Tools {
             return self.drop_carried();
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
+            let d = sub(at, *from);
             let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, numbers: None };
             self.phase = Phase::Idle;
-            return vec![edit];
+            // `KicadBloodPane::apply` gives what follows the new items.
+            return [edit].into_iter().chain(Self::untwist(self.twist.take(), &[], d)).collect();
         }
         if let Phase::Part { bends, slice, .. } = &mut self.phase {
             if bends.last() != Some(&at) {
@@ -2048,7 +2142,7 @@ impl Tools {
         let Phase::Carry { from, drag, copy, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return vec![];
         };
-        let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
+        let (held, dragged, twist) = (self.held.take().flatten(), self.dragged.take(), self.twist.take());
         self.pulled = None;
         if held.is_some_and(|h| h.block().is_none()) && !copy {
             let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone });
@@ -2056,14 +2150,14 @@ impl Tools {
         }
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
         self.carry_next();
-        if same(delta, [0.; 2]) && !copy {
-            return vec![];
-        }
-        vec![match (copy, drag) {
-            (true, _) => Edit::Duplicate { ids, delta, numbers: None },
-            (_, true) => Edit::Drag { ids, delta },
-            _ => Edit::Move { ids, delta },
-        }]
+        let then = Self::untwist(twist, &ids, delta);
+        let first = match (copy, drag) {
+            (true, _) => Some(Edit::Duplicate { ids, delta, numbers: None }),
+            _ if same(delta, [0.; 2]) => None,
+            (_, true) => Some(Edit::Drag { ids, delta }),
+            _ => Some(Edit::Move { ids, delta }),
+        };
+        first.into_iter().chain(then).collect()
     }
 
     fn add_vertex(&mut self, at: XY) {
@@ -2296,12 +2390,12 @@ impl Tools {
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
                 let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
-                out.extend(
+                out.extend(self.held_shapes(
                     items
                         .iter()
-                        .filter(|i| self.selection.contains(&i.id) || along.contains(&i.id))
-                        .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }),
-                );
+                        .filter(|i| self.selection.contains(&i.id) || along.contains(&i.id)),
+                    d,
+                ));
                 out
             }
             Phase::Turning(turn) => {
@@ -2328,8 +2422,7 @@ impl Tools {
                 out
             }
             Phase::Paste { shapes, from, .. } => {
-                let d = sub(self.cursor, *from);
-                shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
+                self.held_shapes(shapes.iter(), sub(self.cursor, *from)).collect()
             }
             Phase::Part { wires, at, bends, slice, .. } => {
                 let corners: Vec<XY> = bends.iter().copied().chain([self.cursor]).collect();
@@ -3139,5 +3232,51 @@ mod tests {
         t.layer = "F.SilkS".into();
         t.follow_layer();
         assert_eq!((t.graphic_width, t.text_height, t.pen()), (0.1, 1., 0.1));
+    }
+
+    /// `R` and `F` on the way belong to putting it down.
+    #[test]
+    fn what_is_carried_turns_and_flips_in_the_hand() {
+        let none = Mods::default();
+        let up = |t: &mut Tools, copy| {
+            t.point([10., 10.]);
+            t.selection = [1].into();
+            t.pick_up(false, copy, &mut Fake);
+            t.moved([13., 14.], 0.1);
+        };
+        let mut t = Tools::default();
+        up(&mut t, false);
+        // One item is held by its own place, and goes to the next multiple.
+        assert!(t.rotate(90., Some([8., 10.]), Some(30.), &mut Fake).is_empty());
+        let near = |a: XY, b: XY| assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9, "{a:?} is not {b:?}");
+        near(t.lands([8., 10.]), [11., 14.]);
+        near(t.lands([8. + 30f64.to_radians().cos(), 10. - 30f64.to_radians().sin()]), [11., 13.]);
+        assert!(t.flip(Some([8., 10.]), Mirror::Horizontal, &mut Fake).is_empty());
+        let shown = t.preview(&[Item { id: 1, layer: 0, color: 0xff0000ff, shape: Shape::Circle([8., 10.], 1., 0.) }], 10., &|_| 0);
+        assert!(shown.iter().any(|i| matches!(i.shape, Shape::Circle(p, ..) if (p[0] - 11.).hypot(p[1] - 14.) < 1e-9)));
+        let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);
+        let [Edit::Move { delta, .. }, Edit::Flip { center, mirror: Mirror::Horizontal, .. }, Edit::Rotate { ids, center: c, degrees }] = &done[..] else { panic!("{done:?}") };
+        assert_eq!((*delta, *center, *c, ids.as_slice()), ([3., 4.], [11., 14.], [11., 14.], &[1][..]));
+        assert!((degrees + 60.).abs() < 1e-9, "turned by 60 and then over: {degrees}");
+        // Given up, nothing of it stays.
+        up(&mut t, false);
+        t.rotate(90., Some([8., 10.]), None, &mut Fake);
+        t.cancel();
+        up(&mut t, true);
+        near(t.lands([1., 2.]), [1., 2.]);
+        t.flip(Some([8., 10.]), Mirror::Vertical, &mut Fake);
+        let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);
+        assert!(matches!(&done[..], [Edit::Duplicate { .. }, Edit::Flip { mirror: Mirror::Vertical, .. }]), "{done:?}");
+        // Several are held by the cursor.
+        up(&mut t, false);
+        t.selection = [1, 2].into();
+        t.rotate(90., Some([8., 10.]), None, &mut Fake);
+        let done = t.down([10., 10.], [10., 10.], 1, none, &mut Fake);
+        assert!(matches!(&done[..], [Edit::Rotate { center: [10., 10.], degrees: 90., .. }]), "{done:?}");
+        // A paste stands as what is on the clipboard does.
+        t.hold(r#"(kicad_pcb (footprint "a" (at 1 1 30)))"#.into(), vec![], [1., 1.]);
+        t.rotate(90., None, None, &mut Fake);
+        let done = t.down([5., 5.], [5., 5.], 1, none, &mut Fake);
+        assert!(matches!(&done[..], [Edit::Paste { .. }, Edit::Rotate { center: [5., 5.], degrees, .. }] if (degrees - 60.).abs() < 1e-9), "{done:?}");
     }
 }
