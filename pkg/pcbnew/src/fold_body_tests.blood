@@ -1,0 +1,65 @@
+namespace pcbnew.fold_body
+
+priv fn ribbon(angle: f64) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad, std.json.Bad } {
+    pcbnew.structure.parse(std.json.Value.parse("{\"schema_version\":1,\"stacks\":[{\"id\":\"f\",\"name\":\"f\",\"kind\":\"flex\",\"copper_layers\":[0],\"materials\":[{\"id\":\"c\",\"category\":\"copper\",\"material\":\"Copper\",\"thickness_nm\":20000,\"min_thickness_nm\":20000,\"max_thickness_nm\":20000},{\"id\":\"m\",\"category\":\"dielectric\",\"material\":\"Polyimide\",\"thickness_nm\":180000,\"min_thickness_nm\":180000,\"max_thickness_nm\":180000}],\"layers\":[{\"material_id\":\"m\",\"global_copper_layer\":-1,\"z_offset_nm\":-100000},{\"material_id\":\"c\",\"global_copper_layer\":0,\"z_offset_nm\":80000}],\"continuity_id\":\"f\"}],\"regions\":[{\"id\":\"r\",\"name\":\"r\",\"stack_id\":\"f\",\"shape\":{\"outline\":[[0,0],[40000000,0],[40000000,20000000],[0,20000000]],\"holes\":[]}}],\"boundaries\":[],\"region_seeds\":[{\"region_id\":\"r\",\"point\":[20000000,10000000]}],\"stiffeners\":[{\"id\":\"s\",\"region_id\":\"r\",\"shape\":{\"outline\":[[30000000,0],[40000000,0],[40000000,20000000],[30000000,20000000]],\"holes\":[]},\"material\":\"FR4\",\"adhesive\":\"Thermoset\",\"thickness_nm\":300000,\"min_thickness_nm\":280000,\"max_thickness_nm\":320000,\"adhesive_thickness_nm\":25000,\"top\":false,\"role\":\"\",\"support_targets\":[]}],\"coverlays\":[],\"bends\":[{\"id\":\"b\",\"region_id\":\"r\",\"start\":[10000000,0],\"end\":[10000000,20000000],\"angle_degrees\":$angle,\"inner_radius_mm\":2,\"neutral_axis_offset_mm\":-1,\"moving_side_left\":false,\"sequence\":0}]}")?)?
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+/// Every edge is used once each way.
+priv fn closed(x: Solid) -> bool {
+    let ends: Set<str> = Set.new()
+    for f in x.faces { for r in f.rings { for i in 0..r.len() {
+        let (a, b) = (std.json.encode(r[i]), std.json.encode(r[(i + 1) % r.len()]))
+        if ends.contains("$a $b") { return false }
+        ends.insert("$a $b")
+    } } }
+    for f in x.faces { for r in f.rings { for i in 0..r.len() {
+        if !ends.contains("${std.json.encode(r[(i + 1) % r.len()])} ${std.json.encode(r[i])}") { return false }
+    } } }
+    true
+}
+
+test "a flat ribbon is one solid, its stiffener below with the glue between" {
+    let got = solids(ribbon(90.0)?, Input {})?
+    assert got.map({ x => x.role }) == [Role.Flex, Role.Adhesive, Role.Stiffener]
+    assert near(volume(got[0]), 160.0) && near(volume(got[1]), 5.0) && near(volume(got[2]), 60.0)
+    assert got.all({ x => x.faces.len() == 6 && closed(x) })
+}
+
+test "a quarter bend stands the far end up and every strip stays closed" {
+    let got = solids(ribbon(90.0)?, Input { fold: pcbnew.rigid_flex.Fold { folded: true } })?
+    // The arc of 2 mm with half the thickness takes six strips.
+    assert got.len() == 10 && got.all({ x => closed(x) && volume(x) > 0.0 })
+    assert near(volume(got[0]), 40.0)
+    let up = got[7]
+    assert up.role == .Flex && up.faces.all({ f => f.rings[0].all({ p => p.x > 11.9 && p.x < 12.201 && p.z > 1.999 }) })
+}
+
+test "a drill at the bend is cut out of the strips" {
+    let hole = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: pcbnew.teardrops.oval(pcbnew.geom.pt(11000000, 10000000), pcbnew.geom.pt(11000000, 10000000), 500000, 5000, true) })
+    let v = Input { fold: pcbnew.rigid_flex.Fold { folded: true }, cutouts: hole }
+    // The rim follows the arc, so a little comes back that the plain strips cut off: less than 0.157 mm3 goes.
+    let plain = 0.0
+    for x in solids(ribbon(90.0)?, Input { fold: v.fold.clone() })? { plain += volume(x) }
+    let cut = 0.0
+    for x in solids(ribbon(90.0)?, v)? {
+        assert closed(x)
+        cut += volume(x)
+    }
+    assert plain - cut > 0.12 && plain - cut < 0.17
+}
+
+test "a part beyond the bend turns with it, one before stays, one in it is refused" {
+    let s = ribbon(90.0)?
+    let v = Input { fold: pcbnew.rigid_flex.Fold { folded: true } }
+    assert seat(s, v, pcbnew.polygon.point(5000000, 5000000), "U1")?.is_none()
+    let .Some(far) = seat(s, v, pcbnew.polygon.point(30000000, 5000000), "U1")? else { assert false }
+    assert near(far.x.z, 1.0) && near(far.y.y, 1.0) && near(far.z.x, -1.0) && near(far.at.y, -5.0)
+    let why = ""
+    let _ = seat(s, v, pcbnew.polygon.point(11000000, 5000000), "U1") catch { pcbnew.structure.Bad { why: said } => {
+        why = said
+        .None
+    } }
+    assert why == "Cannot place component U1 in a bend strip."
+}
