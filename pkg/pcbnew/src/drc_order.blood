@@ -1,0 +1,175 @@
+/// The order KiCad's reports list findings in, and the most of each kind they hold.
+namespace pcbnew.drc;
+
+/// The findings a report gets, by index, in KiCad's order. Its checks run one after the other. Most hand in what
+/// they find at once and get it sorted by place; those that ask after every finding whether there are too many keep
+/// the order of the board. Errors go before warnings, and what is excluded last.
+pub fn report_order(b: pcbnew.board.Board, s: State, found: [Violation]) -> Vec<u64> {
+    let rows: Vec<Row> = Vec.with_capacity(found.len())
+    let holes = hole_places(b, s, found)
+    for i in 0..found.len() {
+        let v = found[i]
+        let (stage, code) = stage_of(b, s, v)
+        let layer = marker_layer(b, v)
+        let ids: Vec<str> = []
+        if code != IN_TURN {
+            for k in v.items { ids.push(if k == NONE { "" } else { b.items[k].uuid.clone() }) }
+            if v.kind == "solder_mask_bridge" { ids.sort() }
+        }
+        let place = v.at
+        if stage == IN_YARD && v.items.len() == 2 {
+            // Footprints are gone through by id, the holes of the later one first.
+            for f in [b.items[v.items[0]].fp, b.items[v.items[1]].fp] { ids.push(if f == NONE { "" } else { b.items[b.fps[f].item].uuid.clone() }) }
+            place = pcbnew.geom.pt(if b.items[v.items[0]].kind != .Pad { 0 } else if ids[1] < ids[0] { 1 } else { 2 }, 0)
+            ids.sort()
+        } else if stage == 110 && v.items.len() == 2 {
+            // A hole is held against the others, vias first, in the order the search tree has those.
+            let (x, y) = (hole_turn(b, v.items[0]), hole_turn(b, v.items[1]))
+            place = pcbnew.geom.pt(std.num.min(x, y), (holes.lookup(if x < y { v.items[1] } else { v.items[0] }) ?? 0).to_i64())
+        } else if stage is 10 | 140 | 163 | 180 | 270 { place = turn_of(b, v) }
+        rows.push(Row { at: i, stage, code, x: place.x, y: place.y, layer: if layer < 64 { layer.to_i64() } else { -1 }, ids })
+    }
+    rows.sort_by { p, q =>
+        if p.stage != q.stage { p.stage.cmp(q.stage) }
+        else if p.code != q.code { p.code.cmp(q.code) }
+        else if p.code == IN_TURN && p.stage == IN_YARD { ids_cmp(p.ids, q.ids).then(p.x.cmp(q.x)).then(p.at.cmp(q.at)) }
+        else if p.code == IN_TURN && p.stage is 10 | 110 | 140 | 163 | 180 | 270 { p.x.cmp(q.x).then(p.y.cmp(q.y)).then(p.at.cmp(q.at)) }
+        else if p.code == IN_TURN { p.at.cmp(q.at) }
+        else if p.stage == MASK_WEB {
+            p.layer.cmp(q.layer).then(ids_cmp(p.ids, q.ids)).then(p.x.cmp(q.x)).then(p.y.cmp(q.y)).then(p.at.cmp(q.at))
+        } else {
+            p.x.cmp(q.x).then(p.y.cmp(q.y)).then(p.layer.cmp(q.layer)).then(ids_cmp(p.ids, q.ids)).then(p.at.cmp(q.at))
+        }
+    }
+    let counts: Map<str, u64> = Map.new()
+    let (errors, warnings, excluded): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for r in rows {
+        let v = found[r.at]
+        let n = (counts.lookup(v.kind) ?? 0) + 1
+        if n > (if v.kind is "clearance" | "unconnected_items" { 499 } else { 199 }) { continue }
+        counts.insert(v.kind.clone(), n)
+        if v.excluded { excluded.push(r.at) } else if v.severity == "error" { errors.push(r.at) } else { warnings.push(r.at) }
+    }
+    for i in warnings { errors.push(i) }
+    for i in excluded { errors.push(i) }
+    move errors
+}
+
+struct Row { at: u64, stage: u64, code: u64, x: i64, y: i64, layer: i64, ids: Vec<str> }
+
+/// Stands for "as found" where KiCad's number of the finding's kind would be.
+const IN_TURN: u64 = 0
+const MASK_WEB: u64 = 271
+const IN_YARD: u64 = 81
+
+/// When KiCad comes to a hole. It never starts from micro vias.
+priv fn hole_turn(b: pcbnew.board.Board, i: u64) -> i64 { (drill_pass(b, b.items[i]) * b.items.len() + i).to_i64() }
+
+/// Where the search tree of holes has each of them.
+priv fn hole_places(b: pcbnew.board.Board, s: State, found: [Violation]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    if !found.any(|v| v.kind == "holes_co_located" || v.kind == "hole_to_hole") { return out }
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let of: Vec<u64> = []
+    for via in [true, false] {
+        for i in 0..b.items.len() {
+            if (b.items[i].kind == .Via) != via || !holed(b, i) { continue }
+            let bb = pcbnew.geom.box_grow(b.geo.prims[drill_span(b.items[i]).first].bb, s.far.drill)
+            // A pad goes in twice.
+            for _ in 0..(if via { 1u64 } else { 2u64 }) {
+                boxes.push(bb)
+                of.push(i)
+            }
+        }
+    }
+    let n: u64 = 0
+    for k in packed(boxes) {
+        if !out.contains(of[k]) { out.insert(of[k], n) }
+        n += 1
+    }
+    out
+}
+
+/// The way most checks go through a board: tracks, its own drawings, then what is in the footprints: texts, pads, the rest.
+/// The drawing sheet comes last.
+priv fn turn_of(b: pcbnew.board.Board, v: Violation) -> pcbnew.geom.P {
+    if v.items.is_empty() { return pcbnew.geom.pt(4, 0) }
+    let it = b.items[v.items[0]]
+    if it.kind is .Track | .Arc | .Via { return pcbnew.geom.pt(0, 0) }
+    if it.fp == NONE { return pcbnew.geom.pt(if it.kind == .Zone { 2 } else { 1 }, 0) }
+    pcbnew.geom.pt(3, it.fp.to_i64() * 3 + (if it.kind == .Field { 0 } else if it.kind == .Pad { 1 } else { 2 }))
+}
+
+priv fn ids_cmp(p: [str], q: [str]) -> Ordering {
+    let n = std.num.min(p.len(), q.len())
+    for i in 0..n { if p[i] != q[i] { return p[i].cmp(q[i]) } }
+    p.len().cmp(q.len())
+}
+
+/// Which check a finding comes from, ten steps a check, and KiCad's number of its kind.
+priv fn stage_of(b: pcbnew.board.Board, s: State, v: Violation) -> (u64, u64) {
+    match v.kind {
+        "annular_width" => (10, IN_TURN)
+        "items_not_allowed" => (20, 3), "text_on_edge_cuts" => (20, 4)
+        "creepage" => (30, 6)
+        "track_dangling" | "via_dangling" => (40, IN_TURN)
+        "track_on_post_machined_layer" => (41, IN_TURN), "track_not_centered_on_via" => (42, IN_TURN)
+        "isolated_copper" => (43, IN_TURN), "unconnected_items" => (44, IN_TURN)
+        "connection_width" => (50, 21)
+        "shorting_items" => (copper_stage(b, v), 2), "tracks_crossing" => (copper_stage(b, v), 7)
+        "clearance" => (if by_distance(s, v) { 70 } else { copper_stage(b, v) }, 5)
+        "hole_clearance" => (if by_distance(s, v) { 70 } else { copper_stage(b, v) }, 16)
+        "malformed_courtyard" | "missing_courtyard" => (80, IN_TURN)
+        "courtyards_overlap" | "pth_inside_courtyard" | "npth_inside_courtyard" => (IN_YARD, IN_TURN)
+        "copper_edge_clearance" => (90, 8), "silk_edge_clearance" => (90, 65), "copper_outside_board" => (91, 66)
+        "footprint_type_mismatch" | "footprint_scaled_with_pads" | "through_hole_pad_without_hole" | "padstack" | "padstack_invalid" | "footprint" => (100, IN_TURN)
+        "hole_to_hole" | "holes_co_located" => (110, IN_TURN)
+        "drill_out_of_range" | "microvia_drill_out_of_range" => (120, IN_TURN)
+        "lib_footprint_issues" | "lib_footprint_mismatch" => (130, IN_TURN)
+        "line_width" => (if !v.items.is_empty() && b.items[v.items[0]].kind is .Text | .Field | .TextBox { 180 } else { 140 }, IN_TURN)
+        "generic_warning" => (if v.items.is_empty() && v.description.starts_with("Net class '") { 160 } else { 163 }, IN_TURN), "invalid_outline" => (161, IN_TURN)
+        "item_on_disabled_layer" => (162, IN_TURN), "unresolved_variable" => (163, IN_TURN)
+        "assertion_failure" => (164, 56), "generic_error" => (163, IN_TURN), "missing_tuning_profile" => (165, IN_TURN)
+        "net_chain_tuning_profiles" => (170, IN_TURN)
+        "text_height" => (180, IN_TURN)
+        "track_angle" => (190, IN_TURN), "track_width" => (200, IN_TURN), "track_segment_length" => (210, IN_TURN)
+        "starved_thermal" => (230, 11)
+        "via_diameter" => (240, IN_TURN)
+        "malformed_microvia_stack_span" => (250, IN_TURN)
+        "microvia_stack_not_filled" => (251, 28), "microvia_stack_depth" => (251, 29)
+        "hole_aspect_ratio" => (252, 30), "microvia_crosses_core" => (252, 31), "microvia_spans_dielectrics" => (252, 32)
+        "via_stitch_overlap" => (260, IN_TURN)
+        "silk_over_copper" => if v.items.len() < 2 { (270, IN_TURN) } else { (280, 62) }
+        "solder_mask_bridge" => (MASK_WEB, 61)
+        "silk_overlap" => (280, 64)
+        "length_out_of_range" => (290, 71), "net_chain_stub_length" => (290, 72), "net_chain_return_path" => (290, 73)
+        "skew_out_of_range" => (290, 75), "too_many_vias" => (290, 76)
+        "diff_pair_gap_out_of_range" => (300, 77), "diff_pair_uncoupled_length_too_long" => (300, 78)
+        "copper_sliver" => (310 , 60)
+        "mirrored_text_on_front_layer" | "nonmirrored_text_on_back_layer" => (320, IN_TURN)
+        // Rigid-flex checks.
+        _ => (220, IN_TURN)
+    }
+}
+
+/// Tracks against all else, then pads against pads and pours, then drawings against those, then pours.
+priv fn copper_stage(b: pcbnew.board.Board, v: Violation) -> u64 {
+    if v.by_pad { return 61 }
+    let stage: u64 = 63
+    let drawn = false
+    for i in v.items {
+        let k = b.items[i].kind
+        let own: u64 = if k is .Track | .Arc | .Via { 60 } else if k == .Pad { 61 } else if k != .Zone { 62 } else { 63 }
+        if own == 62 { drawn = true }
+        if own < stage { stage = own }
+    }
+    if drawn && stage == 61 { 62 } else { stage }
+}
+
+/// Found by a rule for the plain distance between things.
+priv fn by_distance(s: State, v: Violation) -> bool {
+    if v.rule == NONE { return false }
+    for l in s.rules.rules[v.rule].limits { if l.kind is .Clearance | .HoleClearance { return false } }
+    for l in s.rules.rules[v.rule].limits { if l.kind is .Physical | .PhysicalHole { return true } }
+    false
+}

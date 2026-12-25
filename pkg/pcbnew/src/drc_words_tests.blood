@@ -62,9 +62,57 @@ test "findings are told in KiCad's words" {
 }
 
 test "numbers that would read the same get all their digits" {
-    assert measure_pair(200000.0, 199999.0, false) == ("0.2 mm", "0.199999 mm")
-    assert measure_pair(200000.0, 150000.0, false) == ("0.2000 mm", "0.1500 mm")
-    assert measure_text(35.0, false) == "3.500e-05 mm"
-    assert measure_text(0.0, false) == "0.0000 mm"
-    assert measure_text(4595277.0, true) == "4.60 ps"
+    let b = pcbnew.board.parse("(kicad_pcb)")?
+    assert measure_pair(b, 200000.0, 199999.0, false) == ("0.2 mm", "0.199999 mm")
+    assert measure_pair(b, 200000.0, 150000.0, false) == ("0.2000 mm", "0.1500 mm")
+    assert measure_text(b, 35.0, false) == "3.500e-05 mm"
+    assert measure_text(b, 0.0, false) == "0.0000 mm"
+    assert measure_text(b, 4595277.0, true) == "4.60 ps"
+    b.shown_in = .Mils
+    assert measure_text(b, 1270000.0, false) == "50.00 mils"
+    assert measure_pair(b, 254000.0, 254001.0, false) == ("10 mils", "10.00004 mils")
+    b.shown_in = .Inch
+    assert measure_text(b, 1270000.0, false) == "0.0500 in"
+}
+
+test "the rule behind a finding goes by KiCad's name for it, and errors come first" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(WORDS_BOARD) catch { _ => { assert false; return } }
+        let project = r#"{"net_settings": {"classes": [{"name": "Default", "clearance": 0.1, "track_width": 0.2, "priority": 2147483647}, {"name": "HS", "clearance": 0.3, "priority": 0}], "netclass_patterns": [{"pattern": "H*", "netclass": "HS"}], "meta": {"version": 4}}, "board": {"design_settings": {"rules": {"min_clearance": 0.15}, "rule_severities": {"via_dangling": "ignore", "unconnected_items": "ignore"}}}}"#
+        pcbnew.board.read_project(mut b, project) catch { _ => { assert false; return } }
+        let s = prepare(mut b, project, r#"(version 1) (rule near (condition "A.NetName == 'R1'") (constraint clearance (min 0.4mm)))"#)
+        let found = check(s, b, .None).found
+        let told = ""
+        let warned = false
+        for i in report_order(b, s, found) {
+            let v = found[i]
+            if v.severity == "warning" { warned = true } else { assert !warned }
+            if v.kind == "clearance" { told.push("${b.items[v.items[0]].uuid} ${rule_words(b, s, v)}; ") }
+        }
+        assert told.contains("u1 Rule: netclass 'HS'; ") || told.contains("u2 Rule: netclass 'HS'; ")
+        assert told.contains(" Rule: near; ") && told.contains(" Local override; ")
+        let off = ignored_checks(b)
+        assert off.any { x => x.0 == "via_dangling" && x.1 == "Via is not connected or connected on only one layer" }
+        assert !off.any { x => x.0 == "clearance" }
+    }
+}
+
+test "copper saved without a net has a net class object of its own" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup)
+(segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "u1"))
+(segment (start 10 10.45) (end 20 10.45) (width 0.2) (layer "F.Cu") (net "B") (uuid "u2"))
+(segment (start 10 10.9) (end 20 10.9) (width 0.2) (layer "F.Cu") (uuid "u3")))"#) catch { _ => { assert false; return } }
+        for c in [("==", "u1 u2;"), ("!=", "u2 u3;")] {
+            let s = prepare(mut b, "", "(version 1) (rule r (condition \"A.NetClass ${c.0} B.NetClass\") (constraint clearance (min 0.4mm)))")
+            let got = ""
+            for v in check(s, b, .None).found {
+                if v.kind != "clearance" { continue }
+                let ids = [b.items[v.items[0]].uuid.clone(), b.items[v.items[1]].uuid.clone()]
+                ids.sort()
+                got.push("${ids[0]} ${ids[1]};")
+            }
+            assert got == c.1
+        }
+    }
 }

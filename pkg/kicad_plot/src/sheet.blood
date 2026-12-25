@@ -70,6 +70,47 @@ fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
 /// A text of the drawing sheet with what the page says (DS_DRAW_ITEM_LIST::BuildFullText).
 fn expand(s: str, f: PageFacts) -> str { kicad_doc.text_vars.opened(page_says(s, f, true), "$${", "@{") }
 
+/// A text of the drawing sheet as ERC finds it: what a page says of it, and what is still open in it.
+pub struct FrameNote {
+    /// Place of the sheet in the model.
+    pub sheet: u64
+    pub said: str
+    /// Page coordinates in nm.
+    pub x: i64
+    pub y: i64
+}
+
+/// The texts of a drawing sheet on one page that still have a name to fill in, as ERC reads them: directives like
+/// `ERC_ERROR` and the backslash before a protected name stay.
+fn frame_notes(wks: kicad_sexpr.Tree, given: PageFacts, sheet: u64, mut out: Vec<FrameNote>) {
+    let .List(items) = wks else { return }
+    let facts = PageFacts { percent: wks.head() == "page_layout", ..given.clone() }
+    for k in facts.title.keys() { facts.title.insert(k.clone(), held_back(facts.title.lookup(k) ?? "")) }
+    let f = frame_of(wks, facts)
+    for t in items {
+        if t.head() != "tbtext" { continue }
+        let when = t.value("option", 0)
+        if when == "page1only" && !facts.first || when == "notonpage1" && facts.first { continue }
+        let base = held_back(if facts.percent { without_percents(t.arg(0)) } else { t.arg(0) })
+        if !base.contains("$${") { continue }
+        let marked = page_says(base, facts, true)
+        let said = kicad_doc.text_vars.opened(facts.world.work(marked) catch { _ => marked }, "\\$${", "\\@{").replace("\u{2}", "")
+        if !said.contains("$${") { continue }
+        f.dx = number(t.value("incrx", 0))
+        f.dy = number(t.value("incry", 0))
+        let copies = if t.find("repeat") is .Some(r) { number(r.arg(0)).to_u64() } else { 1 }
+        let at = [corner(t, "pos")]
+        for k in 0..copies {
+            if k > 0 && !f.holds(at, k) { continue }
+            let p = f.mm(at[0], k)
+            out.push(FrameNote { sheet, said: said.clone(), x: near(p.x * 1000000.0), y: near(p.y * 1000000.0) })
+        }
+    }
+}
+
+// Directives for ERC under a name nobody knows, so that they are kept.
+priv fn held_back(s: str) -> str { s.replace("$${ERC_", "$${\u{2}ERC_").replace("$${DRC_", "$${\u{2}DRC_") }
+
 /// The same with what a backslash protects still marked. A title block's own texts are read without the title block.
 fn page_says(s: str, f: PageFacts, titled: bool) -> str {
     if !s.contains("{") { return s.clone() }
@@ -232,6 +273,20 @@ struct Frame {
     dy: f64
 }
 
+fn frame_of(wks: kicad_sexpr.Tree, facts: PageFacts) -> Frame {
+    let setup = wks.find("setup") ?? kicad_sexpr.Tree.List([])
+    let f = Frame { lx: 10.0, ly: 10.0, rx: 0.0, ry: 0.0, iu: 1.0, dx: 0.0, dy: 0.0 }
+    let right: f64 = 10.0
+    let bottom: f64 = 10.0
+    if setup.find("left_margin") is .Some(v) { f.lx = number(v.arg(0)) }
+    if setup.find("top_margin") is .Some(v) { f.ly = number(v.arg(0)) }
+    if setup.find("right_margin") is .Some(v) { right = number(v.arg(0)) }
+    if setup.find("bottom_margin") is .Some(v) { bottom = number(v.arg(0)) }
+    f.rx = facts.w * (25.4 / 1000.0) - right
+    f.ry = facts.h * (25.4 / 1000.0) - bottom
+    f
+}
+
 fn Frame.mm(f: Frame, c: Corner, k: u64) -> PF {
     let x = c.x + f.dx * k.to_f64()
     let y = c.y + f.dy * k.to_f64()
@@ -310,15 +365,8 @@ pub fn plot_sheet(mut c: Canvas, mut font: Font, wks: kicad_sexpr.Tree, facts: P
     let .List(items) = wks else { return }
     let facts = PageFacts { percent: wks.head() == "page_layout", ..facts.clone() }
     let setup = wks.find("setup") ?? kicad_sexpr.Tree.List([])
-    let f = Frame { lx: 10.0, ly: 10.0, rx: 0.0, ry: 0.0, iu: mil / (25.4 / 1000.0), dx: 0.0, dy: 0.0 }
-    let right: f64 = 10.0
-    let bottom: f64 = 10.0
-    if setup.find("left_margin") is .Some(v) { f.lx = number(v.arg(0)) }
-    if setup.find("top_margin") is .Some(v) { f.ly = number(v.arg(0)) }
-    if setup.find("right_margin") is .Some(v) { right = number(v.arg(0)) }
-    if setup.find("bottom_margin") is .Some(v) { bottom = number(v.arg(0)) }
-    f.rx = facts.w * (25.4 / 1000.0) - right
-    f.ry = facts.h * (25.4 / 1000.0) - bottom
+    let f = frame_of(wks, facts)
+    f.iu = mil / (25.4 / 1000.0)
     let line_width = if setup.find("linewidth") is .Some(v) { number(v.arg(0)) } else { 0.15 }
     let text_line = if setup.find("textlinewidth") is .Some(v) { number(v.arg(0)) } else { 0.15 }
     let text_w = if setup.find("textsize") is .Some(v) { number(v.arg(0)) } else { 1.5 }
