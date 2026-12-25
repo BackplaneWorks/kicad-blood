@@ -1,0 +1,189 @@
+/// The project's tuning profiles (`kiapi.backplane.GetTuningProfiles`, `SetTuningProfiles`).
+///
+/// KiCad keeps a change in memory until the project is next saved; here it goes into the project file at once, as with the
+/// other project commands.
+namespace kicad_ipc
+
+pub const TUNING_PROFILE_COMMANDS: [(str, str, bool); 2] = [
+    ("kiapi.backplane.GetTuningProfiles", "kiapi.backplane.TuningProfilesResponse", false),
+    ("kiapi.backplane.SetTuningProfiles", "kiapi.backplane.TuningProfilesResponse", false),
+]
+
+const TUNING_LIST: str = "tuning_profiles_impedance_geometric"
+
+pub fn dispatch_tuning_profiles(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs } {
+    match c.kind {
+        "kiapi.backplane.GetTuningProfiles" => .Some(tuning_profiles(s, body, false)),
+        "kiapi.backplane.SetTuningProfiles" => .Some(tuning_profiles(s, body, true)),
+        _ => .None,
+    }
+}
+
+priv fn tuning_profiles(s: Server, body: [u8], change: bool) -> Reply needs { std.sys.Fs } {
+    let (name, dir) = match resolve_open_project(s, part(body, 1), false) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let path = project_file_path(dir, name)
+    let root = load_project_json(path)
+    let all = saved_profiles(root)
+    if change {
+        let mode = uint(body, 2)
+        if mode != 1 && mode != MMM_REPLACE { return refuse(BAD, "merge_mode must be MMM_MERGE or MMM_REPLACE") }
+        if mode == MMM_REPLACE { all = [] }
+        let given: Vec<str> = []
+        for f in every(body, 3) {
+            let p = body[f.from..f.to]
+            let named = text(p, 1)
+            let fault = if named.is_empty() || given.contains(named) { Option.Some("expected a unique, nonempty name") } else { profile_fault(p) }
+            if fault is .Some(why) { return refuse(BAD, "Tuning profile '$named': $why") }
+            let one = plain_profile(p)
+            if all.find_index({ x => text(x.view_of(), 1) == named }) is .Some(i) { all[i] = move one } else { all.push(move one) }
+            given.push(named)
+        }
+        let rows: Vec<std.json.Value> = []
+        for p in all { rows.push(profile_json(p.view_of())) }
+        let meta = std.json.object()
+        meta.push("version", std.json.Value.from_i64(2))
+        let kept = if root.get_view("tuning_profiles") is .Some(v) { v.to_owned() } else { std.json.object().finish() }
+        kept = json_with_key(json_with_key(kept, "meta", meta.finish()), TUNING_LIST, json_list(rows))
+        if !save_project_json(path, json_with_key(root, "tuning_profiles", kept)) { return refuse(INTERNAL, "failed to save project tuning profiles") }
+    }
+    let o = std.bytes.Bytes.new()
+    for p in all { put_message(mut o, 1, p) }
+    good("kiapi.backplane.TuningProfilesResponse", move o)
+}
+
+priv fn tuning_copper(name: str) -> bool {
+    if name == "F.Cu" || name == "B.Cu" { return true }
+    for i in 1..31 { if name == "In$i.Cu" { return true } }
+    false
+}
+
+priv fn profile_fault(p: [u8]) -> Option<str> {
+    let z = double(p, 3)
+    let f = double(p, 4)
+    if !(z >= 0.0 && z - z == 0.0 && f >= 0.0 && f - f == 0.0) || int(p, 8) < 0 || int(p, 10) < 0 {
+        return .Some("impedance, frequency and propagation delays must be finite and nonnegative")
+    }
+    let seen: Vec<str> = []
+    for at in every(p, 7) {
+        let t = p[at.from..at.to]
+        let signal = text(t, 1)
+        for k in 1..4 {
+            let layer = text(t, k)
+            if !tuning_copper(layer) && (k == 1 || !layer.is_empty()) { return .Some("expected canonical copper layer names such as F.Cu, In1.Cu or B.Cu") }
+        }
+        if int(t, 4) < 0 || int(t, 5) < 0 || int(t, 6) < 0 { return .Some("negative width, gap or delay on $signal") }
+        if seen.contains(signal) { return .Some("duplicate signal layer $signal") }
+        seen.push(signal)
+    }
+    let ways: Vec<(str, str, str, str)> = []
+    for at in every(p, 9) {
+        let v = p[at.from..at.to]
+        let way = (text(v, 1), text(v, 2), text(v, 3), text(v, 4))
+        if !tuning_copper(way.0) || !tuning_copper(way.1) || !tuning_copper(way.2) || !tuning_copper(way.3) || way.0 == way.1 || way.2 == way.3 || int(v, 5) < 0 {
+            return .Some("via override requires distinct copper endpoints and nonnegative delay")
+        }
+        if ways.any({ w => same_ends(w.0, w.1, way.0, way.1) && same_ends(w.2, w.3, way.2, way.3) }) { return .Some("duplicate via override") }
+        ways.push(way)
+    }
+    .None
+}
+
+priv fn same_ends(a: str, b: str, c: str, d: str) -> bool { a == c && b == d || a == d && b == c }
+
+/// A profile with its fields in KiCad's order and none unknown.
+priv fn plain_profile(p: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, text(p, 1))
+    put_bool(mut o, 2, uint(p, 2) != 0)
+    put_double(mut o, 3, double(p, 3))
+    put_double(mut o, 4, double(p, 4))
+    put_bool(mut o, 5, uint(p, 5) != 0)
+    put_bool(mut o, 6, uint(p, 6) != 0)
+    for at in every(p, 7) { put_message(mut o, 7, plain_row(p[at.from..at.to], 3, 6)) }
+    put_int(mut o, 8, int(p, 8))
+    for at in every(p, 9) { put_message(mut o, 9, plain_row(p[at.from..at.to], 4, 5)) }
+    put_int(mut o, 10, int(p, 10))
+    o
+}
+
+/// `words` layer names and the numbers after them up to field `last`.
+priv fn plain_row(b: [u8], words: u64, last: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for k in 1..words + 1 { put_text(mut o, k, text(b, k)) }
+    for k in words + 1..last + 1 { put_int(mut o, k, int(b, k)) }
+    o
+}
+
+const TRACK_KEYS: [str; 6] = ["signal_layer", "top_reference_layer", "bottom_reference_layer", "width", "diff_pair_gap", "delay"]
+const VIA_KEYS: [str; 5] = ["signal_layer_from", "signal_layer_to", "via_layer_from", "via_layer_to", "delay"]
+
+priv fn row_json(b: [u8], keys: [str], words: u64) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        let layer = if i < words { text(b, i + 1) } else { "" }
+        o.push(keys[i], if i >= words { std.json.Value.from_i64(int(b, i + 1)) } else { .Str { value: if layer.is_empty() { "UNDEFINED" } else { layer } } })
+    }
+    o.finish()
+}
+
+priv fn row_message(v: std.json.Value, keys: [str], words: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        let .Some(x) = v.get_view(keys[i]) else { continue }
+        if i >= words { put_int(mut o, i + 1, x.as_i64() ?? 0); continue }
+        let layer = x.as_str() ?? ""
+        if layer != "UNDEFINED" { put_text(mut o, i + 1, layer) }
+    }
+    o
+}
+
+priv fn profile_json(p: [u8]) -> std.json.Value {
+    let tracks: Vec<std.json.Value> = []
+    for at in every(p, 7) { tracks.push(row_json(p[at.from..at.to], TRACK_KEYS, 3)) }
+    let vias: Vec<std.json.Value> = []
+    for at in every(p, 9) { vias.push(row_json(p[at.from..at.to], VIA_KEYS, 4)) }
+    let o = std.json.object()
+    o.push("enable_time_domain_tuning", .Bool { value: uint(p, 5) != 0 })
+    o.push("frequency", std.json.Value.from_f64(double(p, 4)))
+    o.push("layer_entries", json_list(tracks))
+    o.push("model_solder_mask", .Bool { value: uint(p, 6) != 0 })
+    o.push("net_chain_bridge_prop_delay", std.json.Value.from_i64(int(p, 10)))
+    o.push("profile_name", .Str { value: text(p, 1) })
+    o.push("target_impedance", std.json.Value.from_f64(double(p, 3)))
+    o.push("type", std.json.Value.from_i64(int(p, 2)))
+    o.push("via_overrides", json_list(vias))
+    o.push("via_prop_delay", std.json.Value.from_i64(int(p, 8)))
+    o.finish()
+}
+
+/// The project's profiles as messages. Files from before a value was kept get the one KiCad gives them.
+priv fn saved_profiles(root: std.json.Value) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let .Some(settings) = root.get_view("tuning_profiles") else { return out }
+    let version = if settings.get_view("meta") is .Some(m) { if m.get_view("version") is .Some(v) { v.as_i64() ?? 0 } else { 0 } } else { 0 }
+    let .Some(all) = settings.get_view(TUNING_LIST) else { return out }
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { continue }
+        let .Some(name) = v.get_view("profile_name") else { continue }
+        let o = std.bytes.Bytes.new()
+        put_text(mut o, 1, name.as_str() ?? "")
+        put_int(mut o, 2, json_int(v, "type"))
+        put_double(mut o, 3, json_real(v, "target_impedance"))
+        put_double(mut o, 4, if version < 1 { 1000000000.0 } else { json_real(v, "frequency") })
+        put_bool(mut o, 5, json_true(v, "enable_time_domain_tuning"))
+        put_bool(mut o, 6, version >= 1 && json_true(v, "model_solder_mask"))
+        if v.get_view("layer_entries") is .Some(rows) { for k in 0..rows.len() { if rows.at_view(k) is .Some(r) { if r.is_object() { put_message(mut o, 7, row_message(r, TRACK_KEYS, 3)) } } } }
+        put_int(mut o, 8, json_int(v, "via_prop_delay"))
+        if v.get_view("via_overrides") is .Some(rows) { for k in 0..rows.len() { if rows.at_view(k) is .Some(r) { if r.get_view("signal_layer_from").is_some() { put_message(mut o, 9, row_message(r, VIA_KEYS, 4)) } } } }
+        if version >= 2 { put_int(mut o, 10, json_int(v, "net_chain_bridge_prop_delay")) }
+        out.push(move o)
+    }
+    out
+}
+
+priv fn json_int(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+priv fn json_real(v: std.json.Value, key: str) -> f64 { if v.get_view(key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn json_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }

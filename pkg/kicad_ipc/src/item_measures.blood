@@ -1,0 +1,174 @@
+/// The areas of a board and its items, what a point of it hits, and the outlines of its pads.
+namespace kicad_ipc
+
+pub const ITEM_MEASURES: [(str, str, bool); 4] = [
+    ("kiapi.common.commands.GetBoundingBox", "kiapi.common.commands.GetBoundingBoxResponse", true),
+    ("kiapi.common.commands.HitTest", "kiapi.common.commands.HitTestResponse", true),
+    ("kiapi.board.commands.GetBoardBoundingBox", "kiapi.board.commands.BoardBoundingBoxResponse", true),
+    ("kiapi.board.commands.GetPadShapeAsPolygon", "kiapi.board.commands.PadShapeAsPolygonResponse", true),
+]
+
+priv fn put_area(mut o: std.bytes.Bytes, num: u64, b: kicad_plot.Box) {
+    let m = std.bytes.Bytes.new()
+    put_pos(mut m, 1, Pos { x: b.x, y: b.y })
+    put_pos(mut m, 2, Pos { x: b.w, y: b.h })
+    put_message(mut o, num, m)
+}
+
+/// The board as last measured, and the state of its files then: reading a board takes far longer than measuring an item.
+priv struct Surveyed {
+    seq: u64
+    told: str
+    plot: Vec<kicad_plot.BoardPlot> = []
+    spots: Map<str, kicad_plot.ItemSpot> = Map.new()
+    board: Vec<pcbnew.board.Board> = []
+    /// The pads of `board`, by id.
+    pads: Map<str, u64> = Map.new()
+}
+
+/// Forgets what was read of a board that has changed since.
+priv fn remeasure(mut d: Open) needs { std.sys.Fs } {
+    let seq = kicad_doc.sequence(d.src.doc)
+    let told = ""
+    for end in ["kicad_pro", "kicad_prl", "kicad_dru"] { told.push(std.sys.Fs.read_text("${d.dir}${d.project}.$end") ?? "") }
+    if !d.measured.is_empty() && d.measured[0].seq == seq && d.measured[0].told == told { return }
+    d.measured = [Surveyed { seq, told }]
+}
+
+priv fn measured_plot(mut d: Open) needs { std.sys.Fs } fails { kicad_plot.Unsupported } {
+    if !d.measured[0].plot.is_empty() { return }
+    let b = board_plot(d)?
+    d.measured[0].spots = b.spots(|id: str| full_id(id))
+    d.measured[0].plot.push(move b)
+}
+
+priv fn measured_board(mut d: Open) -> bool needs { std.sys.Fs } {
+    if !d.measured[0].board.is_empty() { return true }
+    let b = { pcbnew.board.parse(kicad_doc.render(d.src)?)? } catch { _ => return false }
+    // How far round outlines may be off is up to the project.
+    let text = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
+    if !text.is_empty() { pcbnew.board.read_project(mut b, text) catch { _ => {} } }
+    for i in 0..b.items.len() { if b.items[i].kind == .Pad { if !d.measured[0].pads.contains(b.items[i].uuid) { d.measured[0].pads.insert(b.items[i].uuid.clone(), i) } } }
+    d.measured[0].board.push(move b)
+    true
+}
+
+priv fn item_measure(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    remeasure(mut d)
+    match cut_dots(c.kind) {
+        "GetBoundingBox" => boxes_reply(mut d, body),
+        "HitTest" => hit_reply(mut d, body),
+        "GetBoardBoundingBox" => area_reply(mut d, body),
+        _ => pad_polygons_reply(mut d, body),
+    }
+}
+
+/// GetBoundingBox: items the board does not have are left out.
+priv fn boxes_reply(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
+    measured_plot(mut d) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot measure the board: $what") }
+    let o = std.bytes.Bytes.new()
+    let areas: Vec<kicad_plot.Box> = []
+    // Taken out while it is used, for the borrow of `spots`.
+    let b = d.measured[0].plot.pop() catch { _ => return refuse(INTERNAL, "the board cannot be read") }
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1)
+        let .Some(s) = d.measured[0].spots.lookup(id.lower()) else { continue }
+        areas.push(b.item_box(s, uint(body, 3) == 2, d.measured[0].spots, |id: str| full_id(id)) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot measure item $id: $what") })
+        put_id(mut o, 1, id)
+    }
+    d.measured[0].plot.push(move b)
+    for a in areas { put_area(mut o, 2, a) }
+    good("kiapi.common.commands.GetBoundingBoxResponse", move o)
+}
+
+priv fn area_reply(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let mode = uint(body, 2)
+    if mode < 1 || mode > 3 { return refuse(BAD, "invalid bounding box mode requested") }
+    measured_plot(mut d) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot measure the board: $what") }
+    let a = d.measured[0].plot[0].whole_area(mode == 2, mode == 3) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot measure the board: $what") }
+    let o = std.bytes.Bytes.new()
+    put_area(mut o, 1, a)
+    good("kiapi.board.commands.BoardBoundingBoxResponse", move o)
+}
+
+priv fn hit_reply(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let id = text(part(body, 2), 1).lower()
+    let at = part(body, 3)
+    let p = Pos { x: int(at, 1), y: int(at, 2) }
+    let slack = int(body, 4)
+    measured_plot(mut d) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot measure the board: $what") }
+    let .Some(s) = d.measured[0].spots.lookup(id) else { return refuse(BAD, "the requested item ID is not present in the given document") }
+    let hit = if d.measured[0].plot[0].is_pad(s) {
+        if !measured_board(mut d) { return refuse(INTERNAL, "the board cannot be read") }
+        d.measured[0].pads.lookup(id) is .Some(i) && pad_is_hit(d.measured[0].board[0], i, pcbnew.geom.pt(p.x, p.y), slack)
+    } else {
+        let b = d.measured[0].plot.pop() catch { _ => return refuse(INTERNAL, "the board cannot be read") }
+        let hit = b.hit(s, kicad_plot.P { x: p.x, y: p.y }, slack, d.measured[0].spots, |id: str| full_id(id)) catch { kicad_plot.Unsupported { what } => return refuse(UNIMPLEMENTED, "cannot test item $id: $what") }
+        d.measured[0].plot.push(move b)
+        hit
+    }
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, if hit { 2 } else { 1 })
+    good("kiapi.common.commands.HitTestResponse", move o)
+}
+
+/// PAD::HitTest: the outline of its copper on any layer, or its hole.
+priv fn pad_is_hit(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.P, slack: i64) -> bool {
+    let it = b.items[i]
+    let most = slack.to_f64()
+    for s in it.shapes {
+        let layer = pcbnew.drc.low(s.mask)
+        for ring in pcbnew.teardrops.pad_outline(b, i, layer) {
+            let line: Vec<kicad_plot.P> = []
+            for q in ring { line.push(kicad_plot.P { x: q.x, y: q.y }) }
+            if kicad_plot.lies_inside(kicad_plot.P { x: p.x, y: p.y }, line) { return true }
+            // KiCad leaves the edge out of a hit without any slack to speak of.
+            if slack <= 1 { continue }
+            for k in 0..ring.len() { if pcbnew.geom.point_seg(p, ring[k], ring[(k + 1) % ring.len()]).d <= (most + 1.0) * (most + 1.0) { return true } }
+        }
+    }
+    let r = it.hr.to_f64() + most
+    it.hr > 0 && pcbnew.geom.point_seg(p, it.ha, it.hb).d <= r * r
+}
+
+/// GetPadShapeAsPolygon: the outline of each pad's copper on a layer. One without a shape of its own there has the front's.
+priv fn pad_polygons_reply(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if !measured_board(mut d) { return refuse(INTERNAL, "the board cannot be read") }
+    let layer = pcbnew.board.layer_id(layer_text(uint(body, 3)))
+    let o = std.bytes.Bytes.new()
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1)
+        let .Some(i) = d.measured[0].pads.lookup(id.lower()) else { continue }
+        let on = pcbnew.board.NONE
+        for s in d.measured[0].board[0].items[i].shapes {
+            if s.mask == 0 { continue }
+            if on == pcbnew.board.NONE { on = pcbnew.drc.low(s.mask) }
+            if layer < 64 && pcbnew.board.has(s.mask, layer) { on = layer }
+        }
+        let made = if on != pcbnew.board.NONE { pcbnew.teardrops.pad_outline(d.measured[0].board[0], i, on) } else { [] }
+        if made.is_empty() { return refuse(UNIMPLEMENTED, "pad $id has no copper this server can outline") }
+        put_id(mut o, 1, id)
+        let ring = made[0].clone()
+        // KiCad ends a round pad where it began.
+        for s in d.measured[0].board[0].items[i].shapes {
+            if !pcbnew.board.has(s.mask, on) { continue }
+            if s.span.len == 1 && s.corner < 0 && d.measured[0].board[0].geo.prims[s.span.first].len == 1 && d.measured[0].board[0].pads[d.measured[0].board[0].items[i].sub].shape != .Custom { ring.push(ring[0]) }
+            break
+        }
+        rings.push(move ring)
+    }
+    for r in rings {
+        let line = std.bytes.Bytes.new()
+        for p in r {
+            let node = std.bytes.Bytes.new()
+            put_pos(mut node, 1, Pos { x: p.x, y: p.y })
+            put_message(mut line, 1, node)
+        }
+        put_bool(mut line, 2, true)
+        let m = std.bytes.Bytes.new()
+        put_message(mut m, 1, line)
+        put_message(mut o, 2, m)
+    }
+    good("kiapi.board.commands.PadShapeAsPolygonResponse", move o)
+}

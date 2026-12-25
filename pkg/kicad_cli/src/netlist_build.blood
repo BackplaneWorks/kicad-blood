@@ -11,9 +11,10 @@ priv struct Extras {
     text_vars: Vec<(str, str)>
     /// (name, description)
     variants: Vec<(str, str)>
-    classes: kicad_plot.Drawing
-    /// Net to the class its chain gives it.
-    chained: Map<str, str>
+    classes: kicad_doc.netclass.Settings
+    project: str = ""
+    /// The class of a net chain, by its name.
+    chain_classes: Map<str, str>
     /// Library symbols that variants show instead, by library id.
     others: Map<str, LibCopy>
     /// Numbered pads of the footprints found, by library id.
@@ -44,7 +45,8 @@ priv fn above(model: eeschema.erc.Model, more: Extras, sheet: u64) -> Above {
                 let on = flags_of(s.flags)
                 for i in 0..5 { if on[i] { out.flags[i] = true } }
                 let changes: Vec<Change> = []
-                for c in s.flags.changes { if c.sheet_path == model.sheets[up].uuid_path { changes.push(c.clone()) } }
+                let own = use_path(s.flags, more.project, model.sheets[up].uuid_path)
+                for c in s.flags.changes { if c.sheet_path == own { changes.push(c.clone()) } }
                 out.levels.push((on, changes))
                 for n in area_classes(facts, s.flags.x, s.flags.y) { out.classes.push(n.clone()) }
             }
@@ -298,8 +300,9 @@ priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts
         let sh = model.sheets[y.sheet]
         let .Some(facts) = more.facts.lookup(sh.file) else { continue }
         let .Some(p) = facts.placed.lookup(y.id) else { continue }
+        let own = use_path(p, more.project, sh.uuid_path)
         for c in p.changes {
-            if c.sheet_path != sh.uuid_path { continue }
+            if c.sheet_path != own { continue }
             for f in said_by(y, c, more) {
                 if !f.1.contains(r"${") && !f.1.contains("@{") { continue }
                 let have = asked.lookup(sh.file) ?? []
@@ -322,7 +325,7 @@ priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts
 /// A variant's text as the sheet is asked for it. A variable that a backslash protects gets KiCad's own mark, which its
 /// netlist then has too, and one about a part stays as it is.
 priv fn marked(t: str) -> str {
-    let text = t.replace(r"\${", "<<<ESC_DOLLAR:").replace("\\@{", "<<<ESC_AT:")
+    let text = guarded(t)
     let parts = text.split(r"${")
     let out = parts[0].clone()
     for i in 1..parts.len() {
@@ -334,8 +337,38 @@ priv fn marked(t: str) -> str {
     out
 }
 
+/// `t` with KiCad's marks for what a backslash protects. Variables up to its closing brace are kept as well.
+priv fn guarded(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        let sign = if c == '\\' && i + 2 < t.len() && t.byte(i + 2) == '{' { t.byte(i + 1) } else { '\0' }
+        if sign == '$' || sign == '@' {
+            out.push_str(if sign == '@' { "<<<ESC_AT:" } else { "<<<ESC_DOLLAR:" })
+            depth += 1
+            i += 3
+            continue
+        }
+        if depth > 0 && c == '$' && i + 1 < t.len() && t.byte(i + 1) == '{' {
+            out.push_str("\u{1}")
+            depth += 1
+            i += 2
+            continue
+        }
+        if depth > 0 && c == '{' { depth += 1 }
+        if depth > 0 && c == '}' { depth -= 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
 /// Starts the ids of the texts that are only asked for.
 priv const ASKED: str = "\n?"
+/// Starts a text whose references to other parts are to be filled in as well.
+priv const PLAIN: str = "\u{2}"
 
 priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, project: str, sexpr: bool) -> Doc {
     // Of several symbols with the same reference the one with the smallest id speaks.
@@ -397,9 +430,10 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     if sexpr {
         let all = doc("variants", [])
         let base: [bool; 5] = [eff[0] || up.flags[0], eff[1] || up.flags[1], eff[2] || up.flags[2], eff[3], eff[4] || up.flags[4]]
-        for name in variant_names(placed, sh.uuid_path, up) {
+        let own_use = use_path(placed, more.project, sh.uuid_path)
+        for name in variant_names(placed, own_use, up) {
             let v = doc("variant", [("name", name.clone())])
-            let change = last_change(placed.changes, name, sh.uuid_path)
+            let change = last_change(placed.changes, name, own_use)
             let now = with_change(on, change)
             for k in up.levels { let l = with_change(k.0, last_change(k.1, name, "")); for i in 0..5 { if i != 3 { now[i] = now[i] || l[i] } } }
             // What neither the symbol nor a sheet says comes from a rule area, which no variant changes.
@@ -587,17 +621,19 @@ priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
     // Each format sorts by the name it writes.
     if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
     else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
+    let classes = more.classes.clone()
+    let names = published_names(model, rows)
+    for c in model.net_chains { if !c.class.is_empty() { for n in c.nets { classes.chain(names.lookup(n) ?? n, c.class) } } }
     let code: u64 = 0
     for i in 0..rows.len() {
         let r = rows[i]
         let extra = given.lookup(r.component) ?? []
-        if more.chained.lookup(r.name) is .Some(c) { extra.push(c) }
         // A net without pins is not listed, yet has its number.
         code += 1
         if r.nodes.is_empty() { continue }
         let shown = r.name.replace("{slash}", "/")
         let name = if sexpr { r.name.clone() } else { shown.clone() }
-        let n = doc("net", [("code", "$code"), ("name", name), ("class", more.classes.class_names(shown, extra))])
+        let n = doc("net", [("code", "$code"), ("name", name), ("class", classes.title(classes.of(r.name, extra)))])
         for p in r.nodes {
             let node = doc("node", [("ref", p.ref_des.clone()), ("pin", p.pin.clone())])
             if p.pin_fn.is_empty() && p.stacked { node.attrs.push(("pinfunction", p.pin.clone())) }
@@ -610,23 +646,31 @@ priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
     d
 }
 
+/// The nets' names in the model and those the netlist has for them, which differ in the titles of sheets.
+priv fn published_names(model: eeschema.erc.Model, rows: [NetRow]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if model.net_chains.is_empty() { return out }
+    for r in rows { if r.component < model.components.len() { out.insert(model.components[r.component].name.clone(), r.name.clone()) } }
+    out
+}
+
+/// The chains that the drawing bears out.
 priv fn chains_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     let d = doc("net_chains", [])
-    let seen: Set<str> = Set.new()
-    for sh in model.sheets {
-        if !seen.insert(sh.file.clone()) { continue }
-        let .Some(facts) = more.facts.lookup(sh.file) else { continue }
-        for c in facts.chains {
-            let one = doc("net_chain", [("name", c.name.clone())])
-            if !c.class.is_empty() { one.attrs.push(("net_class", c.class.clone())) }
-            let members = doc("members", [])
-            for n in c.nets { members.kids.push(doc("member", [("net", n.clone())])) }
-            one.kids.push(members)
-            let pins = doc("terminal_pins", [])
-            for e in c.ends { pins.kids.push(doc("terminal_pin", [("ref", e.0.clone()), ("pin", e.1.clone())])) }
-            one.kids.push(pins)
-            d.kids.push(one)
-        }
+    if model.net_chains.is_empty() { return d }
+    let names = published_names(model, collect_rows(model, Set.new(), true))
+    for c in model.net_chains {
+        let one = doc("net_chain", [("name", c.name.clone())])
+        if !c.class.is_empty() { one.attrs.push(("net_class", c.class.clone())) }
+        if more.chain_classes.lookup(c.name) is .Some(k) { one.attrs.push(("net_chain_class", k)) }
+        if more.facts.lookup(model.sheets[0].file) is .Some(facts) { if facts.chain_colors.lookup(c.name) is .Some(k) { one.attrs.push(("color", k)) } }
+        let members = doc("members", [])
+        for n in c.nets { if !n.starts_with("__SG_") { members.kids.push(doc("member", [("net", names.lookup(n) ?? n.clone())])) } }
+        one.kids.push(members)
+        let pins = doc("terminal_pins", [])
+        for e in [c.from.clone(), c.to.clone()] { if !e.0.is_empty() { pins.kids.push(doc("terminal_pin", [("ref", e.0.clone()), ("pin", e.1.clone())])) } }
+        if !pins.kids.is_empty() { one.kids.push(pins) }
+        d.kids.push(one)
     }
     d
 }
@@ -765,9 +809,9 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     needs { std.sys.Fs } fails { kicad_plot.Unsupported }
 {
     let more = Extras {
-        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chained: Map.new(), others: Map.new(),
+        facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chain_classes: Map.new(), project: file_stem(path), others: Map.new(),
         fp_pads: Map.new(),
-        classes: kicad_plot.read_drawing(pro) catch { _ => fail kicad_plot.Unsupported { what: "project file" } },
+        classes: kicad_doc.netclass.read(std.json.Value.parse(pro) ?? std.json.Value.Null),
     }
     for sh in model.sheets {
         if more.facts.contains(sh.file) { continue }
@@ -784,12 +828,11 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     }
     for k in settings.text_vars.keys() { more.text_vars.push((k.clone(), settings.text_vars.lookup(k) ?? "")) }
     more.text_vars.sort_by { a, b => a.0.cmp(b.0) }
-    let chain_classes: Map<str, str> = Map.new()
     let _ = try {
         let root = std.json.Cursor.new(pro)
         if root.opt_field("net_settings")? is .Some(net) {
-            if net.opt_field("net_chain_netclasses")? is .Some(all) {
-                while all.next_field()? is .Some(f) { chain_classes.insert(f.key_str()?, f.value.as_str()?) }
+            if net.opt_field("net_chain_classes")? is .Some(all) {
+                while all.next_field()? is .Some(f) { let k = f.key_str()?; let v = f.value.as_str()?; if !v.is_empty() { more.chain_classes.insert(k, v) } }
             }
         }
         if root.opt_field("schematic")? is .Some(sch) {
@@ -809,14 +852,6 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         for n in changes { if named.insert(n.clone()) { more.variants.push((n.clone(), "")) } }
     }
     more.variants.sort_by { a, b => a.0.cmp(b.0) }
-    for file in more.facts.keys() {
-        let .Some(facts) = more.facts.lookup(file) else { continue }
-        for c in facts.chains {
-            let class = chain_classes.lookup(c.name) ?? c.class.clone()
-            if class.is_empty() { continue }
-            for n in c.nets { more.chained.insert(n.clone(), class.clone()) }
-        }
-    }
     let h = home ?? eeschema.erc.LibraryHome.new("", "")
     let folder = kicad_cli.paths.parent(path)
     if folder.is_empty() { folder = "." }
@@ -977,7 +1012,8 @@ test "netlist keeps unmatched pin in partially matched stacked group and omits f
 
 test "a variant's text keeps the variables that ask about a part" {
     assert marked(r"${TV} ${R1:VALUE} ${DNP}x") == "${r"${TV} "}\u{1}R1:VALUE} \u{1}DNP}x"
-    assert marked(r"a\${B}") == "a<<<ESC_DOLLAR:B}" && marked("plain") == "plain"
+    assert marked(r"a\${B}") == "a<<<ESC_DOLLAR:B}" && marked("plain") == "plain" && marked("µF °") == "µF °"
+    assert marked(r"\${a${TV}b}${TV}") == "<<<ESC_DOLLAR:a\u{1}TV}b}${r"${TV}"}"
 }
 
 test "the last change of a name counts, and only for its own use" {

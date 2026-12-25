@@ -1,0 +1,99 @@
+/// References to another part. `${R2:VALUE}` shows R2 as the design has it without a variant, whichever one is exported,
+/// and `${R2:VALUE:B}` shows it in the variant B. A model knows one variant, so the answers come from models of their own.
+namespace kicad_cli.netlist
+
+/// What the texts of some files ask about other parts.
+pub struct Questions {
+    /// `R2:VALUE` and `R2:VALUE:B`, each once.
+    asked: Vec<str>
+    /// Whether a text names the variant that is exported.
+    names_variant: bool = false
+}
+
+priv fn questions_in(texts: [str]) -> Questions {
+    let q = Questions { asked: [] }
+    let seen: Set<str> = Set.new()
+    for t in texts {
+        if t.contains(r"${VARIANT") { q.names_variant = true }
+        let parts = t.split(r"${")
+        for i in 1..parts.len() {
+            let p = parts[i]
+            let e: u64 = 0
+            let colon = false
+            while e < p.len() && !(p.byte(e) is '}' | '{' | '"' | '\n') {
+                if p.byte(e) == ':' { colon = true }
+                e += 1
+            }
+            if !colon || e == p.len() || p.byte(e) != '}' { continue }
+            let token = p[0..e].clone()
+            if token.starts_with("ERC_") || token.starts_with("DRC_") { continue }
+            if seen.insert(token.clone()) { q.asked.push(token) }
+        }
+    }
+    q
+}
+
+/// The variant that a question names.
+priv fn variant_asked(token: str) -> str {
+    let parts = token.split(":")
+    if parts.len() < 3 { return "" }
+    token[parts[0].len() + parts[1].len() + 2..token.len()].clone()
+}
+
+/// What the sheet files of a model ask. `texts` holds unsaved sheets by path.
+pub fn questions_of(model: eeschema.erc.Model, texts: Map<str, str>) -> Questions needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for sh in model.sheets {
+        if seen.insert(sh.file.clone()) { all.push(texts.lookup(sh.file) ?? (std.sys.Fs.read_text(sh.file) ?? "")) }
+    }
+    questions_in(all)
+}
+
+/// Adds to `out` what a schematic with the files `texts` shows for the questions, which are put on its root sheet.
+priv fn tell(path: str, texts: Map<str, str>, root: str, variant: (str, str), day: str, asked: Vec<str>, defined: Vec<(str, str)>, mut out: Map<str, str>) needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let list: Vec<str> = []
+    for token in asked { list.push("$PLAIN$${$token}") }
+    let on: Map<str, Vec<str>> = Map.new()
+    on.insert(root.clone(), list)
+    let model = load(path, texts, variant, on, day, out, defined)?.model
+    let shown: Map<str, str> = Map.new()
+    for t in model.sheet_texts { if t.sheet == 0 && t.id.starts_with(ASKED) { shown.insert(t.id.clone(), t.shown.clone()) } }
+    for token in asked { if shown.lookup("$ASKED$PLAIN$${$token}") is .Some(t) { out.insert(token.clone(), t) } }
+}
+
+/// Answers what the model of the design in the variant `exported` (name and description) gets wrong; `plain` is the
+/// design without a variant. `every` also answers what that model tells itself. Nothing for what the files alone don't
+/// tell.
+pub fn answers_for(path: str, mut all: Variants, plain: eeschema.erc.Model, q: Questions, exported: (str, str), every: bool, day: str, defined: Vec<(str, str)> = []) -> Option<Map<str, str>> needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let out: Map<str, str> = Map.new()
+    if q.asked.is_empty() || plain.sheets.is_empty() { return .Some(out) }
+    let root = plain.sheets[0].file.clone()
+    let base: Vec<str> = []
+    let others: Map<str, Vec<str>> = Map.new()
+    let order: Vec<str> = []
+    for token in q.asked {
+        let name = variant_asked(token)
+        // The design itself also answers for a variant that it does not have.
+        if all.about(name).is_none() { base.push(token.clone()); continue }
+        let list = others.lookup(name) ?? []
+        if list.is_empty() { order.push(name.clone()) }
+        list.push(token.clone())
+        others.insert(name, list)
+    }
+    if order.is_empty() && !every && exported.0.is_empty() { return .Some(out) }
+    if !base.is_empty() { tell(path, Map.new(), root, exported, day, base, defined, mut out)? }
+    for name in order {
+        let .Some(texts) = varied_texts(mut all, plain, name, true) else { return .None }
+        tell(path, texts, root, exported, day, others.lookup(name) ?? [], defined, mut out)?
+    }
+    .Some(out)
+}
+
+test "questions about other parts are found with the variant they name" {
+    let q = questions_in([r#"(text "${R2:VALUE} ${TITLE} ${R2:DNP:B} ${R2:VALUE}" ${VARIANT})"#])
+    assert q.names_variant && q.asked.len() == 2
+    assert q.asked[0] == "R2:VALUE" && variant_asked(q.asked[0]).is_empty()
+    assert q.asked[1] == "R2:DNP:B" && variant_asked(q.asked[1]) == "B"
+    assert questions_in(["plain"]).asked.is_empty()
+}

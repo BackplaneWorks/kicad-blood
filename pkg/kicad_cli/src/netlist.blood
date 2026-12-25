@@ -95,15 +95,16 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-priv fn today() -> str needs { std.sys.Clock } { timestamp()[0..10].clone() }
+pub fn today() -> str needs { std.sys.Clock } { timestamp()[0..10].clone() }
 
 /// A schematic with its project.
 /// `varied` says that the model differs from the files only by a variant.
 priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, pro: str, pro_path: str, name: str, excluded: Set<str>, varied: bool = false }
 
 /// `variant` is the name and description of the variant that texts may name. `asked` has texts by sheet file, which the
-/// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows.
-priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "") -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+/// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `answers` what references to other parts show
+/// where the model would not know, and `defined` the variables of the command line.
+priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", answers: Map<str, str> = Map.new(), defined: Vec<(str, str)> = []) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
     let pro_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
@@ -124,19 +125,31 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
     for screen in screens { for sym in screen.symbols { if !sym.on_board { let _ = excluded.insert(sym.id.clone()) } } }
     for i in 0..screens.len() {
         for t in asked.lookup(screens[i].file) ?? [] {
-            screens[i].texts.push(eeschema.erc.RawText { id: "$ASKED$t", text: marked(t), at: eeschema.erc.Point { x: 0, y: 0 }, boxed: false })
+            screens[i].texts.push(eeschema.erc.RawText { id: "$ASKED$t", text: if t.starts_with(PLAIN) { t[PLAIN.len()..t.len()].clone() } else { marked(t) }, at: eeschema.erc.Point { x: 0, y: 0 }, boxed: false })
         }
     }
     let known = settings.clone()
+    known.answers = answers.clone()
+    for d in defined { known.text_vars.insert(d.0.clone(), d.1.clone()) }
     if !day.is_empty() { known.text_vars.insert("CURRENT_DATE", day.clone()) }
     for v in ["VARIANT", "VARIANTNAME", "VARIANT_DESC"] { known.text_vars.insert(v.clone(), if v == "VARIANT_DESC" { variant.1.clone() } else { variant.0.clone() }) }
     let model = eeschema.erc.Model.build(move screens, known, name)
     Loaded { model, settings, pro, pro_path, name, excluded, varied: !variant.0.is_empty() }
 }
 
+/// A schematic without a variant, whose texts may still name one: `${R2:VALUE:B}`. The variants come from the saved files.
+priv fn load_plain(path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> Loaded needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    let l = load(path, texts, ("", ""), Map.new(), today())?
+    let q = questions_of(l.model, texts)
+    if !q.asked.any({ t => !variant_asked(t).is_empty() }) { return l }
+    let all = variants_of(l.model, l.pro, path, home)
+    let answers = answers_for(path, mut all, l.model, q, ("", ""), false, today())? ?? Map.new()
+    if answers.is_empty() { l } else { load(path, texts, ("", ""), Map.new(), today(), answers)? }
+}
+
 /// A schematic's netlist for Allegro. `source` is the path it gives for the schematic.
 pub fn export_allegro(path: str, source: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> AllegroFiles needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    allegro_of(load(path, texts, ("", ""), Map.new(), today())?, path, source, texts, home)?
+    allegro_of(load_plain(path, texts, home)?, path, source, texts, home)?
 }
 
 priv fn allegro_of(l: Loaded, path: str, source: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> AllegroFiles needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
@@ -151,7 +164,7 @@ priv fn allegro_of(l: Loaded, path: str, source: str, texts: Map<str, str>, home
 /// `texts` holds sheet files that are not on disk as given, by path.
 pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     if format == "allegro" { return export_allegro(path, path, texts, home)?.text }
-    netlist_of(load(path, texts, ("", ""), Map.new(), today())?, path, format, texts, home)?
+    netlist_of(load_plain(path, texts, home)?, path, format, texts, home)?
 }
 
 /// KiCad's own netlist as an s-expression or as XML. `gone` has the symbols that are off the board where that is not
@@ -299,7 +312,7 @@ priv fn collect_rows(model: eeschema.erc.Model, gone: Set<str>, bare: bool) -> V
         }
         // Nothing on it may name it, as with pins of parts that are off the board.
         if bare && comp.priority == 0 { continue }
-        if published.is_empty() || comp.priority == 0 {
+        if !comp.named {
             if !fallback_nc.is_empty() {
                 published = fallback_nc
             } else {
@@ -481,14 +494,20 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
     o.to_str() ?? ""
 }
 
+/// A path from the root of the file system, as KiCad names a netlist's schematic.
+priv fn whole_path(p: str) -> str needs { std.sys.Fs } {
+    let out = p.clone()
+    if !kicad_cli.paths.absolute(p) { out = kicad_cli.paths.join(kicad_cli.paths.portable(std.path.resolve(".") ?? ""), p) }
+    kicad_cli.paths.normalize(out)
+}
+
 priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     // KiCad names the file as it was asked for, also when it is a link.
-    let source = input.clone()
-    if !kicad_cli.paths.absolute(input) { source = kicad_cli.paths.join(kicad_cli.paths.portable(std.path.resolve(".") ?? ""), input) }
-    source = kicad_cli.paths.normalize(source)
+    let source = whole_path(input)
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
     let texts: Map<str, str> = Map.new()
     let named = ("", "")
+    let answers: Map<str, str> = Map.new()
     if !variant.is_empty() {
         let plain = load(input, texts, named, Map.new(), today()) catch { _ => return 1 }
         let all = variants_of(plain.model, plain.pro, input, home)
@@ -496,9 +515,12 @@ priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>)
             let .Some(t) = varied_texts(mut all, plain.model, variant) else { return 254 }
             texts = t
             named = (variant.clone(), about)
+            let q = questions_of(plain.model, Map.new())
+            let .Some(a) = answers_for(input, mut all, plain.model, q, named, true, today()) catch { _ => return 1 } else { return 254 }
+            answers = a
         }
     }
-    let l = load(input, texts, named, Map.new(), today()) catch { _ => return 1 }
+    let l = { if named.0.is_empty() { load_plain(input, texts, home)? } else { load(input, texts, named, Map.new(), today(), answers)? } } catch { _ => return 1 }
     let files = allegro_of(l, input, source, texts, home) catch { _ => return 1 }
     for w in files.warnings { said.push(w.clone()) }
     let folder = kicad_cli.paths.join(kicad_cli.paths.parent(output), "devices")
@@ -565,6 +587,7 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
     }
     if format == "allegro" { return write_allegro(input, output, variant, mut said) }
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
+    input = whole_path(input)
     let text = ""
     if variant.is_empty() { text = export_netlist(input, format, Map.new(), home) catch { _ => return 1 } }
     else { text = (export_variant(input, format, variant, home) catch { _ => return 1 }) ?? "" }

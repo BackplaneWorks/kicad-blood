@@ -214,6 +214,8 @@ priv fn area_of(text: str, numbered: Map<str, str>) -> Area fails { Unsupported 
                 k = r.nodes[k].after
             }
         } else if h == "placement" {
+            // What KiCad's new zones forbid, unless the zone says so itself.
+            if !z.rule { z.no_tracks = true; z.no_vias = true; z.no_pads = true }
             z.rule = true
             let k = j + 2
             while k < r.nodes[j].after {
@@ -438,8 +440,8 @@ priv fn fill_tree(z: Area, plain: bool) -> kicad_sexpr.Tree {
 
 // ---- messages ----
 
-/// A ring as a closed PolyLine.
-priv fn line_of(ring: [Corner]) -> std.bytes.Bytes {
+/// A ring as a closed PolyLine. A last point on the first one goes, unless `closing`.
+priv fn line_of(ring: [Corner], closing: bool = false) -> std.bytes.Bytes {
     let m = std.bytes.Bytes.with_capacity(ring.len() * 16)
     for i in 0..ring.len() {
         let c = ring[i]
@@ -453,7 +455,7 @@ priv fn line_of(ring: [Corner]) -> std.bytes.Bytes {
         } else {
             // The end points of an arc are not nodes of their own.
             if i + 1 < ring.len() && ring[i + 1].arc && same_spot(ring[i + 1].a, c.a) { continue }
-            if i + 1 == ring.len() && i > 0 && same_spot(ring[0].a, c.a) { continue }
+            if i + 1 == ring.len() && i > 0 && (!closing || ring[0].arc) && same_spot(ring[0].a, c.a) { continue }
             put_pos(mut node, 1, c.a)
         }
         put_message(mut m, 1, node)
@@ -463,9 +465,9 @@ priv fn line_of(ring: [Corner]) -> std.bytes.Bytes {
 }
 
 /// Field `num`: a polygon of one ring and its holes.
-priv fn put_polygon(mut o: std.bytes.Bytes, num: u64, outline: [Corner], holes: [Vec<Corner>]) {
+priv fn put_polygon(mut o: std.bytes.Bytes, num: u64, outline: [Corner], holes: [Vec<Corner>], closing: bool = false) {
     let p = std.bytes.Bytes.new()
-    put_message(mut p, 1, line_of(outline))
+    put_message(mut p, 1, line_of(outline, closing))
     for h in holes { put_message(mut p, 2, line_of(h)) }
     put_message(mut o, num, p)
 }
@@ -494,6 +496,14 @@ priv fn trim_layers(mut z: Area, board: [u64]) {
 /// edited.
 priv fn nameless_zones(d: Open) -> Vec<(str, std.bytes.Bytes)> fails { Unsupported } {
     let out: Vec<(str, std.bytes.Bytes)> = []
+    for z in placed_zones(d)? { out.push((z.0.clone(), z.1.clone())) }
+    out
+}
+
+/// The same, each with the number of zones with an id that come before it in the file.
+priv fn placed_zones(d: Open) -> Vec<(str, std.bytes.Bytes, u64)> fails { Unsupported } {
+    let out: Vec<(str, std.bytes.Bytes, u64)> = []
+    let named: u64 = 0
     let text = kicad_doc.render(d.src) catch { kicad_sexpr.Bad { .. } => return out }
     if !has_drop_hint(text) { return out }
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => return out }
@@ -504,13 +514,14 @@ priv fn nameless_zones(d: Open) -> Vec<(str, std.bytes.Bytes)> fails { Unsupport
         i = n.after
         if !n.list || !text[n.start..n.end].starts_with("(zone") { continue }
         let z = area_of(text[n.start..n.end].clone(), d.numbered)?
+        if !z.id.is_empty() { named += 1 }
         if !z.id.is_empty() || z.teardrop < 3 || bare_zone(z) { continue }
         let key = "teardrop:${layer_text(z.layers[0])}"
         for g in z.rings { for c in g { key.push(";${c.a.x},${c.a.y}") } }
         let id = endpoint_uuid(key)
         while !used.insert(id.clone()) { id = next_id(id) }
         trim_layers(mut z, d.layers)
-        out.push((id.clone(), area_message(z, id, d.id)))
+        out.push((id.clone(), area_message(z, id, d.id), named))
     }
     out
 }

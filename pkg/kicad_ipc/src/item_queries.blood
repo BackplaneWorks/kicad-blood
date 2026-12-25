@@ -1,0 +1,187 @@
+/// Questions about the items of a board that KiCad's own server answers from its nets and connections.
+namespace kicad_ipc
+
+priv const GIVEN_ITEMS: str = "kiapi.common.commands.GetItemsResponse"
+
+pub const ITEM_QUERIES: [(str, str, bool); 4] = [
+    ("kiapi.board.commands.GetItemsByNet", GIVEN_ITEMS, true),
+    ("kiapi.board.commands.GetItemsByNetClass", GIVEN_ITEMS, true),
+    ("kiapi.board.commands.GetConnectedItems", GIVEN_ITEMS, true),
+    ("kiapi.board.commands.CheckPadstackPresenceOnLayers", "kiapi.board.commands.PadstackPresenceResponse", true),
+]
+
+/// The document a query names: some have it in a header.
+priv fn query_document(kind: str, body: [u8]) -> [u8] { if kind.ends_with("OnLayers") { part(body, 1) } else { part(part(body, 1), 1) } }
+
+priv fn item_query(d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+    let b = { pcbnew.board.parse(kicad_doc.render(d.src)?)? } catch { _ => return refuse(INTERNAL, "the board cannot be read") }
+    let word = cut_dots(c.kind)
+    if word == "CheckPadstackPresenceOnLayers" { return presence_reply(mut b, body) }
+    let kinds = uints(body, if word == "GetConnectedItems" { 3 } else { 2 })
+    if !kinds.is_empty() {
+        let some = false
+        for k in kinds { if (k > 0 && k <= 17) || (k >= 52 && k <= 60 && k != 55) { some = true } }
+        if !some { return refuse(BAD, "none of the requested types are valid for a Board object") }
+    }
+    let wanted: Vec<u64> = []
+    if word == "GetConnectedItems" {
+        let sources: Vec<u64> = []
+        for f in every(body, 2) {
+            let id = text(body[f.from..f.to], 1).lower()
+            for i in 0..b.items.len() { if b.items[i].uuid == id && carries_net(b.items[i].kind) && !(b.items[i].kind == .Shape && b.items[i].fp != pcbnew.board.NONE) { sources.push(i) } }
+        }
+        if sources.is_empty() { return refuse(BAD, "none of the requested IDs were found or valid connected items") }
+        let s = pcbnew.drc.prepare(mut b, "", "")
+        let seen: Set<u64> = Set.new()
+        let ends = clusters_of(s, b)
+        for i in sources {
+            // Copper of no net has no connections in KiCad.
+            if b.items[i].net == 0 || !joins_nets(b, i) { continue }
+            for j in 0..b.items.len() {
+                if b.items[j].net == b.items[i].net && asked_for(b, j, kinds) && ends[i].any({ x => ends[j].any({ y => x == y }) }) && seen.insert(j) { wanted.push(j) }
+            }
+        }
+    } else {
+        let nets: Set<u64> = Set.new()
+        if word == "GetItemsByNet" {
+            for f in every(body, 4) { if b.net_ids.lookup(text(body[f.from..f.to], 2)) is .Some(n) { nets.insert(n) } }
+        } else {
+            let names: Vec<str> = []
+            for f in every(body, 3) { names.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
+            let all = classes_of(d)
+            for n in 0..b.nets.len() {
+                let fits = names.is_empty()
+                if !fits { for k in all.known.of(b.nets[n].name, []) { if names.contains(all.known.classes[k].name) { fits = true } } }
+                if fits { nets.insert(n) }
+            }
+        }
+        for i in 0..b.items.len() { if nets.contains(b.items[i].net) && asked_for(b, i, kinds) { wanted.push(i) } }
+    }
+    given(d, c, b, wanted)
+}
+
+priv fn carries_net(k: pcbnew.board.Kind) -> bool { k is .Track | .Arc | .Via | .Pad | .Shape | .Zone }
+
+/// The clusters of joined copper each item belongs to: one, but a pour has one for each of its islands.
+priv fn clusters_of(s: pcbnew.drc.State, b: pcbnew.board.Board) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    // The checker numbers the islands after the items, in this order.
+    let island = b.items.len()
+    for i in 0..b.items.len() {
+        let mine: Vec<u64> = []
+        if b.items[i].kind == .Zone {
+            for part in b.items[i].shapes { for _ in 0..part.span.len { mine.push(s.links.root[island]); island += 1 } }
+        } else { mine.push(s.links.root[i]) }
+        out.push(move mine)
+    }
+    out
+}
+
+/// PAD::IsOnCopperLayer: an unplated hole as wide as its pad leaves no copper.
+priv fn bare_hole(b: pcbnew.board.Board, i: u64) -> bool {
+    let p = b.pads[b.items[i].sub]
+    if p.kind != .Unplated || p.offset.x != 0 || p.offset.y != 0 || p.size.x > p.drill.x { return false }
+    p.shape == .Circle || (p.shape == .Oval && p.size.y <= p.drill.y)
+}
+
+/// Whether KiCad's connections know the item: copper that belongs to the board or is a pad.
+priv fn joins_nets(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if !carries_net(it.kind) || it.layers & pcbnew.board.copper_mask(b.copper) == 0 { return false }
+    if it.kind == .Pad { return !bare_hole(b, i) }
+    if it.fp != pcbnew.board.NONE { return false }
+    // A pour is known by the copper it has.
+    it.kind != .Zone || !it.shapes.is_empty()
+}
+
+priv fn asked_for(b: pcbnew.board.Board, i: u64, kinds: Vec<u64>) -> bool {
+    if !joins_nets(b, i) { return false }
+    if kinds.is_empty() { return true }
+    kinds.contains(match b.items[i].kind { .Track => 11, .Via => 12, .Arc => 13, .Pad => 2, .Shape => 3, _ => 16 })
+}
+
+/// The messages of items of `b`, which is what `d` holds.
+priv fn given(d: Open, c: Call, b: pcbnew.board.Board, wanted: Vec<u64>) -> Reply needs { std.sys.Fs } {
+    let a = around(d)
+    let o = std.bytes.Bytes.with_capacity(4096)
+    put_uint(mut o, 2, 1)
+    let pads: Map<str, std.bytes.Bytes> = Map.new()
+    let opened: Set<u64> = Set.new()
+    // Teardrops have no id in the file.
+    let drops: Map<u64, u64> = Map.new()
+    for i in 0..b.items.len() { if b.items[i].kind == .Zone && b.zones[b.items[i].sub].teardrop && sexpr(d, b.items[i].uuid) == .None { drops.insert(i, drops.len()) } }
+    let made_up = if drops.is_empty() { [] } else { nameless_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") } }
+    for i in wanted {
+        if drops.lookup(i) is .Some(k) {
+            if k < made_up.len() { put_any(mut o, 3, ZONE_TYPE, made_up[k].1.view_of()) }
+            continue
+        }
+        let it = b.items[i]
+        if it.kind == .Pad {
+            if opened.insert(it.fp) {
+                let .Some(text) = seen_by(d, c.actor, b.items[b.fps[it.fp].item].uuid) else { continue }
+                let found = footprint_pads(text, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "footprint ${b.items[b.fps[it.fp].item].uuid} has $what, which this server cannot represent yet") }
+                for q in found { pads.insert(q.0.clone(), q.1.clone()) }
+            }
+            if pads.lookup(it.uuid) is .Some(m) { put_any(mut o, 3, PAD_TYPE, m.view_of()) }
+            continue
+        }
+        let .Some(item) = seen_by(d, c.actor, it.uuid) else { continue }
+        if it.kind == .Zone {
+            let m = zone_to_proto(item, it.uuid, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone ${it.uuid} has something this server cannot represent yet: $what") }
+            if !m.is_empty() { put_any(mut o, 3, ZONE_TYPE, m.view_of()) }
+        } else if it.kind == .Shape {
+            let made = graphic_message(item, it.uuid, d.id, a) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "item ${it.uuid} has $what, which this server cannot represent yet") }
+            if made is .Some(m) { put_any(mut o, 3, m.0, m.1.view_of()) }
+        } else {
+            match copper_of(d, it.uuid, item) {
+                .Ok(m) => put_any(mut o, 3, type_name(kind_of(item)), to_proto(m, d.id, d.sheet).view_of()),
+                .Err(e) => return refuse(UNIMPLEMENTED, e),
+            }
+        }
+    }
+    good(GIVEN_ITEMS, move o)
+}
+
+/// Which of the asked layers a pad or a via has copper, mask or paste on.
+priv fn presence_reply(mut b: pcbnew.board.Board, body: [u8]) -> Reply needs { std.tasks.Tasks } {
+    let s = pcbnew.drc.prepare(mut b, "", "")
+    // KiCad goes through its layers in its own order, once each.
+    let layers: Vec<(u64, u64)> = []
+    for n in uints(body, 3) {
+        let id = pcbnew.board.layer_id(layer_text(n))
+        if n < 3 || id == pcbnew.board.NO_LAYER { continue }
+        if !layers.any({ x => x.0 == id }) { layers.push((id, n)) }
+    }
+    layers.sort_by { x, y => x.0.cmp(y.0) }
+    let o = std.bytes.Bytes.new()
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1).lower()
+        for i in 0..b.items.len() {
+            if b.items[i].uuid != id || !(b.items[i].kind is .Pad | .Via) { continue }
+            for l in layers {
+                let on = s.flash[i] & pcbnew.board.bit(l.0) != 0
+                // What goes through the whole board is on inner layers the board does not have as well, unless it leaves out unused ones.
+                let keeps = if b.items[i].kind == .Via { true } else { !b.pads[b.items[i].sub].remove_unused && b.pads[b.items[i].sub].kind is .Plated | .Unplated }
+                if keeps && l.0 < 64 && !pcbnew.board.has(pcbnew.board.copper_mask(b.copper), l.0) && layer_text(l.1).ends_with(".Cu") { on = s.flash[i] & 5 == 5 }
+                // A round hole through an oval pad always counts as having copper around it.
+                if b.items[i].kind == .Pad {
+                    let p = b.pads[b.items[i].sub]
+                    if p.kind == .Unplated && p.shape == .Oval && !p.oblong && layer_text(l.1).ends_with(".Cu") { on = b.items[i].layers & 5 == 5 || pcbnew.board.has(b.items[i].layers, l.0) }
+                }
+                // Paste and silkscreen go where the outer copper goes.
+                let word = layer_text(l.1)
+                if on && b.items[i].kind == .Pad && b.pads[b.items[i].sub].kind == .Plated && !word.ends_with(".Cu") && !word.ends_with(".Mask") {
+                    if word.starts_with("F.") { on = s.flash[i] & 1 != 0 } else if word.starts_with("B.") { on = s.flash[i] & 4 != 0 }
+                }
+                let m = std.bytes.Bytes.new()
+                put_id(mut m, 1, id)
+                put_uint(mut m, 2, l.1)
+                put_uint(mut m, 3, if on { 1 } else { 2 })
+                put_message(mut o, 1, m)
+            }
+            break
+        }
+    }
+    good("kiapi.board.commands.PadstackPresenceResponse", move o)
+}
