@@ -1,6 +1,7 @@
 """Saves never reach the installed package, even when its folder can be written and the person has no tables of their own.
 
 python3 stock_guard_live.py SERVER
+Set KICAD_DEMOS to the directory containing ecc83/ if the runtime omits demos.
 """
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -29,12 +30,22 @@ def run(server, tables):
             (share / "template" / name).write_text(text)
             if tables:
                 (cfg / "10.99" / name).write_text(text)
-        demo = Path(RUNTIME) / "share/kicad/demos/ecc83"
+        demo = Path(os.environ.get("KICAD_DEMOS", Path(RUNTIME) / "share/kicad/demos")) / "ecc83"
         for e in (".kicad_pcb", ".kicad_pro"):
             shutil.copyfile(demo / ("ecc83-pp" + e), prj / ("b" + e))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("KICAD", "BACKPLANE_KICAD"))}
         env.update(HOME=str(td / "home"), XDG_CONFIG_HOME=str(td / "home/config"), KICAD_CONFIG_HOME=str(cfg), KICAD_STOCK_DATA_HOME=str(share))
-        (td / "link").symlink_to(share / "footprints")
+        link = td / "link"
+        try:
+            link.symlink_to(share / "footprints", target_is_directory=True)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+            # Windows without the symlink privilege can create a local directory junction.
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "link", r"share\kicad\footprints"],
+                           cwd=td, check=True)
+        old = link / "Stock.pretty/Old.kicad_mod"
+        assert old.read_text() == MOD % "Old", f"Invalid linked footprint fixture: {old}"
         before = files(share)
         proc = subprocess.Popen([server, "--socket", str(td / "s"), "--parent-pid", str(os.getpid())], env=env, stderr=subprocess.DEVNULL)
         bad = []
@@ -70,6 +81,7 @@ def run(server, tables):
                 bad.append(("own library", st, why2))
         finally:
             proc.kill()
+            proc.wait(timeout=10)
         print("own tables" if tables else "no tables ", "ok: " + words if not bad else "BAD %s" % bad)
         return bool(bad)
 
