@@ -10,6 +10,7 @@ from pathlib import Path
 KICAD, OURS = sys.argv[1:3]
 BOARDS, SEED = [int(x) for x in sys.argv[3:5] + ["4", "1"][len(sys.argv) - 3:]]
 ACROSS = float(os.environ.get("ACROSS", ".3"))  # how many ask another footprint; with 1 none asks itself
+PRO = os.environ.get("PRO", "") not in ("", "0")  # move ${PROPERTY.*} into .kicad_pro text_variables only
 NAMES = """Layer|Orientation|Scale X|Scale Y|Reference|Library Link|Library Description|Keywords|Height|Component Class|Footprint Type
 Not in Schematic|Exclude From Position Files|Exclude From Bill of Materials|Exclude From Simulation|Do not Populate
 Exempt From Courtyard Requirement|Clearance Override|Solderpaste Margin Override|Solderpaste Margin Ratio Override|Zone Connection Style
@@ -17,7 +18,7 @@ Parent|Position X|Position Y|Locked|Region|Regional Stack|Allowed Copper|Type|Va
 
 
 def make(r, d):
-    n, parts, symbols = 0, [], []
+    n, parts, symbols, pro_vars = 0, [], [], {}
     root = str(uuid.UUID(int=r.getrandbits(128)))
     num = lambda *a: "%.6g" % r.uniform(*a)
     for name in NAMES * 3:
@@ -26,15 +27,19 @@ def make(r, d):
         form = r.choice(["${PROPERTY.%s}", "${PROPERTY.%s}", "<${PROPERTY.%s}>", "${property.%s}", "${%s}"] if r.random() < .3 else ["${PROPERTY.%s}"]) % key
         if r.random() < ACROSS:
             form = "${%s:%s.%s}" % (r.choice(["R%d", "R%d", "R%d", "r%d"]) % r.randint(1, len(NAMES) * 3 + 2), r.choice(["PROPERTY", "PROPERTY", "PROPERTY", "property"]), key)
+        val_form = form
+        if PRO:
+            pro_vars[f"P{n}"] = form
+            val_form = f"${{P{n}}}"
         some = lambda text, p=.5: text if r.random() < p else ""
         attr = " ".join(r.sample("dnp exclude_from_bom exclude_from_sim exclude_from_pos_files board_only allow_missing_courtyard".split(), r.randint(0, 4)))
         lib = r.choice(["Lib:Part", "Part", "Lib:A/B"])
-        note = r.choice(["plain", "${VALUE}", "${PROPERTY.Layer}" if ACROSS < 1 else "x", "a{slash}b", "", "${Datasheet}"])
+        note = r.choice(["plain", "${VALUE}", "${PROPERTY.Layer}" if (ACROSS < 1 and not PRO) else "x", "a{slash}b", "", "${Datasheet}"])
         parts.append(f'''(footprint "{lib}" {some("(locked yes)")} (layer "{r.choice(["F.Cu", "B.Cu"])}") (uuid "{uuid.UUID(int=r.getrandbits(128))}")
   (at {num(-200, 200)} {num(-1, 200)} {r.choice(["0", "90", "180", "270", "-90", "45", num(-360, 360), "359.96", "0.04"])})
   {some('(descr "%s")' % r.choice(["some words", "${VALUE}", "a{slash}b"]))} {some('(tags "one two")')}
   (property "Reference" "R{n}" (at 0 0 0) (layer "F.SilkS") (uuid "{uuid.UUID(int=r.getrandbits(128))}") (effects (font (size 1 1) (thickness 0.15))))
-  (property "Value" "{form}" (at 0 0 0) (layer "F.Fab") (uuid "{uuid.UUID(int=r.getrandbits(128))}") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "{val_form}" (at 0 0 0) (layer "F.Fab") (uuid "{uuid.UUID(int=r.getrandbits(128))}") (effects (font (size 1 1) (thickness 0.15))))
   {some('(property "Datasheet" "http://x" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % uuid.UUID(int=r.getrandbits(128)))}
   {some('(property "Note" "%s" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % (note, uuid.UUID(int=r.getrandbits(128))))}
   {some('(property "My Field" "m" (at 0 0 0) (layer "F.Fab") (hide yes) (uuid "%s") (effects (font (size 1 1) (thickness 0.15))))' % uuid.UUID(int=r.getrandbits(128)))}
@@ -51,7 +56,10 @@ def make(r, d):
     (d / "b.kicad_sch").write_text(f'''(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.99") (uuid "{root}") (paper "A4")
 (lib_symbols (symbol "t:P" (exclude_from_sim no) (in_bom yes) (on_board yes) (property "Reference" "R" (at 0 0 0) (effects (font (size 1 1)))) (property "Value" "P" (at 0 0 0) (effects (font (size 1 1)))) (symbol "P_0_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0) (type default)) (fill (type none))))))
 {chr(10).join(symbols)} (sheet_instances (path "/" (page "1"))))''')
-    (d / "b.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"rule_severities": {"footprint_symbol_mismatch": "error"}}}}))
+    pro = {"board": {"design_settings": {"rule_severities": {"footprint_symbol_mismatch": "error"}}}}
+    if pro_vars:
+        pro["text_variables"] = pro_vars
+    (d / "b.kicad_pro").write_text(json.dumps(pro))
 
 
 def read(exe, d, name):
