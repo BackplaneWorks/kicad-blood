@@ -331,7 +331,10 @@ Apply each `reshaped` entry in place by UUID, in the same transaction
 as the other changes. Coordinates `a` and `b` are in nm. A non-null
 `mid` denotes an arc. These items do not consume new IDs or appear in
 `replaced` or `displaced`. Callers that cannot apply those edits must
-omit `curves`. The engine's `plan_board_shove` refuses curve previews.
+omit `curves`. With `curves` enabled, `plan_board_shove` includes
+the arc and both adjoining tracks in the same undo step as the new path.
+It checks leases across both old and new copper. The `moving` list
+remains preview-only.
 
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
