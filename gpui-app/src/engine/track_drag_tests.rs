@@ -518,7 +518,7 @@ fn a_new_route_takes_the_older_one_away() {
         std::fs::remove_file(&path).unwrap();
         let was = doc.text().unwrap();
         let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: points.clone() };
-        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, shove: true }).unwrap();
+        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         let all: Vec<_> = tree.all("segment").collect();
         assert_eq!(all.len(), left, "{points:?}");
@@ -546,7 +546,7 @@ fn a_new_route_leaves_a_tuning_pattern_alone() {
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]] };
-        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, shove: true }).unwrap();
+        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         assert_eq!(sexpr::parse(&doc.text().unwrap()).unwrap().all("segment").count(), left, "{made}");
     }
 }
@@ -573,7 +573,7 @@ fn redrawing_keeps_nets_whole() {
         for (how, points) in [("over", [Some(a), Some(b), far]), ("beside", [Some(a), Some(beside), far.or(Some(b))])] {
             let leg = crate::editors::tools::Leg { layer: n.get("layer").unwrap().arg(0), points: points.into_iter().flatten().collect() };
             let width = n.get("width").unwrap().num(0).unwrap();
-            if doc.apply(&Edit::Route { legs: vec![leg.clone()], vias: vec![], spans: vec![], width, via_size: 0.6, via_drill: 0.3, shove: true }).is_err() {
+            if doc.apply(&Edit::Route { legs: vec![leg.clone()], vias: vec![], spans: vec![], width, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).is_err() {
                 *count.entry("refused").or_default() += 1;
                 continue;
             }

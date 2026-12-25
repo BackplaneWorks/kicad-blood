@@ -169,7 +169,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             let onto_vias = lead.end.is_some_and(|e| far(e[0], ends[0]) > 1e-3);
             let vias = [0, 1].map(|i| if onto_vias { vec![lead.end.unwrap()[i]] } else { vec![] });
             let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone() });
-            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
+            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
             done += 1;
             pushing += usize::from(!lead.pushed.is_empty());
         }
@@ -219,7 +219,7 @@ fn one_pair_is_drawn_through_these_places() {
         }
         if lead.end.is_some() {
             let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![] });
-            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, shove: way == Way::Shove }).unwrap();
+            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way == Way::Shove }).unwrap();
             let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
             std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
             println!("note: {:.3?}", lead.traces);

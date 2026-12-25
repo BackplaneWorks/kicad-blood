@@ -69,7 +69,7 @@ fn vias_of_every_sort_on_a_real_board() {
             let mut points = vec![start.at];
             points.extend(lead.points);
             let legs = vec![Leg { layer: start.layer.clone(), points }];
-            let edit = Edit::Route { legs, vias: vec![b], spans: vec![Some(span.clone())], width: 0.15, via_size: 0.6, via_drill: 0.3, shove: i % 2 == 0 };
+            let edit = Edit::Route { legs, vias: vec![b], spans: vec![Some(span.clone())], width: 0.15, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: i % 2 == 0 };
             doc.apply(&edit).unwrap_or_else(|e| panic!("{} at {b:?}: {e}", start.net));
             made[k] += 1;
             break;
@@ -94,7 +94,7 @@ fn only_the_layers_of_a_via_count() {
     let (a, b) = ([30., 30.], [30., 34.]);
     let start = doc.route_start(a, "In4.Cu", 0.01).unwrap();
     let legs = vec![Leg { layer: "In4.Cu".into(), points: vec![a, b] }];
-    doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width: 0.15, via_size: 0.6, via_drill: 0.3, shove: false }).unwrap();
+    doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width: 0.15, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: false }).unwrap();
     let other = doc.route_start([32.54, 30.], "F.Cu", 0.01).unwrap();
     assert_ne!(start.net, other.net);
     let mut fits = |from: &str, to: &str, micro| {

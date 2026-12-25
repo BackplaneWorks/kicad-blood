@@ -733,7 +733,7 @@ fn insert_and_reopen() {
                 width,
                 via_size: 0.6,
                 via_drill: 0.3,
-                shove: false,
+                keep_loops: false, shove: false,
             },
         ) {
             Ok(ids) => {

@@ -693,7 +693,7 @@ impl Doc {
     }
 
     /// Both halves as one step.
-    pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes, shove: bool) -> R<Batch> {
+    pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes, shove: bool, keep_loops: bool) -> R<Batch> {
         let (mut paths, mut put) = (vec![], vec![]);
         for half in halves {
             let (net, path, nodes) = self.route(&half.legs, &half.vias, &[], sizes.width, sizes.via, sizes.drill, !shove)?;
@@ -708,7 +708,9 @@ impl Doc {
         };
         for (half, (net, _)) in halves.iter().zip(paths) {
             self.split_at_joints(&net, &half.legs, &half.vias, &[], &mut batch)?;
-            self.drop_loops(&net, &mut batch)?;
+            if !keep_loops {
+                self.drop_loops(&net, &mut batch)?;
+            }
         }
         Ok(batch)
     }
