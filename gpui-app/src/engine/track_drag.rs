@@ -10,6 +10,10 @@ use crate::editors::sexpr::Sexpr;
 use crate::editors::tools::{Pushed, Span, Way, elbow45};
 use std::collections::{HashMap, HashSet};
 
+/// Reads the copper of a net the way dragging does.
+#[path = "loops.rs"]
+mod loops;
+
 type At = (i64, i64);
 fn key(p: XY) -> At {
     ((p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64)

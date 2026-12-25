@@ -1906,6 +1906,7 @@ impl Session for Doc {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
+            self.drop_loops(&net, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
         }
         if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {

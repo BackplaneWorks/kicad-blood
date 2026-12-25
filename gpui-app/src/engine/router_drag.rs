@@ -7,10 +7,11 @@ use serde_json::json;
 use std::collections::HashSet;
 
 fn stack_members(board: &str) -> HashSet<(u64, u64)> {
+    if board.contains("via_stack") { made_members(board, |kind| kind == "via_stack") } else { HashSet::new() }
+}
+/// The members of what is generated of the kinds that `wanted` picks.
+fn made_members(board: &str, wanted: fn(&str) -> bool) -> HashSet<(u64, u64)> {
     let mut out = HashSet::new();
-    if !board.contains("via_stack") {
-        return out;
-    }
     for (from, _) in board.match_indices("(generated") {
         let (mut depth, mut quoted, mut escaped) = (0, false, false);
         let end = board[from..].bytes().position(|c| {
@@ -26,7 +27,7 @@ fn stack_members(board: &str) -> HashSet<(u64, u64)> {
         });
         // Words in a text on the board may look like one.
         let Some(n) = end.and_then(|end| sexpr::parse(&board[from..=from + end]).ok()) else { continue };
-        if n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "via_stack") {
+        if n.key() == "generated" && n.get("type").is_some_and(|t| wanted(&t.arg(0))) {
             out.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
         }
     }
@@ -39,6 +40,11 @@ impl Doc {
     pub(super) fn stacked(&self) -> R<HashSet<(u64, u64)>> {
         let text = read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
         Ok(stack_members(&String::from_utf8_lossy(&text)))
+    }
+    /// All that belongs to something generated, as a length-tuning pattern.
+    pub(super) fn generated(&self) -> R<HashSet<(u64, u64)>> {
+        let text = read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+        Ok(made_members(&String::from_utf8_lossy(&text), |_| true))
     }
     /// Whether this via only moves with others: one of a generated stack, or one right above another.
     pub(super) fn in_stack(&self, via: Raw) -> R<bool> {

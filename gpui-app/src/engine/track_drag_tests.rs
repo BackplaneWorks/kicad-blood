@@ -492,3 +492,108 @@ fn drags_several_on_a_real_board() {
         std::fs::write(out, doc.text().unwrap()).unwrap();
     }
 }
+
+/// A route drawn over an older track of its net, and one that goes another way between the same ends.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_route_takes_the_older_one_away() {
+    let id = |n: usize| format!("22222222-2222-4222-8222-2222222222{n:02}");
+    let seg = |n: usize, a: XY, b: XY| format!(r#"(segment (start {} {}) (end {} {}) (width 0.2) (layer "F.Cu") (net "A") (uuid "{}"))"#, a[0], a[1], b[0], b[1], id(n));
+    let old = [seg(1, [8., 8.], [10., 10.]), seg(2, [10., 10.], [20., 10.]), seg(3, [20., 10.], [22., 8.])].join("\n");
+    for (points, gone, left) in [
+        // The same again, which cuts nothing.
+        (vec![[10., 10.], [20., 10.]], vec![2], 3),
+        // The same again with a corner in it.
+        (vec![[8., 8.], [10., 10.], [20., 10.]], vec![1, 2], 3),
+        // Round below it.
+        (vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]], vec![2], 5),
+        // Only as far as its middle: the first half goes, which has the UUID, the other stays.
+        (vec![[10., 10.], [12., 12.], [13., 12.], [15., 10.]], vec![2], 6),
+        // One that ends elsewhere takes nothing.
+        (vec![[10., 10.], [15., 15.]], vec![], 4),
+    ] {
+        let path = std::env::temp_dir().join(format!("loops-{}-{left}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {old})"#)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let was = doc.text().unwrap();
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: points.clone() };
+        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, shove: true }).unwrap();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let all: Vec<_> = tree.all("segment").collect();
+        assert_eq!(all.len(), left, "{points:?}");
+        for n in 1..=3 {
+            assert_eq!(all.iter().any(|s| s.get("uuid").unwrap().arg(0) == id(n)), !gone.contains(&n), "{points:?} track {n}");
+        }
+        if left == 6 {
+            assert!(all.iter().any(|s| [s.xy("start"), s.xy("end")].contains(&Some([20., 10.])) && [s.xy("start"), s.xy("end")].contains(&Some([15., 10.]))));
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "one step takes it back: {points:?}");
+    }
+}
+
+/// An older track of which one piece belongs to a tuning pattern stays whole.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_route_leaves_a_tuning_pattern_alone() {
+    let id = |n: usize| format!("22222222-2222-4222-8222-2222222222{n:02}");
+    let seg = |n: usize, a: XY, b: XY| format!(r#"(segment (start {} {}) (end {} {}) (width 0.2) (layer "F.Cu") (net "A") (uuid "{}"))"#, a[0], a[1], b[0], b[1], id(n));
+    let old = [seg(1, [8., 8.], [10., 10.]), seg(2, [10., 10.], [15., 9.]), seg(3, [15., 9.], [20., 10.]), seg(4, [20., 10.], [22., 8.])].join("\n");
+    for (made, left) in [(String::new(), 5), (format!(r#"(generated (uuid "{}") (type tuning_pattern) (name "T") (layer "F.Cu") (members "{}"))"#, id(9), id(2)), 7)] {
+        let path = std::env::temp_dir().join(format!("loops-made-{}-{left}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {old} {made})"#)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]] };
+        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, shove: true }).unwrap();
+        assert_eq!(sexpr::parse(&doc.text().unwrap()).unwrap().all("segment").count(), left, "{made}");
+    }
+}
+
+/// Tracks of a real board drawn again, over themselves and round a corner beside them: whatever that takes away, no
+/// net comes apart, and one step brings all of it back.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn redrawing_keeps_nets_whole() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let was = doc.text().unwrap();
+    let tree = sexpr::parse(&was).unwrap();
+    let all: Vec<_> = tree.all("segment").filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
+    let open = doc.unrouted().unwrap().len();
+    let mut count = BTreeMap::<&str, usize>::new();
+    for (i, n) in all.iter().step_by(all.len() / most + 1).enumerate() {
+        let (a, b) = (n.xy("start").unwrap(), n.xy("end").unwrap());
+        let (id, d) = (n.get("uuid").unwrap().arg(0), [b[0] - a[0], b[1] - a[1]]);
+        // On to the far end of a track that goes on from here, every other time.
+        let next = all.iter().filter(|o| i % 2 == 1 && o.get("net").unwrap().arg(0) == n.get("net").unwrap().arg(0) && o.get("layer").unwrap().arg(0) == n.get("layer").unwrap().arg(0) && o.get("uuid").unwrap().arg(0) != id);
+        let far = next.filter_map(|o| { let (s, e) = (o.xy("start")?, o.xy("end")?); if s == b { Some(e) } else { (e == b).then_some(s) } }).next();
+        let beside = [a[0] + d[0] / 2. - d[1] * 0.2, a[1] + d[1] / 2. + d[0] * 0.2];
+        for (how, points) in [("over", [Some(a), Some(b), far]), ("beside", [Some(a), Some(beside), far.or(Some(b))])] {
+            let leg = crate::editors::tools::Leg { layer: n.get("layer").unwrap().arg(0), points: points.into_iter().flatten().collect() };
+            let width = n.get("width").unwrap().num(0).unwrap();
+            if doc.apply(&Edit::Route { legs: vec![leg.clone()], vias: vec![], spans: vec![], width, via_size: 0.6, via_drill: 0.3, shove: true }).is_err() {
+                *count.entry("refused").or_default() += 1;
+                continue;
+            }
+            let after = doc.unrouted().unwrap().len();
+            assert!(after <= open, "{how} {id} {leg:?}: {open} open before, {after} after");
+            let gone = doc.find(&id).is_err();
+            *count.entry(match (how, gone) { ("over", true) => "over, old gone", ("over", _) => "over, old kept", (_, true) => "beside, old gone", _ => "beside, old kept" }).or_default() += 1;
+            doc.undo().unwrap();
+        }
+    }
+    // That it would be seen: without some of these tracks a net is apart.
+    let cut = all.iter().step_by(all.len() / 10 + 1).filter(|n| {
+        let id = doc.find(&n.get("uuid").unwrap().arg(0)).unwrap();
+        doc.apply(&Edit::Delete { ids: vec![id] }).unwrap();
+        let more = doc.unrouted().unwrap().len() > open;
+        doc.undo().unwrap();
+        more
+    });
+    let cut = cut.count();
+    println!("{open} open; {count:?}; {cut} of 10 seen when deleted");
+    assert!(cut > 0);
+    assert!(doc.text().unwrap() == was, "undone");
+}

@@ -708,6 +708,7 @@ impl Doc {
         };
         for (half, (net, _)) in halves.iter().zip(paths) {
             self.split_at_joints(&net, &half.legs, &half.vias, &[], &mut batch)?;
+            self.drop_loops(&net, &mut batch)?;
         }
         Ok(batch)
     }
