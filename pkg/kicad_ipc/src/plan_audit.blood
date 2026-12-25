@@ -228,8 +228,38 @@ priv fn plan_warning(kind: str, items: Vec<str>, layer: str, x: i64, y: i64, wor
     o.finish()
 }
 
+/// The nearest of the parts' pads on the net to a corridor's end, 0 when there is none.
+priv fn plan_pad_reach(pads: Map<str, Vec<pcbnew.geom.P>>, refs: Vec<str>, net: str, end: pcbnew.geom.P) -> i64 {
+    let best: Option<i64> = .None
+    for ref in refs {
+        let .Some(list) = pads.lookup("$ref\n$net") else { continue }
+        for p in list {
+            let d = pcbnew.geom.round(pcbnew.geom.norm(end, p))
+            if best is .Some(b) { if b <= d { continue } }
+            best = .Some(d)
+        }
+    }
+    best ?? 0
+}
+
+priv fn plan_board_pads(b: pcbnew.board.Board) -> Map<str, Vec<pcbnew.geom.P>> {
+    let pads: Map<str, Vec<pcbnew.geom.P>> = Map.new()
+    for it in b.items {
+        if it.kind != .Pad || it.net == 0 || it.net >= b.nets.len() || it.fp >= b.fps.len() { continue }
+        let key = "${b.fps[it.fp].reference}\n${b.nets[it.net].name}"
+        let list = pads.remove(key) ?? []
+        list.push(it.at)
+        pads.insert(key, move list)
+    }
+    pads
+}
+
 /// {buses, warnings}. `pitch` is the default net class's track and clearance.
 priv fn plan_audit(p: Plan, on_board: Map<str, u64>, pitch: i64) -> std.json.Value {
+    plan_audit_with_pads(p, on_board, pitch, Map.new())
+}
+
+priv fn plan_audit_with_pads(p: Plan, on_board: Map<str, u64>, pitch: i64, pads: Map<str, Vec<pcbnew.geom.P>>) -> std.json.Value {
     let warnings: Vec<std.json.Value> = []
     let groups = plan_rows(p, "groups")
     let rows = plan_rows(p, "corridors")
@@ -278,20 +308,28 @@ priv fn plan_audit(p: Plan, on_board: Map<str, u64>, pitch: i64) -> std.json.Val
             warnings.push(plan_warning("missing_net", [js(g, "id")], "", 0, 0,
                 "${if g.get_view("name").is_some() { js(g, "name") } else { js(g, "id") }}: ${gone.len()} net(s) not on the board (${gone[0]}${if gone.len() > 1 { ", ..." } else { "" }})"))
         }
+        let g_nets = jl(g, "nets")
         let (least, most) = (-1i64, 0i64)
         for i in 0..rows.len() {
-            if js(rows[i], "group") != js(g, "id") { continue }
-            let nm = 0i64
-            for k in 1..paths[i].len() { nm += pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(paths[i][k - 1].x, paths[i][k - 1].y), pcbnew.geom.pt(paths[i][k].x, paths[i][k].y))) }
-            if least < 0 || nm < least { least = nm }
-            if nm > most { most = nm }
+            if js(rows[i], "group") != js(g, "id") || paths[i].len() < 2 { continue }
+            let own = 0i64
+            for k in 1..paths[i].len() { own += pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(paths[i][k - 1].x, paths[i][k - 1].y), pcbnew.geom.pt(paths[i][k].x, paths[i][k].y))) }
+            let from_refs = jl(rows[i], "from")
+            let to_refs = jl(rows[i], "to")
+            let start_pt = pcbnew.geom.pt(paths[i][0].x, paths[i][0].y)
+            let end_pt = pcbnew.geom.pt(paths[i][paths[i].len() - 1].x, paths[i][paths[i].len() - 1].y)
+            for net in g_nets {
+                let nm = own + plan_pad_reach(pads, from_refs, net, start_pt) + plan_pad_reach(pads, to_refs, net, end_pt)
+                if least < 0 || nm < least { least = nm }
+                if nm > most { most = nm }
+            }
         }
-        if least >= 0 && !jl(g, "nets").is_empty() {
+        if least >= 0 && !g_nets.is_empty() {
             let o = std.json.object()
             o.push("group", string_value(js(g, "id")))
             o.push("max_length", mm_value(most))
             o.push("min_length", mm_value(least))
-            o.push("nets", std.json.Value.from_u64(jl(g, "nets").len()))
+            o.push("nets", std.json.Value.from_u64(g_nets.len()))
             o.push("skew", mm_value(most - least))
             buses.push(o.finish())
         }
@@ -398,7 +436,7 @@ priv fn plan_pitch(project: str) -> i64 {
 priv fn plan_derived(p: Plan, source: str, project: str) -> std.json.Value fails { Failed } {
     let b = pcbnew.board.parse(source) catch { pcbnew.board.Bad { why } => fail Failed { why: "cannot parse board: $why" } }
     let l = loose_ends(source)?
-    let audit = plan_audit(p, b.net_ids, plan_pitch(project))
+    let audit = plan_audit_with_pads(p, b.net_ids, plan_pitch(project), plan_board_pads(b))
     let counts: Map<str, (i64, i64)> = Map.new()
     // A pad alone on its net has nothing to be routed to.
     let sharing: Vec<u64> = Vec.filled(b.nets.len(), 0)
@@ -444,4 +482,26 @@ priv fn plan_derived(p: Plan, source: str, project: str) -> std.json.Value fails
     o.push("progress", progress.finish())
     o.push("stackup", stackup_words(source, b))
     o.finish()
+}
+
+test "GetPlan bus length includes corridor-end-to-pad reach" {
+    let p = parse_plan(r#"{"format":1,"groups":[{"id":"g1","nets":["A","B"]}],"corridors":[{"id":"c1","group":"g1","layer":"F.Cu","width":2.0,"from":["U1"],"to":["U2"],"path":[[10,0],[20,0]]}]}"#)?
+    let on_board: Map<str, u64> = Map.new()
+    on_board.insert("A", 1)
+    on_board.insert("B", 2)
+    let pads: Map<str, Vec<pcbnew.geom.P>> = Map.new()
+    // Corridor is [10,0]->[20,0] (10 mm).
+    // Net A: U1 pad at (7,0) [3 mm from start], U2 pad at (24,0) [4 mm from end] -> 17 mm.
+    // Net B: U1 pad at (0,0) [10 mm from start], U2 pad at (35,0) [15 mm from end] -> 35 mm.
+    pads.insert("U1\nA", [pcbnew.geom.pt(7000000, 0)])
+    pads.insert("U2\nA", [pcbnew.geom.pt(24000000, 0)])
+    pads.insert("U1\nB", [pcbnew.geom.pt(0, 0)])
+    pads.insert("U2\nB", [pcbnew.geom.pt(35000000, 0)])
+    let audit = plan_audit_with_pads(p, on_board, 400000, pads)
+    let .Some(buses) = audit.get_view("buses") else { assert false }
+    assert buses.len() == 1
+    let .Some(bus) = buses.at_view(0) else { assert false }
+    assert std.f64.abs((json_at(bus, "min_length").as_f64() ?? 0.0) - 17.0) < 1e-6
+    assert std.f64.abs((json_at(bus, "max_length").as_f64() ?? 0.0) - 35.0) < 1e-6
+    assert std.f64.abs((json_at(bus, "skew").as_f64() ?? 0.0) - 18.0) < 1e-6
 }
