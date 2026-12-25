@@ -18,7 +18,7 @@ pub struct PosRow {
     pub package: str
     pub x_nm: i64
     pub y_nm: i64
-    pub rot_mdeg: i64
+    pub rot: f64
     pub side: str
 }
 
@@ -34,43 +34,53 @@ priv fn strip_lib_prefix(lib_id: str) -> str {
     lib_id.clone()
 }
 
-priv fn normalize_rot_mdeg(mdeg: i64) -> i64 {
-    let a = mdeg % 360000
-    if a > 180000 { a = a - 360000 }
-    if a <= -180000 { a = a + 360000 }
-    if a == -180000 { a = 180000 }
+// As KiCad keeps a footprint's angle: over -180 up to 180.
+priv fn half_turns(angle: f64) -> f64 {
+    let a = angle
+    while a > 180.0 { a -= 360.0 }
+    while a <= -180.0 { a += 360.0 }
     a
 }
 
 priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
 
-priv fn before(a: PosRow, b: PosRow) -> bool {
-    if a.side != b.side { return a.side == "bottom" }
-    let x = a.refdes
-    let y = b.refdes
+// The number at `at`, kept in 32 bits as KiCad keeps it, and where it ends.
+priv fn number_at(s: str, at: u64) -> (i64, u64) {
+    let i = at
+    let n: i64 = 0
+    while i < s.len() && digit(s.byte(i)) {
+        n = n * 10 + (s.byte(i) - 48).to_i64()
+        n = (n + 2147483648) % 4294967296
+        if n < 0 { n += 4294967296 }
+        n -= 2147483648
+        i += 1
+    }
+    (n, i)
+}
+
+// StrNumCmp: numbers within names compare as numbers.
+priv fn compare_names(x: str, y: str) -> i64 {
     let i: u64 = 0
     let j: u64 = 0
     while i < x.len() && j < y.len() {
         if digit(x.byte(i)) && digit(y.byte(j)) {
-            let l = i
-            let r = j
-            while i < x.len() && digit(x.byte(i)) { i += 1 }
-            while j < y.len() && digit(y.byte(j)) { j += 1 }
-            while l < i && x.byte(l) == 48 { l += 1 }
-            while r < j && y.byte(r) == 48 { r += 1 }
-            if i-l != j-r { return i-l < j-r }
-            while l < i {
-                if x.byte(l) != y.byte(r) { return x.byte(l) < y.byte(r) }
-                l += 1
-                r += 1
-            }
+            let (a, after_a) = number_at(x, i)
+            let (b, after_b) = number_at(y, j)
+            if a != b { return if a < b { -1 } else { 1 } }
+            i = after_a
+            j = after_b
         } else {
-            if x.byte(i) != y.byte(j) { return x.byte(i) < y.byte(j) }
+            if x.byte(i) != y.byte(j) { return if x.byte(i) < y.byte(j) { -1 } else { 1 } }
             i += 1
             j += 1
         }
     }
-    j < y.len()
+    if j < y.len() { -1 } else if i < x.len() { 1 } else { 0 }
+}
+
+priv fn compare_rows(a: PosRow, b: PosRow) -> i64 {
+    if a.side != b.side { return if a.side == "bottom" { -1 } else { 1 } }
+    compare_names(a.refdes, b.refdes)
 }
 
 priv fn text_width(s: str) -> u64 {
@@ -79,43 +89,24 @@ priv fn text_width(s: str) -> u64 {
     n
 }
 
-priv fn push_csv_quoted(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte(34) // '"'
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == 34 {
-            out.push_byte(34)
-            out.push_byte(34)
-        } else {
-            out.push_byte(b)
-        }
-        i = i + 1
-    }
-    out.push_byte(34)
+// printf's %.<digits>f: rounded by the number's exact value, a tie to the even digit, the sign kept on a zero.
+priv fn fixed(v: f64, digits: u64) -> str {
+    let x = if v < 0.0 { -v } else { v }
+    let div: i64 = 1
+    for _ in 0u64..digits { div *= 10 }
+    let scale = div.to_f64()
+    let scaled = (x * scale).floor().to_i64()
+    let over = std.f64.fma(x, scale, -(scaled.to_f64() + 0.5))
+    if over > 0.0 || over == 0.0 && scaled % 2 == 1 { scaled += 1 }
+    let frac = "${scaled % div}"
+    while frac.len() < digits { frac = "0$frac" }
+    let sign = if v < 0.0 { "-" } else { "" }
+    "$sign${scaled / div}.$frac"
 }
 
-priv fn push_unit_fixed(mut out: std.bytes.Bytes, nm: i64, inches: bool, decimals: u64) {
-    if inches {
-        let scale: f64 = 1.0
-        let k: u64 = 0
-        while k < decimals {
-            scale = scale * 10.0
-            k = k + 1
-        }
-        let val = nm.to_f64() / 25400000.0 * scale
-        let rounded: i64 = if val >= 0.0 { (val + 0.5).to_i64() } else { (val - 0.5).to_i64() }
-        // Convert rounded * 10^(6-decimals) into nm-scale for push_nm_mm
-        let mult: i64 = 1
-        let m: u64 = decimals
-        while m < 6 {
-            mult = mult * 10
-            m = m + 1
-        }
-        kicad_cli.model.push_nm_mm(mut out, rounded * mult, decimals)
-    } else {
-        kicad_cli.model.push_nm_mm(mut out, nm, decimals)
-    }
+// A length in the file's unit, worked out as KiCad does.
+priv fn in_unit(nm: i64, inches: bool) -> f64 {
+    nm.to_f64() * (if inches { 0.001 / 25400.0 } else { 1.0 / 1000000.0 })
 }
 
 priv fn push_padded_left(mut out: std.bytes.Bytes, s: str, width: u64) {
@@ -165,55 +156,39 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
                 package: strip_lib_prefix(fp.lib_id),
                 x_nm: if opts.negate_bottom && side == "bottom" { -x } else { x },
                 y_nm: if opts.pos_origin { board.aux_y - fp.y } else { -fp.y },
-                rot_mdeg: normalize_rot_mdeg(fp.angle_mdeg),
+                rot: half_turns(fp.angle),
                 side: side,
             })
         }
         i = i + 1
     }
 
-    // Sort by refdes using index permutation to avoid live-view borrow on non-Copy PosRow
+    // Ranks first, equal for equal names, then the order KiCad's own sort leaves equal ones in.
     let order: Vec<u64> = []
-    let idx: u64 = 0
-    while idx < rows.len() {
-        order.push(idx)
-        idx = idx + 1
+    for k in 0..rows.len() { order.push(k) }
+    order.sort_by { a, b =>
+        let c = compare_rows(rows[a], rows[b])
+        if c != 0 { c.cmp(0) } else { a.cmp(b) }
     }
-    let k: u64 = 1
-    while k < order.len() {
-        let key = order[k]
-        let j = k
-        while j > 0 && before(rows[key], rows[order[j - 1]]) {
-            order[j] = order[j - 1]
-            j = j - 1
-        }
-        order[j] = key
-        k = k + 1
+    let ranks: Vec<[i64; 3]> = []
+    for k in 0..rows.len() { ranks.push([0, 0, 0]) }
+    let rank: i64 = 0
+    for k in 0..order.len() {
+        if k > 0 && compare_rows(rows[order[k - 1]], rows[order[k]]) != 0 { rank += 1 }
+        ranks[order[k]] = [rank, 0, 0]
     }
     let sorted: Vec<PosRow> = []
-    let oi: u64 = 0
-    while oi < order.len() {
-        let r = rows[order[oi]]
-        sorted.push(PosRow {
-            refdes: r.refdes.clone(),
-            value: r.value.clone(),
-            package: r.package.clone(),
-            x_nm: r.x_nm,
-            y_nm: r.y_nm,
-            rot_mdeg: r.rot_mdeg,
-            side: r.side.clone(),
-        })
-        oi = oi + 1
-    }
+    for k in kicad_plot.std_sorted(rows.len(), .Rows { rows: ranks.clone() }) { sorted.push(rows[k].clone()) }
     sorted
 }
 
-pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
+pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str needs { std.sys.Clock } {
     let rows = collect_pos_rows(board, opts)
     let out = std.bytes.Bytes.new()
 
     if opts.ascii {
-        out.push_str("### Footprint positions - created by blood-kicad-cli 10.99.0-bp.17.4 ###\n")
+        out.push_str("### Footprint positions - created on ${kicad_cli.date_words.iso_now()} ###\n")
+        out.push_str("### Printed by KiCad version 10.99.0-bp.17.4\n")
         if opts.inches {
             out.push_str("## Unit = inches, Angle = deg.\n")
         } else {
@@ -245,18 +220,11 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
             push_padded_left(mut out, r.refdes.replace(" ", "_"), rw)
             push_padded_left(mut out, r.value.replace(" ", "_"), vw)
             push_padded_left(mut out, r.package.replace(" ", "_"), pw)
-            let bx = std.bytes.Bytes.new()
-            push_unit_fixed(mut bx, r.x_nm, opts.inches, 4)
-            let sx = try { bx.to_str()? } catch { std.Malformed { .. } => "0.0000" }
-            push_padded_right(mut out, sx, 9)
-            let by = std.bytes.Bytes.new()
-            push_unit_fixed(mut by, r.y_nm, opts.inches, 4)
-            let sy = try { by.to_str()? } catch { std.Malformed { .. } => "0.0000" }
-            push_padded_right(mut out, sy, 11)
-            let br = std.bytes.Bytes.new()
-            kicad_cli.model.push_mdeg_deg(mut br, r.rot_mdeg, 4)
-            let sr = try { br.to_str()? } catch { std.Malformed { .. } => "0.0000" }
-            push_padded_right(mut out, sr, 10)
+            push_padded_right(mut out, fixed(in_unit(r.x_nm, opts.inches), 4), 9)
+            out.push_str("  ")
+            push_padded_right(mut out, fixed(in_unit(r.y_nm, opts.inches), 4), 9)
+            out.push_str("  ")
+            push_padded_right(mut out, fixed(r.rot, 4), 8)
             out.push_str("  ")
             out.push_str(r.side)
             out.push_byte(10)
@@ -268,18 +236,9 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
         let i: u64 = 0
         while i < rows.len() {
             let r = rows[i]
-            push_csv_quoted(mut out, r.refdes)
-            out.push_byte(44)
-            push_csv_quoted(mut out, r.value)
-            out.push_byte(44)
-            push_csv_quoted(mut out, r.package)
-            out.push_byte(44)
-            push_unit_fixed(mut out, r.x_nm, opts.inches, 6)
-            out.push_byte(44)
-            push_unit_fixed(mut out, r.y_nm, opts.inches, 6)
-            out.push_byte(44)
-            kicad_cli.model.push_mdeg_deg(mut out, r.rot_mdeg, 6)
-            out.push_byte(44)
+            // KiCad writes quotes within names as they are.
+            out.push_str("\"${r.refdes}\",\"${r.value}\",\"${r.package}\",")
+            out.push_str("${fixed(in_unit(r.x_nm, opts.inches), 6)},${fixed(in_unit(r.y_nm, opts.inches), 6)},${fixed(r.rot, 6)},")
             out.push_str(r.side)
             out.push_byte(10)
             i = i + 1
@@ -289,11 +248,11 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
-pub fn export_pos_csv(board: kicad_cli.model.BoardModel) -> str {
+pub fn export_pos_csv(board: kicad_cli.model.BoardModel) -> str needs { std.sys.Clock } {
     export_pos(board, PosOptions {})
 }
 
-pub fn export_pos_ascii(board: kicad_cli.model.BoardModel) -> str {
+pub fn export_pos_ascii(board: kicad_cli.model.BoardModel) -> str needs { std.sys.Clock } {
     export_pos(board, PosOptions { ascii: true })
 }
 
@@ -317,12 +276,24 @@ test "pos csv and ascii parity formatting" {
       )
     )"#
     let board = kicad_cli.model.parse_board(src, "qpp")
-    let csv = export_pos_csv(board)
-    assert csv.starts_with("Ref,Val,Package,PosX,PosY,Rot,Side\n")
-    assert csv.contains("\"C201\",\"10uF\",\"C_1206_3216Metric\",48.000000,-59.000000,90.000000,bottom\n")
-    assert csv.contains("\"C206\",\"100nF\",\"C_0603_1608Metric\",90.200000,-60.650000,-90.000000,top\n")
-    let ascii = export_pos_ascii(board)
-    assert ascii.contains("## Unit = mm, Angle = deg.\n")
-    assert ascii.contains("C201")
-    assert ascii.contains("bottom")
+    provide { std.sys.Clock.Fixed } {
+        let csv = export_pos_csv(board)
+        assert csv.starts_with("Ref,Val,Package,PosX,PosY,Rot,Side\n")
+        assert csv.contains("\"C201\",\"10uF\",\"C_1206_3216Metric\",48.000000,-59.000000,90.000000,bottom\n")
+        assert csv.contains("\"C206\",\"100nF\",\"C_0603_1608Metric\",90.200000,-60.650000,-90.000000,top\n")
+        let lines = [l.clone() for l in export_pos_ascii(board).split("\n")]
+        assert lines[0].starts_with("### Footprint positions - created on ") && lines[0].ends_with(" ###")
+        assert lines[1] == "### Printed by KiCad version 10.99.0-bp.17.4"
+        assert lines[2] == "## Unit = mm, Angle = deg."
+        assert lines[5] == "C201      10uF      C_1206_3216Metric    48.0000   -59.0000   90.0000  bottom"
+    }
+}
+
+test "position numbers are written as printf writes them" {
+    assert fixed(-0.00002, 4) == "-0.0000" && fixed(0.0, 4) == "0.0000"
+    // A tie in decimal is seldom one in binary: this one is not.
+    assert fixed(1.00005, 4) == "1.0001"
+    assert fixed(0.125, 2) == "0.12" && fixed(0.375, 2) == "0.38"
+    assert fixed(half_turns(225.0), 4) == "-135.0000" && fixed(half_turns(-180.0), 4) == "180.0000"
+    assert compare_names("C2", "C10") < 0 && compare_names("C02", "C2") == 0 && compare_names("C2A", "C2") > 0
 }
