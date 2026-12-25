@@ -199,7 +199,9 @@ def run_sequence(binary, is_oracle, work_dir):
         lbl_moved = replace_field(lbl_pb, 2, xy(75000000, 25000000))
         write("UpdateItems", ld(1, SCH_TYPES + "LocalLabel") + ld(2, lbl_moved))
 
-        # (d) SheetSymbol with 4 SheetPins on all 4 sides (SHS_LEFT=1, SHS_RIGHT=2, SHS_TOP=3, SHS_BOTTOM=4)
+        # (d) SheetSymbol with 4 SheetPins on all 4 sides (SHS_LEFT=1, SHS_RIGHT=2, SHS_TOP=3, SHS_BOTTOM=4).
+        # Pass explicit host spin_style ([3, 1, 4, 2][side - 1], matching kedit.rs:1126): when spin_style
+        # is omitted on CreateItems, KiCad 17.4 reports spin=1 live for vertical pins but spin=4 on reopen.
         sx, sy, sw, sh = 100000000, 30000000, 30480000, 20320000
         name_f = sch_field("Sheetname", "ChildSheet", (sx, sy - 711200), 3)
         file_f = sch_field("Sheetfile", "child.kicad_sch", (sx, sy + sh + 584200), 1)
@@ -211,7 +213,14 @@ def run_sequence(binary, is_oracle, work_dir):
         ]
         sheet = ld(2, xy(sx, sy)) + ld(3, xy(sw, sh)) + ld(7, name_f) + ld(8, file_f)
         for side_val, pname, ppos in pins:
-            pin_msg = ld(2, xy(ppos[0], ppos[1])) + ld(3, common_text(pname)) + num(5, 1) + num(6, side_val)
+            pin_spin = [3, 1, 4, 2][side_val - 1]
+            pin_msg = (
+                ld(2, xy(ppos[0], ppos[1]))
+                + ld(3, common_text(pname))
+                + num(4, pin_spin)
+                + num(5, 1)
+                + num(6, side_val)
+            )
             sheet += ld(10, pin_msg)
         write("CreateItems", ld(1, SCH_TYPES + "SheetSymbol") + ld(2, sheet))
 
