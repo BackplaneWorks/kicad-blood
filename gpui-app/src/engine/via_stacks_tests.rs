@@ -201,6 +201,44 @@ fn tuning_patterns_go_with_their_tracks() {
         doc.undo().unwrap();
         assert!(doc.text().unwrap() == blank);
     }
+    // Its ends come from its line when it is turned over, also when the file has them elsewhere.
+    let stale = path.with_file_name("stale.kicad_pcb");
+    std::fs::write(&stale, blank.replace("(origin\n\t\t\t(xy 5 5)", "(origin\n\t\t\t(xy 4 5)").replace("(origin (xy 5 5))", "(origin (xy 4 5))")).unwrap();
+    let mut other = Document::open(&stale).unwrap();
+    assert_eq!(generated(&mut other)[0].get("origin").unwrap().xy("xy"), Some([4., 5.]));
+    let ids: Vec<u64> = (21..24).map(|n| id(&mut other, n)).collect();
+    other.apply(&Edit::Flip { ids, center: [10., 10.], mirror: Default::default() }).unwrap();
+    checked(&mut other, &|p| [20. - p[0], p[1]], "B.Cu", "right");
+
+    // One of its tracks stands for all when it is clicked, and they are not pulled apart.
+    let mut all = doc.whole_stacks(&tracks[1..2]).unwrap();
+    all.sort();
+    let mut own = tracks.clone();
+    own.sort();
+    assert_eq!(all, own);
+    let plain = id(&mut doc, 24);
+    assert_eq!(doc.whole_stacks(&[plain]).unwrap(), [plain]);
+    assert!(doc.hold_track(&all, [8., 5.], false, false).unwrap().is_none());
+    assert!(doc.hold_track(&[plain], [13., 5.], false, false).unwrap().is_some());
+    doc.apply(&Edit::Drag { ids: all, delta: [1., 20.] }).unwrap();
+    checked(&mut doc, &|p| [p[0] + 1., p[1] + 20.], "F.Cu", "left");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == blank);
+
+    // Dragged, it keeps its shape, also with a via on its end, and the track that leads to it follows.
+    let joined = path.with_file_name("joined.kicad_pcb");
+    let more = r#"(segment (start 2 5) (end 5 5) (width 0.2) (layer "F.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000027"))
+	(via (at 9 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "P") (uuid "30000000-0000-4000-8000-000000000028")))"#;
+    std::fs::write(&joined, format!("{}{}\n{more}", BOARD.strip_suffix(")").unwrap(), TUNED.trim_end().strip_suffix(")").unwrap())).unwrap();
+    let mut other = Document::open(&joined).unwrap();
+    let ids: Vec<u64> = (21..24).map(|n| id(&mut other, n)).collect();
+    other.apply(&Edit::Drag { ids, delta: [1., 2.] }).unwrap();
+    checked(&mut other, &|p| [p[0] + 1., p[1] + 2.], "F.Cu", "left");
+    let after = sexpr::parse(&other.text().unwrap()).unwrap();
+    let ends: Vec<XY> = after.all("segment").filter(|s| s.get("net").unwrap().arg(0) == "P").flat_map(|s| ["start", "end"].map(|k| s.xy(k).unwrap())).collect();
+    assert_eq!(ends.iter().filter(|p| close(**p, [6., 7.])).count(), 2, "it is still joined: {ends:?}");
+    assert!(ends.iter().any(|p| close(*p, [2., 5.])));
+
     // One of its tracks alone does not take it along.
     doc.apply(&Edit::Move { ids: tracks[..1].to_vec(), delta: [0., 1.] }).unwrap();
     near(&line(&generated(&mut doc)[0], "base_line"), &[[5., 5.], [8., 5.], [9., 6.]]);
