@@ -1172,8 +1172,8 @@ pub struct PcbCalculatorView {
     edit: TextBox,
     /// Where that text was drawn last, for the pointer and an input method.
     drawn: Rc<RefCell<Option<(Point<Pixels>, ShapedLine)>>>,
-    /// The fields on the open tab, in the order `Tab` goes through them.
-    order: Vec<FieldId>,
+    /// The fields on the open tab with their units, in the order `Tab` goes through them.
+    order: Vec<(FieldId, &'static str)>,
     ime_marked_utf16: usize,
 
     // Track width inputs
@@ -1392,17 +1392,12 @@ impl PcbCalculatorView {
             *self.field_mut(field) = self.edit.text.clone();
         }
     }
-    fn insert_text(&mut self, text: &str) -> bool {
-        let Some(field) = self.active_field else {
-            return false;
-        };
-        let filtered = filter_calc_input(field, text);
-        if filtered.is_empty() {
-            return false;
+    fn insert_text(&mut self, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
+        let done = self.active_field.is_some_and(|field| put(&mut self.edit, field, range, text));
+        if done {
+            self.store();
         }
-        self.edit.key("", false, false, Some(&filtered));
-        self.store();
-        true
+        done
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1420,11 +1415,12 @@ impl PcbCalculatorView {
                 }
             }
             key if plain || ctrl && is_editing_key(key) => {
+                let unit = self.order.iter().find(|f| f.0 == field).map_or("", |f| f.1);
                 let typed = e.keystroke.key_char.as_deref().filter(|_| plain).map(|c| filter_calc_input(field, c)).filter(|c| !c.is_empty());
                 match self.edit.key(key, ctrl, m.shift, typed.as_deref()) {
                     Some(Clip::Copy(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                     Some(Clip::Paste) => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).and_then(|t| pasted(field, &t)) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).and_then(|t| pasted(field, unit, &t)) {
                             self.edit.insert(&text);
                         }
                     }
@@ -1463,32 +1459,50 @@ impl PcbCalculatorView {
 }
 
 /// The next field, or the one before, around the ends.
-fn beside(order: &[FieldId], field: FieldId, back: bool) -> Option<FieldId> {
-    let at = order.iter().position(|f| *f == field)?;
+fn beside(order: &[(FieldId, &str)], field: FieldId, back: bool) -> Option<FieldId> {
+    let at = order.iter().position(|f| f.0 == field)?;
     let n = order.len();
-    Some(order[(at + if back { n - 1 } else { 1 }) % n])
+    Some(order[(at + if back { n - 1 } else { 1 }) % n].0)
 }
 /// Those that a field takes with Ctrl or Command; all others are for the window.
 fn is_editing_key(key: &str) -> bool {
     matches!(key, "a" | "c" | "x" | "v" | "z" | "y" | "left" | "right" | "home" | "end" | "backspace" | "delete")
 }
-/// The number that begins what is on the clipboard, without its unit. Nothing if there is none, as
-/// "0,5" without its comma would be another number.
-fn pasted(field: FieldId, text: &str) -> Option<String> {
-    let first = text.split_whitespace().next()?;
-    (filter_calc_input(field, first) == first).then(|| first.to_owned())
+/// What a field takes of the clipboard: a value alone, or with the unit of the field behind it. Any other
+/// text is refused, as "500 mA" is not 500 A.
+fn pasted(field: FieldId, unit: &str, text: &str) -> Option<String> {
+    // The ohm sign and the Greek letter look the same.
+    let text = text.trim().replace('\u{2126}', "Ω");
+    let value = text.strip_suffix(unit).unwrap_or(&text).trim_end();
+    Some(filter_calc_input(field, value)).filter(|v| !v.is_empty() && v == value)
 }
-
+/// What is typed or composed, without control characters. Nothing if any of it does not belong in the
+/// field, as "0,5" without its comma would be another number.
 fn filter_calc_input(field: FieldId, text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            if field == FieldId::SmdCode {
-                c.is_ascii_alphanumeric()
-            } else {
-                c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')
-            }
-        })
-        .collect()
+    let fits = |c: char| match field {
+        FieldId::SmdCode => c.is_ascii_alphanumeric(),
+        _ => c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'),
+    };
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    if text.chars().all(fits) { text } else { String::new() }
+}
+/// Input for the text `edit`, in place of `range` if there is one. It is left as it is, with its selection,
+/// if the input does not fit. Empty input clears the range.
+fn put(edit: &mut TextBox, field: FieldId, range: Option<std::ops::Range<usize>>, text: &str) -> bool {
+    let typed = filter_calc_input(field, text);
+    if typed.is_empty() && !(text.is_empty() && range.is_some()) {
+        return false;
+    }
+    if let Some(r) = range {
+        edit.go(r.start, false);
+        edit.go(r.end, true);
+    }
+    if typed.is_empty() {
+        edit.insert("");
+    } else {
+        edit.key("", false, false, Some(&typed));
+    }
+    true
 }
 
 impl EntityInputHandler for PcbCalculatorView {
@@ -1539,18 +1553,7 @@ impl EntityInputHandler for PcbCalculatorView {
         self.ime_marked_utf16 = 0;
         // What is being composed is not in the text, so a range is only one of the text without it.
         let range = range.filter(|r| !had_mark && r.start <= r.end && r.end <= self.edit.text.len());
-        // Where nothing of the input belongs in the field, nothing is replaced. Empty input clears the range.
-        let fits = self.active_field.is_some_and(|f| text.is_empty() || !filter_calc_input(f, text).is_empty());
-        if let Some(r) = range.filter(|_| fits) {
-            self.edit.go(r.start, false);
-            self.edit.go(r.end, true);
-            if text.is_empty() {
-                self.edit.insert("");
-                self.store();
-                cx.notify();
-            }
-        }
-        if self.insert_text(text) || had_mark {
+        if self.insert_text(range, text) || had_mark {
             cx.notify();
         }
     }
@@ -1644,7 +1647,7 @@ impl Render for PcbCalculatorView {
                          val: &str,
                          unit: &'static str,
                          cx: &mut Context<Self>| {
-            order.borrow_mut().push(field);
+            order.borrow_mut().push((field, unit));
             let editing = active_field == Some(field);
             // While it is typed in, the text is drawn with its caret and selection below. This keeps its height.
             let shown = if editing { "\u{a0}".to_owned() } else { val.to_owned() };
@@ -2475,23 +2478,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_calc_input_handles_unicode_and_control_chars_for_ime() {
-        assert_eq!(filter_calc_input(FieldId::TwCurrent, "3.5\r\nA"), "3.5");
+    fn input_that_does_not_fit_is_refused_whole() {
+        assert_eq!(filter_calc_input(FieldId::TwCurrent, "3.5\r\n"), "3.5");
         assert_eq!(filter_calc_input(FieldId::TwCurrent, "-1.2e+3"), "-1.2e+3");
-        assert_eq!(filter_calc_input(FieldId::SmdCode, "01C\r\n!"), "01C");
+        assert_eq!(filter_calc_input(FieldId::SmdCode, "01C\r\n"), "01C");
+        assert_eq!([filter_calc_input(FieldId::TwCurrent, "0,5"), filter_calc_input(FieldId::SmdCode, "01C!")], ["", ""]);
+        // The old value stays, and stays selected.
+        let mut edit = TextBox::line("1.0".into());
+        for text in ["0,5", "500 mA", "\r", "５"] {
+            assert!(!put(&mut edit, FieldId::TwCurrent, None, text) && !put(&mut edit, FieldId::TwCurrent, Some(1..2), text));
+            assert_eq!((edit.text.as_str(), edit.selected()), ("1.0", 0..3), "{text:?}");
+        }
+        assert!(!put(&mut edit, FieldId::TwCurrent, None, ""));
+        assert!(put(&mut edit, FieldId::TwCurrent, Some(1..3), "") && edit.text == "1");
+        assert!(put(&mut edit, FieldId::TwCurrent, Some(0..1), "0.5") && edit.text == "0.5");
     }
-
     #[test]
-    fn a_paste_is_a_whole_number_or_nothing() {
-        let paste = |t| pasted(FieldId::TwCurrent, t);
-        assert_eq!(paste(" 10.5 mm\n").as_deref(), Some("10.5"));
-        assert_eq!(paste("1e-3").as_deref(), Some("1e-3"));
-        assert_eq!([paste("0,5"), paste("abc"), paste("")], [None, None, None]);
-        assert_eq!(pasted(FieldId::SmdCode, "4R7").as_deref(), Some("4R7"));
+    fn a_paste_is_a_value_in_the_unit_of_the_field_or_nothing() {
+        let paste = |unit, t| pasted(FieldId::TwCurrent, unit, t);
+        assert_eq!(paste("mm", " 10.5 mm\n").as_deref(), Some("10.5"));
+        assert_eq!(paste("mm", "10.5mm").as_deref(), Some("10.5"));
+        assert_eq!(paste("A", "1e-3").as_deref(), Some("1e-3"));
+        assert_eq!(paste("Ω", "50 \u{2126}").as_deref(), Some("50"));
+        assert_eq!([paste("A", "500 mA"), paste("A", "10.5 mm"), paste("Ω", "5 kΩ"), paste("V", "5 mV"), paste("s", "5 ms")], [const { None }; 5]);
+        assert_eq!([paste("A", "0,5"), paste("A", "1 000"), paste("A", "abc"), paste("A", "A"), paste("A", "")], [const { None }; 5]);
+        // 2000 mHz is 2 Hz.
+        assert_eq!([pasted(FieldId::WlFreqMhz, "MHz", "2000 MHz").as_deref(), pasted(FieldId::WlFreqMhz, "MHz", "2000 mHz").as_deref()], [Some("2000"), None]);
+        assert_eq!(pasted(FieldId::SmdCode, "", "4R7").as_deref(), Some("4R7"));
     }
     #[test]
     fn tab_goes_around_the_fields_of_a_tab() {
-        let order = [FieldId::RegVref, FieldId::RegVout, FieldId::AttZout];
+        let order = [(FieldId::RegVref, "V"), (FieldId::RegVout, "V"), (FieldId::AttZout, "Ω")];
         assert_eq!(beside(&order, FieldId::RegVref, false), Some(FieldId::RegVout));
         assert_eq!(beside(&order, FieldId::AttZout, false), Some(FieldId::RegVref));
         assert_eq!(beside(&order, FieldId::RegVref, true), Some(FieldId::AttZout));
