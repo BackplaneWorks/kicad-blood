@@ -763,6 +763,9 @@ pub fn length(value: &str) -> R<f64> {
 pub(super) fn positive(value: &str) -> R<f64> {
     length(value).and_then(|v| if v > 0. { Ok(v) } else { Err("It must be more than zero".into()) })
 }
+/// The property that puts an item on a net the board may not have yet. "Net" takes only those it has, so that a
+/// name mistyped in a script makes none.
+pub const NEW_NET: &str = "New net";
 pub(super) fn yes(value: &str) -> R<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" | "on" => Ok(true),
@@ -780,6 +783,16 @@ impl Doc {
     }
     pub(super) fn known_layer(&self, name: &str) -> R<()> {
         self.layers.iter().any(|l| l.name == name).then_some(()).ok_or_else(|| format!("The board has no layer {name}"))
+    }
+    /// A name for a net that the board does not have yet, which it gets with the first item on it.
+    pub(super) fn may_name_net(&self, name: &str) -> R<()> {
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("A new net needs a name".into());
+        }
+        if !self.has_net(name) && self.file_version()? < super::fill::NAMED_NETS_SINCE {
+            return Err("This board is in an older format. Save it once in KiCad 10 to add nets here".into());
+        }
+        Ok(())
     }
     /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.
     pub(super) fn named_nets(&self) -> R<()> {
@@ -1267,6 +1280,13 @@ impl Doc {
         }
         let kind = n.key().to_string();
         let part = kind == "footprint";
+        let (key, value, new) = match key {
+            NEW_NET if matches!(kind.as_str(), "segment" | "arc" | "via" | "zone") => ("Net", value.trim(), true),
+            _ => (key, value, false),
+        };
+        if new {
+            self.may_name_net(value)?;
+        }
         if let Some(mut d) = dimensions::Dimension::read(n) {
             if d.set(key, value)? {
                 for v in d.grips().concat() {
@@ -1353,7 +1373,7 @@ impl Doc {
                 if value.is_empty() {
                     n.items_mut().retain(|c| c.key() != "net");
                 } else {
-                    if !self.has_net(value) {
+                    if !new && !self.has_net(value) {
                         return Err(format!("The board has no net {value}"));
                     }
                     let net = list("net", [quote(value)]);

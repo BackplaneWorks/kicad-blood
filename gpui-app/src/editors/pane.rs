@@ -913,6 +913,21 @@ impl Prompt {
         let want = if self.typed { self.said(self.value.trim()).to_lowercase() } else { String::new() };
         self.choices.iter().filter(|c| self.said(c).to_lowercase().contains(&want)).collect()
     }
+    /// The net that is typed and not there yet, offered below those that are, as in KiCad.
+    fn new_net(&self) -> Option<&str> {
+        let takes = match &self.ask {
+            Ask::Option(Opt::Net) => true,
+            Ask::Property { fields, index, .. } => fields[*index].0 == "Net",
+            _ => false,
+        };
+        let name = self.value.trim();
+        let known = || self.choices.iter().any(|c| *c == name || crate::engine::net_shown(c) == name);
+        (takes && self.typed && !name.is_empty() && !known()).then_some(name)
+    }
+    /// Whether Enter makes a new net.
+    fn makes_net(&self) -> bool {
+        self.new_net().is_some() && self.choice() == Some(self.matches().len())
+    }
     /// The choice Enter takes. Emptied, it means none at all.
     fn choice(&self) -> Option<usize> {
         if matches!(self.ask, Ask::Replace(_) | Ask::With { .. } | Ask::ClassNets { .. }) {
@@ -920,14 +935,15 @@ impl Prompt {
         }
         let value = self.value.trim();
         let found = self.matches();
-        self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| found.iter().position(|c| self.said(c) == self.said(value))).or_else(|| {
+        let rows = found.len() + usize::from(self.new_net().is_some());
+        self.at.filter(|&i| i < rows).or_else(|| found.iter().position(|c| *c == value)).or_else(|| found.iter().position(|c| self.said(c) == self.said(value))).or_else(|| {
             // A figure is meant as it is typed, whatever it is the beginning of.
             let figure = matches!(&self.ask, Ask::Option(o) if o.is_size());
-            (self.typed && !figure && !value.is_empty() && !found.is_empty()).then_some(0)
+            (self.typed && !figure && !value.is_empty() && rows > 0).then_some(0)
         })
     }
     fn answer(&self) -> String {
-        self.choice().map_or_else(|| self.value.trim().to_string(), |i| self.matches()[i].clone())
+        self.choice().and_then(|i| self.matches().get(i).map(|c| c.to_string())).unwrap_or_else(|| self.value.trim().to_string())
     }
     /// What would become of each text, as the new one is typed.
     fn preview(&mut self) {
@@ -940,7 +956,7 @@ impl Prompt {
         }
     }
     fn step(&mut self, by: isize) {
-        let n = self.matches().len() as isize;
+        let n = (self.matches().len() + usize::from(self.new_net().is_some())) as isize;
         if n > 0 {
             let next = self.choice().map_or(if by > 0 { 0 } else { n - 1 }, |i| (i as isize + by).rem_euclid(n));
             self.at = Some(next as usize);
@@ -2817,6 +2833,7 @@ impl KicadBloodPane {
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
+        let new_net = prompt.makes_net();
         let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
         if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_) | Ask::With { .. }) {
             return;
@@ -2899,7 +2916,8 @@ impl KicadBloodPane {
             }
             Ask::Property { id, fields, index } => {
                 if fields[index].1 != value {
-                    self.set_property(id, fields[index].0.clone(), value);
+                    let key = if new_net { crate::engine::NEW_NET.to_owned() } else { fields[index].0.clone() };
+                    self.set_property(id, key, value);
                 }
                 return;
             }
@@ -3231,10 +3249,11 @@ impl KicadBloodPane {
                     }
                     self.sync();
                 } else if let Ask::Property { id, fields, index } = prompt.ask.clone() {
-                    let value = prompt.answer();
+                    let (value, new_net) = (prompt.answer(), prompt.makes_net());
                     let mut fields = fields;
                     if fields[index].1 != value {
-                        self.set_property(id, fields[index].0.clone(), value.clone());
+                        let key = if new_net { crate::engine::NEW_NET.to_owned() } else { fields[index].0.clone() };
+                        self.set_property(id, key, value.clone());
                         fields[index].1 = value;
                     }
                     let index = (index + 1) % fields.len();
@@ -5484,9 +5503,11 @@ impl KicadBloodPane {
             }
             // A window of the list that keeps the chosen one in it.
             const ROWS: usize = 12;
-            let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(found.len().saturating_sub(ROWS));
-            let list = found.iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
-                let name = prompt.said(name);
+            let names: Vec<String> = found.iter().map(|n| prompt.said(n)).chain(prompt.new_net().map(|n| format!("Create net: {n}"))).collect();
+            let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(names.len().saturating_sub(ROWS));
+            let listed = !names.is_empty() || !prompt.choices.is_empty();
+            let more = names.len().saturating_sub(ROWS);
+            let list = names.into_iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
                 let looked = name.clone();
                 div()
                     .id(("choice", i))
@@ -5517,7 +5538,6 @@ impl KicadBloodPane {
                     }))
                     .child(name)
             });
-            let more = found.len().saturating_sub(ROWS);
             let list = div()
                 .bg(theme.raise())
                 .border_1()
@@ -5535,7 +5555,7 @@ impl KicadBloodPane {
                         .child(div().text_color(theme.dim()).child(title))
                         .child(format!("{}|", prompt.said(&prompt.value))),
                 )
-                .when(!prompt.choices.is_empty(), |d| d.child(if pictures {
+                .when(listed, |d| d.child(if pictures {
                     div().flex().items_start().child(list.flex_1().min_w_0()).child(self.pictured.view(theme))
                 } else {
                     list
@@ -6416,6 +6436,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_net_that_is_not_there_can_be_made() {
+        let of = |ask: Ask, value: &str, typed| Prompt { ask, value: value.into(), choices: ["GND", "GNDA", "/A{slash}B"].map(String::from).to_vec(), typed, at: None };
+        let net = || Ask::Property { id: 1, fields: vec![("Net".into(), "GND".into(), )], index: 0 };
+        // The nets there are come first, and only what none of them is called is new.
+        let mut p = of(net(), "gn", true);
+        assert_eq!((p.new_net(), p.answer().as_str(), p.makes_net()), (Some("gn"), "GND", false));
+        p.step(-1);
+        assert_eq!((p.answer().as_str(), p.makes_net()), ("gn", true));
+        p.step(1);
+        assert_eq!((p.answer().as_str(), p.makes_net()), ("GND", false));
+        for (value, typed) in [("GND", true), ("/A/B", true), ("", true), ("GND", false), ("other", false)] {
+            assert!(of(net(), value, typed).new_net().is_none(), "{value}");
+        }
+        let p = of(net(), " VBAT ", true);
+        assert_eq!((p.answer().as_str(), p.makes_net()), ("VBAT", true));
+        assert!(of(Ask::Option(Opt::Net), "VBAT", true).makes_net());
+        // The routing plan only takes what is on the board.
+        assert!(of(Ask::PlanNet { layer: String::new(), outline: vec![] }, "VBAT", true).new_net().is_none());
+        let width = Ask::Property { id: 1, fields: vec![("Width".into(), "0.2".into())], index: 0 };
+        assert!(of(width, "0.3", true).new_net().is_none());
+    }
     #[test]
     fn a_choice_is_narrowed_by_typing_and_can_be_emptied() {
         let choices = ["GND", "GNDA", "VCC"].map(String::from).to_vec();

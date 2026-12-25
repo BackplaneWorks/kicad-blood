@@ -219,7 +219,11 @@ impl Doc {
     /// Changes this setting of the pad in this place of a footprint. Where it lies is that of the footprint, which
     /// goes along, as in `KiCad`.
     pub(in super::super) fn set_pad_row(&self, fp: &mut Sexpr, at: usize, key: &str, value: &str) -> R<()> {
-        let value = value.trim();
+        let (value, new_net) = (value.trim(), key == board_edits::NEW_NET);
+        let key = if new_net { "Net" } else { key };
+        if new_net {
+            self.may_name_net(value)?;
+        }
         let (place, copper, back) = (Place::of(fp)?, self.copper_names(), pads::on_back(fp));
         let pad = fp.all("pad").nth(at).ok_or("The footprint has no such pad")?.clone();
         let was = Look::read(&pad, &place, &copper);
@@ -243,7 +247,7 @@ impl Doc {
             if !change(&mut to, key, value, &copper, place.turn, back)? {
                 return Err(format!("{key} cannot be changed"));
             }
-            if key == "Net" && !value.is_empty() && !self.has_net(value) {
+            if key == "Net" && !new_net && !value.is_empty() && !self.has_net(value) {
                 return Err(format!("The board has no net {value}"));
             }
             to.check()?;

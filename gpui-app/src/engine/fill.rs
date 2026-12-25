@@ -274,7 +274,7 @@ impl Fill {
 
 // KiCad changed the meaning of polygon edges before it stopped numbering nets.
 pub(super) const UNSTROKED_SINCE: i64 = 20250210;
-const NAMED_NETS_SINCE: i64 = 20251028;
+pub(super) const NAMED_NETS_SINCE: i64 = 20251028;
 
 fn before_outline(n: &mut Sexpr, child: Sexpr) {
     let at = n.items().iter().position(|c| matches!(c.key(), "fill" | "polygon" | "filled_polygon"))

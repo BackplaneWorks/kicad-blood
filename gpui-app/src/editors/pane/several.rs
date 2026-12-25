@@ -45,6 +45,10 @@ fn kept(now: &[String], wanted: &str) -> Option<String> {
     })
 }
 
+fn is_net(key: &str) -> bool {
+    key == "Net" || key == crate::engine::NEW_NET
+}
+
 impl KicadBloodPane {
     /// What became of the nets that these edits of a board gave to copper, when not what was asked for.
     pub(super) fn net_kept(&mut self, edits: &[Edit]) -> Option<String> {
@@ -52,8 +56,8 @@ impl KicadBloodPane {
             return None;
         }
         let asked: Vec<(u64, &str)> = edits.iter().flat_map(|e| match e {
-            Edit::SetProperty { id, key, value } if key == "Net" => vec![(*id, value.as_str())],
-            Edit::SetProperties { changes } => changes.iter().filter(|c| c.1 == "Net").map(|c| (c.0, c.2.as_str())).collect(),
+            Edit::SetProperty { id, key, value } if is_net(key) => vec![(*id, value.as_str())],
+            Edit::SetProperties { changes } => changes.iter().filter(|c| is_net(&c.1)).map(|c| (c.0, c.2.as_str())).collect(),
             _ => vec![],
         }).collect();
         let wanted = asked.first()?.1;

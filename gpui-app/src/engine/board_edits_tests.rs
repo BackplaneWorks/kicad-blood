@@ -516,3 +516,61 @@ fn a_real_board_flips_from_top_to_bottom() {
     }
     doc.save().unwrap();
 }
+
+/// A name that no item has yet makes a net, on every kind of copper, and undo takes it away.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_net_comes_with_the_first_item_on_it() {
+    let folder = std::env::temp_dir().join(format!("kb-newnet-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("n.kicad_pcb");
+    let id = |n: u8| format!(r#"(uuid "11111111-0000-4000-8000-00000000000{n}")"#);
+    let board = |version: u32, net: &str, copper: bool| {
+        let pad = format!(r#"(footprint "a:b" (layer "F.Cu") {} (at 40 50) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net {}) {}))"#, id(1), if net == "1" { r#"1 "A""# } else { net }, id(2));
+        let rest = format!(r#"(segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net {net}) {}) (via (at 30 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net {net}) {})
+            (zone (net {net}) {} (layer "F.Cu") {} (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 50 10) (xy 60 10) (xy 60 20))))"#,
+            id(3), id(4), if net == "1" { r#"(net_name "A")"# } else { "" }, id(5));
+        let table = if net == "1" { r#"(net 0 "") (net 1 "A")"# } else { "" };
+        format!(r#"(kicad_pcb (version {version}) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (setup (pad_to_mask_clearance 0)) {table} {pad} {})"#, if copper { &rest } else { "" })
+    };
+    let ids = |doc: &mut Document| {
+        let scene = doc.scene().unwrap();
+        let all: BTreeSet<u64> = scene.items().iter().map(|i| i.id).chain(scene.pieces.iter().map(|p| p.1)).collect();
+        (2..=5u8).filter_map(|n| all.iter().copied().find(|i| doc.uuid(*i).is_ok_and(|u| u.ends_with(&format!("00000000000{n}"))))).collect::<Vec<u64>>()
+    };
+    let net = |doc: &mut Document, id: u64| doc.properties(id).unwrap().into_iter().find(|p| p.0 == "Net").unwrap().1;
+    let set = |id: u64, key: &str, value: &str| Edit::SetProperty { id, key: key.into(), value: value.into() };
+
+    fs::write(&file, board(20260206, r#""A""#, true)).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let before = doc.text().unwrap();
+    let all = ids(&mut doc);
+    assert_eq!(all.len(), 4);
+    for &id in &all {
+        assert!(doc.apply(&set(id, "Net", "B/C")).unwrap_err().contains("no net B/C"));
+        assert!(doc.apply(&set(id, NEW_NET, " ")).is_err());
+        doc.apply(&set(id, NEW_NET, " B/C ")).unwrap();
+        assert_eq!(net(&mut doc, id), "B/C");
+        assert!(doc.nets().unwrap().iter().any(|n| n.0 == "B/C"));
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before && doc.nets().unwrap().iter().all(|n| n.0 != "B/C"));
+    }
+    // All at once is one step.
+    doc.apply(&Edit::SetProperties { changes: all.iter().map(|id| (*id, NEW_NET.into(), "NEW".into())).collect() }).unwrap();
+    assert!(all.iter().all(|id| net(&mut doc, *id) == "NEW") && doc.nets().unwrap().iter().all(|n| n.0 != "A"));
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    drop(doc);
+
+    // Older boards number their nets, also one with nothing but pads. They are left as they are.
+    for copper in [true, false] {
+        fs::write(&file, board(20241229, "1", copper)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let before = doc.text().unwrap();
+        for id in ids(&mut doc) {
+            assert!(doc.apply(&set(id, NEW_NET, "NEW")).unwrap_err().contains("older format"));
+        }
+        assert!(doc.text().unwrap() == before);
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}

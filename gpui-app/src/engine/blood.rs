@@ -17,7 +17,7 @@ mod review;
 #[path = "placement.rs"]
 pub(crate) mod placement;
 #[path = "board_edits.rs"]
-mod board_edits;
+pub(crate) mod board_edits;
 use board_edits::Batch;
 #[path = "fill.rs"]
 mod fill;
