@@ -253,6 +253,11 @@ fn covers(shape: &Shape, more: f64) -> Vec<Contour> {
         Shape::Text(..) => vec![],
     }
 }
+/// Whether two sets of shapes lie on one another by more than an edge, the second wider by `more`.
+pub fn overlap(a: &[Shape], b: &[Shape], more: f64) -> bool {
+    let all = |s: &[Shape], more: f64| s.iter().flat_map(|s| covers(s, more)).collect::<Vec<_>>();
+    square(&combine(&joined(all(a, 0.)), &joined(all(b, more)), OverlayRule::Intersect)) > 1e-9
+}
 /// All of it as one. Contours may run either way round.
 fn joined(contours: Vec<Contour>) -> Vec<Area> {
     let twice = |v: &Contour| (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(p, q)| p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64).sum::<f64>();

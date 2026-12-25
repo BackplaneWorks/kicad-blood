@@ -771,7 +771,10 @@ impl Pen {
                     if let Some(f) = fill {
                         self.push(id, f, Shape::Circle(c, r, 0.));
                     }
-                    self.push(id, color, Shape::Circle(c, r, w.max(0.01)));
+                    // Without a line of its own it ends where its fill does.
+                    if w > 0. || fill.is_none() {
+                        self.push(id, color, Shape::Circle(c, r, w.max(0.01)));
+                    }
                 }
             }
             "arc" => match (p("start"), p("mid"), p("end")) {
@@ -835,7 +838,9 @@ impl Pen {
                 self.push(id, f, Shape::Polygon(std::sync::Arc::clone(&pts), 0.));
             }
             // A zero stroke means "fill" to the canvas, and "as thin as you draw" to KiCad.
-            self.push(id, color, Shape::Polygon(pts, w.max(0.01)));
+            if w > 0. || fill.is_none() {
+                self.push(id, color, Shape::Polygon(pts, w.max(0.01)));
+            }
         }
     }
 

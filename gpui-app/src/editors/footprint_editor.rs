@@ -41,6 +41,20 @@ fn pad_color(n: &Sexpr) -> u32 {
     }
 }
 
+/// Whether the inside of a drawing or of a pad's shape is copper too. KiCad fills a polygon that says nothing.
+pub(super) fn is_filled(n: &Sexpr) -> bool {
+    match n.get("fill") {
+        Some(f) => f.get("type").map_or(f.arg(0), |t| t.arg(0)) != "none" && f.arg(0) != "no",
+        None => n.key().ends_with("_poly") || n.key().starts_with("gr_") && stroke_width(n).unwrap_or(0.) == 0.,
+    }
+}
+/// The copper of a pad where it lies in the footprint, its hole left out of account.
+pub(super) fn pad_copper(n: &Sexpr) -> Vec<Shape> {
+    let mut pen = Pen { items: vec![], y: 1. };
+    draw_pad(&mut pen, 1, n);
+    pen.items.into_iter().filter(|i| i.color != HOLE && i.layer == 0).map(|i| i.shape).collect()
+}
+
 fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
     let Some(at) = n.xy("at") else { return };
     let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
@@ -84,9 +98,11 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         if g.items().is_empty() {
             continue;
         }
-        super::library::transform(&mut g, &place, 0.);
         // A rectangle's two corners do not survive an arbitrary turn.
-        let filled = g.flag("fill") || g.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "solid") || g.get("fill").is_none();
+        super::pad_shapes::turned(&mut g, "gr_", angle);
+        // They are about the middle of the shape, which need not be where the hole is.
+        super::library::transform(&mut g, &|p| place([p[0] + shift[0], p[1] + shift[1]]), 0.);
+        let filled = is_filled(&g);
         pen.graphic(key, &g, paint, filled.then_some(paint), stroke_width(&g).unwrap_or(0.));
     }
     if let Some(d) = drill {

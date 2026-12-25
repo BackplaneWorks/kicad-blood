@@ -5,6 +5,7 @@ pub mod corners;
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;
+pub mod pad_shapes;
 pub mod page_settings;
 pub mod pair;
 pub mod pane;
