@@ -166,6 +166,8 @@ enum Field {
     Gauge(String),
     /// The label of a connection not made yet.
     NewLabel,
+    /// Where a copy goes.
+    SavePath,
     ToPin(usize, usize),
     SystemNet(usize, usize),
 }
@@ -206,6 +208,7 @@ enum Panel {
     Join(Joining),
     Pins(Pins),
     Changes(Changes),
+    SaveAs(String),
 }
 
 pub struct MultiBoardView {
@@ -251,6 +254,68 @@ fn read(path: &Path, text: &str) -> Result<MbSchematic, String> {
     let mut s = mb::read_schematic(text)?;
     s.base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     Ok(s)
+}
+
+/// The file a person names for a new schematic: with the right ending, in a folder that is there, and not there yet.
+pub fn new_file(text: &str, folder: &Path) -> Result<PathBuf, String> {
+    let text = super::project::plain_path(text);
+    if text.is_empty() || text.ends_with(['/', std::path::MAIN_SEPARATOR]) {
+        return Err("Give a file name".into());
+    }
+    let mut path = folder.join(text);
+    if !mb::is_multiboard_schematic(&path) {
+        path.as_mut_os_string().push(".kicad_mbsch");
+    }
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let dir = path.parent().unwrap_or(folder);
+    if !dir.is_dir() {
+        return Err(format!("The folder {} is not there", dir.display()));
+    }
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{} is there already. Choose another name", path.display()));
+    }
+    Ok(path)
+}
+
+/// `rel`, seen from `old`, as it is seen from `new`. The folders are followed through links, the file itself is not.
+fn moved(rel: &str, old: &Path, new: &Path) -> String {
+    use std::path::Component;
+    let file = mb::resolve_rel(old, rel);
+    if rel.trim().is_empty() || Path::new(rel.trim()).is_absolute() {
+        return rel.to_owned();
+    }
+    let whole = || std::path::absolute(&file).unwrap_or_else(|_| file.clone()).to_string_lossy().into_owned();
+    let (Some(dir), Some(name), Ok(new)) = (file.parent(), file.file_name(), new.canonicalize()) else { return whole() };
+    let Ok(dir) = dir.canonicalize() else { return whole() };
+    let (a, b): (Vec<Component>, Vec<Component>) = (new.components().collect(), dir.components().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if same == 0 {
+        return whole();
+    }
+    let down = b[same..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let up = a[same..].iter().map(|_| "..".to_owned());
+    up.chain(down).chain([name.to_string_lossy().into_owned()]).collect::<Vec<_>>().join("/")
+}
+
+/// The schematic of `old` as it reads from `new`: it names the same boards, schematics and assembly.
+fn moved_to(s: &MbSchematic, old: &Path, new: &Path) -> MbSchematic {
+    let mut s = s.clone();
+    let dir = new.parent().unwrap_or(Path::new("."));
+    let twin = old.with_extension("kicad_mbasm");
+    if s.assembly.is_empty() && twin.is_file() {
+        // It was found by the name of the schematic, which is another now.
+        s.assembly = twin.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    }
+    let here = s.base.canonicalize().ok();
+    if here.is_none() || here != dir.canonicalize().ok() {
+        let base = s.base.clone();
+        let files = s.modules.iter_mut().flat_map(|m| [&mut m.project, &mut m.schematic, &mut m.pcb]);
+        for f in files.chain([&mut s.assembly]) {
+            *f = moved(f, &base, dir);
+        }
+    }
+    s.base = dir.to_path_buf();
+    s
 }
 
 impl MultiBoardView {
@@ -461,6 +526,65 @@ impl MultiBoardView {
         self.files = self.stamps();
         self.say(false, format!("Saved {}", self.path.file_name().unwrap_or_default().to_string_lossy()), cx);
         cx.emit(MultiBoardEvent::Changed);
+        Ok(())
+    }
+
+    fn ask_save_as(&mut self, cx: &mut Context<Self>) {
+        self.commit(cx);
+        self.stop_drag();
+        self.menu = None;
+        self.message = None;
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = (1..).map(|n| if n == 1 { format!("{stem}-copy.kicad_mbsch") } else { format!("{stem}-copy{n}.kicad_mbsch") });
+        let free = name.map(|n| self.path.with_file_name(n)).find(|p| p.symlink_metadata().is_err()).unwrap_or_default();
+        self.panels.push(Panel::SaveAs(free.to_string_lossy().into_owned()));
+        self.begin(Field::SavePath, cx);
+    }
+
+    fn save_as_typed(&mut self, cx: &mut Context<Self>) {
+        self.commit(cx);
+        let Some(Panel::SaveAs(text)) = self.panels.last() else { return };
+        let done = new_file(text, self.path.parent().unwrap_or(Path::new("."))).and_then(|p| self.save_as(p, cx));
+        match done {
+            Ok(()) => self.close_panel(cx),
+            Err(e) => {
+                self.say(true, e, cx);
+                self.begin(Field::SavePath, cx);
+            }
+        }
+    }
+
+    /// Writes to another file and goes on with that one. The old file stays as it was last saved, and nothing is
+    /// ever replaced. What can be undone moves along, so that it too names the same boards.
+    pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.busy {
+            return Err("Something is still being read. Try again after that".into());
+        }
+        self.stop_drag();
+        let old = self.path.clone();
+        let next = moved_to(&self.s, &old, &path);
+        let text = next.to_sexpr_text();
+        let fail = |e: std::io::Error| format!("Cannot write {}: {e}", path.display());
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(fail)?;
+        if let Err(e) = std::io::Write::write_all(&mut f, text.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&path);
+            return Err(fail(e));
+        }
+        for s in self.past.iter_mut().chain(&mut self.future) {
+            *s = moved_to(s, &old, &path);
+        }
+        self.s = next;
+        self.saved = self.s.clone();
+        self.disk = Some(text);
+        self.path = path;
+        self.conflict = false;
+        self.files = self.stamps();
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let assembly = if self.s.assembly.is_empty() { String::new() } else { format!(". Its assembly is still the one of {}", name(&old)) };
+        self.say(false, format!("Saved as {}{assembly}", name(&self.path)), cx);
+        cx.emit(MultiBoardEvent::Changed);
+        self.check(cx);
         Ok(())
     }
 
@@ -846,6 +970,10 @@ impl MultiBoardView {
                 Some(Panel::Join(j)) => j.label.clone(),
                 _ => String::new(),
             },
+            Field::SavePath => match self.panels.last() {
+                Some(Panel::SaveAs(path)) => path.clone(),
+                _ => String::new(),
+            },
             Field::ToPin(i, k) => pin(*i, *k).map(|p| p.to_pin.clone()).unwrap_or_default(),
             Field::SystemNet(i, k) => pin(*i, *k).map(|p| p.system_net.clone()).unwrap_or_default(),
         }
@@ -872,6 +1000,12 @@ impl MultiBoardView {
         if f == Field::NewLabel {
             if let Some(Panel::Join(j)) = self.panels.last_mut() {
                 j.label = text;
+            }
+            return;
+        }
+        if f == Field::SavePath {
+            if let Some(Panel::SaveAs(path)) = self.panels.last_mut() {
+                *path = text;
             }
             return;
         }
@@ -903,7 +1037,7 @@ impl MultiBoardView {
                     (p.to_pin, p.to_net, p.swapped) = (text, net, true);
                 }
                 Field::SystemNet(i, k) => s.connections.get_mut(*i).and_then(|c| c.pins.get_mut(*k)).ok_or("The pin is gone")?.system_net = text,
-                Field::NewLabel => {}
+                Field::NewLabel | Field::SavePath => {}
             }
             Ok(())
         });
@@ -1037,7 +1171,10 @@ impl MultiBoardView {
     fn close_panel(&mut self, cx: &mut Context<Self>) {
         self.typing = None;
         self.menu = None;
-        self.panels.pop();
+        // Why a name was refused is of no use once no name is asked for.
+        if matches!(self.panels.pop(), Some(Panel::SaveAs(_))) && self.message.as_ref().is_some_and(|m| m.0) {
+            self.message = None;
+        }
         cx.notify();
     }
 
@@ -1046,6 +1183,7 @@ impl MultiBoardView {
         let Some((f, text)) = &mut self.typing else { return };
         match k.key.as_str() {
             "enter" if *f == Field::NewLabel => self.join(cx),
+            "enter" if *f == Field::SavePath => self.save_as_typed(cx),
             "enter" | "tab" => {
                 // Tab goes down the column, as in a table.
                 let next = match *f {
@@ -1092,6 +1230,7 @@ impl MultiBoardView {
         let panel = !self.panels.is_empty();
         match (ctrl, k.key.as_str()) {
             (true, "s") if !shift => drop(self.save(cx)),
+            (true, "s") if !panel => self.ask_save_as(cx),
             (true, "z") if shift => self.redo(cx),
             (true, "z") => self.undo(cx),
             (true, "y") => self.redo(cx),
@@ -1100,6 +1239,7 @@ impl MultiBoardView {
             (false, "enter") if panel => match self.panels.last() {
                 Some(Panel::Join(_)) => self.join(cx),
                 Some(Panel::Changes(_)) => self.apply_changes(cx),
+                Some(Panel::SaveAs(_)) => self.save_as_typed(cx),
                 _ => {}
             },
             (false, "escape") => {
