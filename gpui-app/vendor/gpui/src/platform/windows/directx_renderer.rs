@@ -296,6 +296,7 @@ impl DirectXRenderer {
             &self.devices.device,
             &self.devices.device_context,
             &scene.paths,
+            &scene.ahead,
         );
         // (the batch's first path, by its place in the scene)
         let mut first_path = 0;

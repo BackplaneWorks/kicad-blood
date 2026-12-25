@@ -29,7 +29,7 @@ pub(crate) struct Scene {
     pub(crate) quads: Vec<Quad>,
     pub(crate) paths: Vec<Path<ScaledPixels>>,
     /// Backplane (PATCH.md): vertices of paths that are not drawn yet but will be, to be on the GPU by then.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) ahead: Vec<std::sync::Arc<Vec<PathVertex<Pixels>>>>,
     pub(crate) underlines: Vec<Underline>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
@@ -43,7 +43,7 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.paths.clear();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.ahead.clear();
         self.shadows.clear();
         self.quads.clear();

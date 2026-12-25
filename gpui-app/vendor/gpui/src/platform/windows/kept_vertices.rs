@@ -27,7 +27,7 @@ const PART: usize = PAGE as usize / 3 * 3;
 /// A frame with fewer keeps none.
 const FEW: usize = 20_000;
 /// Vertices held at most: 512 MB. What does not fit is sent every frame.
-const HELD: u64 = 1 << 25;
+const HELD: u64 = crate::Window::KEPT_VERTICES as u64;
 
 struct Kept {
     /// Never upgraded to be read, but while it lives nothing else can have the address that names it.
@@ -174,40 +174,43 @@ impl KeptVertices {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         paths: &[Path<ScaledPixels>],
+        ahead: &[Arc<Vertices>],
     ) {
         const { assert!(size_of::<PathVertex<Pixels>>() as u64 == VERTEX) };
         self.forget();
         self.places.clear();
-        if paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
+        if ahead.is_empty() && paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
             return;
         }
-        for path in paths {
-            let count = path.vertices.len() as u64;
+        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.iter().map(|p| (&p.vertices, true))) {
+            let count = vertices.len() as u64;
             let mut at = None;
             if count > 0 {
                 let kept = self
                     .kept
-                    .entry(Arc::as_ptr(&path.vertices) as usize)
+                    .entry(Arc::as_ptr(vertices) as usize)
                     .or_insert_with(|| Kept {
-                        owner: Arc::downgrade(&path.vertices),
+                        owner: Arc::downgrade(vertices),
                         count,
                         at: None,
                         seen: false,
                     });
                 // Nobody but the frame's scene holds the vertices of a path made anew each frame.
-                let lasting = kept.seen || Arc::strong_count(&path.vertices) > 1;
+                let lasting = kept.seen || Arc::strong_count(vertices) > 1;
                 kept.seen = true;
                 if lasting && kept.at.is_none() {
                     kept.at = room(&mut self.pages, device, count);
                     if let Some((page, start)) = kept.at
                         && let Some(page) = &self.pages[page]
                     {
-                        write(context, &page.buffer, start, &path.vertices);
+                        write(context, &page.buffer, start, vertices);
                     }
                 }
                 at = kept.at;
             }
-            self.places.push(at);
+            if drawn {
+                self.places.push(at);
+            }
         }
     }
 
@@ -223,8 +226,9 @@ impl KeptVertices {
             }
             false
         });
-        // Mostly holes: start again, this frame writes what is still drawn.
-        let used: u64 = pages.iter().flatten().map(|page| page.used).sum();
+        // Mostly holes: start again, this frame writes what is still drawn. Pages with nothing left go in any case, and
+        // say nothing of how the others are filled.
+        let used: u64 = pages.iter().flatten().filter(|page| page.live > 0).map(|page| page.used).sum();
         let live: u64 = pages.iter().flatten().map(|page| page.live).sum();
         let again = used > 2 * live && used > 4 * PAGE;
         if again {
