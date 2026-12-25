@@ -2432,7 +2432,12 @@ impl Tools {
                 }
                 let layer = self.layer.clone();
                 vec![match self.mode {
-                    Mode::Zone => Edit::Zone { layer, points, spec: self.zone.clone() },
+                    Mode::Zone => {
+                        // Layers ticked for copper do not count on another one, nor the other way round.
+                        let mut spec = self.zone.clone();
+                        spec.layers.retain(|l| *l != layer && l.ends_with(".Cu") == layer.ends_with(".Cu"));
+                        Edit::Zone { layer, points, spec }
+                    }
                     Mode::ZoneFrom { id, cut: true } => Edit::CutZone { id, points },
                     Mode::ZoneFrom { id, .. } => Edit::CopyZone { id, delta: [0.; 2], points: Some(points), layer: None },
                     _ => Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) },
@@ -3475,6 +3480,13 @@ mod tests {
         }
         let made = click(&mut t, [0., 0.], 1, NONE);
         assert_eq!(made, [Edit::Zone { layer: "F.Cu".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]], spec: ZoneSpec::default() }]);
+        // On silkscreen the ticks for copper are left out.
+        t.set_mode(Mode::Zone);
+        t.layer = "F.SilkS".into();
+        t.zone.layers = vec!["B.Cu".into(), "B.SilkS".into()];
+        t.phase = Phase::Path { points: vec![[0., 0.], [5., 0.], [5., 5.]] };
+        let spec = ZoneSpec { layers: vec!["B.SilkS".into()], ..ZoneSpec::default() };
+        assert_eq!(t.finish(), [Edit::Zone { layer: "F.SilkS".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]], spec }]);
         click(&mut t, [0., 0.], 1, NONE);
         assert!(t.finish().is_empty());
     }
