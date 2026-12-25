@@ -12,7 +12,7 @@ const PAPER: u32 = 0x0b0f14;
 pub(super) const LINE: f64 = 0.1524;
 /// How far KiCad draws free text of a schematic above its place, whatever its size.
 const RAISED: f64 = 0.25;
-/// The cross over a part that is not to be fitted, as KiCad has it.
+/// The cross over a part or sheet that is not to be fitted, as KiCad has it.
 const CROSS: u32 = 0xdc090d;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -657,7 +657,7 @@ impl Doc {
         }
         if self.is_unfitted(t) {
             // Its only lines on the layer for notes are those of the cross.
-            let cross = t.kind == KB_ITEM_SYMBOL && p.layer as u32 == KB_LAYER_NOTES as u32;
+            let cross = matches!(t.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET) && p.layer as u32 == KB_LAYER_NOTES as u32;
             let own = body.unwrap_or_default();
             let own = if shape.is_text() { own.words.or_else(|| self.field_color(t)) } else if p.flags & KB_FLAG_FILLED != 0 { own.fill } else { own.color };
             let color = if cross { legible(CROSS) << 8 | 0xff } else { faded(own.unwrap_or(layer)) };
