@@ -1,0 +1,561 @@
+namespace kicad_cli.step
+
+// The bodies KiCad draws up from a footprint's outline where it has no model: `(model (type extruded) ...)`
+// (`EXPORTER_STEP::buildFootprint3DShapes`, `3d_placeholder_utils.cpp`).
+
+/// An upright solid: outlines with their holes, in KiCad's nanometres, and the heights it reaches from and to in millimetres.
+pub struct Upright {
+    pub loops: Vec<Vec<pcbnew.geom.P>>
+    pub low: f64
+    pub high: f64
+    /// Round about this point, with this radius; `loops` is the same with corners.
+    pub round: Option<(pcbnew.geom.P, f64)> = .None
+}
+
+pub struct ExtrudedBody {
+    pub reference: str
+    pub uuid: str
+    pub body: Vec<Upright>
+    pub pins: Vec<Upright>
+    /// plastic, matte, metal or copper
+    pub material: str
+    /// Red, green, blue and opacity.
+    pub color: [f64; 4]
+}
+
+/// A body whose outline is not worked out here.
+pub struct NoOutline { pub reference: str }
+
+const AUTO: u64 = 255
+const PAD_BOX: u64 = 254
+const FAR: f64 = 1.0
+
+priv struct Drawn {
+    show: bool = true, height: i64 = 0, gap: i64 = 0, layer: u64 = AUTO, material: str = "plastic", color: Option<[f64; 4]> = .None
+    offset: [f64; 3] = [0.0, 0.0, 0.0], scale: [f64; 3] = [1.0, 1.0, 1.0], turn: f64 = 0.0
+}
+
+/// Every body of the board that is shown, by footprint. `top` and `bottom` are the heights of the copper's outer faces.
+/// `path` is the board's, for the texts that measure one without pads.
+pub fn extruded_bodies(src: str, path: str, top: f64, bottom: f64, no_dnp: bool, sel: kicad_cli.models3d_glb.Selection) -> Vec<ExtrudedBody> needs { std.sys.Fs, std.sys.Env } fails { NoOutline } {
+    let out: Vec<ExtrudedBody> = []
+    if !src.contains("(type extruded)") { return out }
+    let b = pcbnew.board.parse(src) catch { _ => fail NoOutline { reference: "" } }
+    let drawn = all_described(src)
+    for f in 0..b.fps.len() {
+        let fp = b.fps[f]
+        let uuid = b.items[fp.item].uuid.clone()
+        let .Some(d) = drawn.get_view(uuid) else { continue }
+        if !d.show || (no_dnp && fp.dnp) { continue }
+        let as_part = pcbnew.models3d.Model3DPlacement { footprint_uuid: uuid.clone(), reference: fp.reference.clone(), value: "", fpid: "", side: "", raw_path: "" }
+        if !kicad_cli.models3d_glb.selected(sel, as_part) { continue }
+        let found = measured_outline(b, f, d.layer, src, path) ?? fail NoOutline { reference: fp.reference.clone() }
+        if found.is_empty() { continue }
+        let at = b.items[fp.item].at
+        let gap = d.gap.to_f64() / 1000000.0 + d.offset[2]
+        let thick = (d.height - d.gap).to_f64() / 1000000.0 * d.scale[2]
+        let low = if fp.back { bottom - (gap + thick) } else { top + gap }
+        let e = ExtrudedBody { reference: fp.reference.clone(), uuid, body: [], pins: [], material: d.material.clone(), color: d.color ?? usual_color(d.material) }
+        if thick != 0.0 { for loops in found { e.body.push(Upright { loops: moved(loops, d.to_owned(), at), low: std.f64.min(low, low + thick), high: std.f64.max(low, low + thick) }) } }
+        if gap > 0.0 {
+            // Pins go a millimetre out of the other side.
+            let (z0, z1) = if fp.back { (bottom - gap, top + FAR - d.offset[2]) } else { (bottom - FAR + d.offset[2], top + gap) }
+            for id in fp.first..fp.first + fp.count {
+                let it = b.items[id]
+                if it.kind != .Pad || it.fp != f || it.hr <= 0 { continue }
+                let p = b.pads[it.sub]
+                let r = it.hr - p.drill.x / 20
+                let same = std.f64.abs(d.scale[0]) == std.f64.abs(d.scale[1])
+                let ring = stadium(it.ha, it.hb, r)
+                let pin = Upright { loops: moved([move ring], d.to_owned(), at), low: z0, high: z1 }
+                if it.ha == it.hb && same { pin.round = .Some((place(it.ha, d.to_owned(), at), r.to_f64() * std.f64.abs(d.scale[0]))) }
+                if p.kind == .Unplated { e.body.push(pin) } else { e.pins.push(pin) }
+            }
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// The body each footprint describes, by its uuid.
+priv fn all_described(src: str) -> Map<str, Drawn> {
+    let drawn: Map<str, Drawn> = Map.new()
+    let nodes = kicad_sexpr.parse(src) catch { _ => return drawn }
+    let i: u64 = 2
+    while i < nodes[0].after {
+        if nodes[i].list && src[nodes[i + 1].start..nodes[i + 1].end] == "footprint" {
+            if described(src, nodes, i) is .Some(d) { drawn.insert(kicad_cli.model.child_arg(src, nodes, i, "uuid", 0), d) }
+        }
+        i = nodes[i].after
+    }
+    drawn
+}
+
+/// What stands for a footprint in an IDF library: its height, how far it stands off the board, and its first outline about
+/// its own middle. No outline where the layer it names has nothing.
+pub struct FlatBody { pub height: i64, pub gap: i64, pub ring: Vec<pcbnew.geom.P> }
+
+/// For every footprint: the body it describes, or one made up from its outline where `heights` has it. By place on the board.
+pub fn flat_bodies(b: pcbnew.board.Board, src: str, path: str, heights: Map<str, i64>) -> Map<u64, FlatBody> needs { std.sys.Fs, std.sys.Env } fails { NoOutline } {
+    let out: Map<u64, FlatBody> = Map.new()
+    let drawn = if src.contains("(type extruded)") { all_described(src) } else { Map.new() }
+    for f in 0..b.fps.len() {
+        let fp = b.fps[f]
+        let it = b.items[fp.item]
+        let tall = heights.lookup(pcbnew.models3d.footprint_key("", f)) ?? (heights.lookup(it.uuid) ?? 0)
+        let d = Drawn { height: tall }
+        let layer = AUTO
+        if drawn.get_view(it.uuid) is .Some(own) {
+            layer = own.layer
+            if own.height > 0 { d = own.to_owned() }
+        }
+        if d.height <= 0 { continue }
+        let found = measured_outline(b, f, layer, src, path) ?? fail NoOutline { reference: fp.reference.clone() }
+        let turned: Vec<Vec<pcbnew.geom.P>> = []
+        // KiCad turns and scales about the board's origin here, not about the footprint.
+        for loops in found { for ring in moved(loops, d, pcbnew.geom.pt(0, 0)) {
+            let r: Vec<pcbnew.geom.P> = []
+            for p in ring { r.push(pcbnew.geom.rotate(pcbnew.geom.sub(p, it.at), -it.deg)) }
+            turned.push(r)
+        } }
+        let all = nested(joined(turned))
+        let ring: Vec<pcbnew.geom.P> = if all.is_empty() { [] } else { all[0][0].clone() }
+        out.insert(f, FlatBody { height: std.f64.round(d.height.to_f64() * d.scale[2]).to_i64(), gap: d.gap, ring })
+    }
+    out
+}
+
+priv fn measured_outline(b: pcbnew.board.Board, f: u64, layer: u64, src: str, path: str) -> Option<Vec<Vec<Vec<pcbnew.geom.P>>>> needs { std.sys.Fs, std.sys.Env } {
+    let bare: Option<pcbnew.geom.Box2> = .None
+    if (layer == AUTO || layer == PAD_BOX) && !has_pads(b, f) { bare = .Some(marks_box(b, f, src, path) ?? return .None) }
+    outline_of(b, f, layer, bare)
+}
+
+pub fn usual_color(material: str) -> [f64; 4] {
+    match material { "matte" => [0.4, 0.4, 0.4, 1.0], "metal" => [0.7, 0.7, 0.7, 1.0], "copper" => [0.72, 0.45, 0.2, 1.0], _ => [0.2, 0.2, 0.2, 1.0] }
+}
+
+// The last word on each thing holds, as when KiCad reads the file.
+priv fn described(src: str, nodes: [kicad_sexpr.Node], fp: u64) -> Option<Drawn> {
+    let out: Option<Drawn> = .None
+    let m = fp + 2
+    while m < nodes[fp].after {
+        let here = m
+        m = nodes[m].after
+        if !nodes[here].list || src[nodes[here + 1].start..nodes[here + 1].end] != "model" || here + 2 >= nodes[here].after || !nodes[here + 2].list { continue }
+        let d = out ?? Drawn {}
+        let k = here + 2
+        while k < nodes[here].after {
+            let name = src[nodes[k + 1].start..nodes[k + 1].end]
+            let word = if k + 2 < nodes[k].after && !nodes[k + 2].list { kicad_sexpr.unquote(src[nodes[k + 2].start..nodes[k + 2].end].clone()) } else { "" }
+            if name == "hide" { d.show = word == "no" } else if name == "overall_height" { d.height = kicad_scene.nano(word) } else if name == "body_pcb_gap" { d.gap = kicad_scene.nano(word) } else if name == "material" {
+                d.material = if word == "matte" || word == "metal" || word == "copper" { word } else { "plastic" }
+            } else if name == "layer" {
+                d.layer = match word { "auto" => AUTO, "pad_bbox" => PAD_BOX, "F.CrtYd" => 31, "B.CrtYd" => 29, "F.Fab" => 35, "B.Fab" => 33, "F.SilkS" => 5, "B.SilkS" => 7, _ => 253 }
+            } else if name == "color" {
+                d.color = .None
+                if word != "unspecified" && k + 5 < nodes[k].after { d.color = .Some([number(src, nodes, k + 2), number(src, nodes, k + 3), number(src, nodes, k + 4), number(src, nodes, k + 5)]) }
+            } else if (name == "offset" || name == "scale" || name == "rotate") && k + 6 < nodes[k].after {
+                let v = [number(src, nodes, k + 4), number(src, nodes, k + 5), number(src, nodes, k + 6)]
+                if name == "offset" { d.offset = v } else if name == "scale" { d.scale = v } else { d.turn = v[2] }
+            }
+            k = nodes[k].after
+        }
+        out = .Some(d)
+    }
+    out
+}
+
+priv fn number(src: str, nodes: [kicad_sexpr.Node], i: u64) -> f64 { std.num.parse_f64(src[nodes[i].start..nodes[i].end]) ?? 0.0 }
+
+/// `ApplyExtrusionTransform`: turned and scaled about the footprint, then moved.
+priv fn place(p: pcbnew.geom.P, d: Drawn, at: pcbnew.geom.P) -> pcbnew.geom.P {
+    let (x, y) = ((p.x - at.x).to_f64(), (p.y - at.y).to_f64())
+    if d.turn != 0.0 {
+        let (c, s) = (std.f64.cos(d.turn * 0.017453292519943295), std.f64.sin(d.turn * 0.017453292519943295))
+        let (u, v) = (x * c + y * s, y * c - x * s)
+        // Each step comes out on whole nanometres.
+        x = std.f64.round(u)
+        y = std.f64.round(v)
+    }
+    pcbnew.geom.pt(at.x + std.f64.round(x * d.scale[0]).to_i64() + (d.offset[0] * 1000000.0).to_i64(), at.y + std.f64.round(y * d.scale[1]).to_i64() + (d.offset[1] * 1000000.0).to_i64())
+}
+
+priv fn moved(loops: [Vec<pcbnew.geom.P>], d: Drawn, at: pcbnew.geom.P) -> Vec<Vec<pcbnew.geom.P>> {
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    for ring in loops {
+        let r: Vec<pcbnew.geom.P> = []
+        for p in ring { r.push(place(p, d, at)) }
+        out.push(r)
+    }
+    out
+}
+
+const FINE: u64 = 48
+
+/// The outline of a round or oval hole, with corners on the curve.
+priv fn stadium(a: pcbnew.geom.P, b: pcbnew.geom.P, r: i64) -> Vec<pcbnew.geom.P> {
+    let turn = std.f64.atan2((b.y - a.y).to_f64(), (b.x - a.x).to_f64())
+    let out: Vec<pcbnew.geom.P> = []
+    let whole = a == b
+    for half in 0..2u64 {
+        let c = if half == 0 { b } else { a }
+        for k in 0..(if whole { FINE } else { FINE + 1 }) {
+            let g = turn + 3.141592653589793 * ((if half == 0 { -0.5 } else { 0.5 }) + k.to_f64() / FINE.to_f64())
+            out.push(pcbnew.geom.pt(c.x + std.f64.round(r.to_f64() * std.f64.cos(g)).to_i64(), c.y + std.f64.round(r.to_f64() * std.f64.sin(g)).to_i64()))
+        }
+    }
+    out
+}
+
+/// `GetExtrusionOutline`: outlines with their holes, empty where the chosen layer has nothing. None where only KiCad knows.
+priv fn outline_of(b: pcbnew.board.Board, f: u64, layer: u64, bare: Option<pcbnew.geom.Box2>) -> Option<Vec<Vec<Vec<pcbnew.geom.P>>>> {
+    if layer == PAD_BOX { return .Some(pad_box(b, f, bare)) }
+    let back = b.fps[f].back
+    if layer != AUTO {
+        let side = match layer { 31 | 29 => if back { 29u64 } else { 31u64 }, 35 | 33 => if back { 33u64 } else { 35u64 }, 5 | 7 => if back { 7u64 } else { 5u64 }, _ => return .Some([]) }
+        return layer_outline(b, f, side)
+    }
+    for side in if back { [29u64, 33, 7] } else { [31u64, 35, 5] } {
+        let got = layer_outline(b, f, side) ?? return .None
+        if !got.is_empty() { return .Some(got) }
+    }
+    .Some(pad_box(b, f, bare))
+}
+
+priv fn layer_outline(b: pcbnew.board.Board, f: u64, layer: u64) -> Option<Vec<Vec<Vec<pcbnew.geom.P>>>> {
+    let all: Vec<u64> = []
+    let open: Vec<u64> = []
+    let closed: Vec<u64> = []
+    for id in b.fps[f].first..b.fps[f].first + b.fps[f].count {
+        let it = b.items[id]
+        if it.kind != .Shape || it.fp != f || (it.layers & pcbnew.board.bit(layer)) == 0 { continue }
+        all.push(id)
+        if b.shapes[it.sub].form is .Circle | .Rect | .Poly { closed.push(id) } else { open.push(id) }
+    }
+    if all.is_empty() { return .Some([]) }
+    if layer == 31 || layer == 29 {
+        let r = pcbnew.outline.courtyard(b, all)
+        let area = joined(r.rings)
+        // KiCad draws a sound courtyard in by what its curves may be off.
+        return .Some(nested(if r.open.is_empty() { area.grown(-5000, .Miter, 5000).simplified() } else { area }))
+    }
+    // Each shape is whole by itself, whichever way it runs.
+    let area = kicad_geom.clip.PolySet.new()
+    if !open.is_empty() {
+        let r = pcbnew.outline.courtyard(b, open)
+        if r.rings.is_empty() || !r.open.is_empty() { area.append(stroked(b, open) ?? return .None) } else { area.append(joined(r.rings)) }
+    }
+    for id in closed {
+        let it = b.items[id]
+        let sh = b.shapes[it.sub]
+        if sh.form is .Circle && sh.oval == pcbnew.geom.NONE {
+            let disc = kicad_plot.PolySet.new()
+            disc.circle(kicad_plot.P { x: it.at.x, y: it.at.y }, sh.radius, FINE_ERROR, 0)
+            area.append(of_plot(disc))
+        } else { area.append(joined(pcbnew.outline.courtyard(b, [id]).rings)) }
+    }
+    .Some(nested(area.simplified()))
+}
+
+/// Lines that do not close: what their strokes surround, without the holes. None for parts of ellipses.
+priv fn stroked(b: pcbnew.board.Board, ids: [u64]) -> Option<kicad_geom.clip.PolySet> {
+    let pens = kicad_plot.PolySet.new()
+    for id in ids {
+        let it = b.items[id]
+        let sh = b.shapes[it.sub]
+        if sh.oval != pcbnew.geom.NONE { return .None }
+        if it.width <= 0 { continue }
+        if sh.form is .Arc { pens.arc(spot(it.at), spot(sh.stored_mid ?? it.mid), spot(it.end), it.width, FINE_ERROR, true) } else if sh.form is .Curve {
+            if sh.bezier == pcbnew.geom.NONE { return .None }
+            let q = b.beziers[sh.bezier]
+            let path = pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
+            for k in 1..path.len() { pens.oval(spot(path[k - 1]), spot(path[k]), it.width, FINE_ERROR, 0) }
+        } else { pens.oval(spot(it.at), spot(it.end), it.width, FINE_ERROR, 0) }
+    }
+    let out = kicad_geom.clip.PolySet.new()
+    for poly in of_plot(pens).simplified().polys { out.add(poly[0].view_of()) }
+    .Some(out)
+}
+
+const FINE_ERROR: i64 = 5000
+
+priv fn spot(p: pcbnew.geom.P) -> kicad_plot.P { kicad_plot.P { x: p.x, y: p.y } }
+
+priv fn of_plot(s: kicad_plot.PolySet) -> kicad_geom.clip.PolySet {
+    let out = kicad_geom.clip.PolySet.new()
+    for poly in s.polys {
+        let rings: Vec<Vec<kicad_geom.clip.P>> = []
+        for ring in poly {
+            let r: Vec<kicad_geom.clip.P> = []
+            for p in ring { r.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+            rings.push(r)
+        }
+        out.polys.push(rings)
+    }
+    out
+}
+
+priv fn joined(rings: [Vec<pcbnew.geom.P>]) -> kicad_geom.clip.PolySet {
+    let given: Vec<Vec<kicad_geom.clip.P>> = []
+    for r in rings {
+        let g: Vec<kicad_geom.clip.P> = []
+        for p in r { g.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        given.push(g)
+    }
+    kicad_geom.clip.PolySet.of_rings(given, .Union, []).simplified()
+}
+
+priv fn nested(s: kicad_geom.clip.PolySet) -> Vec<Vec<Vec<pcbnew.geom.P>>> {
+    let out: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for poly in s.polys {
+        let loops: Vec<Vec<pcbnew.geom.P>> = []
+        for ring in poly {
+            let g: Vec<pcbnew.geom.P> = []
+            for p in ring { g.push(pcbnew.geom.pt(p.x, p.y)) }
+            if g.len() > 2 { loops.push(g) }
+        }
+        if !loops.is_empty() { out.push(loops) }
+    }
+    out
+}
+
+/// `CalcPlaceholderLocalBox`: the box round the pads as the footprint has them, whichever way each is turned.
+priv fn pad_box(b: pcbnew.board.Board, f: u64, bare: Option<pcbnew.geom.Box2>) -> Vec<Vec<Vec<pcbnew.geom.P>>> {
+    let at = b.items[b.fps[f].item].at
+    let deg = b.items[b.fps[f].item].deg
+    let bb = bare ?? pcbnew.geom.box_empty()
+    if bare.is_none() { for id in b.fps[f].first..b.fps[f].first + b.fps[f].count {
+        let it = b.items[id]
+        if it.kind != .Pad || it.fp != f { continue }
+        let p = pcbnew.geom.rotate(pcbnew.geom.sub(it.at, at), -deg)
+        let s = b.pads[it.sub].size
+        for q in [pcbnew.geom.pt(p.x - s.x / 2, p.y - s.y / 2), pcbnew.geom.pt(p.x - s.x / 2 + s.x, p.y - s.y / 2 + s.y)] { bb = pcbnew.geom.box_add(bb, q, 0) }
+    } }
+    if bb.x1 <= bb.x0 || bb.y1 <= bb.y0 { return [] }
+    let ring: Vec<pcbnew.geom.P> = []
+    for q in [pcbnew.geom.pt(bb.x0, bb.y0), pcbnew.geom.pt(bb.x1, bb.y0), pcbnew.geom.pt(bb.x1, bb.y1), pcbnew.geom.pt(bb.x0, bb.y1)] {
+        let r = pcbnew.geom.rotate(q, deg)
+        ring.push(pcbnew.geom.pt(r.x + at.x, r.y + at.y))
+    }
+    [[move ring]]
+}
+
+priv fn has_pads(b: pcbnew.board.Board, f: u64) -> bool {
+    for id in b.fps[f].first..b.fps[f].first + b.fps[f].count { if b.items[id].kind == .Pad && b.items[id].fp == f { return true } }
+    false
+}
+
+/// The box round a footprint's graphics, turned back with it. None where a text cannot be measured.
+priv fn marks_box(b: pcbnew.board.Board, f: u64, src: str, path: str) -> Option<pcbnew.geom.Box2> needs { std.sys.Fs, std.sys.Env } {
+    let options = kicad_plot.BoardOptions { frame: false, drill: 0 }
+    kicad_cli.plot.configure_fonts(mut options)
+    let plot = kicad_plot.board_from(src.clone(), path, options) catch { _ => return .None }
+    let it = b.items[b.fps[f].item]
+    let (marks, whole) = plot.body_boxes(f) catch { _ => return .None }
+    let out = pcbnew.geom.box_empty()
+    if marks.is_empty() {
+        let size = std.num.min(whole.w, whole.h)
+        out = pcbnew.geom.box_add(out, pcbnew.geom.pt(-size / 2, -size / 2), 0)
+        return .Some(pcbnew.geom.box_add(out, pcbnew.geom.pt(-size / 2 + size, -size / 2 + size), 0))
+    }
+    for m in marks { for q in [pcbnew.geom.pt(m.x, m.y), pcbnew.geom.pt(m.x + m.w, m.y), pcbnew.geom.pt(m.x + m.w, m.y + m.h), pcbnew.geom.pt(m.x, m.y + m.h)] {
+        out = pcbnew.geom.box_add(out, pcbnew.geom.rotate(pcbnew.geom.sub(q, it.at), -it.deg), 0)
+    } }
+    .Some(out)
+}
+
+// ---- As a mesh
+
+/// The bodies for a GLB file, in metres with the height upwards: a name, and the body with its pins. `ox` and `oy` are the origin.
+pub fn body_meshes(list: [ExtrudedBody], ox: i64, oy: i64) -> Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> {
+    let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []
+    for e in list {
+        let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
+        let (metal, rough) = match e.material { "matte" => (0.0f32, 0.9f32), "metal" => (0.8f32, 0.3f32), "copper" => (1.0f32, 0.4f32), _ => (0.0f32, 0.6f32) }
+        // KiCad carries the colour in eight bits a part.
+        let seen: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4u64 { seen[k] = std.f64.clamp(e.color[k] * 255.0, 0.0, 255.0).to_i64().to_f64() / 255.0 }
+        if !e.body.is_empty() { prims.push(upright_mesh(e.body, ox, oy, seen, metal, rough)) }
+        if !e.pins.is_empty() { prims.push(upright_mesh(e.pins, ox, oy, [0.75, 0.75, 0.75, 1.0], 0.6, 0.3)) }
+        if !prims.is_empty() { out.push((e.reference.clone(), prims)) }
+    }
+    out
+}
+
+priv fn upright_mesh(list: [Upright], ox: i64, oy: i64, rgba: [f64; 4], metallic: f32, roughness: f32) -> kicad_cli.models3d_glb.GlbPrim {
+    let pos: Vec<f32> = []
+    let norm: Vec<f32> = []
+    let idx: Vec<u32> = []
+    for s in list {
+        let (low, high) = ((s.low / 1000.0).to_f32(), (s.high / 1000.0).to_f32())
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for ring in s.loops {
+            let path: Vec<pcbnew.geom.P> = []
+            for p in ring { path.push(pcbnew.geom.pt(p.x - ox, p.y - oy)) }
+            rings.push(path)
+        }
+        for r in 0..rings.len() {
+            let ring = rings[r].clone()
+            let twice = 0.0
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+                twice += (a.x - ring[0].x).to_f64() * (b.y - ring[0].y).to_f64() - (b.x - ring[0].x).to_f64() * (a.y - ring[0].y).to_f64()
+            }
+            let along = (twice > 0.0) == (r == 0)
+            for i in 0..ring.len() {
+                let (a, b) = if along { (ring[i], ring[(i + 1) % ring.len()]) } else { (ring[(i + 1) % ring.len()], ring[i]) }
+                let long = pcbnew.geom.norm(a, b)
+                if long == 0.0 { continue }
+                let flat = ((b.y - a.y).to_f64() / long, (a.x - b.x).to_f64() / long)
+                let (u, v) = (flat, flat)
+                if s.round is .Some((c, _)) {
+                    let (da, db) = ((a.x + ox - c.x).to_f64(), (a.y + oy - c.y).to_f64())
+                    let (ea, eb) = ((b.x + ox - c.x).to_f64(), (b.y + oy - c.y).to_f64())
+                    let (m, n) = (std.f64.sqrt(da * da + db * db), std.f64.sqrt(ea * ea + eb * eb))
+                    if m > 0.0 && n > 0.0 { u = (da / m, db / m); v = (ea / n, eb / n) }
+                }
+                let base = (pos.len() / 3).to_u32()
+                for (p, h, d) in [(a, low, u), (a, high, u), (b, high, v), (b, low, v)] {
+                    pos.push((p.x.to_f64() / 1e9).to_f32()); pos.push(h); pos.push((p.y.to_f64() / 1e9).to_f32())
+                    norm.push(d.0.to_f32()); norm.push(0.0); norm.push(d.1.to_f32())
+                }
+                for k in [0u32, 1, 2, 0, 2, 3] { idx.push(base + k) }
+            }
+        }
+        for mesh in pcbnew.triangles.cut_set([rings]).meshes { for top in [true, false] {
+            let base = (pos.len() / 3).to_u32()
+            for p in mesh.spots {
+                pos.push((p.x.to_f64() / 1e9).to_f32()); pos.push(if top { high } else { low }); pos.push((p.y.to_f64() / 1e9).to_f32())
+                norm.push(0.0); norm.push(if top { 1.0 } else { -1.0 }); norm.push(0.0)
+            }
+            let i: u64 = 0
+            while i + 2 < mesh.corners.len() {
+                let (a, b, c) = (mesh.corners[i], mesh.corners[i + 1], mesh.corners[i + 2])
+                let (p, q, r) = (mesh.spots[a], mesh.spots[b], mesh.spots[c])
+                let up = (q.y - p.y).to_f64() * (r.x - p.x).to_f64() > (q.x - p.x).to_f64() * (r.y - p.y).to_f64()
+                idx.push(base + a.to_u32())
+                idx.push(base + (if up == top { b } else { c }).to_u32())
+                idx.push(base + (if up == top { c } else { b }).to_u32())
+                i += 3
+            }
+        } }
+    }
+    kicad_cli.models3d_glb.GlbPrim { positions: pos, normals: norm, indices: idx, r: rgba[0].to_f32(), g: rgba[1].to_f32(), b: rgba[2].to_f32(), a: rgba[3].to_f32(), blend: rgba[3] < 1.0, metallic, roughness }
+}
+
+// ---- In a STEP file
+
+/// Writes the bodies as products and adds them to what the assembly holds.
+priv fn emit_bodies(mut w: StepWriter, h: StepHeader, plain: kicad_cli.model.BoardModel, list: [ExtrudedBody], mut instances: Vec<(StepPart, u64, str)>) {
+    for e in list {
+        let name = e.reference.replace("'", "''")
+        if !e.body.is_empty() { instances.push((upright_part(mut w, h, plain, "${name}_body", e.body), emit_axis2_here(mut w), e.reference.clone())) }
+        for k in 0..e.pins.len() { instances.push((upright_part(mut w, h, plain, "${name}_pin_${k + 1}", [e.pins[k].clone()]), emit_axis2_here(mut w), e.reference.clone())) }
+    }
+}
+
+priv fn emit_axis2_here(mut w: StepWriter) -> u64 {
+    let pt = emit_raw(mut w, "CARTESIAN_POINT('',(0.,0.,0.))")
+    let z = emit_dir(mut w, 0.0, 0.0, 1.0)
+    let x = emit_dir(mut w, 1.0, 0.0, 0.0)
+    emit_axis2(mut w, pt, z, x)
+}
+
+priv fn upright_part(mut w: StepWriter, h: StepHeader, plain: kicad_cli.model.BoardModel, name: str, solids: [Upright]) -> StepPart {
+    let prod = emit_raw(mut w, "PRODUCT('$name','$name','',(#${h.product_ctx}))")
+    let form = emit_raw(mut w, "PRODUCT_DEFINITION_FORMATION('','',#$prod)")
+    let pd = emit_raw(mut w, "PRODUCT_DEFINITION('design','',#$form,#${h.definition_ctx})")
+    let shape = emit_raw(mut w, "PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+    let items = "#${h.axis}"
+    for s in solids {
+        let (z0, z1) = (step_nm(s.low), step_nm(s.high))
+        let id = if s.round is .Some((c, r)) { emit_round(mut w, c, r, z0, z1, name) } else {
+            let loops: Vec<Vec<Pt2>> = []
+            for k in 0..s.loops.len() {
+                let ring: Vec<Pt2> = []
+                for p in s.loops[k] { ring.push(Pt2 { x: p.x, y: -p.y }) }
+                // The outside runs left about, holes right about.
+                if (polygon_signed_area2(ring) > 0.0) != (k == 0) {
+                    let turned: Vec<Pt2> = []
+                    for j in 0..ring.len() { turned.push(ring[ring.len() - 1 - j]) }
+                    ring = move turned
+                }
+                loops.push(ring)
+            }
+            emit_prism_solid(mut w, plain, loops, z0, z1, name)
+        }
+        items.push(",#$id")
+    }
+    let rep = emit_raw(mut w, "ADVANCED_BREP_SHAPE_REPRESENTATION('',($items),#${h.ctx})")
+    let _ = emit_raw(mut w, "SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
+    StepPart { pd, rep, axis: h.axis }
+}
+
+/// An upright cylinder.
+priv fn emit_round(mut w: StepWriter, c: pcbnew.geom.P, radius: f64, z0: i64, z1: i64, name: str) -> u64 {
+    let r = std.f64.round(radius).to_i64()
+    let size = kicad_cli.model.nm_to_mm_fixed(r, 6)
+    let up = emit_dir(mut w, 0.0, 0.0, 1.0)
+    let down = emit_dir(mut w, 0.0, 0.0, -1.0)
+    let east = emit_dir(mut w, 1.0, 0.0, 0.0)
+    let axes: Vec<u64> = []
+    let caps: Vec<u64> = []
+    let curves: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for z in [z0, z1] {
+        let middle = emit_pt(mut w, c.x, -c.y, z)
+        axes.push(emit_axis2(mut w, middle, up, east))
+        caps.push(emit_axis2(mut w, middle, if z == z0 { down } else { up }, east))
+        let start = emit_pt(mut w, c.x + r, -c.y, z)
+        starts.push(start)
+        let end = emit_vertex(mut w, start)
+        ends.push(end)
+        let circle = emit_raw(mut w, "CIRCLE('',#${axes[axes.len() - 1]},$size)")
+        curves.push(emit_edge_curve(mut w, end, end, circle))
+    }
+    let rise = emit_vec(mut w, up, (z1 - z0).to_f64() / 1000000.0)
+    let line = emit_line(mut w, starts[0], rise)
+    let seam = emit_edge_curve(mut w, ends[0], ends[1], line)
+    let faces = ""
+    for k in 0..2u64 {
+        let edge = emit_oriented_edge(mut w, curves[k], k == 1)
+        let ring = emit_edge_loop(mut w, [edge])
+        let bound = emit_face_outer_bound(mut w, ring)
+        let flat = emit_plane(mut w, caps[k])
+        faces.push("#${emit_advanced_face(mut w, bound, flat)},")
+    }
+    let edges: Vec<u64> = []
+    edges.push(emit_oriented_edge(mut w, curves[0], true))
+    edges.push(emit_oriented_edge(mut w, seam, true))
+    edges.push(emit_oriented_edge(mut w, curves[1], false))
+    edges.push(emit_oriented_edge(mut w, seam, false))
+    let ring = emit_edge_loop(mut w, edges)
+    let bound = emit_face_outer_bound(mut w, ring)
+    let wall = emit_raw(mut w, "CYLINDRICAL_SURFACE('',#${axes[0]},$size)")
+    faces.push("#${emit_advanced_face(mut w, bound, wall)}")
+    let shell = emit_raw(mut w, "CLOSED_SHELL('',($faces))")
+    emit_raw(mut w, "MANIFOLD_SOLID_BREP('$name',#$shell)")
+}
+
+test "extruded bodies stand off the board on pins, and hang under it from the back" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let body = r#"(model (type extruded) (hide no) (overall_height 2) (body_pcb_gap 0.5) (layer pad_bbox) (material metal) (color unspecified) (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"#
+        let pads = r#"(pad "1" thru_hole circle (at -1 0) (size 1 1) (drill 0.6) (layers "*.Cu")) (pad "2" thru_hole circle (at 1 0) (size 1 1) (drill 0.6) (layers "*.Cu"))"#
+        let src = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (footprint "A" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (at 10 10) (property "Reference" "J1" (at 0 0 0)) PADS BODY)
+            (footprint "A" (layer "B.Cu") (uuid "00000000-0000-4000-8000-000000000002") (at 20 10) (property "Reference" "J2" (at 0 0 0)) PADS BODY)
+            (footprint "A" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000003") (at 30 10) (property "Reference" "J3" (at 0 0 0)) PADS HIDDEN))"#.replace("PADS", pads).replace("HIDDEN", body.replace("(hide no)", "(hide yes)")).replace("BODY", body)
+        let list = extruded_bodies(src, "/b.kicad_pcb", 1.6, 0.0, true, kicad_cli.models3d_glb.Selection {})?
+        assert list.len() == 2
+        assert list[0].reference == "J1" && list[0].pins.len() == 2 && list[0].color == [0.7, 0.7, 0.7, 1.0]
+        assert std.f64.abs(list[0].body[0].low - 2.1) < 0.000001 && std.f64.abs(list[0].body[0].high - 3.6) < 0.000001
+        assert std.f64.abs(list[0].pins[0].low + 1.0) < 0.000001 && std.f64.abs(list[0].pins[0].high - 2.1) < 0.000001
+        assert std.f64.abs(list[1].body[0].low + 2.0) < 0.000001 && std.f64.abs(list[1].body[0].high + 0.5) < 0.000001
+        let left = 100000000
+        for p in list[0].body[0].loops[0] { left = std.num.min(left, p.x) }
+        assert left == 8500000
+        assert body_meshes(list, 0, 0)[0].1.len() == 2
+    }
+}

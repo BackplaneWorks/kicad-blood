@@ -92,6 +92,25 @@ def variants(board, root, rng):
         yield what, copy, sorted(nets_of(text)), names
 
 
+def endpoint_plan(board):
+    """Use real pads at both ends, plus an unconnected net to expose skew."""
+    pads = nets_of(Path(board).read_text())
+    groups, corridors = [], []
+    for net in sorted(pads):
+        parts = sorted(set(pads[net]) - {""})
+        if len(parts) < 2:
+            continue
+        i = len(groups)
+        group = f"g{i}"
+        groups.append(dict(id=group, nets=[net, "/missing-endpoint-net"]))
+        corridors.append(dict(id=f"c{i}", group=group, layer="F.Cu", order=i,
+                              path=[[100, 60], [110, 60]], status="approved",
+                              **{"from": parts[:1], "to": parts[1:3]}))
+        if len(groups) == 8:
+            break
+    return dict(format=1, revision=1, groups=groups, corridors=corridors)
+
+
 def answers(argv, board, plans):
     if len(plans) > SESSION:
         return answers(argv, board, plans[:SESSION]) + answers(argv, board, plans[SESSION:])
@@ -122,6 +141,10 @@ def compare(server, board):
         for what, copy, nets, layers in variants(board, root, rng):
             many = PLANS if len(nets) < 150 else PLANS // 4
             plans = [plan_of(rng, nets, layers) for _ in range(many if what == "as it is" else 4)]
+            if what == "as it is":
+                endpoints = endpoint_plan(copy)
+                if endpoints["groups"]:
+                    plans.append(endpoints)
             count += len(plans)
             mine, ref = pool.submit(answers, [server], copy, plans), pool.submit(answers, ORACLE, copy, plans)
             for p, a, b in zip(plans, mine.result(), ref.result()):

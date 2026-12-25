@@ -1,0 +1,229 @@
+/// Outlines of an IDF file as KiCad strings them together from lines, arcs and circles (`IDF3::GetOutline`).
+namespace kicad_cli.idf
+
+const LEAST_TURN: f64 = 0.01
+const TOUCH: f64 = 0.001
+
+/// In millimetres with Y upwards. `turn` is in degrees, 360 for a circle, whose first point is its middle.
+@derive(Copy)
+priv struct Seg {
+    ax: f64, ay: f64, bx: f64, by: f64, turn: f64 = 0.0
+    cx: f64 = 0.0, cy: f64 = 0.0, r: f64 = 0.0, from: f64 = 0.0
+}
+
+priv fn degrees_to(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { std.f64.atan2(by - ay, bx - ax) * 180.0 / PI }
+
+priv fn Seg.is_circle(s: Seg) -> bool { std.f64.abs(std.f64.abs(s.turn) - 360.0) < LEAST_TURN }
+priv fn Seg.is_straight(s: Seg) -> bool { std.f64.abs(s.turn) < LEAST_TURN }
+
+priv fn Seg.leftmost(s: Seg) -> f64 {
+    if s.turn == 0.0 { return std.f64.min(s.ax, s.bx) }
+    if s.is_circle() || (s.turn > 0.0 && s.from + s.turn >= 180.0) || (s.turn < 0.0 && s.from + s.turn <= -180.0) { return s.cx - s.r }
+    std.f64.min(s.ax, s.bx)
+}
+
+priv fn Seg.swapped(s: Seg) -> Seg {
+    let t = Seg { ax: s.bx, ay: s.by, bx: s.ax, by: s.ay, turn: s.turn, cx: s.cx, cy: s.cy, r: s.r, from: s.from }
+    if s.is_straight() { return t }
+    t.turn = -s.turn
+    t.from = degrees_to(t.cx, t.cy, t.ax, t.ay)
+    t
+}
+
+priv fn touch(ax: f64, ay: f64, bx: f64, by: f64) -> bool { (ax - bx) * (ax - bx) + (ay - by) * (ay - by) <= TOUCH * TOUCH }
+
+/// The lines of a graphic on the board's edge, as `idf_append_shape` makes them. Ellipses have none.
+priv fn segments_of(b: pcbnew.board.Board, id: u64, ox: i64, oy: i64, mut out: Vec<Seg>) {
+    let it = b.items[id]
+    let sh = b.shapes[it.sub]
+    if sh.oval != pcbnew.geom.NONE { return }
+    let ring: Vec<pcbnew.geom.P> = []
+    let closed = true
+    match sh.form {
+        .Line => { ring = [it.at, it.end]; closed = false }
+        .Circle => {
+            if sh.radius == 0 { return }
+            let (x, y) = (mm_of(it.at.x) - mm_of(ox), mm_of(oy) - mm_of(it.at.y))
+            let r = mm_of(sh.radius)
+            out.push(Seg { ax: x, ay: y, bx: x - r, by: y, turn: 360.0, cx: x, cy: y, r })
+            return
+        }
+        .Arc => {
+            let mid = sh.stored_mid ?? it.mid
+            let .Some(pair) = pcbnew.geom.arc_center(it.at, mid, it.end) else { return }
+            // KiCad keeps an arc's ends the way its angles grow, and works out the second from the first.
+            let (first, last) = if pcbnew.parts.loaded_arc(it.at, mid, it.end).0 == it.at { (it.at, it.end) } else { (it.end, it.at) }
+            let turn = -pcbnew.geom.arc_sweep(first, mid, last, pair.0) * 180.0 / PI
+            if std.f64.abs(turn) < LEAST_TURN { return }
+            let (cx, cy) = (mm_of(pair.0.x) - mm_of(ox), mm_of(oy) - mm_of(pair.0.y))
+            let (ax, ay) = (mm_of(first.x) - mm_of(ox), mm_of(oy) - mm_of(first.y))
+            let r = std.f64.sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy))
+            let from = degrees_to(cx, cy, ax, ay)
+            let g = (from + turn) / 180.0 * PI
+            out.push(Seg { ax, ay, bx: r * std.f64.cos(g) + cx, by: r * std.f64.sin(g) + cy, turn, cx, cy, r, from })
+            return
+        }
+        .Curve => {
+            closed = false
+            if sh.bezier != pcbnew.geom.NONE {
+                let q = b.beziers[sh.bezier]
+                ring = pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
+            }
+        }
+        .Rect if it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, 0) => {
+            // Rounded corners are lost.
+            if it.at == it.end { return }
+            ring = [it.at, pcbnew.geom.pt(it.end.x, it.at.y), it.end, pcbnew.geom.pt(it.at.x, it.end.y)]
+        }
+        _ => {
+            if it.shapes.is_empty() { return }
+            let q = b.geo.prims[it.shapes[0].span.first]
+            for k in 0..q.len { ring.push(b.geo.pts[q.first + k]) }
+        }
+    }
+    let n = ring.len()
+    if n < 2 { return }
+    for k in 0..(if closed { n } else { n - 1 }) {
+        let (p, q) = (ring[k], ring[(k + 1) % n])
+        if p == q { continue }
+        out.push(Seg { ax: mm_of(p.x) - mm_of(ox), ay: mm_of(oy) - mm_of(p.y), bx: mm_of(q.x) - mm_of(ox), by: mm_of(oy) - mm_of(q.y) })
+    }
+}
+
+priv fn mm_of(nm: i64) -> f64 { nm.to_f64() * 0.000001 }
+
+/// Takes the outline with the leftmost point out of `lines`; empty where a line stands by itself. An open one is closed.
+priv fn take_outline(mut lines: Vec<Seg>) -> Vec<Seg> {
+    let first: u64 = 0
+    for k in 1..lines.len() { if lines[k].leftmost() < lines[first].leftmost() { first = k } }
+    let out: Vec<Seg> = [lines[first]]
+    let used: Vec<bool> = []
+    for k in 0..lines.len() { used.push(k == first) }
+    if !out[0].is_circle() {
+        loop {
+            let end = out[out.len() - 1]
+            let next: Option<Seg> = .None
+            for start in [true, false] { for k in 0..lines.len() {
+                if next.is_some() || used[k] || lines[k].is_circle() { continue }
+                let s = lines[k]
+                if start && touch(s.ax, s.ay, end.bx, end.by) { next = .Some(s) } else if !start && touch(s.bx, s.by, end.bx, end.by) { next = .Some(s.swapped()) }
+                if next.is_some() { used[k] = true }
+            } }
+            if next is .Some(s) { out.push(s) } else {
+                if out.len() > 1 || !out[0].is_straight() { out.push(Seg { ax: end.bx, ay: end.by, bx: out[0].ax, by: out[0].ay }) } else { out = [] }
+                break
+            }
+            let e = out[out.len() - 1]
+            if touch(out[0].ax, out[0].ay, e.bx, e.by) { break }
+        }
+    }
+    let rest: Vec<Seg> = []
+    for k in 0..lines.len() { if !used[k] { rest.push(lines[k]) } }
+    lines = rest
+    out
+}
+
+/// `IDF_OUTLINE::IsCCW`.
+priv fn runs_left(o: [Seg]) -> bool {
+    if o.len() == 1 { return o[0].is_circle() }
+    if o.len() == 2 {
+        let (a, b) = (o[0].turn, o[1].turn)
+        if !o[0].is_straight() && !o[1].is_straight() { return if std.f64.abs(a * o[0].r) >= std.f64.abs(b * o[1].r) { a >= 0.0 } else { b >= 0.0 } }
+        return if !o[0].is_straight() { a > 0.0 } else { b > LEAST_TURN }
+    }
+    let sum = 0.0
+    for s in o {
+        if s.is_straight() { sum += (s.bx - s.ax) * (s.by + s.ay) } else {
+            let g = (s.from + s.turn / 2.0) * PI / 180.0
+            let (mx, my) = (s.cx + s.r * std.f64.cos(g), s.cy + s.r * std.f64.sin(g))
+            sum += (s.bx - mx) * (s.by + my) + (mx - s.ax) * (my + s.ay)
+        }
+    }
+    let e = o[o.len() - 1]
+    sum + (o[0].ax - e.bx) * (o[0].ay + e.by) <= 0.0
+}
+
+priv fn put_point(mut out: std.bytes.Bytes, index: u64, x: f64, y: f64, turn: f64, thou: bool) {
+    let k = if thou { 1.0 / 0.0254 } else { 1.0 }
+    let bend = if std.f64.abs(turn) < LEAST_TURN { "0" } else { fmt_angle(turn) }
+    out.push_str("$index ${fmt_val_f(x * k, thou)} ${fmt_val_f(y * k, thou)} $bend\n")
+}
+
+/// `BOARD_OUTLINE::writeOutline`: the first outline runs left about, all others right about.
+priv fn put_outline(mut out: std.bytes.Bytes, o: [Seg], index: u64, thou: bool) {
+    if o.is_empty() { return }
+    let n = o.len()
+    if n == 1 {
+        let k = if thou { 1.0 / 0.0254 } else { 1.0 }
+        out.push_str("$index ${fmt_val_f(o[0].ax * k, thou)} ${fmt_val_f(o[0].ay * k, thou)} 0\n$index ${fmt_val_f(o[0].bx * k, thou)} ${fmt_val_f(o[0].by * k, thou)} 360\n")
+        return
+    }
+    if runs_left(o) == (index > 0) {
+        put_point(mut out, index, o[0].bx, o[0].by, 0.0, thou)
+        put_point(mut out, index, o[0].ax, o[0].ay, -o[0].turn, thou)
+        let k = n
+        while k > 1 {
+            k -= 1
+            // The last point is the first again.
+            let (x, y) = if k == 1 { (o[0].bx, o[0].by) } else { (o[k].ax, o[k].ay) }
+            put_point(mut out, index, x, y, -o[k].turn, thou)
+        }
+    } else {
+        put_point(mut out, index, o[0].ax, o[0].ay, 0.0, thou)
+        for k in 0..n {
+            let (x, y) = if k + 1 == n { (o[0].ax, o[0].ay) } else { (o[k].bx, o[k].by) }
+            put_point(mut out, index, x, y, o[k].turn, thou)
+        }
+    }
+}
+
+/// The outlines of the board itself. Empty where it has none or the first does not hold together: KiCad then takes a box.
+priv fn board_outlines(b: pcbnew.board.Board, mask: u64, ox: i64, oy: i64) -> Vec<Vec<Seg>> {
+    let lines: Vec<Seg> = []
+    for id in 0..b.items.len() {
+        let it = b.items[id]
+        if it.kind == .Shape && it.fp == pcbnew.board.NONE && (it.layers & mask) != 0 { segments_of(b, id, ox, oy, mut lines) }
+    }
+    let out: Vec<Vec<Seg>> = []
+    while !lines.is_empty() {
+        let o = take_outline(mut lines)
+        if o.is_empty() {
+            if out.is_empty() { return out }
+            continue
+        }
+        out.push(o)
+    }
+    out
+}
+
+/// Cut-outs drawn in a footprint.
+priv fn footprint_outlines(b: pcbnew.board.Board, f: u64, mask: u64, ox: i64, oy: i64) -> Vec<Vec<Seg>> {
+    let lines: Vec<Seg> = []
+    for id in b.fps[f].first..b.fps[f].first + b.fps[f].count {
+        let it = b.items[id]
+        if it.kind == .Shape && it.fp == f && (it.layers & mask) != 0 { segments_of(b, id, ox, oy, mut lines) }
+    }
+    let out: Vec<Vec<Seg>> = []
+    while !lines.is_empty() {
+        let o = take_outline(mut lines)
+        if !o.is_empty() { out.push(o) }
+    }
+    out
+}
+
+test "IDF outlines: the leftmost first, arcs and round cut-outs kept, the board left about and cut-outs right about" {
+    let src = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_circle (center 5 5) (end 6 5) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        (gr_line (start 0 0) (end 10 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+        (gr_line (start 0 10) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+        (gr_line (start 10 10) (end 0 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+        (gr_arc (start 10 0) (mid 15 5) (end 10 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts")))"#
+    let b = pcbnew.board.parse(src)?
+    let all = board_outlines(b, pcbnew.board.bit(pcbnew.board.layer_id("Edge.Cuts")), 0, 0)
+    assert all.len() == 2 && all[0].len() == 4 && all[1].len() == 1
+    let out = std.bytes.Bytes.new()
+    for k in 0..2u64 { put_outline(mut out, all[k], k, false) }
+    let text = out.into_str_lossy()
+    assert text.contains("180.000\n") && !text.contains("-180.000\n")
+    assert text.contains("1 5.00000 -5.00000 0\n1 4.00000 -5.00000 360\n")
+}

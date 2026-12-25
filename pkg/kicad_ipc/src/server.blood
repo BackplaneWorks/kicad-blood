@@ -375,6 +375,14 @@ priv fn has_drop_hint(raw: str) -> bool {
     raw[(at + suffix.len())..raw.len()].contains("teardrop")
 }
 
+/// The three on one line, also when two of them are the same, but not from one place back to it.
+priv fn in_line(a: pcbnew.geom.P, m: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    if a == b { return false }
+    let far = 2147483647
+    for d in [m.x - a.x, m.y - a.y, b.x - a.x, b.y - a.y] { if d > far || d < -far { return false } }
+    (m.x - a.x) * (b.y - a.y) == (m.y - a.y) * (b.x - a.x)
+}
+
 /// The board with its arc tracks that have no bend as straight ones, which KiCad makes of them on loading. None without any.
 priv fn with_straight_arcs(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
     let o = std.bytes.Bytes.new()
@@ -393,7 +401,7 @@ priv fn with_straight_arcs(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> 
             if name == "mid" { mid = k }
             spots.push(pcbnew.geom.pt(kicad_sexpr.fixed(atom(text, nodes, k + 2), 6) ?? 0, kicad_sexpr.fixed(atom(text, nodes, k + 3), 6) ?? 0))
         }
-        if spots.len() != 3 || !pcbnew.geom.straight(spots[0], spots[1], spots[2]) { continue }
+        if spots.len() != 3 || !(in_line(spots[0], spots[1], spots[2]) || pcbnew.geom.straight(spots[0], spots[1], spots[2])) { continue }
         o.push_str(text[done..nodes[at + 1].start])
         o.push_str("segment")
         o.push_str(text[nodes[at + 1].end..nodes[mid].start].trim_end())
@@ -402,6 +410,27 @@ priv fn with_straight_arcs(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> 
     if done == 0 { return .None }
     o.push_str(text[done..text.len()])
     (try o.to_str()).ok()
+}
+
+/// Whether KiCad can read an id, or gives the item another one.
+priv fn is_id(w: str) -> bool {
+    let hex: u64 = 0
+    let dashed = true
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' { hex += 1 } else if c != '-' { return false }
+        if (c == '-') != (i == 8 || i == 13 || i == 18 || i == 23) { dashed = false }
+    }
+    hex == w.len() && (hex > 0 && hex <= 8 || hex == 32) || dashed && w.len() == 36
+}
+
+/// Copies `text` up to `from`, then an id made of what `of` holds and where, in place of what is there up to `to`.
+priv fn fresh_uuid(text: str, of: kicad_sexpr.Node, word: str, from: u64, to: u64, mut used: Set<str>, mut o: std.bytes.Bytes, mut done: u64) {
+    let id = endpoint_uuid(text[of.start..of.end].clone())
+    while !used.insert(id.clone()) { id = next_id(id) }
+    o.push_str(text[done..from])
+    o.push_str(" ($word \"$id\")")
+    done = to
 }
 
 /// The board with an id for each item that has none, as KiCad gives them on loading. Here they stay the same from one loading
@@ -421,20 +450,33 @@ priv fn with_ids(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
         let h = head(text, nodes, at)
         if !(h.starts_with("gr_") || ["segment", "arc", "via", "image", "footprint", "module", "dimension", "zone", "table", "target", "point", "barcode"].any({ w => w == h })) { continue }
         let known = false
+        let broken: u64 = 0
         let j = at + 2
         while j < n.after {
-            if nodes[j].list { let w = head(text, nodes, j); if w == "uuid" || w == "tstamp" { known = true; break } }
+            if nodes[j].list {
+                let w = head(text, nodes, j)
+                if w == "uuid" || w == "tstamp" { known = j + 2 < nodes[j].after && is_id(atom(text, nodes, j + 2)); broken = if known { 0 } else { j }; break }
+            }
             j = nodes[j].after
+        }
+        if h == "footprint" || h == "module" {
+            for k in at + 2..n.after {
+                if !nodes[k].list || k == broken { continue }
+                let w = head(text, nodes, k)
+                if (w != "uuid" && w != "tstamp") || k + 2 >= nodes[k].after || is_id(atom(text, nodes, k + 2)) { continue }
+                // Everything of the footprint before its own id is written first.
+                if broken != 0 && k > broken {
+                    if !known { fresh_uuid(text, n, word, nodes[broken].start, nodes[broken].end, mut used, mut o, mut done); known = true }
+                }
+                fresh_uuid(text, nodes[k], w, nodes[k].start, nodes[k].end, mut used, mut o, mut done)
+            }
         }
         if known { continue }
         let item = text[n.start..n.end].clone()
         // Teardrops get theirs from where they are, see `placed_zones`.
         if h == "zone" && item.contains("(teardrop") { continue }
-        let id = endpoint_uuid(item)
-        while !used.insert(id.clone()) { id = next_id(id) }
-        o.push_str(text[done..n.end - 1])
-        o.push_str(" ($word \"$id\")")
-        done = n.end - 1
+        let (from, to) = if broken == 0 { (n.end - 1, n.end - 1) } else { (nodes[broken].start, nodes[broken].end) }
+        fresh_uuid(text, n, word, from, to, mut used, mut o, mut done)
     }
     if done == 0 { return .None }
     o.push_str(text[done..text.len()])
@@ -512,6 +554,14 @@ priv fn open_text(kind: u64, path: str, mark: (u64, i64), move body: str) -> Ope
                 let (f, b) = sides(r, 0) catch { Unsupported { what } => fail Failed { why: "could not read the via tenting of $path: $what" } }
                 sheet.tent_front = f == 1
                 sheet.tent_back = b == 1
+            }
+            // Before KiCad 9 the plot settings said it for all vias.
+            if kicad_sexpr.child(body, nodes, i, "pcbplotparams") is .Some(p) {
+                if kicad_sexpr.child(body, nodes, p, "viasonmask") is .Some(v) {
+                    let tent = v + 2 < nodes[v].after && (atom(body, nodes, v + 2) == "false" || atom(body, nodes, v + 2) == "no")
+                    sheet.tent_front = tent
+                    sheet.tent_back = tent
+                }
             }
         }
         i = n.after

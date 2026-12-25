@@ -9,7 +9,7 @@ pub const KOT_ZONE: u64 = 16
 @derive(Copy)
 priv struct Corner { arc: bool, a: Pos, mid: Pos, end: Pos }
 
-priv struct Pour { layer: u64, ring: Vec<Corner>, island: bool }
+priv struct Pour { layer: u64, ring: Vec<Corner>, island: bool, holes: Vec<Vec<Corner>> = [] }
 
 @derive(Copy)
 priv struct HatchShift { layer: u64, set: bool, by: Pos }
@@ -155,10 +155,11 @@ priv fn add_corner(mut out: Vec<Corner>, c: Corner) {
     out.push(c)
 }
 
-priv fn area_of(text: str, numbered: Map<str, str>) -> Area fails { Unsupported } {
+priv fn area_of(text: str, numbered: Map<str, str>, version: i64 = 0) -> Area fails { Unsupported } {
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => fail Unsupported { what: "malformed text" } }
     let r = Reader { text: text.clone(), nodes: move nodes }
     let z = Area {}
+    let lines: u64 = 0
     let j: u64 = 2
     while j < r.nodes[0].after {
         if !r.nodes[j].list {
@@ -253,14 +254,72 @@ priv fn area_of(text: str, numbered: Map<str, str>) -> Area fails { Unsupported 
             }
             if p.layer == 0 && !z.layers.is_empty() { p.layer = z.layers[0] }
             z.pours.push(move p)
-        } else if h == "custom_property" { z.custom.push((word(r, j, 0), word(r, j, 1))) }
+        } else if h == "fill_segments" { lines = j }
+        else if h == "custom_property" { z.custom.push((word(r, j, 0), word(r, j, 1))) }
         else if h == "filled_areas_thickness" { z.filled_areas_thickness = if yes_word(r, j) { 1 } else { 2 } }
         else { fail Unsupported { what: "($h ...) in a zone" } }
         j = r.nodes[j].after
     }
+    if lines != 0 && z.pours.is_empty() { pour_lines(r, lines, mut z) } else if is_penned(z, version) { pen_pours(mut z) }
     z.layers = ordered(z.layers.clone())
     if z.rule || !on_copper(z) { z.net = "" }
     z
+}
+
+/// Whether the copper of a zone of a board of `version` was drawn with a pen around it, 0 for a board of today.
+priv fn is_penned(z: Area, version: i64) -> bool {
+    version > 0 && version < 20250210 && z.filled_areas_thickness != 2 && !z.rule && z.least > 0 && !z.pours.is_empty()
+}
+
+/// Widens the copper by that pen, layer by layer.
+priv fn pen_pours(mut z: Area) {
+    let old = std.mem.replace(mut z.pours, [])
+    let layers: Vec<u64> = []
+    for p in old { if !layers.contains(p.layer) { layers.push(p.layer) } }
+    for layer in layers {
+        let all = kicad_plot.PolySet.new()
+        for p in old { if p.layer == layer { let ring: Vec<kicad_plot.P> = []; for c in p.ring { ring.push(kicad_plot.P { x: c.a.x, y: c.a.y }) }; all.add(ring) } }
+        for poly in all.penned(z.least).polys {
+            let ring: Vec<Corner> = []
+            for q in poly[0] { let at = Pos { x: q.x, y: q.y }; ring.push(Corner { arc: false, a: at, mid: at, end: at }) }
+            z.pours.push(Pour { layer, ring, island: false })
+        }
+    }
+}
+
+priv fn same_pours(a: [Pour], b: [Pour]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].layer != b[i].layer || a[i].ring.len() != b[i].ring.len() { return false }
+        for k in 0..a[i].ring.len() { if a[i].ring[k].arc != b[i].ring[k].arc || !same_spot(a[i].ring[k].a, b[i].ring[k].a) { return false } }
+    }
+    true
+}
+
+/// Boards from before KiCad 6 may be filled with lines side by side. KiCad makes one area of them on the zone's first layer.
+priv fn pour_lines(r: Reader, list: u64, mut z: Area) {
+    let whole = kicad_plot.PolySet.new()
+    let k = list + 2
+    while k < r.nodes[list].after {
+        let run = if r.nodes[k].list { ring_of(r, k) } else { [] }
+        if !run.is_empty() {
+            let one = kicad_plot.PolySet.new()
+            let (a, e) = (run[0].a, run[run.len() - 1].a)
+            one.oval(kicad_plot.P { x: a.x, y: a.y }, kicad_plot.P { x: e.x, y: e.y }, z.least, 5000, 0, true)
+            whole = whole.with(.Union, one)
+        }
+        k = r.nodes[k].after
+    }
+    let layer = if z.layers.is_empty() { 0 } else { ordered(z.layers.clone())[0] }
+    for poly in whole.polys {
+        let rings: Vec<Vec<Corner>> = []
+        for path in poly {
+            let ring: Vec<Corner> = []
+            for q in path { let at = Pos { x: q.x, y: q.y }; ring.push(Corner { arc: false, a: at, mid: at, end: at }) }
+            rings.push(move ring)
+        }
+        if !rings.is_empty() { z.pours.push(Pour { layer, ring: rings[0].clone(), island: false, holes: rings[1..rings.len()].to_vec() }) }
+    }
 }
 
 priv fn read_fill(r: Reader, list: u64, mut z: Area) fails { Unsupported } {
@@ -474,8 +533,8 @@ priv fn put_polygon(mut o: std.bytes.Bytes, num: u64, outline: [Corner], holes: 
 
 /// The message for a zone of a board with the layers `board`. Empty for a zone
 /// without an outline, which KiCad drops when it reads the file.
-pub fn zone_to_proto(text: str, id: str, parent: str, board: [u64], numbered: Map<str, str>) -> std.bytes.Bytes fails { Unsupported } {
-    let z = area_of(text, numbered)?
+pub fn zone_to_proto(text: str, id: str, parent: str, board: [u64], numbered: Map<str, str>, version: i64 = 0) -> std.bytes.Bytes fails { Unsupported } {
+    let z = area_of(text, numbered, version)?
     if bare_zone(z) { return std.bytes.Bytes.new() }
     trim_layers(mut z, board)
     area_message(z, id, parent)
@@ -513,7 +572,7 @@ priv fn placed_zones(d: Open) -> Vec<(str, std.bytes.Bytes, u64)> fails { Unsupp
         let n = nodes[i]
         i = n.after
         if !n.list || !text[n.start..n.end].starts_with("(zone") { continue }
-        let z = area_of(text[n.start..n.end].clone(), d.numbered)?
+        let z = area_of(text[n.start..n.end].clone(), d.numbered, d.version)?
         if !z.id.is_empty() { named += 1 }
         if !z.id.is_empty() || z.teardrop < 3 || bare_zone(z) { continue }
         let key = "teardrop:${layer_text(z.layers[0])}"
@@ -611,7 +670,7 @@ priv fn area_message(z: Area, id: str, parent: str) -> std.bytes.Bytes {
     for p in z.pours { held.push(p.layer) }
     for n in ordered(move held) {
         let shapes = std.bytes.Bytes.new()
-        for p in z.pours { if p.layer == n { put_polygon(mut shapes, 1, p.ring, []) } }
+        for p in z.pours { if p.layer == n { put_polygon(mut shapes, 1, p.ring, p.holes) } }
         let m = std.bytes.Bytes.new()
         put_uint(mut m, 1, n)
         put_message(mut m, 2, shapes)
@@ -807,10 +866,19 @@ priv fn take_pours(mut z: Area, b: [u8]) fails { Unsupported } {
 
 /// File text of a zone after an UpdateItems message. A message that changes
 /// nothing gives the text back as it was, whatever its layout.
-pub fn zone_apply_proto(old: str, msg: [u8], board: [u64], numbered: Map<str, str>) -> str fails { Unsupported } {
+pub fn zone_apply_proto(old: str, msg: [u8], board: [u64], numbered: Map<str, str>, version: i64 = 0) -> str fails { Unsupported } {
     let z = area_of(old, numbered)?
     let before = area_text(z, board, numbered)?
+    let drawn = z.pours.clone()
+    let pen = z.least
+    let penned = is_penned(z, version)
+    if penned { pen_pours(mut z) }
+    let shown = z.pours.clone()
     take(mut z, msg)?
+    if penned {
+        // The same copper stays as the file draws it. Other copper, or another pen, is written as it is.
+        if z.least == pen && same_pours(z.pours, shown) { z.pours = move drawn } else if !z.pours.is_empty() { z.filled_areas_thickness = 2 }
+    }
     let now = area_text(z, board, numbered)?
     if now == before { old.clone() } else { now }
 }
@@ -883,6 +951,28 @@ test "KiCad 9 zone edits preserve filled_areas_thickness no, emit fill yes, and 
     let z_yes = z_stroked.replace("(min_thickness 0.25)", "(min_thickness 0.25) (filled_areas_thickness yes)")
     let out_y = zone_apply_proto(z_yes, upd_s.view_of(), [F_CU, B_CU], numbered)?
     assert out_y.contains("(filled_areas_thickness yes)")
+}
+
+test "copper of old boards is shown with its pen and written back without" {
+    let old = r#"(zone (net 1) (net_name "GND") (layer "B.Cu") (tstamp 5506BD88)
+      (hatch edge 0.5) (connect_pads (clearance 0.25)) (min_thickness 0.25)
+      (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.35))
+      (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+      (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))))"#
+    let numbered: Map<str, str> = Map.new()
+    numbered.insert("1", "GND")
+    let id = "00000000-0000-0000-0000-00005506bd88"
+    let z = area_of(old, numbered, 20171130)?
+    let left = z.pours[0].ring[0].a.x
+    for c in z.pours[0].ring { if c.a.x < left { left = c.a.x } }
+    assert z.pours.len() == 1 && z.pours[0].ring.len() > 8 && left == 875000
+    assert area_of(old, numbered)?.pours[0].ring.len() == 4
+    let sent = std.bytes.Bytes.new()
+    sent.push_bytes(zone_to_proto(old, id, "b", [F_CU, B_CU], numbered, 20171130)?.view_of())
+    put_uint(mut sent, 8, 77)
+    let now = zone_apply_proto(old, sent.view_of(), [F_CU, B_CU], numbered, 20171130)?
+    assert now.contains("(priority 77)") && !now.contains("filled_areas_thickness")
+    assert area_of(now, numbered)?.pours[0].ring.len() == 4
 }
 
 test "zone layer records do not restore a cleared fill" {
