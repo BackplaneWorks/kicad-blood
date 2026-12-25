@@ -146,10 +146,16 @@ fn axis(at: pcbnew.assembly.Pose, v: pcbnew.assembly.Vec3) -> [f64; 3] {
 
 // The placed solids of an instance as a mesh.
 fn placed_solid(step: str, at: pcbnew.assembly.Pose) -> kicad_cli.step.Solid needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    mesh_solid(step, at) ?? kicad_cli.step.solid([])
+}
+
+// No triangles means meshing failed, distinct from an inconclusive contact
+// between two valid meshes. Keep the configured companion available for both.
+priv fn mesh_solid(step: str, at: pcbnew.assembly.Pose) -> Option<kicad_cli.step.Solid> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let seed = std.sys.Fs.temp_seed("asm")
     let dir = kicad_cli.paths.join(tmp, "blood-asm-${seed.0}-${seed.1}")
-    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return kicad_cli.step.solid([]) }
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return .None }
     let path = "$dir/board.step"
     let xyz: Vec<f64> = []
     if (try kicad_cli.paths.put_bytes(path, std.bytes.of_str(step))).ok().is_some() {
@@ -166,7 +172,8 @@ fn placed_solid(step: str, at: pcbnew.assembly.Pose) -> kicad_cli.step.Solid nee
         }
     }
     std.sys.Fs.remove_tree(dir) ?? ()
-    kicad_cli.step.solid(xyz)
+    if xyz.is_empty() { return .None }
+    .Some(kicad_cli.step.solid(xyz))
 }
 
 fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pcbnew.mb.Bad } {
@@ -218,7 +225,16 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
         }
         if bad is .Some(why) { trouble = "$why\n" } else if !gone.is_empty() { trouble = "missing source: $gone\n" } else {
             let solids: Vec<kicad_cli.step.Solid> = []
-            for i in 0..steps.len() { solids.push(placed_solid(steps[i], places[i])) }
+            if steps.len() > 1 {
+                for i in 0..steps.len() {
+                    let .Some(mesh) = mesh_solid(steps[i], places[i]) else {
+                        if std.sys.Env.var("BLOOD_KICAD_BRIDGE").is_some() { return .None }
+                        std.sys.Stdio.eprintln("error: multiboard export-step: cannot check collisions for ${a.instances[i].id}. No mesh from backplane-step2glb. Check that it is installed or set BACKPLANE_STEP2GLB to the executable.")
+                        return .Some(FAILED)
+                    }
+                    solids.push(move mesh)
+                }
+            }
             for i in 0..solids.len() {
                 for j in i + 1..solids.len() {
                     match kicad_cli.step.touching(solids[i], solids[j]) {

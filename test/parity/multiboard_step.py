@@ -92,12 +92,26 @@ def compare(mine, reader, root, name):
     return name, wrong, left, theirs
 
 
+def missing_helper(mine, root):
+    """A failed collision check must not publish a STEP file or report success."""
+    env = dict(ENV, BACKPLANE_STEP2GLB=str(root / "absent-helper"), BLOOD_KICAD_NO_BRIDGE="1")
+    env.pop("BLOOD_KICAD_BRIDGE", None)
+    sample = ROOT / "examples/multiboard_sample/system.kicad_mbasm"
+    output = root / "unchecked.step"
+    for extra in ([], ["-o", str(output)]):
+        r = subprocess.run([mine, "multiboard", "export-step", "--check-collisions", *extra, sample],
+                           env=env, capture_output=True, text=True, timeout=100)
+        assert r.returncode == 2 and "backplane-step2glb" in r.stderr and "BACKPLANE_STEP2GLB" in r.stderr, r
+        assert not r.stdout and not output.exists(), r
+
+
 def main():
     mine = str(Path(sys.argv[1]).resolve())
     project = next(p / DEMO for p in (ROOT / ".ref/Backplane_KiCad", ROOT.parents[1] / ".ref/Backplane_KiCad", Path(os.environ.get("KICAD_REF", "/nonexistent"))) if (p / DEMO).is_dir())
     names = sys.argv[2:] or list(ASSEMBLIES)
     with tempfile.TemporaryDirectory(prefix="mbstep-") as scratch:
         root = Path(scratch)
+        missing_helper(mine, root)
         reader = root / "verify"
         subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-isystem", os.getenv("OCCT_INCLUDE", "/usr/include/opencascade"), HERE.parent / "step/verify.cpp", "-o", reader,
                         "-lTKDESTEP", "-lTKXSBase", "-lTKTopAlgo", "-lTKBRep", "-lTKG3d", "-lTKMath", "-lTKernel"], check=True)
