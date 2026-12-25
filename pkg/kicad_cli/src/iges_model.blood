@@ -392,6 +392,31 @@ priv fn IgesReader.turned_simply(mut q: IgesReader, m: Put, pointer: u64, from: 
     .None
 }
 
+/// For straight generators, equal arc length and equal parameter both
+/// interpolate linearly. Put the corners in boundary order, with U along
+/// the first generator and V across the rulings.
+priv fn IgesReader.ruled_corners(q: IgesReader, own: Put, e: Entity) -> [[f64; 3]; 4] fails { NotIges } {
+    let a = q.at(e.count(0))?
+    let b = q.at(e.count(1))?
+    if a.kind != 110 || b.kind != 110 || a.form != 0 || b.form != 0 || e.count(2) > 1 || e.form > 1 {
+        fail NotIges { why: "a ruled surface without two finite lines" }
+    }
+    let u = q.put(own, a)?
+    let v = q.put(own, b)?
+    let start: u64 = if e.count(2) == 1 { 3 } else { 0 }
+    let corners = [u.spot(a.three(0)), u.spot(a.three(3)), v.spot(b.three(3 - start)), v.spot(b.three(start))]
+    // Reject a folded-over quadrilateral. A bilinear patch's normal
+    // varies linearly, so check the projection at all four corners.
+    let normal = cross3(plus(corners[2], corners[0], -1.0), plus(corners[3], corners[1], -1.0))
+    for i in 0..4 {
+        let next = plus(corners[(i + 1) % 4], corners[i], -1.0)
+        let prev = plus(corners[(i + 3) % 4], corners[i], -1.0)
+        if dot3(normal, cross3(next, prev)) <= 0.0 { fail NotIges { why: "a folded ruled surface" } }
+        if far3(corners[i], corners[(i + 1) % 4]) <= 1e-9 { fail NotIges { why: "a collapsed ruled surface" } }
+    }
+    corners
+}
+
 /// A surface, and whether it looks the other way than the file has it.
 priv fn IgesReader.surface(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool) fails { NotIges } {
     let e = q.at(pointer)?
@@ -422,6 +447,12 @@ priv fn IgesReader.surface(mut q: IgesReader, m: Put, pointer: u64) -> (u64, boo
             else if ball { q.say("SPHERICAL_SURFACE('',#$f,${real(e.num(1) * k)})") }
             else { q.say("TOROIDAL_SURFACE('',#$f,${real(e.num(2) * k)},${real(e.num(3) * k)})") }
         return (id, false)
+    }
+    if e.kind == 118 {
+        let c = q.ruled_corners(own, e)?
+        let first = listed([q.spot(c[0]), q.spot(c[3])])
+        let last = listed([q.spot(c[1]), q.spot(c[2])])
+        return (q.say("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,(($first),($last)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"), false)
     }
     if e.kind == 120 {
         let axis = q.at(e.count(0))?
@@ -547,17 +578,31 @@ priv fn IgesReader.on_surface(mut q: IgesReader, m: Put, pointer: u64) -> Vec<St
     q.strands(own, e.count(3))?
 }
 
-priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity) fails { NotIges } {
+priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity, pointer: u64) fails { NotIges } {
     let own = q.put(m, e)?
     let kept = Alone {}
     let bounds: Vec<u64> = []
     let (surface, flipped) = (0u64, false)
-    if e.kind == 144 {
-        let (id, other) = q.surface(own, e.count(0))?
+    if e.kind == 144 || e.kind == 118 {
+        let bare = e.kind == 118
+        let parent = if bare { m } else { own }
+        let base = if bare { pointer } else { e.count(0) }
+        let (id, other) = q.surface(parent, base)?
         surface = id
         flipped = other
-        if e.count(1) == 0 { fail NotIges { why: "a surface without an outline" } }
-        for i in 0..e.count(2) + 1 {
+        let natural = bare || e.count(1) == 0
+        if natural {
+            let ruled = q.at(base)?
+            if ruled.kind != 118 { fail NotIges { why: "a surface without an outline" } }
+            let c = q.ruled_corners(q.put(parent, ruled)?, ruled)?
+            let edges: Vec<Strand> = []
+            for i in 0..4 { edges.push(q.straight(c[i], c[(i + 1) % 4])) }
+            let ring = q.loop_of(edges, mut kept)?
+            bounds.push(q.say("FACE_OUTER_BOUND('',#$ring,.T.)"))
+        }
+        let first: u64 = if natural { 1 } else { 0 }
+        let holes: u64 = if bare { 0 } else { e.count(2) }
+        for i in first..holes + 1 {
             let line = q.on_surface(own, e.count(3 + i))?
             let ring = q.loop_of(line, mut kept)?
             bounds.push(q.say("${if i == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$ring,.T.)"))
@@ -746,7 +791,7 @@ priv fn IgesReader.color_of(q: IgesReader, e: Entity) -> Option<[f64; 3]> {
 priv fn IgesReader.take(mut q: IgesReader, m: Put, pointer: u64, depth: u64) fails { NotIges } {
     let e = q.at(pointer)?
     if depth > 32 { fail NotIges { why: "a part inside itself" } }
-    if e.kind == 144 || e.kind == 143 { return q.face_alone(m, e)? }
+    if e.kind == 144 || e.kind == 143 || e.kind == 118 { return q.face_alone(m, e, pointer)? }
     if e.kind == 402 && (e.form == 1 || e.form == 7 || e.form == 14 || e.form == 15) {
         let own = q.put(m, e)?
         for i in 1..e.count(0) + 1 { q.take(own, e.count(i), depth + 1)? }
@@ -789,6 +834,8 @@ pub fn iges_step(text: str, name: str) -> str fails { NotIges } {
     // What others are made of comes with them.
     let used: Set<u64> = Set.new()
     for e in q.all {
+        if e.kind == 144 || e.kind == 510 { used.insert(e.count(0)) }
+        if e.kind == 143 { used.insert(e.count(1)) }
         let from: u64 = if e.kind == 402 { 1 } else if e.kind == 308 { 3 } else { 0 }
         let n = if e.kind == 402 { e.count(0) } else if e.kind == 308 { e.count(2) } else if e.kind == 430 || e.kind == 186 { 1 } else { 0 }
         for i in from..from + n { used.insert(e.count(i)) }
@@ -922,4 +969,38 @@ test "IGES periodic seams take circular rims only from unique neighbours" {
         if torus { assert out.split("=FACE_BOUND(").len() == (if duplicate { 1 } else { 2 }) }
         else { assert out.split("=ORIENTED_EDGE(").len() == (if duplicate { 6 } else { 7 }) }
     } }
+}
+
+test "IGES ruled faces join corresponding line ends and use a natural trim only once" {
+    let reference = ""
+    for reverse in [false, true] {
+        let second = if reverse { "110,1.,2.,1.,0.,2.,0.;" } else { "110,0.,2.,0.,1.,2.,1.;" }
+        let surface = if reverse { "118,3,5,1,0;" } else { "118,3,5,0,0;" }
+        let all: Vec<(u64, u64, str)> = [(118, if reverse { 1 } else { 0 }, surface), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, second)]
+        for wrapped in [false, true] {
+            if wrapped { all.push((144, 0, "144,1,0,0,0;")) }
+            let out = iges_step(told_iges(all), "patch") catch { NotIges { why } => { assert why == ""; "" } }
+            assert out.split("=ADVANCED_FACE(").len() == 2
+            assert out.contains("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,")
+            if reference == "" { reference = out.clone() }
+            assert out == reference
+            let brep = step_brep(out) catch { NotDrawn { why } => { assert why == ""; "" } }
+            assert brep.contains("\nSurfaces 1\n") && brep.contains("\nCurves 4\n")
+        }
+    }
+}
+
+test "IGES explicit outline trims a ruled patch instead of also drawing the whole patch" {
+    let text = told_iges([
+        (144, 0, "144,3,1,0,5;"), (118, 0, "118,15,17,0,1;"), (142, 0, "142,0,3,0,7,2;")
+        (102, 0, "102,3,9,11,13;"), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, "110,1.,0.,0.,0.,1.,0.;")
+        (110, 0, "110,0.,1.,0.,0.,0.,0.;"), (110, 0, "110,0.,0.,0.,2.,0.,0.;"), (110, 0, "110,0.,2.,0.,2.,2.,0.;")
+    ])
+    let out = iges_step(text, "triangle") catch { NotIges { why } => { assert why == ""; "" } }
+    assert out.split("=ADVANCED_FACE(").len() == 2
+    let brep = step_brep(out) catch { NotDrawn { why } => { assert why == ""; "" } }
+    assert brep.contains("\nCurves 3\n")
+    let crossed = told_iges([(118, 0, "118,3,5,0,0;"), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, "110,1.,1.,0.,0.,1.,0.;")])
+    let error = iges_step(crossed, "crossed") catch { NotIges { why } => why }
+    assert error == "a folded ruled surface"
 }
