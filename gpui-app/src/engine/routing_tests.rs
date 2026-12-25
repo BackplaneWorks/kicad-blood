@@ -203,3 +203,31 @@ fn route_loop_switch_preserves_the_original_track_when_off() {
     }
     panic!("no replaceable track found");
 }
+
+#[test]
+fn tracks_are_joined_where_the_grid_crosses_them() {
+    // Along the grid, at 45 degrees, and at an angle of its own.
+    assert_eq!(super::crossing([24., 14.], [20., 14.], [28., 14.]), Some([24., 14.]));
+    assert_eq!(super::crossing([24., 14.], [20., 14.02], [28., 14.02]), Some([24., 14.02]));
+    let p = super::crossing([24., 14.], [20., 10.1], [28., 18.1]).unwrap();
+    assert!(super::away(p, [23.95, 14.05]) < 1e-9, "{p:?}");
+    let p = super::crossing([24., 14.], [20., 13.], [28., 15.1]).unwrap();
+    assert!((p[1] - (13. + (p[0] - 20.) * 2.1 / 8.)).abs() < 1e-9 && super::away(p, [24., 14.]) < 0.06, "{p:?}");
+    // Beyond its ends there is nothing.
+    assert_eq!(super::crossing([40., 14.], [20., 14.], [28., 14.]), None);
+}
+
+/// The mouse a little off the grid, on the middle of a track: the route runs straight there and ends on the grid.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_route_joins_a_track_on_the_grid() {
+    let path = std::env::temp_dir().join(format!("grid-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (segment (start 20 14) (end 28 14) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222201")) (segment (start 24 10) (end 22 8) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222202")))"#).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let lead = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], [24., 10.], [24., 14.], [24.0024, 14.03], true, Way::Walk, 0.2).unwrap();
+    assert_eq!((lead.points, lead.joined), (vec![[24., 14.]], true));
+    assert_eq!(doc.route_start_on([24.0024, 13.98], Some([24., 14.]), "F.Cu", 0.2).unwrap().at, [24., 14.]);
+    // An end of a track goes before the grid.
+    assert_eq!(doc.route_start_on([27.95, 14.], Some([27.5, 14.]), "F.Cu", 0.2).unwrap().at, [28., 14.]);
+}

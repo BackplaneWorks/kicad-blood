@@ -347,7 +347,7 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
-    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<Start, String>;
+    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> Result<Start, String>;
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> Result<Option<Held>, String>;
     fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String>;
     #[allow(clippy::too_many_arguments)]

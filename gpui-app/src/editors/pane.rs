@@ -207,8 +207,8 @@ impl Picker for Pick<'_> {
         ids.retain(|&id| self.allowed(id));
         ids
     }
-    fn route_start(&mut self, raw: XY, _: XY, layer: &str) -> Option<Start> {
-        match self.doc.route_start(raw, layer, self.tolerance) {
+    fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
+        match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
             Ok(start) => Some(start),
             Err(e) => {
                 self.error = Some(e);
