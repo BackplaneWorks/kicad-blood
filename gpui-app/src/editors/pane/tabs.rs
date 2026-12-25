@@ -121,12 +121,14 @@ impl KicadBloodPane {
             return false;
         }
         self.put_library(mode, found);
-        // Whoever goes elsewhere while an open library is read again is not taken back to it. It is read when
-        // it is shown the next time.
-        if self.loading.as_ref().is_some_and(|p| !is_file(p, path) && self.open_libraries().any(|l| is_file(&l.read(cx).doc.path, p))) {
+        true
+    }
+    /// Whoever goes elsewhere while an open library is read again is not taken back to it. It is read when its
+    /// tab is chosen the next time.
+    pub(super) fn drop_reread(&mut self, cx: &App) {
+        if self.loading.as_ref().is_some_and(|p| self.open_libraries().any(|l| is_file(&l.read(cx).doc.path, p))) {
             self.loading = None;
         }
-        true
     }
     /// The one that was shown stays open, with its changes and all that can be undone.
     fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
@@ -219,8 +221,15 @@ impl KicadBloodPane {
             self.say(gone);
         }
         if matches!(tab.mode, EditorMode::Symbol | EditorMode::Footprint) && !self.show_library(&tab.path, cx) {
-            // Written by someone else: it is read again.
+            // Written by someone else: it is read again. Its earlier reading is shown until then, so that keys
+            // go to the tab that was chosen.
             self.tabs.at = at;
+            let earlier = self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, &tab.path)).cloned();
+            if let Some(earlier) = earlier {
+                self.put_library(tab.mode, earlier);
+                self.enter(tab.mode, cx);
+                self.follow_library_tab(cx);
+            }
             return self.open(tab.path, None, cx);
         }
         self.enter(tab.mode, cx);
@@ -267,6 +276,10 @@ impl KicadBloodPane {
         self.tabs.all.remove(at);
         if let Some(path) = gone {
             self.tabs.shown.remove(&path);
+            // What is being read again for this tab does not bring it back.
+            if self.loading.as_ref().is_some_and(|p| is_file(p, &path)) {
+                self.loading = None;
+            }
             self.forget_library(&path, cx);
             self.parked_schematics.retain(|p, s| {
                 let stays = *p != path;

@@ -1775,6 +1775,7 @@ impl KicadBloodPane {
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
+        self.drop_reread(cx);
         self.refocus = true;
         self.studio_generation += 1;
         if mode != EditorMode::Viewer3D {
