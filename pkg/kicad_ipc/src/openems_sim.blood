@@ -177,8 +177,16 @@ priv fn ems_result(mut o: std.bytes.Bytes, r: pcbnew.ems.Outcome, elapsed: f64, 
 
 priv fn handle_openems(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, pcbnew.ems.Card } {
     let op = cut_dots(c.kind)
-    let file = text(part(body, 1), 4)
-    let .Some(i) = find_doc(s, DOC_PCB, file) else {
+    let spec = part(body, 1)
+    let file = text(spec, 4)
+    let found: Option<u64> = if uint(spec, 1) == DOC_PCB {
+        find_doc_spec(s, spec)
+    } else if uint(spec, 1) == 0 && !has(spec, 5) {
+        find_doc(s, DOC_PCB, file)
+    } else {
+        .None
+    }
+    let .Some(i) = found else {
         return if s.docs.any({ d => d.kind == DOC_PCB }) { refuse(BAD, "the requested document $file is not open") } else { unhandled(c.kind) }
     }
     if file.is_empty() { return refuse(BAD, "the requested document  is not open") }
@@ -363,7 +371,7 @@ priv fn resolve_sch_doc(s: Server, body: [u8]) -> Option<u64> {
         return find_doc(s, DOC_SCH, "")
     }
     if uint(spec, 1) != DOC_SCH { return .None }
-    find_doc(s, DOC_SCH, text(spec, 4))
+    find_doc_spec(s, spec)
 }
 
 priv fn handle_sim(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
@@ -426,4 +434,41 @@ pub fn dispatch_openems_sim(s: Server, c: Call, body: [u8]) -> Option<Reply> nee
         return .Some(handle_sim(s, c, body))
     }
     .None
+}
+
+test "project-qualified lookup isolates same-named boards and schematics in sim, routes, and backplane_meta" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        std.sys.Fs.make_dir_all("/p1") ?? ()
+        std.sys.Fs.make_dir_all("/p2") ?? ()
+        let pcb = "(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal)) (net 0 \"\"))"
+        let sch = "(kicad_sch (version 20250114) (uuid \"00000000-0000-4000-8000-000000000001\"))"
+        std.sys.Fs.write("/p1/main.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        std.sys.Fs.write("/p2/main.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        std.sys.Fs.write("/p1/main.kicad_sch", std.bytes.of_str(sch)) ?? ()
+        std.sys.Fs.write("/p2/main.kicad_sch", std.bytes.of_str(sch)) ?? ()
+
+        let s = server("")
+        assert preload(mut s, "/p1/main.kicad_pcb").is_none()
+        assert preload(mut s, "/p2/main.kicad_pcb").is_none()
+        assert preload(mut s, "/p1/main.kicad_sch").is_none()
+        assert preload(mut s, "/p2/main.kicad_sch").is_none()
+
+        let p2_pcb_req = std.bytes.Bytes.new()
+        put_message(mut p2_pcb_req, 1, specifier(s.docs[1], 2))
+        assert (resolve_board_path(s, p2_pcb_req.view_of(), 1) ?? "") == "/p2/main.kicad_pcb"
+
+        let p2_sch_req = std.bytes.Bytes.new()
+        put_message(mut p2_sch_req, 1, specifier(s.docs[3], 2))
+        let .Some(si) = resolve_sch_doc(s, p2_sch_req.view_of()) else { assert false; return }
+        assert s.docs[si].path == "/p2/main.kicad_sch"
+
+        // Stale project-qualified lookup after closing /p2 must not fall through to /p1
+        let close_call = Call { kind: "kiapi.common.commands.CloseDocument", client: "c", actor: "a", arrived: 0, now: 1 }
+        assert run_v1(mut s, close_call, p2_pcb_req.view_of()).code == OK
+        assert resolve_board_path(s, p2_pcb_req.view_of(), 1) is .None
+        let opt_call = Call { kind: "kiapi.backplane.OptimizeTracks", client: "c", actor: "a", arrived: 0, now: 2 }
+        assert dispatch_route(mut s, opt_call, p2_pcb_req.view_of()).code == BAD
+        let ems_call = Call { kind: "kiapi.backplane.openems.GetOpenEmsSettings", client: "c", actor: "a", arrived: 0, now: 3 }
+        assert handle_openems(s, ems_call, p2_pcb_req.view_of()).code == BAD
+    }
 }

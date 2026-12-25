@@ -30,8 +30,9 @@ wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
 - Selection, active layer and other editor state, as in `kicad-cli api-server`.
 - `plan.*`, `sim.*` and `embed.*` (`AS_UNHANDLED`).
 - Progress during a routing request. REQ/REP carries one reply, so the frames come back with the result.
-- Commands that read the saved files (`QueryStackupImpedance`, `SchGetHierarchy`, `SchQueryConnectivity`,
-  `SchExportNetlist`) answer `AS_BUSY` while the open document has unsaved changes.
+- Commands that read the saved files (`QueryStackupImpedance`, `SchGetHierarchy`, `SchQueryConnectivity`) answer
+  `AS_BUSY` while the open document has unsaved changes. `SchExportNetlist`, `SchRunErc` and `StartErcTask` work on the
+  whole design from its root sheet, with every open sheet as it is now.
 - Teardrops are not regenerated. Deleting a track drops the generated ones it touched, and undo brings them back.
   Moving or resizing a track leaves the old ones: refill in KiCad before fabrication.
 - `CommitRoute` keeps off every copper layer of a claimed area, also when the claim names one layer.

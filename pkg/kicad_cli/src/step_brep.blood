@@ -260,10 +260,13 @@ fn Skin.of(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) {
 }
 
 fn Skin.of_spline(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) {
+    let (near_by, found) = (std.f64.INFINITY, (0.0f64, 0.0f64))
     if near is .Some(n) {
         let (u, v) = s.of_spline_from(p, [n])
         // Over the end of a closed way it goes on at the other one, which only a new look finds.
-        if far3(s.at(u, v), p) < 1e-5 { return (u, v) }
+        near_by = far3(s.at(u, v), p)
+        found = (u, v)
+        if near_by < 1e-5 { return found }
     }
     // The three nearest of a net of spots, so that a fold does not lead astray.
     let starts: Vec<(f64, f64)> = []
@@ -277,7 +280,9 @@ fn Skin.of_spline(s: Skin, p: [f64; 3], near: Option<(f64, f64)>) -> (f64, f64) 
         taken.push(at)
         starts.push((s.seen[at].1, s.seen[at].2))
     }
-    s.of_spline_from(p, starts)
+    let other = s.of_spline_from(p, starts)
+    // Turns of a coil touch. An edge beside its surface stays with its own turn.
+    if near_by < 0.01 && near_by < far3(s.at(other.0, other.1), p) * 3.0 + 1e-5 { found } else { other }
 }
 
 fn Skin.of_spline_from(s: Skin, p: [f64; 3], starts: [(f64, f64)]) -> (f64, f64) {
@@ -386,16 +391,50 @@ fn Trail.text(t: Trail, by: (f64, f64)) -> str {
 /// The turn of a closed way nearest to another place on it.
 priv fn to_turn(x: f64, by: f64, turn: f64) -> f64 { if turn == 0.0 { x } else { x + turn * std.f64.round((by - x) / turn) } }
 
+/// The widest step between samples, against what they would be were all the same.
+priv fn unevenness(s: Skin, r: Rib, at: [(f64, f64)]) -> f64 {
+    let (most, sum) = (0.0f64, 0.0f64)
+    if r.a == r.b {
+        // One that ends in its own corner does so on its surface too.
+        let turns = s.turns()
+        let last = at[at.len() - 1]
+        if far3(s.at(at[0].0, at[0].1), s.at(last.0, last.1)) < 0.01 && std.f64.abs(to_turn(last.0, at[0].0, turns.0) - at[0].0) + std.f64.abs(to_turn(last.1, at[0].1, turns.1) - at[0].1) > 0.01 { return 1000.0 }
+    }
+    for i in 1..at.len() { let d = std.f64.abs(at[i].0 - at[i - 1].0) + std.f64.abs(at[i].1 - at[i - 1].1); sum += d; most = std.num.max(most, d) }
+    if sum == 0.0 { 0.0 } else { most * (at.len() - 1).to_f64() / sum }
+}
+
 priv fn trace(s: Skin, r: Rib, n: u64) -> Vec<(f64, f64)> {
+    let out = trace_from(s, r, n, 1, 1)
+    if s.kind != 9 { return out }
+    // Where turns of a coil touch the first sample may be on the wrong one.
+    let worst = unevenness(s, r, out)
+    if worst < 4.0 { return out }
+    for from in [n / 2, n / 4, n * 3 / 4, 1] {
+        let other = trace_from(s, r, n, from, 8)
+        let w = unevenness(s, r, other)
+        if w < worst * 0.7 { worst = w; out = other }
+    }
+    out
+}
+
+/// Samples of an edge on its surface, each looked for beside the one before it, from sample `begin` on both ways, over `fine` steps from one to the next.
+priv fn trace_from(s: Skin, r: Rib, n: u64, begin: u64, fine: u64) -> Vec<(f64, f64)> {
     let out: Vec<(f64, f64)> = Vec.filled(n + 1, (0.0, 0.0))
     let turns = s.turns()
     let step = (r.to - r.from) / n.to_f64()
-    let hint: Option<(f64, f64)> = .None
-    for i in 1..n {
-        let q = s.of(r.line.at(r.from + step * i.to_f64()), hint)
-        if i > 1 { q = (to_turn(q.0, out[i - 1].0, turns.0), to_turn(q.1, out[i - 1].1, turns.1)) }
-        out[i] = q
-        hint = .Some(q)
+    for k in 1..n {
+        let i = if k + begin <= n { k + begin - 1 } else { n - k }
+        let p = r.line.at(r.from + step * i.to_f64())
+        if i == begin { out[i] = s.of(p, .None); continue }
+        let by = if i > begin { out[i - 1] } else { out[i + 1] }
+        for j in 1..fine {
+            let back = step * (fine - j).to_f64() / fine.to_f64()
+            by = s.of(r.line.at(r.from + step * i.to_f64() + (if i > begin { -back } else { back })), .Some(by))
+        }
+        by = (to_turn(by.0, out[if i > begin { i - 1 } else { i + 1 }].0, turns.0), to_turn(by.1, out[if i > begin { i - 1 } else { i + 1 }].1, turns.1))
+        let q = s.of(p, .Some(by))
+        out[i] = (to_turn(q.0, by.0, turns.0), to_turn(q.1, by.1, turns.1))
     }
     for (i, near, t) in [(0u64, 1u64, r.from), (n, n - 1, r.to)] {
         let p = r.line.at(t)
@@ -555,6 +594,58 @@ fn Drawing.skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
     s
 }
 
+priv fn knot_counts(knots: [f64]) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    for t in knots { if !out.is_empty() && out[out.len() - 1].0 == t { out[out.len() - 1].1 += 1 } else { out.push((t, 1)) } }
+    out
+}
+
+/// A net of poles with its rows as columns. `wide` is how long a row is.
+priv fn turned_net(net: [[f64; 4]], wide: u64) -> Vec<[f64; 4]> {
+    let out: Vec<[f64; 4]> = []
+    for j in 0..wide { for i in 0..net.len() / wide { out.push(net[i * wide + j]) } }
+    out
+}
+
+/// Ends the rows of a net where its parameters end, for knots that go on past them. The shape stays. How many rows there are then.
+priv fn full_knots(mut net: Vec<[f64; 4]>, wide: u64, mut knots: Vec<f64>, d: u64) -> u64 {
+    let n = net.len() / wide
+    let (first, last) = (knots[d], knots[n])
+    if knots[0] == first && knots[n + d] == last || first >= last { return n }
+    for t in [first, last] {
+        while true {
+            let (k, times) = (0u64, 0u64)
+            for i in 0..knots.len() { if knots[i] <= t { k = i }; if knots[i] == t { times += 1 } }
+            if times >= d { break }
+            // One more knot at t, by the rule of Boehm.
+            let more: Vec<[f64; 4]> = []
+            for i in 0..n + 1 {
+                let a = if i + d <= k { 1.0f64 } else if i + times > k { 0.0 } else { (t - knots[i]) / (knots[i + d] - knots[i]) }
+                for j in 0..wide {
+                    let (p, q) = (net[std.num.min(i, n - 1) * wide + j], net[(if i == 0 { 0 } else { i - 1 }) * wide + j])
+                    more.push([p[0] * a + q[0] * (1.0 - a), p[1] * a + q[1] * (1.0 - a), p[2] * a + q[2] * (1.0 - a), p[3] * a + q[3] * (1.0 - a)])
+                }
+            }
+            net = more
+            knots.insert(k + 1, t) ?? ()
+            n += 1
+        }
+    }
+    let (from, times, to) = (0u64, 0u64, 0u64)
+    for i in 0..knots.len() {
+        if knots[i] < first { from = i + 1 }
+        if knots[i] == first { times += 1 }
+        if knots[i] < last { to = i + 1 }
+    }
+    let begin = from + std.num.min(times, d + 1) - d - 1
+    let kept: Vec<f64> = Vec.filled(d + 1, first)
+    for i in from + times..to { kept.push(knots[i]) }
+    for _ in 0..d + 1 { kept.push(last) }
+    net = net[begin * wide..to * wide].to_vec()
+    knots = kept
+    to - begin
+}
+
 fn Drawing.spline_skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
     let bad = NotDrawn { why: "a surface of an unknown kind" }
     let v = d.r.values_of(d.r.at.lookup(id) ?? fail bad)
@@ -587,9 +678,13 @@ fn Drawing.spline_skin(d: Drawing, id: u64) -> Skin fails { NotDrawn } {
     for j in 0..lists[0].len() { for _ in 0..lists[0][j].to_u64() { s.ku.push(lists[2][j]) } }
     for j in 0..lists[1].len() { for _ in 0..lists[1][j].to_u64() { s.kv.push(lists[3][j]) } }
     if s.du == 0 || s.dv == 0 || s.du > 25 || s.dv > 25 || s.ku.len() != s.nu + s.du + 1 || s.kv.len() != s.nv + s.dv + 1 { fail NotDrawn { why: "a spline whose knots don't fit" } }
-    for j in 0..lists[0].len() { s.rows.push((lists[2][j], lists[0][j].to_u64())) }
-    for j in 0..lists[1].len() { s.columns.push((lists[3][j], lists[1][j].to_u64())) }
     if !s.even { for j in 0..s.net.len() { let p = s.net[j]; s.net[j] = [p[0] * weights[j], p[1] * weights[j], p[2] * weights[j], weights[j]] } }
+    s.nu = full_knots(mut s.net, s.nv, mut s.ku, s.du)
+    let across = turned_net(s.net, s.nv)
+    s.nv = full_knots(mut across, s.nu, mut s.kv, s.dv)
+    s.net = turned_net(across, s.nu)
+    s.rows = knot_counts(s.ku)
+    s.columns = knot_counts(s.kv)
     let (cu, cv) = (std.num.min(s.nu * 3, 40), std.num.min(s.nv * 3, 40))
     let (u0, u1, v0, v1) = (s.ku[s.du], s.ku[s.nu], s.kv[s.dv], s.kv[s.nv])
     let (shut_u, shut_v) = (true, true)
@@ -670,11 +765,20 @@ fn Drawing.outline(mut d: Drawing, bound: u64) -> Vec<(u64, bool)> fails { NotDr
     }
     if !kept { out.reverse() }
     if !d.linked(out) { if d.relinked(out) is .Some(better) { out = better } }
+    // Where one edge is missing its two corners become one between them, as in KiCad.
+    let (gaps, wide) = (0u64, 0.001f64)
+    for i in 0..out.len() { if !d.meet(d.ends_of(out[i]).1, d.ends_of(out[(i + 1) % out.len()]).0) { gaps += 1 } }
+    if gaps == 1 && out.len() > 1 { wide = 0.5 }
     // Some files give every edge corners of its own.
     for i in 0..out.len() {
         let ((k, ahead), (l, onward)) = (out[i], out[(i + 1) % out.len()])
         let (p, q) = (d.root(if ahead { d.ribs[k].b } else { d.ribs[k].a }), d.root(if onward { d.ribs[l].a } else { d.ribs[l].b }))
-        if p != q && far3(d.spots[p].0, d.spots[q].0) < 0.001 {
+        let apart = far3(d.spots[p].0, d.spots[q].0)
+        if p != q && apart >= 0.001 && apart < wide {
+            let middle = times(plus(d.spots[p].0, d.spots[q].0, 1.0), 0.5)
+            d.spots[p] = (middle, std.num.max(d.spots[p].1, d.spots[q].1) + apart * 0.505)
+            d.joined.insert(q, p)
+        } else if p != q && apart < 0.001 {
             d.joined.insert(q, p)
             d.loosen(p, far3(d.spots[p].0, d.spots[q].0) * 1.01 + d.spots[q].1)
         }
@@ -724,6 +828,26 @@ fn Drawing.relinked(d: Drawing, steps: [(u64, bool)]) -> Option<Vec<(u64, bool)>
         if left.is_empty() && d.linked(out) { return .Some(out) }
     }
     .None
+}
+
+/// Outlines of a flat face that meet in a corner share it. It is a little wider, as a round one beside a straight one crosses it twice.
+fn Drawing.touching(mut d: Drawing, lists: [Vec<(u64, bool)>]) {
+    if lists.len() < 2 { return }
+    let seen: Map<(i64, i64, i64), (u64, u64)> = Map.new()
+    for i in 0..lists.len() { for step in lists[i] {
+        let k = d.root(d.ends_of(step).0)
+        let p = d.spots[k].0
+        let cell = ((p[0] * 1e5).to_i64(), (p[1] * 1e5).to_i64(), (p[2] * 1e5).to_i64())
+        let (there, other): (u64, u64) = (0, 0)
+        let found = false
+        for x in 0..27i64 {
+            if found { break }
+            if seen.lookup((cell.0 + x % 3 - 1, cell.1 + x / 3 % 3 - 1, cell.2 + x / 9 - 1)) is .Some((a, b)) { if a != i && far3(d.spots[d.root(b)].0, p) < 1e-6 { there = a; other = d.root(b); found = true } }
+        }
+        if !found { seen.insert(cell, (i, k)); continue }
+        if other != k { d.joined.insert(k, other) }
+        d.loosen(other, 2e-5)
+    } }
 }
 
 /// The corner that stands for this one.
@@ -780,7 +904,7 @@ fn Drawing.chained(mut d: Drawing, skin: Skin, steps: [(u64, bool)], same: bool)
                 if turns.1 > 0.0 { let n = std.f64.round(-gv / turns.1); out.wind = (out.wind.0, n.to_i64()); gv += n * turns.1 }
             }
             let gap = far3(skin.at(cur.0, cur.1), skin.at(cur.0 + gu, cur.1 + gv))
-            if gap > 0.05 { fail NotDrawn { why: "an outline that is open by $gu and $gv on a surface of kind ${skin.kind}" } }
+            if gap > std.num.max(0.05, d.spots[d.root(corner)].1 * 2.1) { fail NotDrawn { why: "an outline that is open by $gu and $gv on a surface of kind ${skin.kind}" } }
             if gap > 1e-7 { d.loosen(d.root(corner), gap * 1.01) }
             if closing { break }
         }
@@ -1061,14 +1185,23 @@ fn Drawing.panel(mut d: Drawing, id: u64) -> Option<Panel> fails { NotDrawn } {
         if !steps.is_empty() { lists.push(steps) }
     }
     if skin.kind == 1 {
+        d.touching(lists)
         for steps in lists {
             let ring: Vec<Pace> = []
             for (k, ahead) in steps {
                 let r = d.ribs[k].clone()
+                let high = 0.0f64
                 for i in 0..5u64 {
                     let p = r.line.at(r.from + (r.to - r.from) * i.to_f64() / 4.0)
                     let h = std.f64.abs(dot3(plus(p, skin.f.at, -1.0), skin.f.z)) * 1.1
                     if h > d.ribs[k].off { d.ribs[k].off = h }
+                    high = std.num.max(high, h)
+                }
+                // Open Cascade lays edges on a plane by itself, but not well those that stand off it.
+                if high > 1e-6 && r.line.kind != 1 {
+                    let uses = 0u64
+                    for other in lists { for step in other { if step.0 == k { uses += 1 } } }
+                    if uses == 1 { d.ribs[k].pictures = "${r.pictures}2  ${d.w.add_c2d(trail(skin, r).text((0.0, 0.0)))} $surface 0 ${r.from} ${r.to}\n" }
                 }
                 ring.push(Pace { rib: k, ahead })
             }
@@ -1123,12 +1256,11 @@ fn Drawing.panel(mut d: Drawing, id: u64) -> Option<Panel> fails { NotDrawn } {
         let (t, su, sv) = ways[wide][n].clone()
         let sign = if out.rings[wide][n].ahead { 1.0f64 } else { -1.0 }
         for q in 1..t.poles.len() { area += ((t.poles[q - 1].0 + su) * (t.poles[q].1 + sv) - (t.poles[q].0 + su) * (t.poles[q - 1].1 + sv)) * sign }
-        if out.rings[wide][n].tip is .Some((_x, _y, _z)) {
-            // It goes on to where the next one begins.
-            let (after, bu2, bv2) = ways[wide][(n + 1) % ways[wide].len()].clone()
-            let to = if out.rings[wide][(n + 1) % ways[wide].len()].ahead { after.start } else { after.end }
-            area += (t.start.0 + su) * (to.1 + bv2) - (to.0 + bu2) * (t.start.1 + sv)
-        }
+        // On to where the next one begins, which after a tip or in a wide corner is some way off.
+        let (after, bu2, bv2) = ways[wide][(n + 1) % ways[wide].len()].clone()
+        let to = if out.rings[wide][(n + 1) % ways[wide].len()].ahead { after.start } else { after.end }
+        let from = if out.rings[wide][n].ahead { t.end } else { t.start }
+        area += (from.0 + su) * (to.1 + bv2) - (to.0 + bu2) * (from.1 + sv)
     }
     let space = (boxes[wide][1] - boxes[wide][0]) * (boxes[wide][3] - boxes[wide][2])
     if (area > 0.0) != same && std.f64.abs(area) > space * 0.01 {

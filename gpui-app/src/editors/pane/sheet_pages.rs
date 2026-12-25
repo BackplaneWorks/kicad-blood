@@ -108,7 +108,7 @@ impl KicadBloodPane {
         let tree = HierarchyTree::read(&root, &mut |file| {
             let text = match open.iter().find(|(path, _)| is_file(file, path)) {
                 Some((_, text)) => text.clone(),
-                None => std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?,
+                None => crate::engine::text_of(file)?,
             };
             sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))
         })?;
@@ -129,6 +129,9 @@ impl KicadBloodPane {
             if edited {
                 let read = self.reread_tree();
                 self.say(read);
+                // The trees of the other panes follow.
+                self.group.sheets.set(self.group.sheets.get() + 1);
+                self.seen_tree = self.group.sheets.get();
             }
         }
         let counts: Vec<(PathBuf, usize, usize)> = self

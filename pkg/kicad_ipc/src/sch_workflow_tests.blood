@@ -131,3 +131,116 @@ test "sch_workflow AnnotateSchematic, SyncSheetPins, ErcRules, UpdateSymbolsFrom
         assert uint(urep.body.view_of(), 3) == 1
     }
 }
+
+priv fn sw_test_sheet(id: str, name: str, y: str) -> str {
+    "(sheet (at 30 $y) (size 20 15) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid \"$id\")
+    (property \"Sheetname\" \"$name\" (at 30 $y 0) (effects (font (size 1.27 1.27))))
+    (property \"Sheetfile\" \"parts/sub.kicad_sch\" (at 30 $y 0) (effects (font (size 1.27 1.27))))
+    (instances (project \"p\" (path \"/11111111-1111-4111-8111-111111111111\" (page \"2\")))))"
+}
+
+// A design of a root sheet and one sub-sheet file used twice, in a folder of its own, and the design's board.
+priv fn sw_test_design() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = "(symbol \"L:R\" (in_bom yes) (on_board yes)
+      (property \"Reference\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property \"Value\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"~\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27)))))))"
+    std.sys.Fs.make_dir_all("/d/parts")?
+    std.sys.Fs.write("/d/p.kicad_pro", std.bytes.of_str("{}\n"))?
+    std.sys.Fs.write("/d/p.kicad_pcb", std.bytes.of_str("(kicad_pcb (version 20241229) (generator \"pcbnew\") (net 0 \"\"))\n"))?
+    std.sys.Fs.write("/d/p.kicad_sch", std.bytes.of_str("(kicad_sch (version 20250114) (generator \"eeschema\") (generator_version \"9.0\") (uuid \"11111111-1111-4111-8111-111111111111\") (paper \"A4\") (lib_symbols)
+  ${sw_test_sheet("33333333-3333-4333-8333-333333333333", "One", "40")}
+  ${sw_test_sheet("33333333-3333-4333-8333-333333333334", "Two", "80")}
+  (sheet_instances (path \"/\" (page \"1\"))))
+"))?
+    std.sys.Fs.write("/d/parts/sub.kicad_sch", std.bytes.of_str("(kicad_sch (version 20250114) (generator \"eeschema\") (generator_version \"9.0\") (uuid \"22222222-2222-4222-8222-222222222222\") (paper \"A4\") (lib_symbols $r)
+  (symbol (lib_id \"L:R\") (at 50 50 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"44444444-4444-4444-8444-444444444444\")
+    (property \"Reference\" \"R?\" (at 50 50 0) (effects (font (size 1.27 1.27))))
+    (property \"Value\" \"10k\" (at 50 52 0) (effects (font (size 1.27 1.27))))
+    (instances (project \"p\"
+      (path \"/11111111-1111-4111-8111-111111111111/33333333-3333-4333-8333-333333333333\" (reference \"R?\") (unit 1))
+      (path \"/11111111-1111-4111-8111-111111111111/33333333-3333-4333-8333-333333333334\" (reference \"R?\") (unit 1))))))
+"))?
+}
+
+priv fn sw_test_project(kind: u64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    put_uint(mut d, 1, kind)
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, "p")
+    put_text(mut p, 2, "/d/")
+    put_message(mut d, 5, p)
+    d
+}
+
+test "commands on a design start from its root sheet when only a sub-sheet is open" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        sw_test_design()?
+        let s = server("human")
+        s.docs.push(open_doc(DOC_SCH, "/d/parts/sub.kicad_sch")?)
+        let before = std.sys.Fs.read_text("/d/parts/sub.kicad_sch")?
+
+        // Both uses of the sheet are numbered, though only its file was open. Nothing is saved.
+        let areq = std.bytes.Bytes.new()
+        put_message(mut areq, 1, sw_test_project(DOC_SCH))
+        let .Some(arep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.AnnotateSchematic"), areq.view_of()) else { assert false; return }
+        assert arep.code == OK
+        assert uint(arep.body.view_of(), 3) == 2
+        assert s.docs.len() == 2
+        assert modified(s.docs[0])
+        assert std.sys.Fs.read_text("/d/parts/sub.kicad_sch")? == before
+
+        // The rules are the project's, not a new project's named after the sheet.
+        let wreq = std.bytes.Bytes.new()
+        put_message(mut wreq, 1, sw_test_project(DOC_SCH))
+        let sv = std.bytes.Bytes.new()
+        put_int(mut sv, 1, 3)
+        put_int(mut sv, 2, 1)
+        put_message(mut wreq, 2, sv)
+        let .Some(wrep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.SetSchematicErcRules"), wreq.view_of()) else { assert false; return }
+        assert wrep.code == OK
+        assert std.sys.Fs.read_text("/d/p.kicad_pro")?.contains("pin_not_connected")
+        assert !std.sys.Fs.exists("/d/parts/sub.kicad_pro")?
+    }
+}
+
+test "changes to a sheet that isn't open wait for a save" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        sw_test_design()?
+        let s = server("human")
+        s.docs.push(open_doc(DOC_SCH, "/d/p.kicad_sch")?)
+        let before = std.sys.Fs.read_text("/d/parts/sub.kicad_sch")?
+        let areq = std.bytes.Bytes.new()
+        put_message(mut areq, 1, sw_test_project(DOC_SCH))
+        let .Some(arep) = dispatch_sch_workflow(mut s, sw_test_call("kiapi.backplane.AnnotateSchematic"), areq.view_of()) else { assert false; return }
+        assert arep.code == OK
+        assert std.sys.Fs.read_text("/d/parts/sub.kicad_sch")? == before
+        assert save_schematic_target(mut s, 0, sw_test_project(DOC_SCH).view_of()).code == OK
+        let after = std.sys.Fs.read_text("/d/parts/sub.kicad_sch")?
+        // KiCad starts after the first number.
+        assert after.contains("(reference \"R2\")") && after.contains("(reference \"R3\")")
+    }
+}
+
+test "a board finds its schematic with several of its sheets open, or only a sub-sheet" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Fixed } {
+        sw_test_design()?
+        let s = server("human")
+        let board = sw_test_project(DOC_PCB)
+        let sheet = sw_test_project(DOC_SCH)
+        s.docs.push(open_doc(DOC_PCB, "/d/p.kicad_pcb")?)
+        s.docs.push(open_doc(DOC_SCH, "/d/parts/sub.kicad_sch")?)
+        for forward in [true, false] {
+            match annot_pair(mut s, board.view_of(), sheet.view_of(), forward, sw_test_call("test")) {
+                .Ok(p) => { assert p.0 == 0; assert s.docs[p.1].path == "/d/p.kicad_sch" }
+                .Err(e) => assert false
+            }
+            assert s.docs.len() == 3
+        }
+        // Another design in the same folder is not this board's.
+        std.sys.Fs.write("/d/other.kicad_pro", std.bytes.of_str("{}\n"))?
+        std.sys.Fs.write("/d/other.kicad_sch", std.bytes.of_str("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"55555555-1111-4111-8111-111111111111\") (paper \"A4\") (lib_symbols))\n"))?
+        s.docs.push(open_doc(DOC_SCH, "/d/other.kicad_sch")?)
+        assert annot_pair(mut s, board.view_of(), sheet.view_of(), true, sw_test_call("test")).is_ok()
+    }
+}

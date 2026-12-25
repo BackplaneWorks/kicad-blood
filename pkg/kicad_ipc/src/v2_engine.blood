@@ -128,7 +128,7 @@ priv fn library_input(input: str, v: std.json.Value, home: Option<eeschema.erc.L
     with_fields(input, fields)
 }
 
-priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value, home: Option<eeschema.erc.LibraryHome>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn engine(s: Server, d: Open, c: Call, rpc: str, input: str, v: std.json.Value, home: Option<eeschema.erc.LibraryHome>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let out: Option<str> = .None
     let path = std.json.encode(d.path)
     if rpc == "QueryNetPoursAndIslands" {
@@ -156,17 +156,22 @@ priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value, home: 
         return answer(c, out ?? "null")
     }
     if rpc == "SchRunErc" || rpc == "StreamIncrementalErc" {
-        let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
-        let full = with_fields(library_input(input, v, home, false), "\"path\":$path,\"texts\":{$path:${std.json.encode(now)}}")
+        let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(r) => return move r }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        for k in texts.keys_view() { if texts.get_view(k) is .Some(t) { w.field_str(k, t) } }
+        w.end_object()
+        let full = with_fields(library_input(input, v, home, false), "\"path\":${std.json.encode(design_root(d, texts))},\"texts\":${w.finish()}")
         out = eeschema.erc.dispatch(rpc, full) catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
         return answer(c, out ?? "null")
     }
-    if modified(d) { return refuse(BUSY, "$rpc reads the saved files, and this document has unsaved changes; save it first") }
     if rpc == "SchExportNetlist" {
         let selected = home ?? kicad_cli.erc.library_home()
-        let said = kicad_cli.netlist.netlist_reply_with_home(d.path, Map.new(), selected) catch { eeschema.erc.BadSheet { file, .. } => return refuse(BAD, "$file cannot be read") }
+        let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(r) => return move r }
+        let said = kicad_cli.netlist.netlist_reply_with_home(design_root(d, texts), texts, selected) catch { eeschema.erc.BadSheet { file, .. } => return refuse(BAD, "$file cannot be read") }
         return answer(c, "{$said}")
     }
+    if modified(d) { return refuse(BUSY, "$rpc reads the saved files, and this document has unsaved changes; save it first") }
     let full = with_fields(input, "\"path\":$path,\"pcb\":$path,\"schematic\":$path")
     out = try {
         if rpc == "QueryStackupImpedance" { pcbnew.stackup.dispatch(rpc, full)? }

@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -1027,6 +1027,232 @@ pub fn world_transform_rows(inst: &MbInstance) -> [[f64; 4]; 4] {
     ]
 }
 
+fn rotate_vec3(v: [f64; 3], deg: [f64; 3]) -> [f64; 3] {
+    let (sx, cx) = deg[0].to_radians().sin_cos();
+    let y1 = v[1] * cx - v[2] * sx;
+    let z1 = v[1] * sx + v[2] * cx;
+    let (sy, cy) = deg[1].to_radians().sin_cos();
+    let x2 = v[0] * cy + z1 * sy;
+    let z2 = -v[0] * sy + z1 * cy;
+    let (sz, cz) = deg[2].to_radians().sin_cos();
+    [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2]
+}
+
+fn euler_from_basis(ex: [f64; 3], ey: [f64; 3], ez: [f64; 3]) -> [f64; 3] {
+    let cy = (ex[0] * ex[0] + ex[1] * ex[1]).sqrt();
+    let ry = (-ex[2]).atan2(cy);
+    if cy >= 1e-10 {
+        let rx = ey[2].atan2(ez[2]);
+        let rz = ex[1].atan2(ex[0]);
+        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+    } else {
+        let rx = (-ez[1]).atan2(ey[1]);
+        [rx.to_degrees(), ry.to_degrees(), 0.0]
+    }
+}
+
+fn compose_rot(parent: [f64; 3], child: [f64; 3]) -> [f64; 3] {
+    let ex = rotate_vec3(rotate_vec3([1.0, 0.0, 0.0], child), parent);
+    let ey = rotate_vec3(rotate_vec3([0.0, 1.0, 0.0], child), parent);
+    let ez = rotate_vec3(rotate_vec3([0.0, 0.0, 1.0], child), parent);
+    euler_from_basis(ex, ey, ez)
+}
+
+#[derive(Clone, Debug)]
+struct PcbConnector {
+    side_bottom: bool,
+    x: f64,
+    y: f64,
+    deg: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PcbConnectors {
+    thickness: f64,
+    parts: BTreeMap<String, PcbConnector>,
+}
+
+fn is_pcb_connector(reference: &str, value: &str, footprint: &str, marked: bool) -> bool {
+    if marked {
+        return true;
+    }
+    let r = reference.to_ascii_uppercase();
+    let rb = r.as_bytes();
+    if rb.len() >= 2
+        && matches!(rb[0], b'J' | b'P' | b'X')
+        && rb[1].is_ascii_digit()
+    {
+        return true;
+    }
+    if r.starts_with("CN") || r.starts_with("CON") {
+        return true;
+    }
+    let f = footprint.to_ascii_uppercase();
+    let v = value.to_ascii_uppercase();
+    ["CONNECTOR", "PINHEADER", "PINSOCKET", "HEADER", "MEZZ", "CONN_"]
+        .iter()
+        .any(|w| f.contains(w) || v.contains(w))
+}
+
+fn read_pcb_connectors(pcb_path: &Path) -> Result<PcbConnectors, String> {
+    let text = std::fs::read_to_string(pcb_path)
+        .map_err(|e| format!("Cannot read {}: {e}", pcb_path.display()))?;
+    let root = super::sexpr::parse(&text)
+        .map_err(|e| format!("Cannot parse {}: {e}", pcb_path.display()))?;
+    let thickness = root
+        .get("general")
+        .and_then(|g| g.get("thickness"))
+        .and_then(|t| t.num(0))
+        .unwrap_or(1.6);
+    let mut parts = BTreeMap::new();
+    for fp in root.all("footprint").chain(root.all("module")) {
+        let footprint_id = fp.arg(0);
+        let mut reference = String::new();
+        let mut value = String::new();
+        let mut marked = false;
+        for p in fp.all("property") {
+            match p.arg(0).as_str() {
+                "Reference" => reference = p.arg(1),
+                "Value" => value = p.arg(1),
+                "MB_CONNECTOR" if matches!(p.arg(1).as_str(), "1" | "yes" | "true") => {
+                    marked = true;
+                }
+                _ => {}
+            }
+        }
+        for ft in fp.all("fp_text") {
+            match ft.arg(0).as_str() {
+                "reference" if reference.is_empty() => reference = ft.arg(1),
+                "value" if value.is_empty() => value = ft.arg(1),
+                _ => {}
+            }
+        }
+        if reference.is_empty() || !is_pcb_connector(&reference, &value, &footprint_id, marked) {
+            continue;
+        }
+        let side_bottom = fp
+            .get("layer")
+            .is_some_and(|l| l.arg(0).starts_with("B."));
+        let (x, y, deg) = fp
+            .get("at")
+            .map(|a| {
+                (
+                    a.num(0).unwrap_or(0.0),
+                    a.num(1).unwrap_or(0.0),
+                    a.num(2).unwrap_or(0.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+        parts.insert(reference, PcbConnector { side_bottom, x, y, deg });
+    }
+    Ok(PcbConnectors { thickness, parts })
+}
+
+/// Resolves connector-mated board poses from fixed anchor instances outward, matching
+/// `pkg/pcbnew/src/mb_mates.blood:20–62`. Returns the resolved assembly or an error listing
+/// any unresolved mates (missing PCB/connector, cycle, or disconnected anchor).
+pub fn resolve_assembly_poses(a: &MbAssembly) -> Result<MbAssembly, String> {
+    let mut out = a.clone();
+    let mut boards: BTreeMap<String, PcbConnectors> = BTreeMap::new();
+    for inst in &out.instances {
+        if inst.pcb.is_empty() {
+            continue;
+        }
+        let path = resolve_rel(&out.base, &inst.pcb);
+        if path.is_file() {
+            boards.insert(inst.id.clone(), read_pcb_connectors(&path)?);
+        }
+    }
+    let mut known: BTreeSet<String> = out
+        .instances
+        .iter()
+        .filter(|x| x.fixed)
+        .map(|x| x.id.clone())
+        .collect();
+    if known.is_empty() {
+        if let Some(first) = out.instances.first() {
+            known.insert(first.id.clone());
+        }
+    }
+    let mut done = vec![false; out.mates.len()];
+    let mut errors = Vec::new();
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for i in 0..out.mates.len() {
+            if done[i] {
+                continue;
+            }
+            let m = out.mates[i].clone();
+            let (Some(from_idx), Some(to_idx)) = (
+                out.instance_index(&m.from_instance),
+                out.instance_index(&m.to_instance),
+            ) else {
+                errors.push(format!("Mate '{}' references unknown board instance.", m.id));
+                done[i] = true;
+                continue;
+            };
+            if !known.contains(&m.from_instance) {
+                continue;
+            }
+            done[i] = true;
+            let Some(fb) = boards.get(&m.from_instance) else {
+                errors.push(format!(
+                    "Mate '{}' could not load board PCB for '{}'.",
+                    m.id, m.from_instance
+                ));
+                continue;
+            };
+            let Some(tb) = boards.get(&m.to_instance) else {
+                errors.push(format!(
+                    "Mate '{}' could not load board PCB for '{}'.",
+                    m.id, m.to_instance
+                ));
+                continue;
+            };
+            let (Some(f), Some(t)) = (fb.parts.get(&m.from_connector), tb.parts.get(&m.to_connector))
+            else {
+                errors.push(format!(
+                    "Mate '{}' could not find connectors {}:{} / {}:{}.",
+                    m.id, m.from_instance, m.from_connector, m.to_instance, m.to_connector
+                ));
+                continue;
+            };
+            let parent_at = out.instances[from_idx].at;
+            let parent_rot = out.instances[from_idx].deg;
+            let z = if f.side_bottom {
+                -m.standoff
+            } else {
+                fb.thickness + m.standoff
+            };
+            let d = rotate_vec3([f.x + m.offset[0], -f.y + m.offset[1], z], parent_rot);
+            let goal = [parent_at[0] + d[0], parent_at[1] + d[1], parent_at[2] + d[2]];
+            let turn = [0.0, if m.flip { 180.0 } else { 0.0 }, f.deg - t.deg + m.deg];
+            let rot = compose_rot(parent_rot, turn);
+            let own = rotate_vec3(
+                [t.x, -t.y, if t.side_bottom { 0.0 } else { tb.thickness }],
+                rot,
+            );
+            out.instances[to_idx].deg = rot;
+            out.instances[to_idx].at = [goal[0] - own[0], goal[1] - own[1], goal[2] - own[2]];
+            known.insert(m.to_instance.clone());
+            progress = true;
+        }
+    }
+    for (i, finished) in done.iter().enumerate() {
+        if !finished {
+            errors.push(format!(
+                "Mate '{}' could not be resolved (cyclic or disconnected anchor).",
+                out.mates[i].id
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join(" "));
+    }
+    Ok(out)
+}
+
 // ---- interactive editor state (`.kicad_mbsch`)
 
 #[derive(Clone, Debug)]
@@ -1497,6 +1723,67 @@ impl MbAssemblyEditor {
     /// Returns the connector mate that drives `instance_id`'s solved pose (`mate.to_instance == instance_id`), if any.
     pub fn driving_mate(&self, instance_id: &str) -> Option<&MbMate> {
         self.assembly.mates.iter().find(|m| m.to_instance == instance_id)
+    }
+
+    /// Removes all incoming mates (`mate.to_instance == instance_id`) in a single undo step,
+    /// optionally freezing the solved `(translation, rotation)` pose onto the instance before
+    /// detaching so it does not snap back to a stale stored pose. Returns the number of mates removed.
+    pub fn detach_instance(
+        &mut self,
+        instance_id: &str,
+        solved_pose: Option<([f64; 3], [f64; 3])>,
+    ) -> usize {
+        let removed = self
+            .assembly
+            .mates
+            .iter()
+            .filter(|m| m.to_instance == instance_id)
+            .count();
+        if removed == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        if let Some((at, deg)) = solved_pose {
+            if let Some(idx) = self.assembly.instance_index(instance_id) {
+                self.assembly.instances[idx].at = at;
+                self.assembly.instances[idx].deg = deg;
+            }
+        }
+        let selected_removed = self.selected_mate.as_deref().is_some_and(|sel| {
+            self.assembly
+                .mates
+                .iter()
+                .any(|m| m.id == sel && m.to_instance == instance_id)
+        });
+        self.assembly.mates.retain(|m| m.to_instance != instance_id);
+        if selected_removed {
+            self.selected_mate = None;
+        }
+        removed
+    }
+
+    /// Resolves the current unsaved assembly poses first, validates that removing `instance_id`'s
+    /// incoming mates leaves the remaining mate graph anchored, freezes `instance_id`'s solved pose,
+    /// and removes all incoming mates in one undo step. Refuses without mutating if the current
+    /// pose cannot be resolved or if detaching would disconnect downstream mated boards.
+    pub fn detach_instance_resolved(&mut self, instance_id: &str) -> Result<usize, String> {
+        let solved = resolve_assembly_poses(&self.assembly)?;
+        let idx = solved
+            .instance_index(instance_id)
+            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
+        let pose = (solved.instances[idx].at, solved.instances[idx].deg);
+
+        let mut candidate = self.assembly.clone();
+        candidate.instances[idx].at = pose.0;
+        candidate.instances[idx].deg = pose.1;
+        candidate.mates.retain(|m| m.to_instance != instance_id);
+        if let Err(why) = resolve_assembly_poses(&candidate) {
+            return Err(format!(
+                "Detaching '{instance_id}' would disconnect downstream mated boards ({why}); anchor '{instance_id}' as Fixed or detach downstream mates first"
+            ));
+        }
+
+        Ok(self.detach_instance(instance_id, Some(pose)))
     }
 
     /// Nudges `instance_id` along `axis` (0=X, 1=Y, 2=Z). For mate-driven target boards,
@@ -2154,6 +2441,28 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.driving_mate("sensor_1").map(|m| m.id.as_str()), Some("m1"));
 
+        // Multi-mate detach removes all incoming mates and freezes the solved pose in one undo step.
+        ed.add_mate(MbMate {
+            id: "m2".into(),
+            from_instance: "main_1".into(),
+            from_connector: "J2".into(),
+            to_instance: "sensor_1".into(),
+            to_connector: "J2".into(),
+            ..MbMate::default()
+        })
+        .unwrap();
+        let orig_at = ed.assembly.instances[1].at;
+        let orig_deg = ed.assembly.instances[1].deg;
+        let detached = ed.detach_instance("sensor_1", Some(([15.0, -10.0, 13.6], [0.0, 0.0, 45.0])));
+        assert_eq!(detached, 2);
+        assert!(ed.driving_mate("sensor_1").is_none());
+        assert_eq!(ed.assembly.instances[1].at, [15.0, -10.0, 13.6]);
+        assert_eq!(ed.assembly.instances[1].deg, [0.0, 0.0, 45.0]);
+        assert!(ed.undo());
+        assert_eq!(ed.assembly.mates.len(), 2);
+        assert_eq!(ed.assembly.instances[1].at, orig_at);
+        assert_eq!(ed.assembly.instances[1].deg, orig_deg);
+
         // 90 deg around Z maps (1, 0, 0) -> (0, 1, 0) plus translation (10, 20, 12.5).
         let m = world_transform_rows(&ed.assembly.instances[1]);
         let px = m[0][0] * 1.0 + m[0][1] * 0.0 + m[0][2] * 0.0 + m[0][3];
@@ -2164,6 +2473,51 @@ mod tests {
         assert!((pz - 12.5).abs() < 1e-9);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detach_chain_refuses_disconnecting_downstream_and_filters_non_connectors() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/multiboard_sample/system.kicad_mbasm");
+        if !sample.is_file() {
+            return;
+        }
+        let mut ed = MbAssemblyEditor::open(sample).unwrap();
+        // Fixed carrier -> movable daughter -> movable daughter_2.
+        ed.add_instance(MbInstance {
+            id: "daughter_2".into(),
+            module: "daughter".into(),
+            pcb: "daughter/daughter.kicad_pcb".into(),
+            fixed: false,
+            ..MbInstance::default()
+        })
+        .unwrap();
+        ed.add_mate(MbMate {
+            id: "MATE_J2".into(),
+            from_instance: "daughter".into(),
+            from_connector: "J1".into(),
+            to_instance: "daughter_2".into(),
+            to_connector: "J1".into(),
+            standoff: 8.0,
+            flip: false,
+            ..MbMate::default()
+        })
+        .unwrap();
+
+        // Pre-detach solve succeeds, but detaching intermediate movable 'daughter' would
+        // leave daughter -> daughter_2 unanchored, so it must be refused without mutating.
+        assert!(resolve_assembly_poses(&ed.assembly).is_ok());
+        assert!(ed.detach_instance_resolved("daughter").is_err());
+        assert_eq!(ed.assembly.mates.len(), 2);
+
+        // Detaching the leaf 'daughter_2' succeeds cleanly.
+        assert_eq!(ed.detach_instance_resolved("daughter_2").unwrap(), 1);
+        assert_eq!(ed.assembly.mates.len(), 1);
+
+        // Non-connector part (R1) is filtered out by read_pcb_connectors, matching mb_checks.blood.
+        let mut bad = ed.assembly.clone();
+        bad.mates[0].from_connector = "R1".into();
+        assert!(resolve_assembly_poses(&bad).is_err());
     }
 
     #[test]

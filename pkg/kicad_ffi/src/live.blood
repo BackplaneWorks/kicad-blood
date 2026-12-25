@@ -29,6 +29,22 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     // one reply per revision even when callers use different file paths.
     let wires = name == "QueryRatsnest" && v.get_view("docs").is_none()
     let key = if wires && v.get_view("nets").is_none() { "QueryRatsnest" } else { "$name\n$input" }
+    // An answer also depends on the other open documents it was made from.
+    if v.get_view("docs") is .Some(others) && others is .Object { values, .. } {
+        for i in 0..values.len() {
+            let other = values[i].as_u64() ?? std.num.parse_u64(values[i].as_str() ?? "") ?? 0
+            if other == doc { continue }
+            match std.hot.try_box_lease<Session>(other, KEY) {
+                .Claimed(p) => {
+                    let (lease, held) = move p
+                    key = "$key\n${kicad_doc.sequence(held.source.doc)}"
+                    std.hot.box_restore(move lease, move held)
+                }
+                .Invalid => return .Some(E_HANDLE)
+                .Busy => return .Some(E_BUSY)
+            }
+        }
+    }
     if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { return .Some(check(doc, name, key, v, mut out, mut needed)) }
     if name == "SchRunErc" || name == "StreamIncrementalErc" { return .Some(check_erc(doc, name, key, v, mut out, mut needed)) }
     let snap = match snapshot(doc, key, wires) {
@@ -526,6 +542,22 @@ test "live SchRunErc and StreamIncrementalErc retain ErcCache across revisions" 
         assert s.erc_checked[0].cache.screen_hits == 3
         assert s.erc_checked[0].cache.screen_misses == 3
         assert s.erc_checked[0].cache.run_hits == 1
+        std.hot.box_restore(move lease, move s)
+    } else {
+        assert false
+    }
+    // An answer that did not fit is kept for the next call, but not across an edit of another sheet.
+    let little = [0u8; 8]
+    assert c_doc_engine_dispatch(root_doc, op_run, req0, mut little, mut size) == E_SMALL
+    assert c_begin(sub_doc, actor, label, mut tx) == OK
+    assert c_move(sub_doc, tx, 0x2000000000004000, 0x8000000000000002, 5000000, 0) == OK
+    assert c_commit(sub_doc, tx, mut rev) == OK
+    assert c_doc_engine_dispatch(root_doc, op_run, req0, mut buf, mut size) == OK
+    let after = utf8(buf[0..size]) ?? ""
+    assert after.contains("15000000") && after.contains("20000000-0000-4000-8000-000000000002")
+    if std.hot.try_box_lease<Session>(root_doc, KEY) is .Claimed(p) {
+        let (lease, s) = move p
+        assert s.erc_checked[0].cache.screen_misses == 4
         std.hot.box_restore(move lease, move s)
     } else {
         assert false

@@ -94,6 +94,10 @@ impl super::Document {
 }
 
 impl Steps {
+    /// For another view of the same file, to be filled from its log.
+    pub(super) fn beside(&self) -> Self {
+        Self { common: self.common.clone(), ..Self::default() }
+    }
     pub(crate) fn page_instance(&self, step: u64) -> Option<&str> {
         self.pages.get(&step).map(String::as_str)
     }

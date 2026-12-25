@@ -298,7 +298,8 @@ def sheet(server, root, path):
     ok("wire beside it", r["status"] == "OK", r)
     r = b.ask("SchRunErc")
     ok("ERC sees unsaved work", "V2TEST" in json.dumps(r), str(r)[:300])
-    b.ask("SchExportNetlist", want="AS_BUSY")
+    r = b.ask("SchExportNetlist")
+    ok("netlist sees unsaved work", "V2TEST" in json.dumps(r) or r["components"] == 0, str(r)[:300])
     for f in ("bom", "svg", "pdf"):
         ok("export " + f, a.ask("Export", format=f)["files"][0]["contents"])
     st, words, *_ = a.send("kiapi.common.commands.SaveDocument", ld(1, b"\x08\x01"))

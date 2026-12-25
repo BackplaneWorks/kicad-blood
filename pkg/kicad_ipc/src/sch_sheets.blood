@@ -213,10 +213,12 @@ priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 ne
     s.docs.len() - 1
 }
 
-/// Locate the project's root `.kicad_sch` for an open schematic sheet `d`.
-/// Walks up to 4 parent directories from `d.dir` looking for `<name>.kicad_pro`
-/// paired with `<name>.kicad_sch`.
-priv fn project_root_schematic(d: Open) -> Option<str> needs { std.sys.Fs } {
+/// The root sheets of the projects an open schematic may belong to: its own project first, then those in its folder
+/// and up to three folders above, each a `<name>.kicad_pro` with a `<name>.kicad_sch`.
+priv fn project_roots(d: Open) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = normalize_path(d.path)
+    if own.ends_with(".kicad_sch") && (std.sys.Fs.exists("${own[0..own.len() - 10]}.kicad_pro") ?? false) { out.push(own.clone()) }
     let cur = d.dir.clone()
     for _ in 0u64..4 {
         let entries = std.sys.Fs.list(cur) catch { _ => break }
@@ -224,14 +226,20 @@ priv fn project_root_schematic(d: Open) -> Option<str> needs { std.sys.Fs } {
             if ent.name.ends_with(".kicad_pro") {
                 let s = stem(ent.name)
                 let cand = normalize_path(std.path.join(cur, "$s.kicad_sch"))
-                if std.sys.Fs.exists(cand) ?? false { return .Some(cand) }
+                if !out.contains(cand) && (std.sys.Fs.exists(cand) ?? false) { out.push(cand) }
             }
         }
         let parent = std.path.parent(cur) ?? ""
         if parent.is_empty() || parent == cur { break }
         cur = move parent
     }
-    .None
+    out
+}
+
+/// The nearest of `project_roots`.
+priv fn project_root_schematic(d: Open) -> Option<str> needs { std.sys.Fs } {
+    let all = project_roots(d)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
 }
 
 /// Anchor an implicit `DOC_SCH` lookup to the project's root `.kicad_sch`
@@ -362,6 +370,33 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8]) -> 
         let r = save_document(mut s.docs[i])
         if r.code != OK { return r }
     }
+    done()
+}
+
+/// Whether a document has changes that are not saved. A schematic has while any of its open sheets does, unless the
+/// request names one sheet.
+priv fn any_modified(s: Server, i: u64, alone: bool) -> bool needs { std.sys.Fs } {
+    if s.docs[i].kind != DOC_SCH || alone { return modified(s.docs[i]) }
+    for k in hierarchy_doc_indices(s, i) { if modified(s.docs[k]) { return true } }
+    false
+}
+
+/// Reads every open sheet of a design again, as KiCad's revert does whichever sheet is named. Nothing changes when one
+/// of them cannot be read. A sheet whose file was never written is closed.
+priv fn revert_schematic(mut s: Server, root: u64) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let scope = hierarchy_doc_indices(s, root)
+    for i in scope { if !s.docs[i].txs.is_empty() { return refuse(BUSY, "cannot revert while a commit is open") } }
+    let fresh: Vec<Open> = []
+    let gone: Set<str> = Set.new()
+    for i in scope {
+        let path = s.docs[i].path.clone()
+        if i != root && !(std.sys.Fs.exists(path) ?? true) { gone.insert(path); continue }
+        fresh.push(open_doc(DOC_SCH, path) catch { Failed { why } => return refuse(BAD, why) })
+    }
+    for d in move fresh {
+        if s.docs.find_index({ x => x.kind == DOC_SCH && x.path == d.path }) is .Some(i) { s.docs[i] = move d }
+    }
+    s.docs.retain { d => d.kind != DOC_SCH || !gone.contains(d.path) }
     done()
 }
 
