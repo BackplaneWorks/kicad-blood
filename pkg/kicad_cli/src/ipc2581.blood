@@ -140,9 +140,8 @@ priv fn bare_hole(pad: kicad_cli.model.Pad) -> bool {
 priv fn with_layer_names(input: kicad_cli.model.BoardModel) -> kicad_cli.model.BoardModel {
     let board = input.clone()
     for fp in mut board.footprints {
-        for pad in mut fp.pads {
-            if pad.layers.contains("F&B.Cu") { pad.layers.push("F.Cu"); pad.layers.push("B.Cu") }
-        }
+        name_both(mut fp.pads)
+        for own in mut fp.home { name_both(mut own.pads) }
         // Old parts are through-hole unless they say otherwise.
         if board.version < 20200826 && !fp.smd && !fp.through_hole && !fp.exclude_from_pos { fp.through_hole = true }
     }
@@ -171,15 +170,26 @@ priv fn with_layer_names(input: kicad_cli.model.BoardModel) -> kicad_cli.model.B
     for x in mut board.stack { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
     for v in mut board.vias { v.layers = renamed(v.layers, names) }
     for fp in mut board.footprints {
-        if names.lookup(fp.layer) is .Some(n) { fp.layer = n }
-        for pad in mut fp.pads { pad.layers = renamed(pad.layers, names) }
-        for x in mut fp.lines { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
-        for x in mut fp.arcs { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
-        for x in mut fp.circles { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
-        for x in mut fp.polys { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
-        for x in mut fp.texts { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+        rename_part(mut fp, names)
+        for own in mut fp.home { rename_part(mut own, names) }
     }
     move board
+}
+
+priv fn name_both(mut pads: Vec<kicad_cli.model.Pad>) {
+    for pad in mut pads {
+        if pad.layers.contains("F&B.Cu") { pad.layers.push("F.Cu"); pad.layers.push("B.Cu") }
+    }
+}
+
+priv fn rename_part(mut fp: kicad_cli.model.Footprint, names: Map<str, str>) {
+    if names.lookup(fp.layer) is .Some(n) { fp.layer = n }
+    for pad in mut fp.pads { pad.layers = renamed(pad.layers, names) }
+    for x in mut fp.lines { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+    for x in mut fp.arcs { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+    for x in mut fp.circles { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+    for x in mut fp.polys { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
+    for x in mut fp.texts { if names.lookup(x.layer) is .Some(n) { x.layer = n } }
 }
 priv fn renamed(layers: [str], names: Map<str, str>) -> Vec<str> {
     let out: Vec<str> = []
@@ -940,7 +950,8 @@ priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions, at: k
     intern_usr(mut d, "UCIRCLE", key, body)
 }
 
-priv fn intern_pad_std_prim(mut d: Dicts, key: str, shape: str, sx: i64, sy: i64, radius: i64, prec: Dimensions) -> str {
+/// `straight` is a box with a rounded margin: KiCad still counts it as one.
+priv fn intern_pad_std_prim(mut d: Dicts, key: str, shape: str, sx: i64, sy: i64, radius: i64, prec: Dimensions, straight: bool = false) -> str {
     if d.std_map.lookup(key) is .Some(id) { return id }
     let w = std.num.max(sx, 0)
     let h = std.num.max(sy, 0)
@@ -956,7 +967,7 @@ priv fn intern_pad_std_prim(mut d: Dicts, key: str, shape: str, sx: i64, sy: i64
         let mn = std.num.min(w, h)
         let safe_r = std.num.min(radius, mn / 2)
         let body = "<RectRound width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\" radius=\"${fmt_length(safe_r, prec)}\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"/>"
-        return intern_std(mut d, if key.contains(";rect ") { "RECT" } else { "ROUNDRECT" }, key, body)
+        return intern_std(mut d, if straight { "RECT" } else { "ROUNDRECT" }, key, body)
     }
     let body = "<RectCenter width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\"/>"
     intern_std(mut d, "RECT", key, body)
@@ -1188,11 +1199,11 @@ priv fn poly_key(p: kicad_cli.model.GrPoly, pts: [kicad_cli.model.Pt], width: i6
     out.to_str() ?? ""
 }
 
-priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: Dimensions) {
+priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: Dimensions, part: bool = false) {
     if p.pts.len() < 3 { return }
     let pts = expand_poly_pts(p)
-    // One that comes back to its first corner has it twice.
-    if p.arcs.is_empty() && pts.len() > 3 && p.pts[0].x == p.pts[p.pts.len() - 1].x && p.pts[0].y == p.pts[p.pts.len() - 1].y { pts.push(p.pts[0].clone()) }
+    // One of the board's own that comes back to its first corner has it twice.
+    if !part && p.arcs.is_empty() && pts.len() > 3 && p.pts[0].x == p.pts[p.pts.len() - 1].x && p.pts[0].y == p.pts[p.pts.len() - 1].y { pts.push(p.pts[0].clone()) }
     let b = std.bytes.Bytes.new()
     b.push_str("<UserSpecial><Contour>")
     push_polygon_xml_styled(mut b, pts, if p.fill || p.hatch { p.width_nm } else { drawn_width(p.width_nm) }, p.fill || p.hatch, prec, true)
@@ -1583,8 +1594,9 @@ priv fn pad_key(d: Dicts, whole: kicad_cli.model.Pad, turn: i64, over: bool = fa
         let none = bare_hole(whole)
         for lay in d.copper { if pad_on_layer(whole, lay) { out = "$out${if none || whole.bare.contains(lay) { "0" } else { "1" }}" } }
         for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen"] { if pad_on_layer(whole, lay) { out = "${out}1" } }
-        // Turning a part over leaves its pads only the copper layers the board has.
-        if over { out = "$out over" }
+        // Layers the board lacks count too, but turning a part over leaves its pads only those the board has.
+        // With two there is nothing to turn.
+        if whole.layers.contains("*.Cu") && !(over && d.copper.len() >= 4) { out = "$out${if whole.sheds || none { "-" } else { "+" }}" }
     }
     out
 }
@@ -1599,7 +1611,7 @@ priv fn pad_layer_key(d: Dicts, whole: kicad_cli.model.Pad, turn: i64, lay: str,
 priv fn via_pad_key(d: Dicts, size: i64, drill: i64) -> str {
     let out = "thru_hole;circle $size $size 0 0;$drill $drill false "
     for _ in d.copper { out = "${out}1" }
-    "${out}11|F.Cu 0 0"
+    "${out}11+|F.Cu 0 0"
 }
 
 priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, turn: i64, prec: Dimensions, over: bool = false) -> (bool, str) {
@@ -1671,7 +1683,7 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, t
         return (false, intern_std(mut d, "RECTCHAMFERED", key, body))
     }
     let shape = if pad.shape == "rect" && extra.x > 0 { "roundrect" } else { pad.shape }
-    (false, intern_pad_std_prim(mut d, key, shape, sx, sy, kicad_cli.model.land_radius(pad, extra), prec))
+    (false, intern_pad_std_prim(mut d, key, shape, sx, sy, kicad_cli.model.land_radius(pad, extra), prec, pad.shape == "rect"))
 }
 
 /// KiCad's own number of a layer, by which its lists of layers go.
@@ -2526,7 +2538,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, ext
     }
     let ring: Vec<kicad_cli.model.Pt> = []
     for pt in extra { pts.push(pt.clone()) }
-    if pts.is_empty() && !odb { for v in [(-1i64, -1i64), (-1i64, 1i64), (1i64, 1i64), (1i64, -1i64)] { ring.push(kicad_cli.model.Pt { x: v.0 * 1000000, y: v.1 * 1000000 }) } }
+    if pts.is_empty() && !odb { for v in [(-1i64, 1i64), (1i64, 1i64), (1i64, -1i64), (-1i64, -1i64)] { ring.push(kicad_cli.model.Pt { x: v.0 * 1000000, y: v.1 * 1000000 }) } }
     if pts.len() < 3 { return ring }
     for p in convex_hull(move pts) { ring.push(kicad_cli.model.Pt { x: p.x, y: -p.y }) }
     move ring
@@ -2841,10 +2853,18 @@ pub fn package_courtyard(fp: kicad_cli.model.Footprint, extra: Vec<kicad_cli.mod
 }
 
 /// A pad as its package has it, the same with its layers turned over too, how it is turned on the board or in the part, and in the part.
-priv fn package_pad(fp: kicad_cli.model.Footprint, placed: kicad_cli.model.Pad, unflip: bool) -> (kicad_cli.model.Pad, kicad_cli.model.Pad, i64, i64) {
+priv fn package_pad(d: Dicts, fp: kicad_cli.model.Footprint, placed: kicad_cli.model.Pad, unflip: bool) -> (kicad_cli.model.Pad, kicad_cli.model.Pad, i64, i64) {
     let pad = if unflip { turned_over(placed) } else { placed.clone() }
     let _ = squared(mut pad)
     if pad.shape == "custom" { pad = alone(pad, unflip) }
+    // KiCad works on a copy of the part. Copied circles are round, whatever second size was given, and nothing
+    // joins the copies, so rings that may go are gone.
+    if pad.shape == "circle" { pad.sy = pad.sx }
+    for l in mut pad.lands { if l.shape == "circle" { l.sy = l.sx } }
+    pad.bare = []
+    if pad.sheds {
+        for l in d.copper { if pad.sheds_ends || l != "F.Cu" && l != "B.Cu" { pad.bare.push(l.clone()) } }
+    }
     let rel_ang = norm_deg_mdeg(placed.angle_mdeg - fp.angle_mdeg)
     if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
     let stacked = pad.clone()
@@ -2895,7 +2915,7 @@ priv fn package_key(d: Dicts, fp: kicad_cli.model.Footprint) -> str {
         rows.push(row)
     }
     for placed in fp.pads {
-        let (_, stacked, turn, _) = package_pad(fp, placed, unflip)
+        let (_, stacked, turn, _) = package_pad(d, fp, placed, unflip)
         let p = fp_local_pt(fp, placed.x, placed.y, unflip)
         rows.push("${pad_key(d, stacked, turn, unflip)} ${p.x} ${p.y}")
     }
@@ -2927,7 +2947,7 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
     let pin_rows: Vec<(str, str)> = []
     for pi in 0..fp.pads.len() {
         let placed = fp.pads[pi]
-        let (pad, stacked, turn, rel_ang) = package_pad(fp, placed, unflip)
+        let (pad, stacked, turn, rel_ang) = package_pad(d, fp, placed, unflip)
         let pname = pin_names[pi]
         if pin_seen.lookup(pname) is .Some(_) {
             let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec, unflip)
@@ -3045,6 +3065,22 @@ priv fn push_net(mut out: std.bytes.Bytes, mut aliases: Map<str, str>, mut d: Di
     aliases.insert(name.clone(), move alias)
 }
 
+priv fn split_part(mut fp: kicad_cli.model.Footprint) {
+    let (lines, arcs, rects) = (fp.lines.clone(), fp.arcs.clone(), fp.rects.clone())
+    let (circles, polys, curves) = (fp.circles.clone(), fp.polys.clone(), fp.curves.clone())
+    split_masked(mut lines, mut arcs, mut rects, mut circles, mut polys, mut curves)
+    fp.lines = move lines; fp.arcs = move arcs; fp.rects = move rects
+    fp.circles = move circles; fp.polys = move polys; fp.curves = move curves
+}
+
+/// A part as its package is drawn from: where its file has everything, if the board was read so.
+priv fn at_home(fp: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
+    if fp.home.is_empty() { return fp.clone() }
+    let out = fp.home[0].clone()
+    out.refdes = fp.refdes.clone(); out.shown_ref = fp.shown_ref.clone(); out.value = fp.value.clone()
+    move out
+}
+
 pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
     let board = with_layer_names(input)
     let via_open: Vec<Vec<bool>> = []
@@ -3057,11 +3093,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     }
     split_masked(mut board.gr_lines, mut board.gr_arcs, mut board.gr_rects, mut board.gr_circles, mut board.gr_polys, mut board.gr_curves)
     for fp in mut board.footprints {
-        let (lines, arcs, rects) = (fp.lines.clone(), fp.arcs.clone(), fp.rects.clone())
-        let (circles, polys, curves) = (fp.circles.clone(), fp.polys.clone(), fp.curves.clone())
-        split_masked(mut lines, mut arcs, mut rects, mut circles, mut polys, mut curves)
-        fp.lines = move lines; fp.arcs = move arcs; fp.rects = move rects
-        fp.circles = move circles; fp.polys = move polys; fp.curves = move curves
+        split_part(mut fp)
+        for own in mut fp.home { split_part(mut own) }
     }
     // A reference used twice, or none, still names one part only.
     let parts_named: Map<str, bool> = Map.new()
@@ -3232,7 +3265,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let pkg_map: Map<str, str> = Map.new()
     let pkg_entries: Vec<(str, str)> = [] // (pkg_name, body)
     let pkg_first: Vec<(str, str)> = [] // first pin and its place
-    for fp in board.footprints {
+    for placed in board.footprints {
+        let fp = at_home(placed)
         let pnames = pad_pin_names(fp)
         let row: Vec<str> = []
         for _ in fp.pads { row.push("") }
@@ -3827,7 +3861,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     if !board.footprints.is_empty() {
     out.push_str("  <Avl name=\"Primary_Vendor_List\">\n")
     out.push_str("    <AvlHeader title=\"BOM\" source=\"KiCad\" author=\"OWNER\" datetime=\"2026-01-01T00:00:00\" version=\"1\"/>\n")
-    for key in bom_order {
+    for key in by_name {
         out.push_str("    <AvlItem OEMDesignNumber=\""); push_xml_esc(mut out, key); out.push_str("\"/>\n")
     }
     out.push_str("  </Avl>\n")

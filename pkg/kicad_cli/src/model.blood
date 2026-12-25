@@ -270,6 +270,9 @@ pub struct LayerLand {
 pub struct Pad {
     /// Copper layers where it has no ring, only its hole.
     pub bare: Vec<str> = []
+    /// Whether rings nothing joins are left out, and whether that spares the outer two.
+    pub sheds: bool = false
+    pub sheds_ends: bool = false
     pub lands: Vec<LayerLand> = []
     pub front_cut: Machining = Machining {}
     pub back_cut: Machining = Machining {}
@@ -349,6 +352,9 @@ pub struct Footprint {
     /// Shown fields that say nothing, and corners of the part's own zones. Both count to its box.
     pub blanks: Vec<GrText> = []
     pub zone_corners: Vec<Pt> = []
+    /// The part as its file has it, at the origin and not turned, for those who ask. Going back from places on
+    /// the board would be a nanometre off for parts at odd angles.
+    pub home: Vec<Footprint> = []
 }
 
 pub struct ZoneFill {
@@ -623,6 +629,9 @@ pub fn push_mdeg_deg(mut out: std.bytes.Bytes, mdeg: i64, decimals: u64) {
     // Convert millidegrees to nm-like scale (*1000) and reuse push_nm_mm
     push_nm_mm(mut out, mdeg * 1000, decimals)
 }
+
+/// The place in a part at (fx, fy) of a point on the board.
+priv fn from_board(fx: i64, fy: i64, angle_mdeg: i64, x: i64, y: i64) -> Pt { transform_fp_pt(0, 0, -angle_mdeg, x - fx, y - fy) }
 
 /// Rotate local footprint point (lx, ly) by footprint angle_mdeg (KiCad Y-down CCW)
 /// and translate by (fx, fy).
@@ -1036,6 +1045,8 @@ pub struct Settled {
     pub nets: Map<u64, str> = Map.new()
     /// The copper layers where a pad or via that drops unused rings has none.
     pub bare: Map<u64, Vec<str>> = Map.new()
+    /// Whether each part is also wanted as its file has it, not placed.
+    pub homes: bool = false
 }
 
 pub fn settled(src: str, project: str) -> Settled needs { std.tasks.Tasks } {
@@ -1099,13 +1110,14 @@ pub fn checked_board_with_nodes(src: str, name: str, collect_nets: bool = false,
 
 /// Net propagation ignores zone contacts. Only the connectivity pass can
 /// omit zones: the manufacturing model still needs the original node ids.
-pub fn checked_export_board(src: str, name: str, collect_nets: bool, project: Option<str>, skip_zone_fills: bool) -> (BoardModel, Vec<kicad_sexpr.Node>) needs { std.tasks.Tasks } fails { kicad_sexpr.Bad } {
+pub fn checked_export_board(src: str, name: str, collect_nets: bool, project: Option<str>, skip_zone_fills: bool, homes: bool = false) -> (BoardModel, Vec<kicad_sexpr.Node>) needs { std.tasks.Tasks } fails { kicad_sexpr.Bad } {
     let nodes = checked_root(src, "kicad_pcb")?
     let known = Settled {}
     if project is .Some(pro) {
         let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
         known = if skipped.is_empty() { settled(src, pro) } else { settle_board(src, pro, short, skipped) }
     }
+    known.homes = homes
     let board = export_model(src, name, nodes, known, collect_nets, skip_zone_fills)
     (move board, move nodes)
 }
@@ -1446,7 +1458,9 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 }
             } else if h == "footprint" || h == "module" {
                 let dims: Vec<u64> = []
-                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults, mut dims, settled, board.version))
+                let part = parse_footprint(src, nodes, cur, board.nets, defaults, mut dims, settled, board.version)
+                if settled.homes { let none: Vec<u64> = []; part.home = [parse_footprint(src, nodes, cur, board.nets, defaults, mut none, settled, board.version, true)] }
+                board.footprints.push(move part)
                 let f = board.footprints.len()-1
                 for d in dims {
                     let index = board.dimensions.len()
@@ -1833,7 +1847,7 @@ priv fn own_field(key: str) -> bool {
     }
 }
 
-fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled, version: i64) -> Footprint {
+fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled, version: i64, home: bool = false) -> Footprint {
     let inherited = margins(src, nodes, fp_idx, defaults)
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
     let lay = child_arg(src, nodes, fp_idx, "layer", 0)
@@ -1852,13 +1866,16 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
         fang = deg_to_mdeg(child_arg(src, nodes, fp_idx, "at", 2))
         own_angle = std.num.parse_f64(child_arg(src, nodes, fp_idx, "at", 2)) ?? 0.0
     }
+    // What angles on the board are taken against, where the part is wanted unturned.
+    let (px, py, off) = (fx, fy, if home { fang } else { 0 })
+    if home { fx = 0; fy = 0; fang = 0 }
     let fp = Footprint {
         uuid: child_arg(src, nodes, fp_idx, "uuid", 0),
         lib_id: lib_id,
         layer: lay,
         x: fx,
         y: fy,
-        angle_mdeg: fang, angle: own_angle,
+        angle_mdeg: fang, angle: if home { 0.0 } else { own_angle },
         refdes: "",
         value: "",
         mpn: "",
@@ -1928,7 +1945,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                             family: font_family(src, nodes, cur),
                             knockout: child_arg(src, nodes, cur, "layer", 1) == "knockout",
                             is_field: true,
-                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
+                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang - off,
                             flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), given_pen_nm: given_pen(src, nodes, cur), layer: tlay,
                         }
                         if said.text.is_empty() { fp.blanks.push(move said) } else { fp.texts.push(move said) }
@@ -1960,7 +1977,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                             family: font_family(src, nodes, cur),
                             knockout: child_arg(src, nodes, cur, "layer", 1) == "knockout",
                             is_field: k == "reference" || k == "value",
-                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
+                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang - off,
                             flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), given_pen_nm: given_pen(src, nodes, cur), layer: tlay,
                         }
                         if said.text.is_empty() { fp.blanks.push(move said) } else { fp.texts.push(move said) }
@@ -1973,7 +1990,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                             if nodes[q].list && list_head(src, nodes, q) == "xy" {
                                 let (x, y) = (mm_to_nm(nth_arg(src, nodes, q, 0)), mm_to_nm(nth_arg(src, nodes, q, 1)))
                                 // Older files have them where they lie on the board.
-                                fp.zone_corners.push(if version < 20260616 { Pt { x, y } } else { transform_fp_pt(fx, fy, fang, x, y) })
+                                fp.zone_corners.push(if version < 20260616 { if home { from_board(px, py, off, x, y) } else { Pt { x, y } } } else { transform_fp_pt(fx, fy, fang, x, y) })
                             }
                         }
                     }
@@ -2013,7 +2030,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
                 let pang_s = child_arg(src, nodes, cur, "at", 2)
                 // Pad positions are local, but pad angles are absolute (default zero).
-                let pang = deg_to_mdeg(pang_s)
+                let pang = deg_to_mdeg(pang_s) - off
                 let bp = transform_fp_pt(fx, fy, fang, lx, ly)
                 let (sx, sy) = land_size(mm_to_nm(child_arg(src, nodes, cur, "size", 0)), mm_to_nm(child_arg(src, nodes, cur, "size", 1)))
                 let rratio = round_ratio(src, nodes, cur)
@@ -2124,6 +2141,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
                     bare: settled.bare.lookup(cur) ?? [],
+                    sheds: pkind == "thru_hole" && sheds_rings(src, nodes, cur),
+                    sheds_ends: !said_yes(src, nodes, cur, "keep_end_layers") && !said_yes(src, nodes, cur, "start_end_only"),
                     redrills: redrills(src, nodes, cur),
                     lands: layer_lands(src, nodes, cur, false),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
@@ -2260,6 +2279,16 @@ priv fn cached_outlines(src: str, nodes: [kicad_sexpr.Node], idx: u64, text: str
         item = nodes[item].after
     }
     result
+}
+
+/// A mark that is there, and does not say no.
+priv fn said_yes(src: str, nodes: [kicad_sexpr.Node], idx: u64, name: str) -> bool {
+    let .Some(k) = find_child(src, nodes, idx, name) else { return false }
+    nth_arg(src, nodes, k, 0) != "no"
+}
+
+priv fn sheds_rings(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
+    said_yes(src, nodes, idx, "remove_unused_layers") || said_yes(src, nodes, idx, "start_end_only")
 }
 
 /// `bold`, as a word alone or as `(bold yes)`.
