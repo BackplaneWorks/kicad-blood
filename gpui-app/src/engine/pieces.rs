@@ -250,7 +250,7 @@ impl Doc {
         if !board {
             let ids: Vec<u64> = crate::editors::shared::touches(edit).0.into_iter().filter(|id| is_piece(*id)).collect();
             if !ids.is_empty() && ids.iter().all(|id| is_sheet_field(*id)) {
-                let turns = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::Rotate { .. } | Edit::Flip { .. } | Edit::Delete { .. });
+                let turns = matches!(edit, Edit::Move { .. } | Edit::Drag { .. } | Edit::DragTurned { .. } | Edit::Rotate { .. } | Edit::Flip { .. } | Edit::Delete { .. });
                 return if turns || matches!(edit, Edit::SetProperty { .. } | Edit::SetProperties { .. }) { Ok(()) } else { Err(Self::not_a_field().into()) };
             }
         }

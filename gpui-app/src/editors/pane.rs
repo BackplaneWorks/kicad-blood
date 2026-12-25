@@ -1152,6 +1152,7 @@ fn op_name(edit: &Edit) -> &'static str {
     match edit {
         Edit::Move { .. } => "move",
         Edit::Drag { .. } => "drag",
+        Edit::DragTurned { .. } => "drag_turned",
         Edit::DragTrack { .. } => "drag_track",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",

@@ -1530,7 +1530,7 @@ pub(crate) use blood::figures;
 pub use blood::pieces::{is_pad, is_piece, is_sheet_field};
 pub use blood::pivots::Pivot;
 pub(crate) use blood::pivots::clip_angle;
-pub use blood::sheet_drag::Pulled;
+pub use blood::sheet_drag::{Pulled, Swing};
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};

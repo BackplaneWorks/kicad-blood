@@ -290,7 +290,7 @@ impl Doc {
                 put.push(def.clone());
                 its.push(*key);
             }
-            self.joints(Doing::Write(&put, &its, vec![]))?
+            self.joints(Doing::Write(&put, &its, vec![], None))?
         } else {
             Default::default()
         };

@@ -284,6 +284,8 @@ struct Doc {
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    /// After a turned drag, at this revision: how many edits are still to come that turn what was dragged.
+    turning: Option<(u64, u8)>,
     redo_count: u64,
     kind: u32,
     project: String,
@@ -1284,7 +1286,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
-        Edit::Drag { .. } => "Drag",
+        Edit::Drag { .. } | Edit::DragTurned { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
         Edit::Redraw { .. } => "Change shape",
@@ -2257,9 +2259,22 @@ impl Session for Doc {
             // A field is written with its symbol, but no pin goes anywhere.
             let ids = crate::editors::shared::touches(edit).0;
             let fields = !ids.is_empty() && ids.iter().all(|id| pieces::is_sheet_field(*id));
-            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
-            return self.commit_batch(actor, op_label(edit), batch);
+            batch.join = !fields && (placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::DragTurned { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. } | Edit::PutOn { .. }));
+            // The dots of a turned drag were set for where everything is once it is turned.
+            let turning = std::mem::take(&mut self.turning).filter(|t| t.0 == self.rev);
+            let left = match edit {
+                Edit::DragTurned { over, turn, .. } => *over as u8 + (turn.abs() > 5e-7 && !(*over && turn.abs() == 180.)) as u8,
+                Edit::Flip { .. } => turning.map_or(0, |t| {
+                    batch.join = false;
+                    t.1 - 1
+                }),
+                _ => 0,
+            };
+            let ids = self.commit_batch(actor, op_label(edit), batch)?;
+            self.turning = (left > 0).then_some((self.rev, left));
+            return Ok(ids);
         }
+        let turning = std::mem::take(&mut self.turning).filter(|t| t.0 == self.rev && matches!(edit, Edit::Rotate { .. }));
         let deletion;
         let asked = crate::editors::shared::touches(edit).0;
         let (pieces, whole) = self.split_pieces(&asked)?;
@@ -2288,9 +2303,10 @@ impl Session for Doc {
         }
         let parts = self.staged_pieces(&pieces, edit)?;
         let doing = match edit {
+            _ if turning.is_some() => None,
             Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
             Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
-            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?)),
+            Edit::Delete { .. } => Some(Doing::Write(&[], &[], self.keys_of(ids)?, None)),
             _ => None,
         };
         let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();

@@ -3,6 +3,7 @@
 //! wire, no-connects with their pin, and where two things touched a wire comes between them.
 use super::board_edits::{Batch, shift};
 use super::*;
+use crate::editors::rotation::Twist;
 use crate::editors::sexpr::Sexpr;
 use std::collections::HashSet;
 
@@ -32,6 +33,31 @@ fn between(p: XY, l: [XY; 2]) -> bool {
 }
 pub(super) fn plus(p: XY, d: XY) -> XY {
     [p[0] + d[0], p[1] + d[1]]
+}
+/// Where what is dragged goes: turned or mirrored in the hand, and then away by `delta`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Swing {
+    pub twist: Option<Twist>,
+    pub delta: XY,
+}
+impl From<XY> for Swing {
+    fn from(delta: XY) -> Self {
+        Self { twist: None, delta }
+    }
+}
+impl Swing {
+    pub(super) fn to(&self, p: XY) -> XY {
+        let Some(t) = self.twist else { return plus(p, self.delta) };
+        plus(t.point(p), self.delta).map(|v| (v * 1e6).round() / 1e6)
+    }
+    /// How far this point goes.
+    pub(super) fn by(&self, p: XY) -> XY {
+        if self.twist.is_none() {
+            return self.delta;
+        }
+        let to = self.to(p);
+        [to[0] - p[0], to[1] - p[1]]
+    }
 }
 /// The point of `path` that is closest to `p`.
 fn nearest(path: &[XY], p: XY) -> XY {
@@ -121,19 +147,21 @@ impl Stub {
 }
 impl Pulled {
     /// Where a label on a stretched line goes. On a crossing it would join both lines.
-    fn follow(&self, laid: &Laid, line: usize, at: XY, delta: XY) -> XY {
+    fn follow(&self, laid: &Laid, line: usize, at: XY, by: impl Into<Swing>) -> XY {
+        let by = by.into();
         let others = laid.lines.iter().enumerate().filter(|(i, _)| *i != line).map(|(_, p)| p).chain(&laid.stubs);
         let mut lines: Vec<[XY; 2]> = others.flat_map(|p| p.windows(2)).map(|w| [w[0], w[1]]).collect();
         let stays = self.stay.lines.iter().filter(|(id, l)| !on(at, *l) && !laid.corners.iter().any(|c| c.0 == *id)).map(|l| l.1);
-        lines.extend(stays.chain(self.ride.shifted(delta).map(|l| l.1)).chain(laid.corners.iter().map(|c| c.2).filter(|l| !on(at, *l))));
-        self.lines[line].follow(&laid.lines[line], at, delta, |q| !lines.iter().any(|l| on(q, *l)))
+        lines.extend(stays.chain(self.ride.shifted(by).map(|l| l.1)).chain(laid.corners.iter().map(|c| c.2).filter(|l| !on(at, *l))));
+        self.lines[line].follow(&laid.lines[line], at, by.by(self.lines[line].near), |q| !lines.iter().any(|l| on(q, *l)))
     }
     /// The wires that are stretched or new, and whether each is a bus.
-    pub fn wires(&self, delta: XY) -> Vec<(bool, Vec<XY>)> {
+    pub fn wires(&self, by: impl Into<Swing>) -> Vec<(bool, Vec<XY>)> {
+        let by = by.into();
         if let Some(pins) = &self.pins {
-            return pins.parts(delta).into_iter().flat_map(|(p, d)| p.wires(d)).collect();
+            return pins.parts(by.delta).into_iter().flat_map(|(p, d)| p.wires(d)).collect();
         }
-        let Laid { lines, stubs, corners } = self.lay(delta);
+        let Laid { lines, stubs, corners } = self.lay(by);
         let stubs = self.stubs.iter().zip(&stubs).flat_map(|(s, path)| s.legs(path).into_iter().map(|l| (s.bus, l.to_vec())));
         self.lines.iter().map(|l| l.bus).zip(lines).chain(corners.into_iter().map(|c| (c.1, c.2.to_vec()))).chain(stubs).collect()
     }
@@ -408,33 +436,42 @@ impl Doc {
         }
         Ok(pulled(&self.parts(&[])?, ids))
     }
-    pub(super) fn drag_on_sheet(&self, ids: &[u64], delta: XY) -> R<Batch> {
+    /// What is turned on the way is only shifted here. Its wires go to where it is once it is turned as well.
+    pub(super) fn drag_on_sheet(&self, ids: &[u64], by: impl Into<Swing>) -> R<Batch> {
+        let by = by.into();
+        let delta = by.delta;
         if self.are_sheet_pins(ids) {
             return self.drag_pins(ids, delta);
         }
         let pulled = self.pulled(ids)?;
-        let mut batch = self.dragged_on_sheet(&pulled, ids, delta)?;
+        let mut batch = self.dragged_on_sheet(&pulled, ids, by)?;
         self.drag_fields(ids, &pulled.ids, delta, &mut batch)?;
         Ok(batch)
     }
     /// What `pulled` makes of the sheet. Pins and fields among it are left to the caller.
-    pub(super) fn dragged_on_sheet(&self, pulled: &Pulled, ids: &[u64], delta: XY) -> R<Batch> {
-        let laid = pulled.lay(delta);
+    pub(super) fn dragged_on_sheet(&self, pulled: &Pulled, ids: &[u64], by: impl Into<Swing>) -> R<Batch> {
+        let by = by.into();
+        let delta = by.delta;
+        let laid = pulled.lay(by);
         let mut batch = Batch::default();
         let item = |id: u64| -> R<Sexpr> { self.expression(self.get(id)?) };
-        let (mut lines, mut legs, mut dots) = (vec![], vec![], std::collections::BTreeSet::new());
+        let (mut lines, mut legs, mut own, mut dots) = (vec![], vec![], vec![], std::collections::BTreeSet::new());
         for &id in pulled.ids.iter().filter(|id| !pieces::is_piece(**id)) {
             let mut n = item(id)?;
-            shift(&mut n, delta);
             if let (Some(p), "wire" | "bus") = (n.get("pts"), n.key()) {
-                let v: Vec<XY> = p.all("xy").filter_map(|x| Some([x.num(0)?, x.num(1)?])).collect();
+                let v: Vec<XY> = p.all("xy").filter_map(|x| Some(by.to([x.num(0)?, x.num(1)?]))).collect();
                 lines.extend(v.windows(2).map(|w| (n.key() == "bus", [w[0], w[1]])));
             }
+            if let ("junction", Some(at)) = (n.key(), n.xy("at")) {
+                own.push(joints::nm(by.to(at)));
+            }
+            shift(&mut n, delta);
             if ids.contains(&id) {
                 batch.made.push(batch.put.len());
             }
             batch.put.push(n);
         }
+        batch.swing = by.twist.map(|_| (by, (0..batch.put.len()).collect()));
         for (id, _, ends) in &laid.corners {
             if same(ends[0], ends[1]) {
                 batch.gone.push(self.get(*id)?);
@@ -460,7 +497,7 @@ impl Doc {
             }
         }
         for (id, at, line) in &pulled.labels {
-            let to = pulled.follow(&laid, *line, *at, delta);
+            let to = pulled.follow(&laid, *line, *at, by);
             if !same(to, *at) {
                 let mut n = item(*id)?;
                 shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
@@ -479,9 +516,7 @@ impl Doc {
         for (t, _) in self.items.iter().zip(&self.ids).filter(|(t, id)| t.kind == KB_ITEM_JUNCTION && !pulled.ids.contains(id)) {
             dots.remove(&(t.at_x, t.at_y));
         }
-        for n in batch.put.iter().filter(|n| n.key() == "junction") {
-            dots.remove(&n.xy("at").map(joints::nm).unwrap_or_default());
-        }
+        own.iter().for_each(|at| _ = dots.remove(at));
         batch.put.extend(dots.into_iter().map(joints::dot));
         for (bus, leg) in tidy(legs, &lines) {
             batch.put.extend(placement::wire(&leg, bus)?);
@@ -679,6 +714,91 @@ mod tests {
             }
             println!("note: {} pins, {done} drags, {refused} refused, {more} also touched something else, {} by a wire, slowest {slowest} ms | {path}", pins.len(), forced.len());
             lost.extend(forced);
+        }
+        assert!(lost.is_empty(), "{} lost a connection:\n{}", lost.len(), lost[..lost.len().min(12)].join("\n"));
+    }
+
+    #[test]
+    fn wires_go_to_where_the_pins_turn() {
+        // A part with pins on the left and the right, each with a wire, and a no-connect on a third.
+        let pin = |x: f64, y: f64| (1, Part::Pin([x, y], false));
+        let parts = [pin(10., 0.), pin(20., 0.), pin(15., 10.), (2, line([0., 0.], [10., 0.])), (3, line([20., 0.], [30., 0.])), (4, Part::Cross([15., 10.]))];
+        let p = pulled(&parts, &[1]);
+        assert_eq!(p.ids, [1, 4]);
+        let ends = |by: Swing| p.wires(by).iter().map(|(_, l)| (l[0], *l.last().unwrap())).collect::<Vec<_>>();
+        let mut twist = Twist::new([15., 0.]);
+        assert_eq!(ends(Swing { twist: Some(twist), delta: [0., 5.] }), ends([0., 5.].into()));
+        // A quarter to the left: the left pin comes to be below, the right one above.
+        twist.turn(90.);
+        assert_eq!(ends(Swing { twist: Some(twist), delta: [1., 0.] }), [([0., 0.], [16., 5.]), ([30., 0.], [16., -5.])]);
+        // Mirrored they change sides, also when the part stays where it is.
+        let mut twist = Twist::new([15., 0.]);
+        twist.flip(Default::default());
+        assert_eq!(ends(Swing { twist: Some(twist), delta: [0., 0.] }), [([0., 0.], [20., 0.]), ([30., 0.], [10., 0.])]);
+    }
+    /// `KICAD_TEST_SHEETS` as below. Parts are turned, mirrored and both while they are dragged.
+    #[test]
+    #[ignore = "needs the engine and real sheets"]
+    fn turning_on_the_way_keeps_every_connection() {
+        let mut lost = vec![];
+        for path in std::env::var("KICAD_TEST_SHEETS").unwrap().split(':') {
+            let mut doc = open_doc(path.as_ref()).unwrap();
+            let was = doc.render().unwrap();
+            let parts = doc.parts(&[]).unwrap();
+            let before = nets(&parts);
+            let mut ids: Vec<(u64, XY)> = parts.iter().filter_map(|p| if let Part::Pin(at, false) = p.1 { Some((p.0, at)) } else { None }).collect();
+            ids.dedup_by_key(|p| p.0);
+            let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+            let (mut done, mut more, mut forced) = (0, 0, vec![]);
+            for (id, near) in ids.iter().step_by(ids.len() / most + 1) {
+                let about = match doc.pivot(&[*id], true).unwrap() {
+                    crate::engine::Pivot::At(p) => p,
+                    _ => *near,
+                };
+                for (over, turn, delta) in [(false, 90., [0., 0.]), (false, -90., [5.08, 2.54]), (true, 0., [0., 0.]), (true, 90., [-2.54, 7.62]), (false, 180., [0., 5.08])] {
+                    let p = doc.pulled(&[*id]).unwrap();
+                    let all = p.ids.clone();
+                    let center = plus(about, delta);
+                    let mut edits = vec![Edit::DragTurned { ids: vec![*id], delta, about, over, turn }];
+                    if over {
+                        edits.push(Edit::Flip { ids: all.clone(), center, mirror: Default::default() });
+                    }
+                    if turn != 0. {
+                        edits.push(Edit::Rotate { ids: all.clone(), center, degrees: turn });
+                    }
+                    for edit in &edits {
+                        doc.apply("", edit).unwrap_or_else(|e| panic!("{path}: {edit:?}: {e}"));
+                    }
+                    let after = nets(&doc.parts(&[]).unwrap());
+                    if let Some(n) = before.iter().find(|n| !after.iter().any(|a| a.is_superset(n))) {
+                        lost.push(format!("{path}: {id} at {about:?} over {over} by {turn} and {delta:?}: {n:?}"));
+                    }
+                    if after.iter().any(|a| !before.contains(a)) {
+                        more += 1;
+                        // Where it was put down there was something else already, or else a wire did it.
+                        let twist = Twist { over, turn, ..Twist::new(about) };
+                        let by = Swing { twist: Some(twist), delta };
+                        let lines: Vec<[XY; 2]> = p.ride.shifted(by).map(|l| l.1).collect();
+                        let put: Vec<XY> = p.ride.points.iter().map(|q| by.to(*q)).chain(lines.iter().flatten().copied()).collect();
+                        let own = put.iter().any(|q| p.stay.points.iter().any(|o| same(*o, *q)) || p.stay.lines.iter().any(|l| on(*q, l.1)) || p.lines.iter().any(|l| on(*q, [l.far, l.near])))
+                            || lines.iter().any(|l| p.stay.points.iter().chain(p.stay.lines.iter().flat_map(|o| &o.1)).any(|q| on(*q, *l)));
+                        if !own {
+                            let news: Vec<_> = after.iter().filter(|a| !before.contains(a)).collect();
+                            forced.push(format!("{path}: {id} at {about:?} over {over} by {turn} and {delta:?}, now {news:?}\n{:?}", p.wires(by)));
+                        }
+                    }
+                    done += 1;
+                    for _ in &edits {
+                        // An edit that changes nothing leaves no step, as the first does without wires at the old place.
+                        if doc.render().unwrap() != was {
+                            doc.undo("").unwrap();
+                        }
+                    }
+                    assert!(doc.render().unwrap() == was, "undo gives the same bytes");
+                }
+            }
+            println!("note: {done} drags, {more} also touched something else, {} by a wire | {path}", forced.len());
+            forced.iter().take(3).for_each(|f| println!("note: {f}"));
         }
         assert!(lost.is_empty(), "{} lost a connection:\n{}", lost.len(), lost[..lost.len().min(12)].join("\n"));
     }

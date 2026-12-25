@@ -1,6 +1,7 @@
 //! The junction dots an edit of a sheet needs, and those it leaves without a purpose, by the rule
 //! of KiCad's `JUNCTION_HELPERS::AnalyzePoint`. They go into the same undo step as the edit.
 use super::back_nets::{library, pins};
+use super::sheet_drag::Swing;
 use super::*;
 use crate::editors::sexpr::{Sexpr, list, num};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -155,8 +156,8 @@ pub(super) fn dot(p: At) -> Sexpr {
 
 /// What an edit does to the things it names.
 pub(super) enum Doing<'a> {
-    /// These items with these uuids are written, and those are deleted.
-    Write(&'a [Sexpr], &'a [(u64, u64)], Vec<(u64, u64)>),
+    /// These items with these uuids are written, and those are deleted. Some may be turned right after.
+    Write(&'a [Sexpr], &'a [(u64, u64)], Vec<(u64, u64)>, Option<&'a (Swing, Vec<usize>)>),
     Move(Vec<(u64, u64)>, XY),
     /// About a point, by quarter turns.
     Rotate(Vec<(u64, u64)>, XY, f64),
@@ -211,11 +212,15 @@ impl Doc {
                     (c.0 + x, c.1 + y)
                 });
             }
-            Doing::Write(put, keys, gone) => {
+            Doing::Write(put, keys, gone, swing) => {
                 // One that only goes elsewhere takes its pins along.
                 let mut slid = HashMap::new();
+                if let Some((by, which)) = swing {
+                    let to = |p: At| nm(by.to([p.0 as f64 / 1e6, p.1 as f64 / 1e6]));
+                    slid.extend(which.iter().filter_map(|&i| Some((keys[i], before.get(&keys[i])?.moved(&to)))));
+                }
                 for (n, k) in put.iter().zip(keys).filter(|(n, _)| n.key() == "symbol" && n.get("lib_id").is_some()) {
-                    let Some(&id) = self.stable.get(k) else { continue };
+                    let Some(&id) = self.stable.get(k).filter(|_| !slid.contains_key(k)) else { continue };
                     let was = self.expression(self.get(id)?)?;
                     let same = ["lib_id", "lib_name", "unit", "body_style", "convert", "mirror"].iter().all(|w| was.get(w) == n.get(w));
                     let turn = |n: &Sexpr| n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);

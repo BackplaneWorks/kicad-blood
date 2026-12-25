@@ -2,7 +2,7 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left, Oval, spread};
-use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, dimensions::{self, Dimension, Kind}};
+use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, Swing, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::rotation::{self, Rotation, Twist};
@@ -232,6 +232,10 @@ pub enum Edit {
     DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool, #[serde(default)] alone: bool },
     /// Move, keeping attached wires or tracks connected.
     Drag { ids: Vec<u64>, delta: XY },
+    /// The same for what turns on the way, on sheets only: it is moved by `delta`, but its wires go to where its
+    /// pins are once it is mirrored left to right, if `over`, and turned by `turn` about `about` + `delta`.
+    /// Edits that do so to all that came along follow this one.
+    DragTurned { ids: Vec<u64>, delta: XY, about: XY, over: bool, turn: f64 },
     Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
     /// PCB: to the other side. Schematic: mirror left to right.
     Flip {
@@ -1374,8 +1378,6 @@ impl Tools {
                 doc.refuse(TRACKS_ALONG);
                 return Hand::Stuck;
             }
-            // On a sheet the wires that come along are looked up from what is in the file.
-            Phase::Carry { drag: true, copy: false, .. } if self.keeps_wires => return Hand::Empty,
             // Pins of a sheet turn within it, wherever they are held.
             Phase::Carry { copy: false, .. } if self.holds_pins() => return Hand::Empty,
             Phase::Carry { from, .. } => center.filter(|_| self.selection.len() == 1).unwrap_or(*from),
@@ -1402,17 +1404,20 @@ impl Tools {
         let drawn = laid.into_iter().flat_map(|l| &l.1).map(move |i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i });
         drawn.chain(items.filter(move |_| laid.is_none()).map(move |i| {
             let color = if self.twist.is_some_and(|t| t.over) { *self.far.get(&i.layer).unwrap_or(&i.color) } else { i.color };
-            let shape = match (&self.twist, &i.shape) {
-                (None, shape) => shifted(shape, d),
-                // On a sheet text is never upside down.
-                (Some(t), Shape::Text(p, s, h, a)) if self.keeps_wires => {
-                    let turn = if t.turn.rem_euclid(180.) == 90. { 90. - a.rem_euclid(180.) } else { *a };
-                    shifted(&Shape::Text(t.point(*p), s.clone(), *h, turn), d)
-                }
-                (Some(t), shape) => shifted(&t.shape(shape), d),
-            };
-            Item { id: 0, shape, color: (color & !0xff) | 0xb0, ..*i }
+            Item { id: 0, shape: self.twisted_shape(&i.shape, d), color: (color & !0xff) | 0xb0, ..*i }
         }))
+    }
+    /// A shape as it is held, `d` from where it was.
+    fn twisted_shape(&self, shape: &Shape, d: XY) -> Shape {
+        match (&self.twist, shape) {
+            (None, shape) => shifted(shape, d),
+            // On a sheet text is never upside down.
+            (Some(t), Shape::Text(p, s, h, a)) if self.keeps_wires => {
+                let turn = if t.turn.rem_euclid(180.) == 90. { 90. - a.rem_euclid(180.) } else { *a };
+                shifted(&Shape::Text(t.point(*p), s.clone(), *h, turn), d)
+            }
+            (Some(t), shape) => shifted(&t.shape(shape), d),
+        }
     }
     /// How it is held, when that is on a sheet.
     pub fn on_sheet_twist(&self) -> Option<Twist> {
@@ -1420,11 +1425,11 @@ impl Tools {
     }
     /// What `R`, `X` and `Y` came to so far, where it was picked up.
     pub fn turns_in_hand(&self) -> Vec<Edit> {
-        Self::untwist(self.twist, &[], [0.; 2]).collect()
+        Self::untwist(self.twist, &[], &[], [0.; 2]).collect()
     }
-    /// The same for the document, once it is `d` away.
-    fn untwist(twist: Option<Twist>, ids: &[u64], d: XY) -> impl Iterator<Item = Edit> + use<> {
-        let ids = ids.to_vec();
+    /// The same for the document, once it is `d` away. `all` with what came along, which only `ids` change places in.
+    fn untwist(twist: Option<Twist>, ids: &[u64], all: &[u64], d: XY) -> impl Iterator<Item = Edit> + use<> {
+        let (own, ids) = (ids.to_vec(), all.to_vec());
         twist.into_iter().flat_map(move |t| {
             let center = [t.about[0] + d[0], t.about[1] + d[1]];
             let down = t.over && t.turn.abs() == 180.;
@@ -1432,8 +1437,8 @@ impl Tools {
             let flip = t.over.then(|| Edit::Flip { ids: ids.clone(), center, mirror });
             let turn = (!down && t.turn.abs() > 5e-7).then(|| Edit::Rotate { ids: ids.clone(), center, degrees: t.turn });
             let swaps = (0..t.swaps).map({
-                let ids = ids.clone();
-                move |_| Edit::SwapPlaces { ids: ids.clone() }
+                let own = own.clone();
+                move |_| Edit::SwapPlaces { ids: own.clone() }
             });
             swaps.chain(flip).chain(turn)
         })
@@ -2012,7 +2017,7 @@ impl Tools {
             let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, numbers: None };
             self.phase = Phase::Idle;
             // `KicadBloodPane::apply` gives what follows the new items.
-            return [edit].into_iter().chain(Self::untwist(self.twist.take(), &[], d)).collect();
+            return [edit].into_iter().chain(Self::untwist(self.twist.take(), &[], &[], d)).collect();
         }
         if matches!(self.phase, Phase::Lead { .. }) {
             return self.finish();
@@ -2277,7 +2282,7 @@ impl Tools {
     /// A new part that is turned over is put there as it comes, and turned then.
     pub fn placed(&self, at: XY) -> Vec<Edit> {
         let over = (self.over && matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceFootprint(_))).then(|| self.lies([0.; 2]));
-        self.placing(at).into_iter().chain(Self::untwist(over, &[], at)).collect()
+        self.placing(at).into_iter().chain(Self::untwist(over, &[], &[], at)).collect()
     }
     /// The next part is to lie as this one does.
     pub fn lie_like(&mut self, part: &crate::engine::Unit) {
@@ -2393,7 +2398,7 @@ impl Tools {
             return vec![];
         };
         let (held, dragged, twist) = (self.held.take().flatten(), self.dragged.take(), self.twist.take());
-        self.pulled = None;
+        let pulled = self.pulled.take();
         if held.is_some_and(|h| h.block().is_none()) && !copy {
             let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone });
             return edit.into_iter().collect();
@@ -2401,14 +2406,24 @@ impl Tools {
         let ids = if twist.is_some_and(|t| t.swaps > 0) { self.in_order() } else { self.ids() };
         let delta = sub(self.cursor, from);
         self.carry_next();
-        let then = Self::untwist(twist, &ids, delta);
+        // On a sheet the wires follow what turned, and what came along turned with it.
+        let turned = twist.filter(|t| self.keeps_wires && drag && !copy && (t.over || t.turn != 0.));
+        let all = pulled.filter(|_| turned.is_some()).map_or_else(|| ids.clone(), |p| p.ids);
+        // Places are changed last then, as the wires are laid to where the pins are before that.
+        let swaps = twist.filter(|_| turned.is_some()).map_or(0, |t| t.swaps);
+        let then = Self::untwist(twist.map(|t| Twist { swaps: t.swaps - swaps, ..t }), &ids, &all, delta);
+        let last = (0..swaps).map({
+            let ids = ids.clone();
+            move |_| Edit::SwapPlaces { ids: ids.clone() }
+        });
         let first = match (copy, drag) {
             (true, _) => Some(Edit::Duplicate { ids, delta, numbers: None }),
+            _ if turned.is_some() => turned.map(|t| Edit::DragTurned { ids, delta, about: t.about, over: t.over, turn: t.turn }),
             _ if same(delta, [0.; 2]) => None,
             (_, true) => Some(Edit::Drag { ids, delta }),
             _ => Some(Edit::Move { ids, delta }),
         };
-        first.into_iter().chain(then).collect()
+        first.into_iter().chain(then).chain(last).collect()
     }
 
     fn add_vertex(&mut self, at: XY) {
@@ -2666,7 +2681,7 @@ impl Tools {
                 let pulled = self.pulled.as_ref().filter(|_| *drag);
                 let mut out: Vec<Item> = pulled
                     .into_iter()
-                    .flat_map(|p| p.wires(d))
+                    .flat_map(|p| p.wires(Swing { twist: self.twist, delta: d }))
                     .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
                     .collect();
                 let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
@@ -2680,9 +2695,9 @@ impl Tools {
                     }
                     None => out.extend(self.held_shapes(chosen().into_iter(), d)),
                 }
-                // What comes along on the wires is not turned or swapped.
+                // What comes along on the wires turns too, but does not change places.
                 let along = items.iter().filter(|i| along.contains(&i.id) && !self.selection.contains(&i.id));
-                out.extend(along.map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
+                out.extend(along.map(|i| Item { id: 0, shape: self.twisted_shape(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }));
                 out
             }
             Phase::Turning(turn) => {
@@ -3745,13 +3760,24 @@ mod tests {
         let done = t.down([13., 14.], [13., 14.], 1, none, &mut Fake);
         assert!(matches!(&done[..], [Edit::Move { .. }, Edit::SwapPlaces { ids }, Edit::Rotate { .. }] if ids[..] == [2, 1]), "{done:?}");
         assert!(!t.swap_in_hand(&mut Fake), "nothing is in the hand");
-        // With their wires too, where `R` is a step of its own.
+        // With their wires too.
         t.keeps_wires = true;
         t.pick_up(true, false, &mut Fake);
         t.moved([15., 14.], 0.1);
         assert!(t.swap_in_hand(&mut Fake));
         let done = t.down([15., 14.], [15., 14.], 1, none, &mut Fake);
         assert!(matches!(&done[..], [Edit::Drag { .. }, Edit::SwapPlaces { ids }] if ids[..] == [2, 1]), "{done:?}");
+        // The wires are told how it turned, also where it is put down at its old place.
+        for to in [[15., 14.], [10., 10.]] {
+            t.point([10., 10.]);
+            t.selection = [1].into();
+            t.pick_up(true, false, &mut Fake);
+            t.moved(to, 0.1);
+            assert!(t.rotate(90., Some([8., 10.]), None, &mut Fake).is_empty());
+            let done = t.down(to, to, 1, none, &mut Fake);
+            let [Edit::DragTurned { delta, about: [8., 10.], over: false, turn: 90., .. }, Edit::Rotate { center, degrees: 90., .. }] = &done[..] else { panic!("{done:?}") };
+            assert_eq!((*delta, *center), ([to[0] - 10., to[1] - 10.], [to[0] - 2., to[1]]));
+        }
         t.keeps_wires = false;
         up(&mut t, false);
         assert!(t.swap_in_hand(&mut Fake));

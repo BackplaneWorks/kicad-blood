@@ -45,6 +45,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
     match edit {
         Edit::Move { ids, .. }
         | Edit::Drag { ids, .. }
+        | Edit::DragTurned { ids, .. }
         | Edit::DragTrack { ids, .. }
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
@@ -116,7 +117,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
 /// The area of an edit: what it draws and, for a move, where the items are and where they go.
 pub fn area(edit: &Edit, items: Option<Rect>) -> Option<Rect> {
     let mut out = items;
-    if let (Some(r), Edit::Move { delta: d, .. } | Edit::Drag { delta: d, .. } | Edit::Duplicate { delta: d, .. }) =
+    if let (Some(r), Edit::Move { delta: d, .. } | Edit::Drag { delta: d, .. } | Edit::DragTurned { delta: d, .. } | Edit::Duplicate { delta: d, .. }) =
         (items, edit)
     {
         out = Some(union(r, [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]));

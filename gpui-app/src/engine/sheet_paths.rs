@@ -21,8 +21,9 @@ fn cross([a, b]: [XY; 2], [c, d]: [XY; 2]) -> bool {
 }
 
 impl Around {
-    pub fn shifted(&self, d: XY) -> impl Iterator<Item = (u64, [XY; 2])> + '_ {
-        self.lines.iter().map(move |(id, l)| (*id, l.map(|p| plus(p, d))))
+    pub fn shifted(&self, by: impl Into<Swing>) -> impl Iterator<Item = (u64, [XY; 2])> + '_ {
+        let by = by.into();
+        self.lines.iter().map(move |(id, l)| (*id, l.map(|p| by.to(p))))
     }
     /// How bad a path is: touching another net is worst, crossing it only less tidy. `but` is a
     /// line that the path replaces.
@@ -111,6 +112,32 @@ fn ways(a: XY, b: XY, flat: bool, stretched: bool) -> Vec<(f64, Vec<XY>)> {
     out
 }
 
+/// Ways with a bend more than those: off to one side, along, and in from the other side.
+fn longer(a: XY, b: XY, flat: bool) -> Vec<(f64, Vec<XY>)> {
+    let aside = || (1..=24).flat_map(|n| [n as f64 * STEP, n as f64 * -STEP]);
+    let mut out = vec![];
+    for (other, k) in [usize::from(!flat), usize::from(flat)].into_iter().enumerate() {
+        for (c, r) in aside().flat_map(|c| aside().map(move |r| (c, r))) {
+            let (mut p, mut q, mut e) = (a, a, b);
+            p[k] = a[k] + c;
+            (q[k], q[1 - k]) = (p[k], b[1 - k] + r);
+            e[1 - k] = q[1 - k];
+            out.push((4. + other as f64 * 0.1 + 0.01 * (c.abs() + r.abs()) / STEP, plain([a, p, q, e, b])));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+/// The best way there is. The longer ones only come in where all others touch another net.
+fn find(around: &Around, a: XY, b: XY, flat: bool, stretched: bool) -> (f64, Vec<XY>) {
+    let best = pick(around, ways(a, b, flat, stretched));
+    if best.0 < TOUCH || same(a, b) {
+        return best;
+    }
+    let more = pick(around, longer(a, b, flat));
+    if more.0 < TOUCH { more } else { best }
+}
+
 /// Where everything comes to lie.
 #[derive(Debug, Default)]
 pub(super) struct Laid {
@@ -122,11 +149,13 @@ pub(super) struct Laid {
 }
 
 impl Pulled {
-    pub(super) fn lay(&self, delta: XY) -> Laid {
+    pub(super) fn lay(&self, by: impl Into<Swing>) -> Laid {
+        let by = by.into();
+        let delta = by.delta;
         let mut out = Laid { lines: vec![vec![]; self.lines.len()], stubs: vec![vec![]; self.stubs.len()], corners: vec![] };
         let mut all = self.stay.clone();
-        all.lines.extend(self.ride.shifted(delta));
-        all.points.extend(self.ride.points.iter().map(|p| plus(*p, delta)));
+        all.lines.extend(self.ride.shifted(by));
+        all.points.extend(self.ride.points.iter().map(|p| by.to(*p)));
         // From the front of the move to the back, each steps further aside than the one before.
         let turn = |p: XY, flat: bool| if flat { p[1] * delta[1].signum() } else { p[0] * delta[0].signum() };
         let mut order: Vec<usize> = (0..self.lines.len()).collect();
@@ -136,11 +165,11 @@ impl Pulled {
         });
         for i in order {
             let l = &self.lines[i];
-            let to = plus(l.near, delta);
+            let to = by.to(l.near);
             let here = all.near(l.far, to);
             let straight = same([l.far[0], 0.], [l.near[0], 0.]) || same([0., l.far[1]], [0., l.near[1]]);
-            let mut best = if straight { pick(&here, ways(l.far, to, l.flat(), true)) } else { (0., plain([l.far, to])) };
-            if let Some(turned) = self.turned(l, delta, &all, &here, best.0) {
+            let mut best = if straight { find(&here, l.far, to, l.flat(), true) } else { (0., plain([l.far, to])) };
+            if let Some(turned) = self.turned(l, by.by(l.near), &all, &here, best.0) {
                 let (id, ends, path) = turned;
                 all.lines.iter_mut().filter(|o| o.0 == id).for_each(|o| o.1 = ends);
                 out.corners.retain(|c| c.0 != id);
@@ -155,8 +184,8 @@ impl Pulled {
         order.sort_by(|a, b| turn(self.stubs[*a].at, sets_off(*a)).total_cmp(&turn(self.stubs[*b].at, sets_off(*b))));
         for i in order {
             let s = &self.stubs[i];
-            let to = plus(s.at, delta);
-            let path = pick(&all.near(s.at, to), ways(s.at, to, sets_off(i), false)).1;
+            let to = by.to(s.at);
+            let path = find(&all.near(s.at, to), s.at, to, sets_off(i), false).1;
             all.lines.extend(path.windows(2).map(|w| (0, [w[0], w[1]])));
             out.stubs[i] = path;
         }
@@ -246,6 +275,36 @@ mod tests {
         // Sliding along the line it is on, it passes the pin that is there.
         let pinned = Around { points: vec![[10., 5.]], ..wall };
         assert_eq!([[[10., 0.], [10., 8.]], [[10., 0.], [10., 30.]]].map(|p| pinned.trouble(&p, None)), [0., TOUCH + 0.5]);
+    }
+    #[test]
+    fn wires_that_change_sides_do_not_touch() {
+        // A part with a pin on either side, turned half around: both wires start on one row and end on another.
+        let (left, right) = ([20.32, 0.], [30.48, 0.]);
+        let pull = |id, far, near| Pull { id, bus: false, far, near, corner: None };
+        let lines = vec![pull(1, [50.8, 0.], right), pull(2, [0., 0.], left)];
+        let ride = Around { points: vec![left, right], ..Around::default() };
+        let pulled = Pulled { lines, ride, ..Pulled::default() };
+        let mut twist = crate::editors::rotation::Twist::new([25.4, 0.]);
+        twist.turn(180.);
+        for delta in [[0., -40.64], [0., 40.64], [0., 5.08], [2.54, -20.32], [0., 0.]] {
+            let by = Swing { twist: Some(twist), delta };
+            let laid = pulled.lay(by);
+            assert_eq!(laid.lines.iter().map(|l| *l.last().unwrap()).collect::<Vec<_>>(), [by.to(right), by.to(left)]);
+            let other = Around { lines: laid.lines[1].windows(2).map(|w| (0, [w[0], w[1]])).collect(), points: vec![[0., 0.], by.to(left)] };
+            assert!(other.trouble(&laid.lines[0], None) < TOUCH, "{delta:?} {:?}", laid.lines);
+        }
+    }
+    #[test]
+    fn a_bend_more_where_all_else_touches() {
+        // Another wire comes in from the left on the row of the pin, and one leaves to the right on that of the start.
+        let (a, b) = ([0., 0.], [13.97, -40.64]);
+        let taken = Around {
+            lines: vec![(1, [[30.48, 0.], [5.08, 0.]]), (2, [[5.08, 0.], [5.08, b[1]]]), (3, [[5.08, b[1]], [-11.43, b[1]]])],
+            points: vec![[0., -39.37], [b[0], -39.37]],
+        };
+        assert!(pick(&taken, ways(a, b, true, true)).0 >= TOUCH);
+        let (cost, path) = find(&taken, a, b, true, true);
+        assert!(cost < TOUCH && path.len() == 5 && path[0] == a && path[4] == b, "{cost} {path:?}");
     }
     #[test]
     fn a_corner_moves_along() {

@@ -1,6 +1,8 @@
 //! Edits that rewrite whole items: flip, duplicate, drag, zones, graphics, text and properties.
 //! Each becomes one Blood transaction, so one undo. The rules follow KiCad's `Flip` methods.
 use super::*;
+use super::sheet_drag::Swing;
+use crate::editors::rotation::Twist;
 use crate::editors::text_style;
 use crate::editors::{
     library::uuid,
@@ -22,6 +24,8 @@ pub(super) struct Batch {
     pub born: Vec<(String, u64)>,
     /// Boards only: `made` is turned about this point once it is written.
     pub turn: Option<(XY, f64)>,
+    /// Sheets only: those of `put` that edits right after this one turn, and where they come to be then.
+    pub swing: Option<(Swing, Vec<usize>)>,
 }
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
@@ -871,6 +875,21 @@ impl Doc {
                     self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
+            Edit::DragTurned { ids, delta, about, over, turn } => {
+                if board {
+                    return Err("Only what is on a sheet turns while it is dragged".into());
+                }
+                let (pieces, whole) = self.split_pieces(ids)?;
+                if !whole.is_empty() {
+                    self.owners(&whole)?;
+                    let twist = Twist { over: *over, turn: *turn, ..Twist::new(*about) };
+                    batch = self.drag_on_sheet(&whole, Swing { twist: Some(twist), delta: *delta })?;
+                }
+                for n in self.staged_pieces(&pieces, &Edit::Drag { ids: ids.clone(), delta: *delta })? {
+                    batch.made.push(batch.put.len());
+                    batch.put.push(n);
+                }
+            }
             Edit::Drag { ids, delta } => {
                 let (pieces, whole) = self.split_pieces(ids)?;
                 if !whole.is_empty() || pieces.is_empty() {
@@ -1089,7 +1108,7 @@ impl Doc {
             self.prepare_zones(&mut batch.put)?;
         }
         let (dots, spare) = if batch.join {
-            self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect()))?
+            self.joints(Doing::Write(&batch.put, &keys, batch.gone.iter().map(|t| (t.uuid_hi, t.uuid_lo)).collect(), batch.swing.as_ref()))?
         } else {
             Default::default()
         };
