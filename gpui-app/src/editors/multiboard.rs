@@ -1072,6 +1072,28 @@ struct PcbConnectors {
     parts: BTreeMap<String, PcbConnector>,
 }
 
+fn is_pcb_connector(reference: &str, value: &str, footprint: &str, marked: bool) -> bool {
+    if marked {
+        return true;
+    }
+    let r = reference.to_ascii_uppercase();
+    let rb = r.as_bytes();
+    if rb.len() >= 2
+        && matches!(rb[0], b'J' | b'P' | b'X')
+        && rb[1].is_ascii_digit()
+    {
+        return true;
+    }
+    if r.starts_with("CN") || r.starts_with("CON") {
+        return true;
+    }
+    let f = footprint.to_ascii_uppercase();
+    let v = value.to_ascii_uppercase();
+    ["CONNECTOR", "PINHEADER", "PINSOCKET", "HEADER", "MEZZ", "CONN_"]
+        .iter()
+        .any(|w| f.contains(w) || v.contains(w))
+}
+
 fn read_pcb_connectors(pcb_path: &Path) -> Result<PcbConnectors, String> {
     let text = std::fs::read_to_string(pcb_path)
         .map_err(|e| format!("Cannot read {}: {e}", pcb_path.display()))?;
@@ -1084,17 +1106,28 @@ fn read_pcb_connectors(pcb_path: &Path) -> Result<PcbConnectors, String> {
         .unwrap_or(1.6);
     let mut parts = BTreeMap::new();
     for fp in root.all("footprint").chain(root.all("module")) {
-        let reference = fp
-            .all("property")
-            .find(|p| p.arg(0) == "Reference")
-            .map(|p| p.arg(1))
-            .or_else(|| {
-                fp.all("fp_text")
-                    .find(|p| p.arg(0) == "reference")
-                    .map(|p| p.arg(1))
-            })
-            .unwrap_or_default();
-        if reference.is_empty() {
+        let footprint_id = fp.arg(0);
+        let mut reference = String::new();
+        let mut value = String::new();
+        let mut marked = false;
+        for p in fp.all("property") {
+            match p.arg(0).as_str() {
+                "Reference" => reference = p.arg(1),
+                "Value" => value = p.arg(1),
+                "MB_CONNECTOR" if matches!(p.arg(1).as_str(), "1" | "yes" | "true") => {
+                    marked = true;
+                }
+                _ => {}
+            }
+        }
+        for ft in fp.all("fp_text") {
+            match ft.arg(0).as_str() {
+                "reference" if reference.is_empty() => reference = ft.arg(1),
+                "value" if value.is_empty() => value = ft.arg(1),
+                _ => {}
+            }
+        }
+        if reference.is_empty() || !is_pcb_connector(&reference, &value, &footprint_id, marked) {
             continue;
         }
         let side_bottom = fp
@@ -1729,15 +1762,27 @@ impl MbAssemblyEditor {
         removed
     }
 
-    /// Resolves the current unsaved assembly poses first, freezes `instance_id`'s solved pose,
-    /// and removes all incoming mates in one undo step. Refuses without mutating if the pose
-    /// cannot be resolved (e.g., missing child PCB or connector).
+    /// Resolves the current unsaved assembly poses first, validates that removing `instance_id`'s
+    /// incoming mates leaves the remaining mate graph anchored, freezes `instance_id`'s solved pose,
+    /// and removes all incoming mates in one undo step. Refuses without mutating if the current
+    /// pose cannot be resolved or if detaching would disconnect downstream mated boards.
     pub fn detach_instance_resolved(&mut self, instance_id: &str) -> Result<usize, String> {
         let solved = resolve_assembly_poses(&self.assembly)?;
         let idx = solved
             .instance_index(instance_id)
             .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
         let pose = (solved.instances[idx].at, solved.instances[idx].deg);
+
+        let mut candidate = self.assembly.clone();
+        candidate.instances[idx].at = pose.0;
+        candidate.instances[idx].deg = pose.1;
+        candidate.mates.retain(|m| m.to_instance != instance_id);
+        if let Err(why) = resolve_assembly_poses(&candidate) {
+            return Err(format!(
+                "Detaching '{instance_id}' would disconnect downstream mated boards ({why}); anchor '{instance_id}' as Fixed or detach downstream mates first"
+            ));
+        }
+
         Ok(self.detach_instance(instance_id, Some(pose)))
     }
 
@@ -2428,6 +2473,51 @@ mod tests {
         assert!((pz - 12.5).abs() < 1e-9);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detach_chain_refuses_disconnecting_downstream_and_filters_non_connectors() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/multiboard_sample/system.kicad_mbasm");
+        if !sample.is_file() {
+            return;
+        }
+        let mut ed = MbAssemblyEditor::open(sample).unwrap();
+        // Fixed carrier -> movable daughter -> movable daughter_2.
+        ed.add_instance(MbInstance {
+            id: "daughter_2".into(),
+            module: "daughter".into(),
+            pcb: "daughter/daughter.kicad_pcb".into(),
+            fixed: false,
+            ..MbInstance::default()
+        })
+        .unwrap();
+        ed.add_mate(MbMate {
+            id: "MATE_J2".into(),
+            from_instance: "daughter".into(),
+            from_connector: "J1".into(),
+            to_instance: "daughter_2".into(),
+            to_connector: "J1".into(),
+            standoff: 8.0,
+            flip: false,
+            ..MbMate::default()
+        })
+        .unwrap();
+
+        // Pre-detach solve succeeds, but detaching intermediate movable 'daughter' would
+        // leave daughter -> daughter_2 unanchored, so it must be refused without mutating.
+        assert!(resolve_assembly_poses(&ed.assembly).is_ok());
+        assert!(ed.detach_instance_resolved("daughter").is_err());
+        assert_eq!(ed.assembly.mates.len(), 2);
+
+        // Detaching the leaf 'daughter_2' succeeds cleanly.
+        assert_eq!(ed.detach_instance_resolved("daughter_2").unwrap(), 1);
+        assert_eq!(ed.assembly.mates.len(), 1);
+
+        // Non-connector part (R1) is filtered out by read_pcb_connectors, matching mb_checks.blood.
+        let mut bad = ed.assembly.clone();
+        bad.mates[0].from_connector = "R1".into();
+        assert!(resolve_assembly_poses(&bad).is_err());
     }
 
     #[test]
