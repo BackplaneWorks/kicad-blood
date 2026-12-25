@@ -1,0 +1,116 @@
+namespace pcbnew.router
+
+const MOVE_SAMPLE: str = r#"(kicad_pcb (version 20261031)
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+    (footprint "L:R" (layer "F.Cu") (uuid "f") (transform (translate 0 0) (rotate 0) (scale 1 1))
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A") (uuid "p")))
+    (segment (start 5 -1) (end 5 1) (width 0.2) (layer "F.Cu") (net "B") (uuid "t"))
+    (segment (start 5 -1) (end 5 1) (width 0.2) (layer "B.Cu") (net "B") (uuid "b"))
+    (segment (start 5 -1) (end 5 1) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
+    (zone (net "") (layer "F.Cu") (uuid "k") (keepout (tracks allowed) (vias allowed) (pads not_allowed))
+        (polygon (pts (xy 9 -1) (xy 11 -1) (xy 11 1) (xy 9 1))))
+    (gr_line (start 15 -2) (end 15 2) (stroke (width 0.05) (type default)) (layer "Edge.Cuts") (uuid "e"))
+    (via (at 20 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "v")))"#
+
+priv fn moved_answer(mut s: Snapshot,m: MovedQuery) -> str fails { std.json.Bad } {
+    snapshot_moved_hits(mut s,std.json.encode(m))? ?? "invalid"
+}
+
+test "moved hits use original pad geometry and leave the snapshot unchanged" {
+    let s = snapshot(pcbnew.board.parse(MOVE_SAMPLE)?)
+    let m = MovedQuery { uuids:["p"],dx:5000000,dy:0,project:"{}" }
+    for n in 0..2 {
+        let reply = moved_answer(mut s,m)?
+        assert reply == r#"[{"item":"p","uuid":"t"}]"#
+    }
+    m.going = ["t"]
+    let reply = moved_answer(mut s,m)?
+    assert reply == "[]"
+    m.going = ["missing"]
+    let reply = moved_answer(mut s,m)?
+    assert reply == "invalid"
+    m.going = []
+    m.uuids = ["p","t"]
+    let reply = moved_answer(mut s,m)?
+    assert reply == "[]"
+    m.uuids = ["p","p"]
+    let reply = moved_answer(mut s,m)?
+    assert reply == "invalid"
+    m.uuids = ["p"]
+    m.dx = 10000000
+    let reply = moved_answer(mut s,m)?
+    assert reply.contains("\"k\"")
+    m.dx = 15000000
+    let reply = moved_answer(mut s,m)?
+    assert reply.contains("\"e\"")
+    m.dx = 20000000
+    let reply = moved_answer(mut s,m)?
+    assert reply == r#"[{"item":"p","uuid":"v"}]"#
+    let seg = Segment { a:pt(-1000000,0),b:pt(1000000,0),trace:Trace { net:0,width:500000,layers:1 } }
+    let q = BoardQuery { net:"",copper:0,edge:0,hole:0,path:[seg],project:"{}",cached_pours:.Some(false) }
+    assert (snapshot_preview(mut s,false,std.json.encode(q))? ?? "").contains("\"p\"")
+}
+
+test "moved hits apply pad rules and epsilon without track width validation" {
+    let s = snapshot(pcbnew.board.parse(MOVE_SAMPLE)?)
+    let m = MovedQuery { uuids:["p"],dx:3400300,dy:0,project:"{}",
+        rules:r#"(version 1) (rule "wide" (constraint track_width (min 3mm)))
+            (rule "pad" (condition "A.Type == 'Pad'") (constraint clearance (min 1mm)))"# }
+    let reply = moved_answer(mut s,m)?
+    assert reply == "[]"
+    m.slack = 0
+    let reply = moved_answer(mut s,m)?
+    assert reply == r#"[{"item":"p","uuid":"t"}]"#
+    m.uuids = ["t"]
+    m.dx = -3400300
+    let reply = moved_answer(mut s,m)?
+    assert reply.contains("\"p\"")
+}
+
+test "moved hits reject ambiguous identifiers" {
+    let s = snapshot(pcbnew.board.parse(MOVE_SAMPLE.replace("(uuid \"t\")","(uuid \"p\")"))?)
+    assert (snapshot_moved_hits(mut s,r#"{"uuids":["p"],"dx":0,"dy":0}"#)? ?? "invalid") == "invalid"
+}
+
+test "moved hits check each pad stack layer and same net drill pairs separately" {
+    let s = snapshot(pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "L:R" (layer "F.Cu") (uuid "f") (transform (translate 0 0) (rotate 0) (scale 1 1))
+            (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.3) (layers "*.Cu") (net "A") (uuid "p")
+                (padstack (mode custom) (layer "B.Cu" (shape circle) (size 4 4)))))
+        (segment (start 5 -1) (end 5 1) (width 0.2) (layer "F.Cu") (net "B") (uuid "front"))
+        (segment (start 5 -1) (end 5 1) (width 0.2) (layer "B.Cu") (net "B") (uuid "back"))
+        (via (at 20 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "v")))"#)?)
+    let m = MovedQuery { uuids:["p"],dx:3500000,dy:0 }
+    assert moved_answer(mut s,m)? == r#"[{"item":"p","uuid":"back"}]"#
+    m.uuids = ["v"]
+    m.dx = -19500000
+    assert moved_answer(mut s,m)? == r#"[{"item":"v","uuid":"p"}]"#
+    m.dx = -19400000
+    assert moved_answer(mut s,m)? == "[]"
+}
+
+test "moved hits refresh UUIDs after track deletion and undo" {
+    let s = snapshot(pcbnew.board.parse(MOVE_SAMPLE.replace("(footprint",r#"(segment (start 25 0) (end 26 0) (width 0.2) (layer "F.Cu") (net "B") (uuid "first")) (footprint"#))?)
+    let m = MovedQuery { uuids:["t"],dx:-5000000,dy:0 }
+    assert moved_answer(mut s,m)?.contains("\"p\"")
+    assert delete_tracks(mut s,["t"])
+    assert moved_answer(mut s,m)? == "invalid"
+    assert restore_tracks(mut s,["t"])
+    assert moved_answer(mut s,m)?.contains("\"p\"")
+}
+
+test "moved hits apply the PNS free pin exemption before edge clearance" {
+    let src = MOVE_SAMPLE.replace(r#"(net "A") (uuid "p")"#,r#"(net "unconnected-(R1-Pad1)") (pintype "free") (uuid "p")"#)
+    let s = snapshot(pcbnew.board.parse(src)?)
+    let m = MovedQuery { uuids:["p"],dx:5000000,dy:0 }
+    assert moved_answer(mut s,m)? == "[]"
+    m.dx = 15000000
+    assert moved_answer(mut s,m)? == "[]"
+}
+
+test "moved hits apply footprint-only keepouts to pads" {
+    let s = snapshot(pcbnew.board.parse(MOVE_SAMPLE.replace("(pads not_allowed)","(pads allowed) (footprints not_allowed)"))?)
+    let m = MovedQuery { uuids:["p"],dx:10000000,dy:0 }
+    assert moved_answer(mut s,m)? == r#"[{"item":"p","uuid":"k"}]"#
+}
