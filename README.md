@@ -28,7 +28,7 @@ where the two still differ. Read the row for the feature you need before you rel
 ## Build
 
 You need Python 3.9 or later and the Blood 0.0.20 compiler, on your `PATH` or in `~/.blood/bin`. The editor
-also needs Rust 1.85 or later and libclang, which bindgen uses.
+also needs a current stable Rust toolchain and libclang, which bindgen uses.
 
 ```sh
 python3 scripts/build-native.py
