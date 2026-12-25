@@ -1505,9 +1505,14 @@ priv fn delete_items(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.
 priv fn changes_since(s: Server, since: u64, doc: str) -> Reply {
     let o = std.bytes.Bytes.new()
     let first = s.total - s.journal.len()
+    let by_kind = doc == "pcb" || doc == "sch"
+    let want_path = if doc.is_empty() || by_kind { "" } else { normalize_path(doc) }
     for i in 0..s.journal.len() {
         if first + i + 1 <= since { continue }
-        if !doc.is_empty() && doc != doc_word(s.journal[i].kind) { continue }
+        if !doc.is_empty() {
+            if by_kind { if doc != doc_word(s.journal[i].kind) { continue } }
+            else if s.journal[i].path != want_path { continue }
+        }
         put_part(mut o, 1, s.journal[i].bytes)
     }
     put_uint(mut o, 2, s.total)
@@ -1559,7 +1564,8 @@ priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs
     let o = std.bytes.Bytes.new()
     let first = s.total - s.journal.len()
     let problem = ""
-    if seq <= first || seq > s.total || s.journal[seq - first - 1].kind != s.docs[i].kind {
+    let want_path = normalize_path(s.docs[i].path)
+    if seq <= first || seq > s.total || s.journal[seq - first - 1].kind != s.docs[i].kind || s.journal[seq - first - 1].path != want_path {
         problem = "there is no change $seq in this document"
     } else {
         let actor = s.journal[seq - first - 1].actor.clone()
@@ -1774,5 +1780,58 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         }
         assert find_doc(s, DOC_PCB, "/second/board_a.kicad_pcb").is_some()
         assert s.docs.len() == 3
+    }
+}
+
+test "GetChanges path filter and UndoAgentChange isolate concurrent open PCBs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let pcb_a = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000001"))
+)"#
+        let pcb_b = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (segment (start 0 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000002"))
+)"#
+        std.sys.Fs.write("/board_a.kicad_pcb", std.bytes.of_str(pcb_a))?
+        std.sys.Fs.write("/board_b.kicad_pcb", std.bytes.of_str(pcb_b))?
+        let s = server("")
+        for p in ["/board_a.kicad_pcb", "/board_b.kicad_pcb"] {
+            let req = std.bytes.Bytes.new()
+            put_uint(mut req, 1, DOC_PCB)
+            put_text(mut req, 2, p)
+            assert open_document(mut s, req.view_of()).code == OK
+        }
+        // Agent edits board_a (journal seq 1) and board_b (journal seq 2).
+        let bot = Call { kind: "kiapi.common.commands.UpdateItems", client: "bot-client", actor: "bot", arrived: 0, now: 1 }
+        let edit_a = r#"(segment (start 0 0) (end 15 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000001"))"#
+        let edit_b = r#"(segment (start 0 0) (end 25 0) (width 0.25) (layer "F.Cu") (net 0) (uuid "e0000000-0000-4000-8000-000000000002"))"#
+        assert apply_edits(mut s.docs[0], bot, "extend a", [edit(s.docs[0], "e0000000-0000-4000-8000-000000000001", .Some(edit_a))]).is_none()
+        journal(mut s, 0)
+        assert apply_edits(mut s.docs[1], bot, "extend b", [edit(s.docs[1], "e0000000-0000-4000-8000-000000000002", .Some(edit_b))]).is_none()
+        journal(mut s, 1)
+        // GetChanges filters by kind ("pcb") or exact document path.
+        let all_pcb = changes_since(s, 0, "pcb")
+        assert all_pcb.code == OK && every(all_pcb.body.view_of(), 1).len() == 2
+        let only_a = changes_since(s, 0, "/board_a.kicad_pcb")
+        assert only_a.code == OK && every(only_a.body.view_of(), 1).len() == 1
+        assert uint(part(only_a.body.view_of(), 1), 1) == 1
+        let only_b = changes_since(s, 0, "/board_b.kicad_pcb")
+        assert only_b.code == OK && every(only_b.body.view_of(), 1).len() == 1
+        assert uint(part(only_b.body.view_of(), 1), 1) == 2
+        // UndoAgentChange on board_b with board_a's journal seq=1 must be refused and leave board_b untouched.
+        let wrong = undo_change(mut s, 1, 1)
+        assert wrong.code == OK && uint(wrong.body.view_of(), 1) == 0
+        assert text(wrong.body.view_of(), 2).contains("no change 1 in this document")
+        assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")
+        // UndoAgentChange on board_a with seq=1 succeeds and leaves board_b untouched.
+        let right = undo_change(mut s, 0, 1)
+        assert right.code == OK && uint(right.body.view_of(), 1) == 1
+        assert (kicad_doc.render(s.docs[0].src)?).contains("(end 10 0)")
+        assert (kicad_doc.render(s.docs[1].src)?).contains("(end 25 0)")
     }
 }
