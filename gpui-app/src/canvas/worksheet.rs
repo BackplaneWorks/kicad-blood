@@ -254,7 +254,7 @@ impl Drawing {
 impl Layout {
     fn expand(&self, text: &str, s: &PageSettings) -> String {
         let mut out = text.to_owned();
-        for (key, legacy, value) in [
+        let fields = [
             ("TITLE", "%T", &s.title),
             ("COMPANY", "%Y", &s.company),
             ("ISSUE_DATE", "%D", &s.date),
@@ -264,21 +264,28 @@ impl Layout {
             ("SHEETPATH", "%P", &self.path),
             ("#", "%S", &self.page),
             ("##", "%N", &self.count),
-        ] {
-            out = out
-                .replace(&format!("${{{key}}}"), value)
-                .replace(legacy, value);
+        ];
+        for (_, legacy, value) in fields {
+            out = out.replace(legacy, value);
         }
         for (i, c) in s.comments.iter().enumerate() {
-            out = out
-                .replace(&format!("${{COMMENT{}}}", i + 1), c)
-                .replace(&format!("%C{i}"), c);
+            out = out.replace(&format!("%C{i}"), c);
         }
-        for (k, v) in &self.variables {
-            out = out.replace(&format!("${{{k}}}"), v);
-        }
-        out.replace("${KICAD_VERSION}", "KiCad Blood")
-            .replace("%K", "KiCad Blood")
+        // Sheet names and paths can themselves refer to project variables.
+        crate::engine::expand_text(&out.replace("%K", "KiCad Blood"), &|key| {
+            if key == "KICAD_VERSION" {
+                return Some("KiCad Blood".into());
+            }
+            if let Some((_, _, value)) = fields.iter().find(|f| f.0 == key) {
+                return Some((*value).clone());
+            }
+            if let Some(i) = key.strip_prefix("COMMENT").and_then(|n| n.parse::<usize>().ok())
+                && let Some(c) = i.checked_sub(1).and_then(|j| s.comments.get(j))
+            {
+                return Some(c.clone());
+            }
+            self.variables.get(key).cloned()
+        })
     }
 
     fn custom(&self, template: &Template, s: &PageSettings, d: &mut Drawing) {
@@ -589,6 +596,23 @@ mod tests {
         assert_eq!(scene.worksheet.len(), 7);
         assert!(
             matches!(&scene.worksheet[6].shape, Shape::Text([277.,195.],s,_,_) if s=="Power A")
+        );
+    }
+
+    #[test]
+    fn worksheet_expands_nested_sheet_names_and_paths() {
+        let layout = Layout {
+            path: "/${TV}s/".into(),
+            variables: [
+                ("SHEETNAME".into(), "${TV}s".into()),
+                ("TV".into(), "${NUMBER}".into()),
+                ("NUMBER".into(), "seven".into()),
+            ].into(),
+            ..Layout::default()
+        };
+        assert_eq!(
+            layout.expand("${SHEETNAME}|${SHEETPATH}|%P|${UNKNOWN}", &PageSettings::default()),
+            "sevens|/sevens/|/sevens/|${UNKNOWN}"
         );
     }
 
