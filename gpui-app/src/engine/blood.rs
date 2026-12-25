@@ -1828,6 +1828,9 @@ impl Session for Doc {
     fn wires(&mut self, ids: &[u64]) -> R<Vec<[XY; 2]>> {
         Ok(self.lines_of(ids)?.into_iter().map(|l| l.1).collect())
     }
+    fn wire_labels(&mut self, ids: &[u64]) -> R<Vec<(u64, usize, XY)>> {
+        self.labels_on(ids)
+    }
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
         Ok(self.cut_corners(ids, how)?.1)
     }

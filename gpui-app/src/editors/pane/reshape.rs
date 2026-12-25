@@ -224,10 +224,11 @@ impl KicadBloodPane {
             return Err("Select a wire, or point at it where it is to come apart".into());
         }
         let wires = sheet.doc.wires(&ids)?;
+        let labels = sheet.doc.wire_labels(&ids)?;
         let [a, b] = wires[0];
         let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
         let at = sheet.view.cursor.map_or(middle, |c| sheet.view.snap(c));
-        sheet.tools.part(ids, wires, at, slice);
+        sheet.tools.part(ids, wires, labels, at, slice);
         self.message = Some(if slice { "Click where the loose end is to go. Esc leaves the wire whole" } else { "Click for each corner. A double click ends it, Esc keeps the corners made so far" }.into());
         Ok(())
     }

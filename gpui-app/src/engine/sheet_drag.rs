@@ -325,6 +325,22 @@ fn names_bus(name: &str) -> bool {
 }
 
 impl Doc {
+    /// The labels on these wires and buses that are not locked: which, on which of them, where.
+    pub(super) fn labels_on(&self, ids: &[u64]) -> R<Vec<(u64, usize, XY)>> {
+        let lines = self.lines_of(ids)?;
+        let mut out = vec![];
+        for (t, &id) in self.items.iter().zip(&self.ids).filter(|(t, _)| t.kind == KB_ITEM_LABEL) {
+            let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
+            let here = lines.iter().position(|(n, l)| n.key() != "polyline" && on(at, *l));
+            let Some(line) = here.filter(|_| !ids.contains(&id)) else { continue };
+            // The scene has it in single precision.
+            let n = self.expression(*t)?;
+            if !n.get("locked").is_some_and(|l| l.arg(0) != "no") {
+                out.push((id, line, n.xy("at").unwrap_or(at)));
+            }
+        }
+        Ok(out)
+    }
     fn parts(&self) -> R<Vec<(u64, Part)>> {
         let mut out = vec![];
         for (t, &id) in self.items.iter().zip(&self.ids) {

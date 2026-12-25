@@ -496,6 +496,7 @@ trait Session {
     fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> Result<bool, String>;
     fn outset_sources(&mut self, id: u64) -> Result<Vec<(String, outset::Source)>, String>;
     fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String>;
+    fn wire_labels(&mut self, ids: &[u64]) -> Result<Vec<(u64, usize, XY)>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -1103,6 +1104,11 @@ impl Document {
     pub fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String> {
         let _turn = self.turn()?;
         self.engine.wires(ids)
+    }
+    /// The labels that lie on these wires and buses and are not locked: which, on which of them, where.
+    pub fn wire_labels(&mut self, ids: &[u64]) -> Result<Vec<(u64, usize, XY)>, String> {
+        let _turn = self.turn()?;
+        self.engine.wire_labels(ids)
     }
     /// Which of these zones can become one.
     pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
