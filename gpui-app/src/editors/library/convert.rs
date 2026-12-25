@@ -73,7 +73,12 @@ fn remove(cell: &mut Sexpr, used: &[usize]) {
     let (stay, go): (Vec<usize>, Vec<usize>) = used.iter().partition(|i| cell.items().get(**i).is_some_and(fixed));
     for i in stay {
         if let Some(n) = cell.items_mut().get_mut(i) {
-            n.items_mut().retain(|c| c.key() != "hide" && !matches!(c, Sexpr::Atom(_) if c.text() == "hide"));
+            // After its kind, its name and its words, which may read the same.
+            let mut place = 0;
+            n.items_mut().retain(|c| {
+                place += 1;
+                place <= 3 || c.key() != "hide" && !matches!(c, Sexpr::Atom(a) if a == "hide")
+            });
             let at = n.items().iter().position(|c| matches!(c.key(), "uuid" | "tstamp" | "effects")).unwrap_or(n.items().len());
             n.items_mut().insert(at, list("hide", [atom("yes")]));
         }
@@ -161,6 +166,12 @@ mod tests {
         remove(&mut old, &[2, 3, 4]);
         let kept: Vec<_> = old.all("fp_text").map(|t| (t.arg(0), t.flag("hide"))).collect();
         assert_eq!(kept, [("reference".into(), true), ("value".into(), true)]);
+        for text in ["(fp_text value \"hide\" (at 0 0) hide (effects))", "(property \"Value\" \"hide\" (at 0 0) (effects))"] {
+            let mut one = parse(&format!("(footprint \"x\" {text})")).unwrap();
+            remove(&mut one, &[2]);
+            let n = &one.items()[2];
+            assert_eq!((n.arg(1).as_str(), n.flag("hide"), n.items().len()), ("hide", true, 6));
+        }
         assert_eq!(cell.items().len(), 4);
         assert_eq!(cell.get("property").unwrap().get("hide").unwrap().arg(0), "yes");
         assert_eq!(cell.items()[3].key(), "fp_line");
