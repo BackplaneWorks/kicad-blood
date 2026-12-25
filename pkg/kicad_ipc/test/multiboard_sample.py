@@ -7,7 +7,7 @@ import struct
 import sys
 import tempfile
 
-from oracle_diff import C, RUNTIME, Side, fields, ld, one
+from oracle_diff import B, C, RUNTIME, Side, fields, ld, one
 
 
 SAMPLE = Path(__file__).resolve().parents[3] / "examples" / "multiboard_sample"
@@ -58,6 +58,53 @@ def push(side, root, preview, carrier):
     return diff, reply, before, after
 
 
+def numbered_push(side, root):
+    """Two connector pads share one new net on the sample's KiCad 9 daughter board."""
+    sample = Path(root) / ("numbered-" + side.tag)
+    shutil.copytree(SAMPLE, sample)
+    child = sample / "daughter" / "daughter.kicad_pcb"
+    original = child.read_bytes()
+    assert b'(net 4 "I2C_SCL")' in original
+    doc = ld(1, b"\x08\x03" + ld(4, child.name))
+
+    def ask(op, data):
+        status, msg, _, result = side.ask(op, data)
+        assert status == "AS_OK", (side.tag, op, msg)
+        return result
+
+    def open_child():
+        ask(C + "OpenDocument", b"\x08\x03" + ld(2, str(child)))
+
+    open_child()
+    before = pad_nets(side, doc)
+    old = ask(B + "GetNets", doc)
+    assert b"ECO_NEW" not in old
+    # Stage a connection in the server without changing the multi-board file.
+    record = ('(connection "CONN_MEZZ" (type direct) (from "carrier" "J1") (to "daughter" "J1") '
+              '(pin_map "3" "3" (system_net "ECO_NEW")) (pin_map "4" "4" (system_net "ECO_NEW")))')
+    change = ld(1, "update") + ld(2, "connection") + ld(3, "CONN_MEZZ") + ld(6, record)
+    req = doc + ld(2, str(sample / "system.kicad_mbsch"))
+    preview = ask(API + "EditMultiBoard", req + ld(4, change))
+    staged = req + ld(3, one(preview, 1))
+    diff = one(ask(API + "ValidateMultiBoard", staged), 4)
+    assert [a["target"] for a in json.loads(diff)["actions"]] == ["J1.3", "J1.4"]
+    request = staged + b"\x20\x01" + ld(5, diff) + ld(6, "ECO_PUSH_1") + ld(6, "ECO_PUSH_2")
+    reply = ask(API + "ApplyMultiBoardEco", request)
+    nets = ask(B + "GetNets", doc)
+    after = pad_nets(side, doc)
+    assert before.keys() == after.keys()
+    assert sorted((k[1], v, after[k]) for k, v in before.items() if v != after[k]) == [
+        (b"3", b"I2C_SDA", b"ECO_NEW"), (b"4", b"I2C_SCL", b"ECO_NEW")]
+    assert [one(v, 1) for n, _, v in fields(nets) if n == 1 and one(v, 2) == b"ECO_NEW"] == [b"\x08\x05"]
+    assert child.read_bytes() == original
+    ask(C + "SaveDocument", doc)
+    ask(C + "CloseDocument", doc)
+    open_child()
+    assert ask(B + "GetNets", doc) == nets and pad_nets(side, doc) == after
+    ask(C + "CloseDocument", doc)
+    return diff, reply, old, nets, before, after
+
+
 def discard(side):
     # An unsaved ECO makes KiCad refuse normal shutdown.
     side.c.send("kiapi.backplane.Shutdown", b"\x08\x01")
@@ -73,8 +120,12 @@ def run(server):
         for tag, argv in [("oracle", [RUNTIME + "/bin/kicad-cli", "api-server"]), ("native", [server])]:
             side = Side(tag, argv, root, str(board))
             stack.callback(discard, side)
-            assert side.ask(C + "OpenDocument", b"\x08\x03" + ld(2, side.path))[0] == "AS_OK"
             sides.append(side)
+        oracle, native = [numbered_push(side, root) for side in sides]
+        assert oracle == native
+        print("Numbered ECO created one shared net and preserved all pad assignments on reopen")
+        for side in sides:
+            assert side.ask(C + "OpenDocument", b"\x08\x03" + ld(2, side.path))[0] == "AS_OK"
         doc = ld(1, b"\x08\x03" + ld(4, board.name))
         count = 0
 
