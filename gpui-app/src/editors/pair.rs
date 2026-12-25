@@ -30,6 +30,8 @@ pub struct PairStart {
     pub gap: Option<f64>,
     pub via_size: Option<f64>,
     pub via_drill: Option<f64>,
+    /// Size and hole of the class's micro vias.
+    pub micro: Option<(f64, f64)>,
 }
 
 /// One layer's worth of a pair being drawn.
