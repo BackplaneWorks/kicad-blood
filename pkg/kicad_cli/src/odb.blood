@@ -617,30 +617,104 @@ priv fn put_custom_pad(mut s: Sheet, pad: kicad_cli.model.Pad, extra: kicad_cli.
 
 priv struct Tie { layer: str, index: u64, nets: Vec<str> }
 
-// Only report a short for a copper polygon overlapping pads belonging to
-// one declared tie group. Never infer a short from the footprint name.
-priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) -> Vec<str> {
-    let polygon: Vec<pcbnew.polygon.Point> = []
-    for pt in poly.pts { polygon.push(pcbnew.polygon.point(pt.x, pt.y)) }
+/// The copper of a shape drawn in a part, its pen included.
+priv fn drawn_copper(fp: kicad_cli.model.Footprint, what: Ink, at: u64, error: i64) -> kicad_plot.PolySet {
+    let out = kicad_plot.PolySet.new()
+    let ring: Vec<kicad_cli.model.Pt> = []
+    let (pen, closed, filled): (i64, bool, bool) = (0, true, false)
+    match what {
+        .Line => {
+            let g = fp.lines[at]
+            ring = [kicad_cli.model.Pt { x: g.x1, y: g.y1 }, kicad_cli.model.Pt { x: g.x2, y: g.y2 }]
+            pen = g.width_nm; closed = false
+        }
+        .Arc => {
+            let g = fp.arcs[at]
+            out.arc(kicad_plot.P { x: g.x1, y: g.y1 }, kicad_plot.P { x: g.mx, y: g.my }, kicad_plot.P { x: g.x2, y: g.y2 }, g.width_nm, error, false)
+        }
+        .Circle => {
+            let g = fp.circles[at]
+            let radius = std.num.max(1, round_i64(std.f64.hypot((g.ex - g.cx).to_f64(), (g.ey - g.cy).to_f64())))
+            let c = kicad_plot.P { x: g.cx, y: g.cy }
+            if g.fill || radius * 2 <= g.width_nm { out.circle(c, radius + g.width_nm / 2, error, 16) } else { out.hoop(c, radius, g.width_nm, error, false) }
+        }
+        .Rect => { let g = fp.rects[at]; ring = kicad_cli.ipc2581.rect_corners(fp, g); pen = g.width_nm; filled = g.fill }
+        .Poly => { let g = fp.polys[at]; ring = kicad_cli.ipc2581.expand_poly_pts(g); pen = g.width_nm; filled = g.fill }
+        .Curve => {
+            let g = fp.curves[at]
+            let q = g.pts
+            if q.len() == 4 {
+                for p in pcbnew.bezier.points(pcbnew.geom.pt(q[0].x, q[0].y), pcbnew.geom.pt(q[1].x, q[1].y), pcbnew.geom.pt(q[2].x, q[2].y), pcbnew.geom.pt(q[3].x, q[3].y), error.to_f64()) { ring.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+            }
+            pen = g.width_nm; closed = false
+        }
+        _ => {}
+    }
+    if filled {
+        let path: Vec<kicad_plot.P> = []
+        for p in ring { path.push(kicad_plot.P { x: p.x, y: p.y }) }
+        out.add(path)
+    }
+    if pen > 0 {
+        for i in 0..ring.len() {
+            if !closed && i + 1 == ring.len() { break }
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+            out.oval(kicad_plot.P { x: a.x, y: a.y }, kicad_plot.P { x: b.x, y: b.y }, pen, error, 16)
+        }
+    }
+    (move out).simplified()
+}
+
+/// The copper of a pad on a layer.
+priv fn pad_copper(given: kicad_cli.model.Pad, lay: str, error: i64) -> kicad_plot.PolySet {
+    let pad = kicad_cli.model.pad_on(given, lay)
+    let c = kicad_cli.model.land_center(pad)
+    let out = kicad_plot.PolySet.new()
+    if pad.shape == "custom" {
+        for ring in kicad_cli.ipc2581.custom_pad_paths(pad, 0) {
+            let path: Vec<kicad_plot.P> = []
+            for p in ring { let q = xform_rot(c.x, c.y, pad.angle_mdeg, p.x, p.y); path.push(kicad_plot.P { x: q.x, y: q.y }) }
+            out.add(path)
+        }
+    } else { out.add(pin_outline(pad, c, pad.angle_mdeg, error)) }
+    (move out).simplified()
+}
+
+/// The nets that a copper shape of a part joins: those of the pads it touches, when all of these are in one
+/// of the part's net tie groups. A short is never guessed from the part's name.
+priv fn tie_nets(fp: kicad_cli.model.Footprint, what: Ink, at: u64, lay: str, error: i64) -> Vec<str> {
+    let ink = drawn_copper(fp, what, at, error)
     let group = ""
     let nets: Vec<str> = []
     for pad in fp.pads {
-        if !pad_on_layer(pad,poly.layer) { continue }
-        let anchor: Vec<pcbnew.polygon.Point> = []
-        for p in pcbnew.polygon.rectangle(-pad.sx/2,-pad.sy/2,pad.sx/2,pad.sy/2) {
-            let q = xform_rot(pad.x,pad.y,pad.angle_mdeg,p.x,p.y)
-            anchor.push(pcbnew.polygon.point(q.x,q.y))
-        }
-        if pcbnew.polygon.boolean([polygon.clone()],[anchor],.Intersection).is_empty() { continue }
+        if pad.net.is_empty() || !pad_on_layer(pad, lay) { continue }
+        // Shapes that only touch count too.
+        if pad_copper(pad, lay, error).grown(1, .Round, error).with(.Intersect, ink).polys.is_empty() { continue }
         let current = ""
         for g in fp.tie_groups {
             for num in g.split(",") { if num.trim() == pad.num { current = g.clone() } }
         }
         if current.is_empty() || (!group.is_empty() && group != current) { return [] }
         group = current
-        if !pad.net.is_empty() && !nets.contains(pad.net) { nets.push(pad.net.clone()) }
+        if !nets.contains(pad.net) { nets.push(pad.net.clone()) }
     }
     nets
+}
+
+priv fn tie_part(art: str) -> kicad_cli.model.Footprint {
+    kicad_cli.model.parse_board("(kicad_pcb (version 20240108) (footprint \"Tie\" (layer \"F.Cu\") (at 10 10) (net_tie_pad_groups \"1, 2\") $art (pad \"1\" smd circle (at -0.6 0) (size 0.2 0.2) (layers \"F.Cu\") (net 1 \"A\")) (pad \"2\" smd circle (at 0.6 0) (size 0.2 0.2) (layers \"F.Cu\") (net 2 \"B\"))))", "tie").footprints[0].clone()
+}
+
+test "a net tie drawn in any way joins the nets of the pads it touches" {
+    let pen = "(stroke (width 0.2) (type solid)) (layer \"F.Cu\")"
+    assert tie_nets(tie_part("(fp_line (start -0.6 0) (end 0.6 0) $pen)"), .Line, 0, "F.Cu", 5000).len() == 2
+    assert tie_nets(tie_part("(fp_line (start -0.6 0) (end 0.3 0) $pen)"), .Line, 0, "F.Cu", 5000).len() == 1
+    assert tie_nets(tie_part("(fp_arc (start -0.6 0) (mid 0 0.6) (end 0.6 0) $pen)"), .Arc, 0, "F.Cu", 5000).len() == 2
+    assert tie_nets(tie_part("(fp_circle (center 0 0) (end 0.6 0) (fill none) $pen)"), .Circle, 0, "F.Cu", 5000).len() == 2
+    assert tie_nets(tie_part("(fp_circle (center 0 0) (end 1.2 0) (fill none) $pen)"), .Circle, 0, "F.Cu", 5000).is_empty()
+    assert tie_nets(tie_part("(fp_rect (start -0.6 -0.1) (end 0.6 0.1) (fill yes) $pen)"), .Rect, 0, "F.Cu", 5000).len() == 2
+    // A round pad does not reach the corners of its box.
+    assert tie_nets(tie_part("(fp_poly (pts (xy -0.51 0.09) (xy 0.51 0.09) (xy 0 0.5)) (fill yes) (stroke (width 0) (type solid)) (layer \"F.Cu\"))"), .Poly, 0, "F.Cu", 5000).is_empty()
 }
 
 priv fn dimension_art(mut font: kicad_plot.Font, dim: (kicad_sexpr.Tree, kicad_cli.model.GrText)) -> pcbnew.dimension.Art {
@@ -2309,13 +2383,13 @@ priv fn odb_inject_extras(mut board: kicad_cli.model.BoardModel, src: str, input
     }
 }
 
-pub fn export_odb_dir(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000, src: str = "", input_path: str = "", want: OdbOptions = OdbOptions {}) -> bool needs { std.sys.Fs } {
+pub fn export_odb_dir(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,f64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000, src: str = "", input_path: str = "", want: OdbOptions = OdbOptions {}) -> bool needs { std.sys.Fs } {
     let told: Vec<str> = []
     build_job(board_in, out_dir, heights, hidden, error, src, input_path, want, mut told)
 }
 
 /// Writes the job; `told` gets what there is to say of it.
-priv fn build_job(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64>, hidden: Set<str>, error: i64, src: str, input_path: str, want_in: OdbOptions, mut told: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn build_job(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,f64>, hidden: Set<str>, error: i64, src: str, input_path: str, want_in: OdbOptions, mut told: Vec<str>) -> bool needs { std.sys.Fs } {
     let want = want_in.clone()
     let f = form_of(mut want, src, mut told)
     let board = normalize_layers(board_in)

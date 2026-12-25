@@ -123,7 +123,7 @@ def odb(folder):
         elif name.endswith("/netlist"): netlist(name, text, out)
         elif name.endswith("eda/data"): eda(text, out)
         elif name.endswith("matrix/matrix") or name.endswith("/tools"): blocks(name, text, out)
-        elif name.endswith("eda/shortf"): pass  # Points into eda/data by number.
+        elif name.endswith("eda/shortf"): out["shorts"].append((len(re.findall(r"(?m)^SRTF ", text)),))  # Points into eda/data by number.
         else:
             for line in text.splitlines():
                 if re.match(r"(CREATION_DATE|SAVE_DATE|SAVE_APP|ODB_SOURCE|MAX_UID)=", line) or not line.strip(): continue
@@ -230,10 +230,11 @@ def eda(text, out):
 
 def blocks(name, text, out):
     short = name.split("/")[-2] + " tools" if name.endswith("tools") else "matrix"
+    layers = {i[1]: n[1] for m in re.finditer(r"LAYER \{(.*?)\}", text, re.S) if (i := re.search(r"(?m)^\s*ID=(.*)$", m[1])) and (n := re.search(r"(?m)^\s*NAME=(.*)$", m[1]))}
     for m in re.finditer(r"(\w+) \{(.*?)\}", text, re.S):
         rows = [l.strip().partition("=") for l in m[2].splitlines() if l.strip()]
-        # ID and REF are generated; ROW is the real layer order.
-        out[short].append((m[1],) + tuple((k, value(v)) for k, _, v in rows if k not in ("ID", "REF")))
+        # IDs are generated, so a layer is named where one is referred to; ROW is the real layer order.
+        out[short].append((m[1],) + tuple((k, layers.get(v, v) if k in ("REF", "CU_TOP", "CU_BOTTOM") else value(v)) for k, _, v in rows if k != "ID"))
 
 
 # -------------------------------------------------------------- comparison
