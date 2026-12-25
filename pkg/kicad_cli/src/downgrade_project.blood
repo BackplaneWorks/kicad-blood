@@ -10,7 +10,7 @@ priv fn at_end(files: [str], ext: str) -> Vec<str> {
 /// Whether a folder only holds what an editor keeps for itself.
 priv fn working_folder(name: str) -> bool { name == ".history" || name == ".git" || name.ends_with("-backups") }
 
-/// All files below `dir`, by their names there, folder by folder.
+/// All files below `dir`, by their names there, folder by folder. Links are followed, as KiCad does.
 priv fn walk(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let entries = std.sys.Fs.list(kicad_cli.paths.join(dir, prefix)) catch { _ => fail refuse("a folder that cannot be read") }
     let files: Vec<str> = []
@@ -18,19 +18,46 @@ priv fn walk(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fail
     for e in entries {
         if e.name == "." || e.name == ".." || e.name.starts_with("_autosave-") { continue }
         let name = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
-        match e.kind {
-            .Dir => { if !working_folder(e.name) { below.push(name) } }
-            .File => files.push(name),
-            _ => {
-                let seen = std.sys.Fs.stat(kicad_cli.paths.join(dir, name)) catch { _ => fail refuse("a link that leads nowhere") }
-                if seen.kind == .File { files.push(name) } else { fail refuse("a folder that is a link") }
-            }
-        }
+        if e.kind == .Dir || (e.kind != .File && led_kind(kicad_cli.paths.join(dir, name)) == .Some(.Dir)) { if !working_folder(e.name) { below.push(name) } } else { files.push(name) }
     }
+    // A folder with two links to itself has no end.
+    if out.len() + files.len() > 200000 { fail refuse("a folder with this many files") }
     files.sort()
     below.sort()
     for f in files { out.push(f.clone()) }
     for b in below { walk(dir, b, mut out)? }
+}
+
+/// What a path leads to when its links are followed; nothing when that is not there.
+priv fn led_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return .None }
+    let seen = std.sys.Fs.stat(real) catch { _ => return .None }
+    .Some(seen.kind)
+}
+
+/// Whether a folder's name says that other programs keep it.
+priv fn foreign_name(name: str) -> bool { name.starts_with(".") || name == "node_modules" || name == "__pycache__" }
+
+/// Why KiCad would not copy the folder `dir`, or nothing. It takes no links to folders and nothing but files,
+/// and does not look into the folders of other programs.
+priv fn uncopyable(dir: str) -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return "The library folder could not be read completely." }
+    for e in entries {
+        if e.name == "." || e.name == ".." || working_file(e.name) { continue }
+        let path = kicad_cli.paths.join(dir, e.name)
+        if e.kind == .File { continue }
+        if e.kind == .Dir {
+            if foreign_name(e.name) || working_folder(e.name) || (std.sys.Fs.exists("$path/CACHEDIR.TAG") ?? false) || (std.sys.Fs.exists("$path/pyvenv.cfg") ?? false) { continue }
+            let why = uncopyable(path)
+            if !why.is_empty() { return why }
+            continue
+        }
+        if e.kind == .Symlink && foreign_name(e.name) { continue }
+        let .Some(kind) = led_kind(path) else { return "The library folder could not be read completely." }
+        if kind == .Dir { return "Library folders containing directory links cannot be copied safely." }
+        if kind != .File { return "The library folder contains an inaccessible or unsupported file." }
+    }
+    ""
 }
 
 /// Which files are the project's: its board, its sheets, its settings and rules, and what lies in no other project's folder.
@@ -265,6 +292,8 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         out.said = "Could not read the ${if has_board { "board" } else { "schematic" }} to check compatibility.\n\n$NO_FLAT"
         return out
     }
+    let why = uncopyable(dir)
+    if !why.is_empty() { out.said = "Could not read the board to check compatibility.\n\n$why"; return out }
     // What is converted, by name. All else is copied.
     let made: Map<str, str> = Map.new()
     if has_board {
