@@ -1,0 +1,509 @@
+/// The pads, drawings, texts, zones and 3D models of a footprint, written from the messages a client sends: another footprint
+/// of the library brings its own. Every place in a message is on the board, in the file it is in the footprint.
+namespace kicad_ipc
+
+priv fn spot_in(m: [u8], num: u64) -> Pos { let p = part(m, num); Pos { x: int(p, 1), y: int(p, 2) } }
+
+priv fn pair_tree(name: str, p: Pos) -> kicad_sexpr.Tree { kicad_sexpr.atoms(name, [long_text(p.x), long_text(p.y)]) }
+
+/// Where the footprint at `home` has the place `p` of the board, so that it reads back as `p`: turning rounds twice.
+priv fn own_place(p: Pos, home: Option<Standing>) -> Pos {
+    let .Some(s) = home else { return p }
+    let q = inside(s, p)
+    let back = on_board(s, q)
+    if near(back.x, p.x) && near(back.y, p.y) { return q }
+    for dx in [0i64, -1, 1] {
+        for dy in [0i64, -1, 1] {
+            let r = Pos { x: q.x + dx, y: q.y + dy }
+            let there = on_board(s, r)
+            if there.x == p.x && there.y == p.y { return r }
+        }
+    }
+    q
+}
+
+priv fn put_customs_back(mut out: Vec<kicad_sexpr.Tree>, m: [u8], num: u64) {
+    for f in every(m, num) {
+        let c = m[f.from..f.to]
+        out.push(kicad_sexpr.strings("custom_property", [text(c, 1), text(c, 2)]))
+    }
+}
+
+/// The net of a pad or a drawing, in the form the board has.
+priv fn net_tree(net: str, a: Around, named: bool) -> kicad_sexpr.Tree fails { Unsupported } {
+    if a.numbered.is_empty() { return kicad_sexpr.strings("net", [net.clone()]) }
+    let .Some(code) = net_code(a.numbered, net) else { fail Unsupported { what: "net '$net', which is not declared on this board" } }
+    if named { .List([kicad_sexpr.atom("net"), kicad_sexpr.atom(code), kicad_sexpr.quoted(net)]) } else { kicad_sexpr.atoms("net", [code]) }
+}
+
+// ---- drawings ----
+
+priv fn stroke_tree(m: [u8]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", [long_text(int(part(m, 1), 1))]), kicad_sexpr.atoms("type", [bg_stroke_style_from_proto(uint(m, 2))])]
+    if has(m, 3) {
+        let c = part(m, 3)
+        let words: Vec<str> = []
+        for k in 1u64..4 { words.push("${std.f64.round(double(c, k) * 255.0).to_i64()}") }
+        words.push(ratio_text(double(c, 4)))
+        out.push(kicad_sexpr.atoms("color", words))
+    }
+    .List(out)
+}
+
+priv fn ending_tree(name: str, m: [u8]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name), kicad_sexpr.atom(match uint(m, 1) { 2 => "arrow", 3 => "circle", 4 => "square", 5 => "arrow_open", _ => "none" })]
+    if has(m, 2) { out.push(kicad_sexpr.atoms("length", [long_text(int(part(m, 2), 1))])) }
+    if has(m, 3) { out.push(kicad_sexpr.atoms("width", [long_text(int(part(m, 3), 1))])) }
+    if has(m, 4) { out.push(stroke_tree(part(m, 4))) }
+    .List(out)
+}
+
+/// `(pts ...)` of the one outline of a polygon.
+priv fn points_tree(m: [u8], home: Option<Standing>) -> kicad_sexpr.Tree fails { Unsupported } {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    let one = part(m, 1)
+    need(every(m, 1).len() == 1 && every(one, 2).is_empty(), "a polygon of several outlines or with holes")?
+    let line = part(one, 1)
+    for f in every(line, 1) {
+        let node = line[f.from..f.to]
+        if has(node, 2) {
+            let arc = part(node, 2)
+            let x: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("arc")]
+            for k in [(1u64, "start"), (2u64, "mid"), (3u64, "end")] { x.push(pair_tree(k.1, own_place(spot_in(arc, k.0), home))) }
+            out.push(.List(x))
+        } else { out.push(pair_tree("xy", own_place(spot_in(node, 1), home))) }
+    }
+    need(out.len() > 1, "a polygon without points")?
+    .List(out)
+}
+
+/// A BoardGraphicShape in the footprint at `home`; without one, a part of the shape of a pad.
+priv fn drawing_tree(m: [u8], home: Option<Standing>, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    let shape = part(m, 1)
+    let looks = part(shape, 3)
+    let fill = uint(part(looks, 2), 1)
+    let in_pad = home.is_none()
+    let first = if in_pad { "gr_" } else { "fp_" }
+    let (box, spoke) = (uint(part(m, 9), 1) != 0, uint(part(m, 9), 2) != 0)
+    let out: Vec<kicad_sexpr.Tree> = []
+    let filled = false
+    if has(shape, 4) {
+        let g = part(shape, 4)
+        out = [kicad_sexpr.atom(if spoke { "gr_vector" } else { "${first}line" }), pair_tree("start", own_place(spot_in(g, 1), home)), pair_tree("end", own_place(spot_in(g, 2), home))]
+    } else if has(shape, 5) {
+        let g = part(shape, 5)
+        out = [kicad_sexpr.atom(if box { "gr_bbox" } else { "${first}rect" }), pair_tree("start", own_place(spot_in(g, 1), home)), pair_tree("end", own_place(spot_in(g, 2), home))]
+        let round = int(part(g, 3), 1)
+        if round > 0 { out.push(kicad_sexpr.atoms("radius", [long_text(round)])) }
+        filled = true
+    } else if has(shape, 6) {
+        need(a.version > 20210925, "an arc in a board of KiCad 5")?
+        let g = part(shape, 6)
+        out = [kicad_sexpr.atom("${first}arc")]
+        for k in [(1u64, "start"), (2u64, "mid"), (3u64, "end")] { out.push(pair_tree(k.1, own_place(spot_in(g, k.0), home))) }
+    } else if has(shape, 7) {
+        let g = part(shape, 7)
+        out = [kicad_sexpr.atom("${first}circle"), pair_tree("center", own_place(spot_in(g, 1), home)), pair_tree("end", own_place(spot_in(g, 2), home))]
+        filled = true
+    } else if has(shape, 8) {
+        out = [kicad_sexpr.atom("${first}poly"), points_tree(part(shape, 8), home)?]
+        filled = true
+    } else if has(shape, 9) {
+        let g = part(shape, 9)
+        let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+        for k in 1u64..5 { pts.push(pair_tree("xy", own_place(spot_in(g, k), home))) }
+        out = [kicad_sexpr.atom("${first}curve"), .List(pts)]
+    } else if has(shape, 10) || has(shape, 11) {
+        let whole = has(shape, 10)
+        let g = part(shape, if whole { 10 } else { 11 })
+        let turn = double(part(g, 4), 1)
+        if home is .Some(s) { turn += s.deg }
+        out = [kicad_sexpr.atom(if whole { "${first}ellipse" } else { "${first}ellipse_arc" }), pair_tree("center", own_place(spot_in(g, 1), home)),
+            kicad_sexpr.atoms("major_radius", [long_text(int(part(g, 2), 1))]), kicad_sexpr.atoms("minor_radius", [long_text(int(part(g, 3), 1))]), kicad_sexpr.atoms("rotation_angle", [angle_text(turn)])]
+        if !whole {
+            out.push(kicad_sexpr.atoms("start_angle", [angle_text(double(part(g, 5), 1))]))
+            out.push(kicad_sexpr.atoms("end_angle", [angle_text(double(part(g, 6), 1))]))
+        }
+        filled = whole
+    } else { fail Unsupported { what: "a drawing of no known shape" } }
+
+    if in_pad {
+        if !box && !spoke { out.push(kicad_sexpr.atoms("width", [long_text(int(part(part(looks, 1), 1), 1))])) }
+        if filled { out.push(yes_no("fill", fill == 2)) }
+        return .List(out)
+    }
+    out.push(stroke_tree(part(looks, 1)))
+    if has(shape, 12) { out.push(ending_tree("start_shape", part(shape, 12))) }
+    if has(shape, 13) { out.push(ending_tree("end_shape", part(shape, 13))) }
+    if filled { out.push(kicad_sexpr.atoms("fill", [match fill { 2 => "yes", 5 => "hatch", 6 => "reverse_hatch", 7 => "cross_hatch", _ => "no" }])) }
+    if uint(m, 5) == 2 { out.push(yes_no("locked", true)) }
+    let layer = layer_text(uint(m, 2))
+    need(!layer.is_empty(), "layer ${uint(m, 2)}")?
+    let mask = part(m, 7)
+    if uint(mask, 2) != 0 && (layer == "F.Cu" || layer == "B.Cu") { out.push(kicad_sexpr.strings("layers", [layer.clone(), if layer == "F.Cu" { "F.Mask" } else { "B.Mask" }])) }
+    else { out.push(kicad_sexpr.strings("layer", [layer])) }
+    if has(mask, 1) { out.push(kicad_sexpr.atoms("solder_mask_margin", [long_text(int(part(mask, 1), 1))])) }
+    if !text(part(m, 3), 2).is_empty() { out.push(net_tree(text(part(m, 3), 2), a, false)?) }
+    out.push(kicad_sexpr.strings("uuid", [text(part(m, 4), 1).lower()]))
+    put_customs_back(mut out, m, 8)
+    .List(out)
+}
+
+// ---- texts, points, zones and bodies ----
+
+/// A BoardText as `(fp_text user ...)`.
+priv fn text_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree {
+    // It is a field that shows, but for its name.
+    let field = std.bytes.Bytes.new()
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(m)
+    put_message(mut field, 3, copy)
+    put_bool(mut field, 4, true)
+    let l = restyled(field.view_of(), Lettering {}, Lettering {})
+    // Away from where it is to go, so that its place is written.
+    let away = Lettering { at: Pos { x: l.at.x + 1000, y: l.at.y } }
+    let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fp_text"), kicad_sexpr.atom("user"), kicad_sexpr.quoted(text(part(m, 2), 5)), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
+    let out = dressed(.List(items), l, away, home, a).items()
+    put_customs_back(mut out, m, 7)
+    .List(out)
+}
+
+priv fn point_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree {
+    let p = spot_in(m, 3)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("point"), pair_tree("at", if a.version < LIBRARY_PLACES { p } else { own_place(p, .Some(home)) }), kicad_sexpr.atoms("size", [long_text(int(part(m, 4), 1))]),
+        kicad_sexpr.strings("layer", [layer_text(uint(m, 2))]), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
+    put_customs_back(mut out, m, 7)
+    .List(out)
+}
+
+/// The outline in the message is as in the library; older files have it on the board.
+priv fn zone_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    need(uint(m, 2) != 4, "a teardrop")?
+    let z = Area { id: text(part(m, 1), 1).lower(), layers: [F_CU], style: 3, filled_areas_thickness: if a.version < 20250210 { 2 } else { 0 } }
+    take(mut z, m)?
+    if a.version < LIBRARY_PLACES {
+        for r in 0..z.rings.len() {
+            for i in 0..z.rings[r].len() {
+                let c = z.rings[r][i]
+                z.rings[r][i] = Corner { arc: c.arc, a: on_board(home, c.a), mid: on_board(home, c.mid), end: on_board(home, c.end) }
+            }
+        }
+    }
+    let t = item_tree(area_text(z, z.layers, a.numbered)?)?
+    // One on all copper stays so. KiCad keeps the layers a board does not have, too.
+    for n in F_CU..(B_CU + 1) { if !z.layers.contains(n) { return t } }
+    let items = t.items()
+    for i in 0..items.len() { if items[i].is("layers") || items[i].is("layer") { items[i] = layers_tree(z.layers)? } }
+    .List(items)
+}
+
+priv fn xyz_tree(name: str, m: [u8]) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom(name), kicad_sexpr.atoms("xyz", [ratio_text(double(m, 1)), ratio_text(double(m, 2)), ratio_text(double(m, 3))])])
+}
+
+priv fn model_tree(m: [u8]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("model"), kicad_sexpr.quoted(text(m, 1))]
+    if uint(m, 5) == 0 { out.push(yes_no("hide", true)) }
+    if double(m, 6) != 1.0 { out.push(kicad_sexpr.atoms("opacity", [ratio_text(double(m, 6))])) }
+    out.push(xyz_tree("offset", part(m, 4)))
+    out.push(xyz_tree("scale", part(m, 2)))
+    out.push(xyz_tree("rotate", part(m, 3)))
+    .List(out)
+}
+
+priv fn body_tree(m: [u8]) -> kicad_sexpr.Tree {
+    let b = part(m, 8)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("model"), kicad_sexpr.atoms("type", ["extruded"]), kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()])]
+    if uint(m, 7) == 0 { out.push(yes_no("hide", true)) }
+    out.push(kicad_sexpr.atoms("overall_height", [long_text(int(part(b, 1), 1))]))
+    out.push(kicad_sexpr.atoms("body_pcb_gap", [long_text(int(part(b, 2), 1))]))
+    out.push(match uint(b, 3) { 2 => kicad_sexpr.atoms("layer", ["pad_bbox"]), 0 | 1 => kicad_sexpr.atoms("layer", ["auto"]), _ => kicad_sexpr.strings("layer", [layer_text(uint(b, 3))]) })
+    out.push(kicad_sexpr.atoms("material", [match uint(b, 4) { 2 => "matte", 3 => "metal", 4 => "copper", _ => "plastic" }]))
+    let c = part(b, 5)
+    out.push(if has(b, 5) { kicad_sexpr.atoms("color", [ratio_text(double(c, 1)), ratio_text(double(c, 2)), ratio_text(double(c, 3)), ratio_text(double(c, 4))]) } else { kicad_sexpr.atoms("color", ["unspecified"]) })
+    out.push(xyz_tree("offset", part(m, 6)))
+    out.push(xyz_tree("scale", part(m, 4)))
+    out.push(xyz_tree("rotate", part(m, 5)))
+    .List(out)
+}
+
+// ---- pads ----
+
+priv fn shape_word(n: u64) -> str { match n { 1 => "circle", 2 => "rect", 3 => "oval", 4 => "trapezoid", 5 | 6 => "roundrect", 7 => "custom", _ => "" } }
+
+/// What the corners of a pad are, and what it is drawn of.
+priv fn corner_trees(mut out: Vec<kicad_sexpr.Tree>, s: [u8]) {
+    let kind = uint(s, 2)
+    if kind == 5 || kind == 6 { out.push(kicad_sexpr.atoms("roundrect_rratio", [ratio_text(double(s, 4))])) }
+    if kind == 6 {
+        out.push(kicad_sexpr.atoms("chamfer_ratio", [ratio_text(double(s, 5))]))
+        let corners: Vec<str> = []
+        for k in [(1u64, "top_left"), (2u64, "top_right"), (3u64, "bottom_left"), (4u64, "bottom_right")] { if uint(part(s, 6), k.0) != 0 { corners.push(k.1.clone()) } }
+        out.push(kicad_sexpr.atoms("chamfer", corners))
+    }
+}
+
+priv fn drawn_trees(mut out: Vec<kicad_sexpr.Tree>, s: [u8], a: Around) fails { Unsupported } {
+    if uint(s, 2) != 7 { return }
+    out.push(.List([kicad_sexpr.atom("options"), kicad_sexpr.atoms("clearance", ["outline"]), kicad_sexpr.atoms("anchor", [if uint(s, 8) == 2 { "rect" } else { "circle" }])]))
+    let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("primitives")]
+    for f in every(s, 7) { all.push(drawing_tree(s[f.from..f.to], .None, a)?) }
+    out.push(.List(all))
+}
+
+/// `(layers ...)` with a star for what is on all copper or on both sides.
+priv fn layers_tree(sent: Vec<u64>) -> kicad_sexpr.Tree fails { Unsupported } {
+    let words: Vec<str> = []
+    let left = sent.clone()
+    let copper = true
+    for n in F_CU..(B_CU + 1) { if !left.contains(n) { copper = false } }
+    if copper {
+        words.push("*.Cu")
+        left.retain({ n => n < F_CU || n > B_CU })
+    }
+    for name in ["Adhes", "Paste", "SilkS", "Mask", "CrtYd", "Fab"] {
+        let (f, b) = (layer_number("F.$name"), layer_number("B.$name"))
+        if left.contains(f) && left.contains(b) {
+            words.push("*.$name")
+            left.retain({ n => n != f && n != b })
+        }
+    }
+    for n in left {
+        need(!layer_text(n).is_empty(), "layer $n")?
+        words.push(layer_text(n))
+    }
+    kicad_sexpr.strings("layers", words)
+}
+
+priv fn again_tree(name: str, m: [u8]) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom(name), kicad_sexpr.atoms("size", [long_text(int(part(m, 3), 1))]), kicad_sexpr.strings("layers", [layer_text(uint(m, 1)), layer_text(uint(m, 2))])])
+}
+
+priv fn mill_tree(name: str, m: [u8]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(name), kicad_sexpr.atom(if uint(m, 1) == 2 { "counterbore" } else { "countersink" })]
+    for k in [(2u64, "size"), (3u64, "depth")] { if int(part(m, k.0), 1) > 0 { out.push(kicad_sexpr.atoms(k.1, [long_text(int(part(m, k.0), 1))])) } }
+    if double(part(m, 4), 1) > 0.0 { out.push(kicad_sexpr.atoms("angle", [ratio_text(double(part(m, 4), 1))])) }
+    .List(out)
+}
+
+priv const PIN_TYPES: [str; 12] = ["input", "output", "bidirectional", "tri_state", "passive", "free", "unspecified", "power_in", "power_out", "open_collector", "open_emitter", "no_connect"]
+priv const PAD_MARKS: [str; 8] = ["pad_prop_bga", "pad_prop_fiducial_glob", "pad_prop_fiducial_loc", "pad_prop_testpoint", "pad_prop_heatsink", "pad_prop_castellated", "pad_prop_mechanical", "pad_prop_pressfit"]
+
+/// A Pad as `(pad ...)`, its words in KiCad's order.
+priv fn pad_tree(m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    let stack = part(m, 6)
+    let shapes = every(stack, 5)
+    need(!shapes.is_empty(), "a pad without a shape")?
+    // The front stands for all copper, wherever it comes among the layers.
+    let k: u64 = 0
+    for i in 0..shapes.len() { if uint(stack[shapes[i].from..shapes[i].to], 1) == F_CU { k = i } }
+    let s = stack[shapes[k].from..shapes[k].to]
+    let kind = match uint(m, 5) { 1 => "thru_hole", 2 => "smd", 3 => "connect", 4 => "np_thru_hole", 5 => "non_component", _ => "" }
+    need(!kind.is_empty(), "a pad of kind ${uint(m, 5)}")?
+    need(!shape_word(uint(s, 2)).is_empty(), "a pad of shape ${uint(s, 2)}")?
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pad"), kicad_sexpr.quoted(text(m, 3)), kicad_sexpr.atom(kind), kicad_sexpr.atom(shape_word(uint(s, 2)))]
+
+    let place = own_place(spot_in(m, 7), .Some(home))
+    let turn = norm360(double(part(stack, 6), 1))
+    let at: Vec<str> = [long_text(place.x), long_text(place.y)]
+    if turn != 0.0 { at.push(angle_text(turn)) }
+    out.push(kicad_sexpr.atoms("at", at))
+    out.push(pair_tree("size", spot_in(s, 3)))
+    let delta = spot_in(s, 10)
+    if delta.x != 0 || delta.y != 0 { out.push(pair_tree("rect_delta", delta)) }
+    let hole = spot_in(part(stack, 3), 3)
+    let shift = spot_in(s, 11)
+    if hole.x > 0 || hole.y > 0 || shift.x != 0 || shift.y != 0 {
+        let drill: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("drill")]
+        if uint(part(stack, 3), 4) == 2 { drill.push(kicad_sexpr.atom("oval")) }
+        if hole.x > 0 { drill.push(kicad_sexpr.atom(long_text(hole.x))) }
+        if hole.y > 0 && hole.y != hole.x { drill.push(kicad_sexpr.atom(long_text(hole.y))) }
+        if shift.x != 0 || shift.y != 0 { drill.push(pair_tree("offset", shift)) }
+        out.push(.List(drill))
+    }
+    if has(stack, 10) { out.push(again_tree("backdrill", part(stack, 10))) }
+    if has(stack, 11) { out.push(again_tree("tertiary_drill", part(stack, 11))) }
+    if uint(part(stack, 12), 1) > 1 { out.push(mill_tree("front_post_machining", part(stack, 12))) }
+    if uint(part(stack, 13), 1) > 1 { out.push(mill_tree("back_post_machining", part(stack, 13))) }
+    let mark = uint(m, 16)
+    if mark >= 2 && mark <= 9 { out.push(kicad_sexpr.atoms("property", [PAD_MARKS[mark - 2]])) }
+    if uint(m, 12) != 0 { out.push(kicad_sexpr.atoms("sim_electrical_type", [if uint(m, 12) == 1 { "source" } else { "sink" }])) }
+    out.push(layers_tree(uints(stack, 2))?)
+    let rings = uint(stack, 4)
+    if kind == "thru_hole" || rings > 1 {
+        out.push(yes_no("remove_unused_layers", rings > 1))
+        if rings > 1 {
+            out.push(yes_no("keep_end_layers", rings == 3))
+            let on: Vec<str> = []
+            for f in every(m, 15) { let z = m[f.from..f.to]; if uint(z, 2) == 2 { on.push(layer_text(uint(z, 1))) } }
+            out.push(kicad_sexpr.strings("zone_layer_connections", on))
+        }
+    }
+    corner_trees(mut out, s)
+    let net = text(part(m, 4), 2)
+    if !net.is_empty() { out.push(net_tree(net, a, true)?) }
+    let pin = part(m, 10)
+    if !text(pin, 1).is_empty() { out.push(kicad_sexpr.strings("pinfunction", [text(pin, 1)])) }
+    let sort = uint(pin, 2)
+    if sort >= 1 && sort <= 12 { out.push(kicad_sexpr.strings("pintype", [if uint(pin, 3) != 0 { "${PIN_TYPES[sort - 1]}+no_connect" } else { PIN_TYPES[sort - 1].clone() }])) }
+    if int(part(m, 9), 1) != 0 { out.push(kicad_sexpr.atoms("die_length", [long_text(int(part(m, 9), 1))])) }
+    if int(part(m, 11), 1) != 0 { out.push(kicad_sexpr.atoms("die_delay", [long_text(int(part(m, 11), 1))])) }
+    let front = part(stack, 7)
+    if has(front, 3) { out.push(kicad_sexpr.atoms("solder_mask_margin", [long_text(int(part(part(front, 3), 1), 1))])) }
+    let paste = part(front, 4)
+    if has(paste, 1) { out.push(kicad_sexpr.atoms("solder_paste_margin", [long_text(int(part(paste, 1), 1))])) }
+    if has(paste, 2) { out.push(kicad_sexpr.atoms("solder_paste_margin_ratio", [ratio_text(double(part(paste, 2), 1))])) }
+    if has(m, 8) { out.push(kicad_sexpr.atoms("clearance", [long_text(int(part(m, 8), 1))])) }
+    let zones = part(stack, 9)
+    if uint(zones, 1) >= 2 { out.push(kicad_sexpr.atoms("zone_connect", ["${uint(zones, 1) - 2}"])) }
+    let spokes = part(zones, 2)
+    if has(spokes, 1) { out.push(kicad_sexpr.atoms("thermal_bridge_width", [long_text(int(part(spokes, 1), 1))])) }
+    if has(spokes, 2) {
+        let round = uint(s, 2) == 1 || uint(s, 2) == 7 && uint(s, 8) == 1 && a.version > 20211014
+        if double(part(spokes, 2), 1) != (if round { 45.0 } else { 90.0 }) { out.push(kicad_sexpr.atoms("thermal_bridge_angle", [angle_text(double(part(spokes, 2), 1))])) }
+    }
+    if has(spokes, 3) { out.push(kicad_sexpr.atoms("thermal_gap", [long_text(int(part(spokes, 3), 1))])) }
+    drawn_trees(mut out, s, a)?
+    if has(m, 14) && !same_message(part(m, 14), pad_teardrop(.None).view_of()) { out.push(teardrops_of(part(m, 14))) }
+    let (masked, below) = (uint(front, 1), uint(part(stack, 8), 1))
+    if masked != 0 || below != 0 {
+        let sides: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("tenting")]
+        for k in [("front", masked), ("back", below)] { sides.push(kicad_sexpr.atoms(k.0, [match k.1 { 1 => "yes", 2 => "no", _ => "none" }])) }
+        out.push(.List(sides))
+    }
+    out.push(kicad_sexpr.strings("uuid", [text(part(m, 1), 1).lower()]))
+    let mode = uint(stack, 1)
+    if mode == 2 || mode == 3 {
+        let all: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("padstack"), kicad_sexpr.atoms("mode", [if mode == 2 { "front_inner_back" } else { "custom" }])]
+        for f in shapes {
+            let q = stack[f.from..f.to]
+            let layer = layer_text(uint(q, 1))
+            if layer == "F.Cu" { continue }
+            need(!shape_word(uint(q, 2)).is_empty(), "a pad of shape ${uint(q, 2)}")?
+            let one: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layer"), kicad_sexpr.quoted(if mode == 2 && layer == "In1.Cu" { "Inner" } else { layer }), kicad_sexpr.atoms("shape", [shape_word(uint(q, 2))]), pair_tree("size", spot_in(q, 3))]
+            let (d, o) = (spot_in(q, 10), spot_in(q, 11))
+            if d.x != 0 || d.y != 0 { one.push(pair_tree("rect_delta", d)) }
+            if o.x != 0 || o.y != 0 { one.push(pair_tree("offset", o)) }
+            corner_trees(mut one, q)
+            drawn_trees(mut one, q, a)?
+            all.push(.List(one))
+        }
+        out.push(.List(all))
+    }
+    put_customs_back(mut out, m, 17)
+    .List(out)
+}
+
+/// The item of the message `any` in the footprint at `home`.
+priv fn child_tree(url: str, m: [u8], home: Standing, a: Around) -> kicad_sexpr.Tree fails { Unsupported } {
+    if url == PAD_TYPE { return pad_tree(m, home, a)? }
+    if url == BOARD_SHAPE_TYPE { return drawing_tree(m, .Some(home), a)? }
+    if url == BOARD_TEXT_TYPE { return text_tree(m, home, a) }
+    if url == ZONE_TYPE { return zone_tree(m, home, a)? }
+    match url {
+        "kiapi.board.types.ReferencePoint" => point_tree(m, home, a)
+        "kiapi.board.types.Footprint3DModel" => model_tree(m)
+        "kiapi.board.types.Body3D" => body_tree(m)
+        _ => fail Unsupported { what: "a new ${url.replace("kiapi.board.types.", "")}" }
+    }
+}
+
+/// `sent` with an id for each item that is new and has none, as the zones of older libraries.
+priv fn ids_given(sent: [u8], there: Map<str, (u64, u64)>, before: [u8]) -> Vec<u8> {
+    let all = keyed_items(sent)
+    let bare = all.any({ q => q.key.contains(" number ") && !q.key.contains("Footprint3DModel") })
+    if !bare { return sent.to_vec() }
+    let name = text(part(part(sent, 6), 1), 2)
+    let d = std.bytes.Bytes.new()
+    let was = part(sent, 6)
+    for n in [1u64, 2, 3, 4, 5, 6, 12, 13] { for f in every(was, n) { put_part(mut d, n, was[f.from..f.to]) } }
+    for q in all {
+        let any = sent[q.from..q.to]
+        if !q.key.contains(" number ") || q.key.contains("Footprint3DModel") { put_part(mut d, 11, any); continue }
+        if there.lookup(q.key) is .Some(o) { if same_message(part(any, 2), part(before[o.0..o.1], 2)) { put_part(mut d, 11, any); continue } }
+        let m = std.bytes.Bytes.new()
+        let body = part(any, 2)
+        // An empty id comes first.
+        m.push_bytes(if body.len() > 1 && body[0] == 10 && body[1] == 0 { body[2..body.len()] } else { body })
+        put_id(mut m, if q.key.starts_with(BOARD_SHAPE_TYPE) { 4 } else { 1 }, endpoint_uuid("${text(part(sent, 1), 1)}:$name:${q.key}"))
+        put_any(mut d, 11, q.key.split(" ")[0], m.view_of())
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(sent)
+    // The last of a field counts.
+    put_message(mut o, 6, d)
+    o.into_vec()
+}
+
+// ---- what the definition says of the footprint itself ----
+
+/// The words of a definition that are not items, each with its value or none.
+priv fn definition_words(d: [u8]) -> Vec<(str, Option<kicad_sexpr.Tree>)> {
+    let out: Vec<(str, Option<kicad_sexpr.Tree>)> = []
+    let about = part(d, 3)
+    for k in [(1u64, "descr"), (2u64, "tags")] { out.push((k.1.clone(), if text(about, k.0).is_empty() { .None } else { .Some(kicad_sexpr.strings(k.1, [text(about, k.0)])) })) }
+    let hidden: Vec<str> = []
+    for n in uints(d, 6) { hidden.push(layer_text(n)) }
+    out.push(("private_layers", if hidden.is_empty() { .None } else { .Some(kicad_sexpr.strings("private_layers", hidden)) }))
+    let ties: Vec<str> = []
+    for f in every(d, 5) {
+        let group = ""
+        for g in every(d[f.from..f.to], 1) {
+            if !group.is_empty() { group.push(", ") }
+            group.push((std.bytes.to_str(d[f.from..f.to][g.from..g.to]) ?? "").replace("\\", "\\\\").replace(",", "\\,"))
+        }
+        ties.push(group)
+    }
+    out.push(("net_tie_pad_groups", if ties.is_empty() { .None } else { .Some(kicad_sexpr.strings("net_tie_pad_groups", ties)) }))
+    let j = part(d, 12)
+    out.push(("duplicate_pad_numbers_are_jumpers", if_yes("duplicate_pad_numbers_are_jumpers", uint(j, 1) != 0)))
+    let groups: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("jumper_pad_groups")]
+    for f in every(j, 2) {
+        let names: Vec<kicad_sexpr.Tree> = []
+        for g in every(j[f.from..f.to], 1) { names.push(kicad_sexpr.quoted(std.bytes.to_str(j[f.from..f.to][g.from..g.to]) ?? "")) }
+        groups.push(.List(names))
+    }
+    out.push(("jumper_pad_groups", if groups.len() == 1 { .None } else { .Some(.List(groups)) }))
+    out
+}
+
+// ---- the zones and points of older boards ----
+
+/// The footprint `text` of a board of this version with its zones and points where they are in the library: older files
+/// have them where they are on the board, so what moves, turns or flips a footprint takes them there first.
+priv fn in_library(text: str, version: i64) -> str { places_changed(text, version, false) }
+
+/// The same with them back where the file has them.
+priv fn as_in_file(text: str, version: i64) -> str { places_changed(text, version, true) }
+
+priv fn places_changed(text: str, version: i64, to_board: bool) -> str {
+    if version >= LIBRARY_PLACES || !text.contains("(zone") && !text.contains("(point") { return text.clone() }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return text.clone() }
+    let home = standing_of(kicad_sexpr.tree(text) catch { _ => return text.clone() }) catch { Unsupported { .. } => return text.clone() }
+    let o = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let from: u64 = 0
+    let j: u64 = 1
+    while j < nodes[0].after {
+        let word = if nodes[j].list { head(text, nodes, j) } else { "" }
+        if word == "zone" || word == "point" {
+            let k = j + 2
+            while k < nodes[j].after {
+                if !nodes[k].list || head(text, nodes, k) != (if word == "zone" { "polygon" } else { "at" }) { k = nodes[k].after; continue }
+                for i in k..nodes[k].after {
+                    if !nodes[i].list || nodes[i].after != i + 4 || nodes[i + 2].list { continue }
+                    let name = head(text, nodes, i)
+                    if name != "xy" && name != "start" && name != "mid" && name != "end" && name != "at" { continue }
+                    let p = Pos { x: fp_mm(text, nodes, i, 0), y: fp_mm(text, nodes, i, 1) }
+                    let q = if to_board { on_board(home, p) } else { own_place(p, .Some(home)) }
+                    o.push_str(text[from..nodes[i + 2].start])
+                    o.push_str("${long_text(q.x)} ${long_text(q.y)}")
+                    from = nodes[i + 3].end
+                }
+                k = nodes[k].after
+            }
+        }
+        j = nodes[j].after
+    }
+    o.push_str(text[from..text.len()])
+    o.to_str() ?? text.clone()
+}
