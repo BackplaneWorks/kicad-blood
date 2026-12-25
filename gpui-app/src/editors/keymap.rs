@@ -53,6 +53,8 @@ pub enum Command {
     SwapPlaces,
     SwapPins,
     SwapPinLabels,
+    /// On each of the pins chosen: a wire, a cross or a label.
+    OnPins(super::tools::Helper),
     SwapUnitLabels,
     ChangeText(super::tools::Becomes),
     Junction,

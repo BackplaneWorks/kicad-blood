@@ -90,7 +90,7 @@ fn pins_and_labels_swap_on_a_sheet() {
     assert_eq!(pins.iter().map(|p| format!("{} {} {}", p.reference, p.number, p.name)).collect::<Vec<_>>(), ["U1 1 P1", "U1 2 P2", "U1 3 P3", "U1 4 P4"]);
     let own = |p: &Swappable| p.label.clone().unwrap().0;
     let steps = [
-        ("pins", Edit::SwapPins { id: pins[0].symbol, pins: ["1".into(), "2".into()] }, ["B", "/A", "/C", "/D"]),
+        ("pins", Edit::SwapPins { id: pins[0].symbol, pins: vec!["1".into(), "2".into()] }, ["B", "/A", "/C", "/D"]),
         // A local label keeps its kind, so it is the names that change.
         ("labels", Edit::SwapLabels { rows: vec![vec![own(&pins[0]), own(&pins[1])]] }, ["/B", "A", "/C", "/D"]),
         ("units", Edit::SwapLabels { rows: doc.unit_labels(&[pins[0].symbol, own(&pins[0]), pins[2].symbol]).unwrap() }, ["/C", "D", "/A", "/B"]),
@@ -105,10 +105,10 @@ fn pins_and_labels_swap_on_a_sheet() {
     }
     // Swapped back, the symbol is the library's again.
     for _ in 0..2 {
-        doc.apply(&Edit::SwapPins { id: pins[0].symbol, pins: ["1".into(), "2".into()] }).unwrap();
+        doc.apply(&Edit::SwapPins { id: pins[0].symbol, pins: vec!["1".into(), "2".into()] }).unwrap();
     }
     assert!(!doc.text().unwrap().contains("lib_name"));
-    assert!(doc.apply(&Edit::SwapPins { id: pins[0].symbol, pins: ["1".into(), "3".into()] }).unwrap_err().contains("no such two pins"));
+    assert!(doc.apply(&Edit::SwapPins { id: pins[0].symbol, pins: vec!["1".into(), "3".into()] }).unwrap_err().contains("no such two pins"));
 }
 
 /// Swapped and turned in the hand, it is drawn as it will lie.
@@ -153,4 +153,100 @@ fn a_swap_in_the_hand_is_drawn_as_it_will_lie() {
         }
         assert!(doc.text().unwrap() == was);
     }
+}
+
+/// Three in a row, as KiCad does it: two and two in the order chosen, each time by what is drawn by then.
+#[test]
+fn each_pin_takes_the_place_of_the_next() {
+    let place = |sheet: &Sexpr, at: usize| {
+        let mut all: Vec<_> = drawn(sheet, unit).into_iter().filter(|p| p.0 == at).map(|p| (p.1.number, p.1.at)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let text = sheet("").replace("(symbol \"Q_1_1\"", &format!("(symbol \"Q_1_1\" {}", pin(5, 2.54, 5.08, 180)));
+    let tree = sexpr::parse(&text).unwrap();
+    let at = tree.items().iter().position(|n| n.key() == "symbol").unwrap();
+    let was = place(&tree, at);
+    let mut sheets = Sheets::one(tree);
+    exchange_pins(&mut sheets, (0, at), 1, &[["1", "2"], ["2", "5"]]).unwrap();
+    let out = sheets.changed();
+    let mut now = sexpr::parse(&text).unwrap();
+    // The symbol and the drawing it has now, back in the sheet.
+    let (symbol, drawing) = (out.iter().find(|n| n.get("lib_id").is_some()).unwrap(), out.iter().find(|n| n.get("lib_id").is_none()).unwrap());
+    now.items_mut()[at] = symbol.clone();
+    now.items_mut().iter_mut().find(|n| n.key() == "lib_symbols").unwrap().items_mut().push(drawing.clone());
+    let now = place(&now, at);
+    assert_eq!([now[0].1, now[1].1, now[2].1], [was[1].1, was[2].1, was[0].1]);
+}
+
+/// Each pin is an item to choose, and nothing else: an edit made for whole items leaves it alone.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_symbol_is_picked_by_its_body_not_beside_its_pins_and_fields() {
+    let path = std::env::temp_dir().join(format!("kb-body-{}.kicad_sch", std::process::id()));
+    let body = r#"(symbol "Q_1_1" (rectangle (start -2.54 2.54) (end 2.54 -2.54) (stroke (width 0.254) (type default)) (fill (type none)))"#;
+    let text = sheet("").replace("(symbol \"Q_1_1\"", body).replace("\"U1\" (at 100 50 0)", "\"U1\" (at 100 40 0)");
+    fs::write(&path, text).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let scene = doc.scene().unwrap();
+    let mut on = |at| doc.hit_seen(at, 0.01, &scene).unwrap();
+    let symbol = on([98.2, 51.8]);
+    assert!(symbol.is_some());
+    assert_eq!([on([100., 40.]), on([105., 50.])], [symbol; 2], "what is drawn still counts");
+    assert_eq!([on([104.5, 41.]), on([104.5, 52.]), on([98.2, 45.])], [None; 3]);
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn pins_are_chosen_and_get_what_the_helpers_put_on_them() {
+    use crate::editors::tools::{LabelKind, PutOn};
+    use crate::engine::is_piece;
+    let folder = std::env::temp_dir().join(format!("kb-pins-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("swap.kicad_sch");
+    let sub = format!(r#"(sheet (at 150 40) (size 20 20) (stroke (width 0) (type default)) (fill (color 0 0 0 0)) (uuid "{}") (property "Sheetname" "S" (at 150 39 0) {FONT}) (property "Sheetfile" "s.kicad_sch" (at 150 61 0) {FONT}) (pin "CLK" output (at 150 50 180) (uuid "{}") {FONT}))"#, uuid(70), uuid(71));
+    fs::write(&path, sheet(&sub)).unwrap();
+    fs::write(folder.join("swap.kicad_pro"), "{}").unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let was = doc.text().unwrap();
+    let scene = doc.scene().unwrap();
+    let pins = doc.swappable().unwrap();
+    let ids: Vec<u64> = pins.iter().map(|p| p.id.unwrap()).collect();
+    assert_eq!((ids.len(), ids.iter().collect::<std::collections::HashSet<_>>().len()), (4, 4));
+    for (p, id) in pins.iter().zip(&ids) {
+        // On the pin it comes first and its symbol after it, on the body there is only that.
+        assert_eq!(doc.hits_seen(p.at, 0.5, &scene).unwrap()[..2], [*id, p.symbol]);
+        assert_eq!((doc.owner(*id).unwrap(), doc.kind(*id).unwrap().0), (p.symbol, "pin".to_owned()));
+        assert_eq!(doc.hit_seen(p.at, 0.5, &scene).unwrap(), Some(p.symbol));
+        assert_eq!(doc.in_place_of_pins(&[*id]).unwrap(), [p.symbol]);
+        let own = doc.properties(*id).unwrap();
+        assert!(["Symbol", "Number"].iter().zip([&p.reference, &p.number]).all(|(k, v)| own.iter().any(|f| f.0 == *k && f.1 == *v)), "{own:?}");
+    }
+    assert!(doc.in_place_of_pins(&ids[..2]).unwrap().is_empty());
+    for edit in [Edit::Move { ids: vec![ids[0]], delta: [1., 0.] }, Edit::Delete { ids: ids.clone() }, Edit::SetProperty { id: ids[0], key: "X".into(), value: "3".into() }] {
+        assert!(doc.apply(&edit).unwrap_err().contains("one of its pins"), "{edit:?}");
+    }
+    // The pin of a sheet too.
+    let sheets = doc.sheet_pin_spots().unwrap();
+    let [(own, spot)] = &sheets[..] else { panic!("{sheets:?}") };
+    assert!(is_piece(*own) && doc.hits_seen([150., 50.], 0.3, &scene).unwrap()[0] == *own);
+    assert_eq!((spot.away, spot.name.as_str(), spot.shape.as_str(), doc.kind(*own).unwrap().0.as_str()), ([-1., 0.], "CLK", "output", "sheet_pin"));
+
+    let spots: Vec<_> = pins[..2].iter().map(|p| p.spot.clone()).chain([spot.clone()]).collect();
+    let kinds = |doc: &mut Document, key: &str| sexpr::parse(&doc.text().unwrap()).unwrap().all(key).map(|n| n.compact()).collect::<Vec<_>>();
+    for (what, key) in [(PutOn::NoConnects, "no_connect"), (PutOn::Labels(LabelKind::Global), "global_label"), (PutOn::Labels(LabelKind::Hier), "hierarchical_label"), (PutOn::Labels(LabelKind::Local), "label"), (PutOn::Wires { delta: [0.; 2], step: 1.27 }, "wire")] {
+        let made = doc.apply(&Edit::PutOn { spots: spots.clone(), what }).unwrap();
+        let put = kinds(&mut doc, key);
+        assert_eq!((made.len(), put.len()), (3, 3), "{key}");
+        if key == "global_label" {
+            assert!(put[0].contains("(shape input) (at 94.92 50 180)") && put[2].contains("\"CLK\" (shape output) (at 150 50 180)"), "{put:?}");
+        }
+        if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+            fs::write(PathBuf::from(out).join(format!("pins-{key}.kicad_sch")), doc.text().unwrap()).unwrap();
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "{key}: one step takes back all");
+    }
+    doc.apply(&Edit::DropPins { id: doc.owner(*own).unwrap(), names: vec![doc.pin_name(*own).unwrap()] }).unwrap();
+    assert!(doc.sheet_pin_spots().unwrap().is_empty());
 }

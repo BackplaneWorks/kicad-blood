@@ -13,7 +13,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Becomes, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
+use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
@@ -234,12 +234,18 @@ impl Pick<'_> {
         let ends = self.ends_at(raw, at);
         // Only near one is it worth asking what lies under the pointer.
         let item = if ends.is_empty() { None } else { self.hit(raw) }?;
-        ends.into_iter().find(|e| e.owner == item).map(|e| (e.at, e.starts))
+        self.loose_end(item, raw, at)
     }
 }
 impl Picker for Pick<'_> {
     fn loose_end(&mut self, item: u64, raw: XY, at: XY) -> Option<(XY, Starts)> {
+        // The end of a pin goes by its symbol.
+        let item = self.doc.owner(item).unwrap_or(item);
         self.ends_at(raw, at).into_iter().find(|e| e.owner == item).map(|e| (e.at, e.starts))
+    }
+    fn workable(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        let whole = self.doc.in_place_of_pins(&ids);
+        self.ok(whole)
     }
     fn hit(&mut self, at: XY) -> Option<u64> {
         // What the filter keeps out does not hide what lies under it.
@@ -247,7 +253,12 @@ impl Picker for Pick<'_> {
         self.ok(found).into_iter().find(|&id| self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
-        within(self.scene, area, touching, &mut |id| self.allowed(id))
+        let pins = self.scene.pieces.first().is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
+        let fields: Vec<i32> = match self.doc.layers() {
+            Ok(all) => all.iter().filter(|l| l.is_field()).map(|l| l.id).collect(),
+            Err(_) => vec![],
+        };
+        within(self.scene, area, touching, pins, &fields, &mut |id| self.allowed(id))
     }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
         match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
@@ -354,11 +365,16 @@ fn overlap(a: Rect, b: Rect) -> bool {
 
 /// `allowed` has the last word. As in KiCad the texts of a footprint do not count for where it is, and are
 /// taken by themselves when it is not.
-fn within(scene: &Scene, area: Rect, touching: bool, allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
+///
+/// `pins`: the pieces are pins, which are only taken when there is nothing else. What is on the layers `fields`
+/// does not count for where its symbol is either.
+fn within(scene: &Scene, area: Rect, touching: bool, pins: bool, fields: &[i32], allowed: &mut dyn FnMut(u64) -> bool) -> Vec<u64> {
     let grow = |a: &mut Option<Rect>, b: Rect| *a = Some(a.map_or(b, |a| shared::union(a, b)));
     // What an item has by itself, and with its pieces.
     let mut boxes: HashMap<u64, [Option<Rect>; 2]> = HashMap::new();
-    let mut parts: HashMap<u64, (u64, Option<Rect>)> = HashMap::new();
+    // A pin is inside when its line is, whatever its name and number do.
+    let lines = pins && !touching;
+    let mut parts: HashMap<u64, (u64, [Option<Rect>; 2])> = HashMap::new();
     let mut next = scene.pieces.iter().peekable();
     for (i, item) in scene.items().iter().enumerate() {
         while next.next_if(|p| (p.0 as usize) < i).is_some() {}
@@ -370,15 +386,24 @@ fn within(scene: &Scene, area: Rect, touching: bool, allowed: &mut dyn FnMut(u64
         let all = boxes.entry(item.id).or_default();
         grow(&mut all[1], b);
         match piece {
-            Some(piece) => grow(&mut parts.entry(piece).or_insert((item.id, None)).1, b),
+            None if fields.contains(&item.layer) => {}
+            Some(piece) => {
+                let part = &mut parts.entry(piece).or_insert((item.id, [None; 2])).1;
+                grow(&mut part[1], b);
+                if !lines || !item.shape.is_text() {
+                    grow(&mut part[0], b);
+                }
+            }
             None => grow(&mut all[0], b),
         }
     }
     let [x, y, r, b] = area;
     let holds = |i: Option<Rect>| i.is_some_and(|i| if touching { i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y } else { i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b });
     let mut ids: Vec<u64> = boxes.into_iter().filter(|(id, [own, all])| holds(own.or(*all)) && allowed(*id)).map(|(id, _)| id).collect();
-    let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, i))| holds(*i) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
-    ids.extend(texts);
+    let texts: Vec<u64> = parts.into_iter().filter(|(id, (owner, [own, all]))| holds(own.or(*all)) && !ids.contains(owner) && allowed(*id)).map(|(id, _)| id).collect();
+    if !pins || ids.is_empty() {
+        ids.extend(texts);
+    }
     ids.sort_unstable();
     ids
 }
@@ -573,7 +598,7 @@ impl Sheet {
                 },
             }
         }
-        self.tools.selection = ids.into_iter().collect();
+        self.tools.choose(&ids);
         self.children = children;
         Ok(())
     }
@@ -1098,6 +1123,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::ChangeText { .. } => "change_text",
         Edit::SwapPlaces { .. } => "swap",
         Edit::SwapPins { .. } => "swap_pins",
+        Edit::PutOn { .. } => "pin_helper",
         Edit::SwapLabels { .. } => "swap_labels",
         Edit::Sheet { .. } => "sheet",
         Edit::SheetPin { .. } => "sheet_pin",
@@ -1789,6 +1815,10 @@ impl KicadBloodPane {
                 Ok(made) => {
                     if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
+                    }
+                    if let Edit::PutOn { what, .. } = edit {
+                        // As in KiCad crosses are left alone, the rest is there to be moved on.
+                        sheet.tools.choose(if *what == PutOn::NoConnects { &[] } else { &made });
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
                         // What could not be cut stays selected too.
@@ -3019,6 +3049,8 @@ impl KicadBloodPane {
             Unfold => self.ask_unfold()?,
             SwapPlaces => self.swap_places()?,
             SwapPins => self.ask_swap(false)?,
+            OnPins(what) => self.put_on_pins(what)?,
+            Delete if self.drop_sheet_pins()? => {}
             SwapPinLabels => self.ask_swap(true)?,
             SwapUnitLabels => self.swap_unit_labels()?,
             ChangeText(to) => self.change_texts(to)?,
@@ -3587,7 +3619,7 @@ impl KicadBloodPane {
         sheet.tools.keeps_wires = schematic;
         self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
         let Ok(sheet) = self.sheet() else { return };
-        sheet.tools.moved(at, threshold);
+        sheet.tools.moved_to(raw, at, threshold);
         if let Some(turn) = sheet.tools.turning_mut() {
             turn.point(raw);
         }
@@ -3639,6 +3671,7 @@ impl KicadBloodPane {
             self.message = pick.error;
         }
         self.commit(edits);
+        self.say_pins();
         self.sync();
         cx.notify();
     }
@@ -4392,6 +4425,11 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.swap_pins" => Command::SwapPins,
         "edit.swap_pin_labels" => Command::SwapPinLabels,
         "edit.swap_unit_labels" => Command::SwapUnitLabels,
+        "pins.wire" => Command::OnPins(Helper::Wires),
+        "pins.no_connect" => Command::OnPins(Helper::NoConnects),
+        "pins.label" => Command::OnPins(Helper::Labels(LabelKind::Local)),
+        "pins.hier_label" => Command::OnPins(Helper::Labels(LabelKind::Hier)),
+        "pins.global_label" => Command::OnPins(Helper::Labels(LabelKind::Global)),
         "edit.to_label" => Command::ChangeText(Becomes::Label(LabelKind::Local)),
         "edit.to_global_label" => Command::ChangeText(Becomes::Label(LabelKind::Global)),
         "edit.to_hier_label" => Command::ChangeText(Becomes::Label(LabelKind::Hier)),
@@ -5430,14 +5468,30 @@ mod tests {
     }
 
     #[test]
+    fn a_box_takes_pins_by_their_line_and_symbols_by_their_body() {
+        let item = |layer, shape| Item { id: 1, layer, color: 0, shape };
+        let text = |x: f64| Shape::Strokes(vec![vec![[x, 0.], [x + 1., 0.]]].into(), 0.1, 1., "P".into());
+        // A body from 0 to 4, its pin from 4 to 6 with the name in the body, and a field above it.
+        let mut scene = Scene::new(vec![item(0, Shape::Rect([2., 0.], [4., 4.], 0., 0.)), item(1, Shape::Line([4., 0.], [6., 0.], 0.)), item(2, text(2.)), item(3, Shape::Line([0., -9.], [4., -9.], 0.))]);
+        scene.pieces = vec![(1, 7), (2, 7)].into();
+        let mut all = |area, touching| within(&scene, area, touching, true, &[3], &mut |_| true);
+        assert_eq!(all([3.5, -1., 7., 1.], false), [7], "wholly around the line");
+        assert_eq!(all([5., -1., 7., 1.], false), [0u64; 0]);
+        assert_eq!(all([5., -1., 7., 1.], true), [7]);
+        assert_eq!(all([-1., -3., 5., 3.], false), [1], "the body alone, without pin and field");
+        assert_eq!(all([-1., -3., 7., 3.], false), [1], "a pin only when there is nothing else");
+        assert_eq!(all([-1., -10., 7., -8.], true), [0u64; 0], "a field is not its symbol");
+    }
+
+    #[test]
     fn a_part_is_inside_only_when_all_of_it_is_and_hidden_layers_do_not_count() {
         let pad = |id, layer, x| Item { id, layer, color: 0, shape: Shape::Circle([x, 0.], 1., 0.) };
         let mut scene = Scene::new(vec![pad(1, 0, 0.), pad(1, 0, 10.), pad(2, 1, 0.)]);
         let left = [-2., -2., 5., 2.];
-        assert_eq!(within(&scene, left, false, &mut |_| true), [2]);
-        assert_eq!(within(&scene, left, true, &mut |_| true), [1, 2]);
+        assert_eq!(within(&scene, left, false, false, &[], &mut |_| true), [2]);
+        assert_eq!(within(&scene, left, true, false, &[], &mut |_| true), [1, 2]);
         scene.hidden.insert(1);
-        assert_eq!(within(&scene, left, true, &mut |_| true), [1]);
+        assert_eq!(within(&scene, left, true, false, &[], &mut |_| true), [1]);
     }
 
     #[test]

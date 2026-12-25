@@ -1,0 +1,294 @@
+namespace kicad_import
+
+// The bracketed text of P-CAD 200x: `(name "words" value (inner ...))`, as KiCad reads it
+// (common/io/pcad/s_expr_loader.cpp on top of DSNLEXER).
+
+/// `word` is all quoted text of a node, `text` all bare words, each with a space before it.
+struct PcadNode { name: str, up: u64 = 0, place: u64 = 0, kids: Vec<u64> = [], word: Option<str> = .None, text: str = "", said: bool = false }
+
+/// The first node is the file itself.
+struct PcadTree { all: Vec<PcadNode> }
+
+const PCAD_HEAD: str = "ACCEL_ASCII"
+
+/// Whether the file is a P-CAD text with a board in it; the design's name stands at the start of a line.
+pub fn is_pcad(d: [u8]) -> bool {
+    let head = std.bytes.of_str(PCAD_HEAD)
+    if d.len() < head.len() { return false }
+    for i in 0..head.len() { if d[i] != head[i] { return false } }
+    let i: u64 = head.len()
+    let fresh = true
+    while i < d.len() {
+        if fresh && d[i] == '(' {
+            if pcad_says(d, i, "(pcbDesign") { return true }
+            if pcad_says(d, i, "(schematicDesign") { return false }
+        }
+        if d[i] == '\n' { fresh = true } else if d[i] != '\r' { fresh = false }
+        i += 1
+    }
+    false
+}
+
+/// Whether `words` stand at `i`, with any carriage returns between their letters.
+fn pcad_says(d: [u8], i: u64, words: str) -> bool {
+    let k = i
+    for n in 0..words.len() {
+        while k < d.len() && d[k] == '\r' { k += 1 }
+        if k >= d.len() || d[k] != words.byte(n) { return false }
+        k += 1
+    }
+    true
+}
+
+fn pcad_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 }
+
+/// The text with line ends in quotes turned into `\n`, as KiCad does before it reads, or nothing when there are none.
+fn pcad_joined(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let (kept, i, quoted, start, changed): (u64, u64, bool, bool, bool) = (0, 0, false, true, false)
+    while i < d.len() {
+        let c = d[i]
+        if quoted {
+            if c == '\\' && i + 1 < d.len() { i += 2; continue }
+            if c == '"' { quoted = false; start = true }
+            else if c == '\n' || c == '\r' {
+                for b in d[kept..i] { out.push(b) }
+                if c == '\n' { out.push('\\'); out.push('n') }
+                kept = i + 1
+                changed = true
+            }
+        } else if c == '"' && start { quoted = true } else { start = pcad_gap(c) || c == '(' || c == ')' }
+        i += 1
+    }
+    if !changed { return .None }
+    for b in d[kept..d.len()] { out.push(b) }
+    .Some(out)
+}
+
+/// Windows' Cyrillic letters, up to a zero.
+fn pcad_words(d: [u8]) -> str {
+    let plain = true
+    let n: u64 = 0
+    while n < d.len() && d[n] != 0 { if d[n] >= 0x80 { plain = false }; n += 1 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if plain { for c in d[0..n] { out.push_byte(c) }; return out.into_str_lossy() }
+    for c in d[0..n] {
+        let v = c.to_u64()
+        // One byte is no letter, and a text with it none.
+        if v == 0x98 { return "" }
+        put_letter(mut out, if v < 0x80 { v } else if v >= 0xc0 { v - 0xc0 + 0x410 } else { CYRILLIC[v - 0x80] })
+    }
+    out.into_str_lossy()
+}
+
+fn hex_of(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// What stands from `from` in quotes and where the quotes end, .None when they do not before `limit`.
+fn pcad_quoted(d: [u8], from: u64, limit: u64, mut out: Vec<u8>) -> Option<u64> {
+    let i = from
+    while i < limit {
+        let c = d[i]
+        if c == '"' { return .Some(i + 1) }
+        if c != '\\' { out.push(c); i += 1; continue }
+        i += 1
+        if i >= limit { return .None }
+        let e = d[i]
+        i += 1
+        match e {
+            '"' | '\\' => out.push(e), 'a' => out.push(7), 'b' => out.push(8), 'f' => out.push(12), 'n' => out.push(10), 'r' => out.push(13), 't' => out.push(9), 'v' => out.push(11)
+            'x' => {
+                let (v, n): (u64, u64) = (0, 0)
+                while n < 2 && i < d.len() { if hex_of(d[i]) is .Some(h) { v = v * 16 + h; i += 1; n += 1 } else { break } }
+                out.push(if n == 0 { 'x' } else { v.to_u8() })
+            }
+            _ => {
+                i -= 1
+                let (v, n): (u64, u64) = (0, 0)
+                while n < 3 && i < d.len() && d[i] >= '0' && d[i] <= '7' { v = v * 8 + (d[i] - '0').to_u64(); i += 1; n += 1 }
+                out.push(if n == 0 { '\\' } else { (v & 0xff).to_u8() })
+            }
+        }
+    }
+    .None
+}
+
+/// Reads the whole file. `file` is its name for what is said of it.
+fn read_pcad_tree(d: [u8], file: str) -> PcadTree fails { Broken } {
+    let t = PcadTree { all: [PcadNode { name: "" }] }
+    let joined = pcad_joined(d)
+    if joined is .Some(j) { t.fill(j, file)? } else { t.fill(d, file)? }
+    t
+}
+
+fn PcadTree.fill(mut t: PcadTree, d: [u8], file: str) fails { Broken } {
+    let (start, number, here, last): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    // After an opening bracket the next word, whatever it is, is the node's name.
+    let naming = false
+    while start < d.len() {
+        let limit = start
+        while limit < d.len() && d[limit] != '\n' { limit += 1 }
+        if limit < d.len() { limit += 1 }
+        number += 1
+        if limit - start >= 1000000 { fail broken("Line length exceeded") }
+        let i = start
+        while i < limit && pcad_gap(d[i]) { i += 1 }
+        if i < limit && d[i] == '#' { start = limit; continue }
+        while i < limit {
+            if pcad_gap(d[i]) { i += 1; continue }
+            let from = i
+            let quoted = d[i] == '"'
+            let word = ""
+            if quoted {
+                let out: Vec<u8> = []
+                i = pcad_quoted(d, i + 1, limit, mut out) ?? { fail broken("Unterminated delimited string in '$file', line $number, offset ${from + 1 - start + out.len()}.") }
+                word = pcad_words(out)
+            } else if d[i] == '(' || d[i] == ')' {
+                i += 1
+                if !naming {
+                    if d[from] == '(' { naming = true; continue }
+                    if here == 0 { fail broken("Unbalanced parentheses in '$file'.") }
+                    here = t.all[here].up
+                    continue
+                }
+                word = if d[from] == '(' { "(" } else { ")" }
+            } else {
+                while i < limit && !pcad_gap(d[i]) && d[i] != '(' && d[i] != ')' { i += 1 }
+                word = pcad_words(d[from..i])
+            }
+            if naming {
+                naming = false
+                last = t.all.len()
+                t.all.push(PcadNode { name: word, up: here, place: t.all[here].kids.len() })
+                t.all[here].kids.push(last)
+                here = last
+            } else if last != 0 {
+                if quoted {
+                    if t.all[here].word is .Some(w) { t.all[here].word = .Some("$w $word") } else { t.all[here].word = .Some(word) }
+                } else if !word.is_empty() { t.all[last].text.push(" "); t.all[last].text.push(word); t.all[last].said = true }
+            }
+        }
+        start = limit
+    }
+    if here != 0 || naming { fail broken("Unbalanced parentheses in '$file'.") }
+}
+
+/// The first node in another, by its name in letters of either size.
+fn PcadTree.find(t: PcadTree, at: u64, name: str) -> Option<u64> {
+    for k in t.all[at].kids { if called(t.all[k].name, name) { return .Some(k) } }
+    .None
+}
+
+fn PcadTree.after(t: PcadTree, at: u64) -> Option<u64> {
+    let up = t.all[at].up
+    let next = t.all[at].place + 1
+    if at == 0 || next >= t.all[up].kids.len() { .None } else { .Some(t.all[up].kids[next]) }
+}
+
+/// What a node in another says, without spaces around it.
+fn PcadTree.says(t: PcadTree, at: u64, name: str) -> str { if t.find(at, name) is .Some(k) { trimmed(t.all[k].text) } else { "" } }
+fn PcadTree.yes(t: PcadTree, at: u64, name: str) -> bool { called(t.says(at, name), "True") }
+
+/// The quoted text of a node, or what was there before, as KiCad's reading leaves it.
+fn PcadTree.word(t: PcadTree, at: u64, mut into: str) { if t.all[at].word is .Some(w) { into = w.clone() } }
+
+/// The quoted text of a node in another, without spaces around it.
+fn PcadTree.word_in(t: PcadTree, at: u64, name: str) -> Option<str> {
+    let k = t.find(at, name)?
+    .Some(trimmed(t.all[k].word ?? ""))
+}
+
+fn trimmed_start(s: str) -> str {
+    let k: u64 = 0
+    while k < s.len() && gap(s.byte(k)) { k += 1 }
+    s[k..s.len()].clone()
+}
+
+/// A whole number, .None for what is not only that.
+fn pcad_whole(s: str) -> Option<i64> {
+    let w = trimmed_start(s)
+    let bare = if w.starts_with("-") || w.starts_with("+") { w[1..w.len()].clone() } else { w.clone() }
+    if bare.is_empty() || bare.len() > 9 { return .None }
+    let v: i64 = 0
+    for i in 0..bare.len() { let c = bare.byte(i); if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_i64() }
+    .Some(if w.starts_with("-") { -v } else { v })
+}
+
+/// A real number as C reads it. KiCad goes on with whatever it finds after a word that is none, so that is left to it.
+fn pcad_real(s: str) -> f64 fails { Broken } {
+    let w = trimmed_start(s)
+    let digits = false
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if c >= '0' && c <= '9' { digits = true } else if !(c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { fail broken("") }
+    }
+    if !digits { fail broken("") }
+    let bare = if w.starts_with("+") { w[1..w.len()].clone() } else { w }
+    (try std.num.parse_f64(bare)).ok() ?? fail broken("")
+}
+
+/// The next length in `s` from `at` on, with `unit` when it has none of its own.
+fn pcad_measure(s: str, mut at: u64, unit: str) -> str {
+    let out = std.bytes.Bytes.new()
+    while at < s.len() && gap(s.byte(at)) { at += 1 }
+    while at < s.len() && s.byte(at) != ' ' { out.push_byte(s.byte(at)); at += 1 }
+    while at < s.len() && gap(s.byte(at)) { at += 1 }
+    while at < s.len() && ((s.byte(at) >= 'a' && s.byte(at) <= 'z') || (s.byte(at) >= 'A' && s.byte(at) <= 'Z')) { out.push_byte(s.byte(at)); at += 1 }
+    let word = out.into_str_lossy()
+    let n = word.len()
+    if n > 0 && pcad_ends(word.byte(n - 1)) { word.push(unit) }
+    word
+}
+fn pcad_ends(c: u8) -> bool { c == '.' || c == ',' || (c >= '0' && c <= '9') }
+
+/// A length in KiCad's units: millimetres when its last letter is an m, else mils.
+fn pcad_length(word: str) -> f64 fails { Broken } {
+    let s = trimmed(word)
+    if s.is_empty() { return 0.0 }
+    let metric = s.byte(s.len() - 1) == 'm'
+    let (from, to): (u64, u64) = (0, s.len())
+    while to > 0 && !pcad_ends(s.byte(to - 1)) { to -= 1 }
+    while from < to && !(pcad_ends(s.byte(from)) || s.byte(from) == '-' || s.byte(from) == '+') { from += 1 }
+    let v = pcad_real(s[from..to])?
+    let nm = if metric { std.f64.round(v * 1000000.0) } else { v * 25400.0 }
+    // Places KiCad still reckons with in whole numbers.
+    if !(nm > -1000000000.0 && nm < 1000000000.0) { fail broken("") }
+    nm
+}
+
+/// Letters made small, Cyrillic ones too.
+fn pcad_small(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = small(s.byte(i))
+        if i + 1 < s.len() && (b == 0xd0 || b == 0xd2) {
+            let n = s.byte(i + 1)
+            i += 2
+            if b == 0xd2 { out.push_byte(b); out.push_byte(if n == 0x90 { 0x91 } else { n }) }
+            else if n < 0x90 { out.push_byte(0xd1); out.push_byte(n + 0x10) }
+            else if n < 0xa0 { out.push_byte(0xd0); out.push_byte(n + 0x20) }
+            else if n < 0xb0 { out.push_byte(0xd1); out.push_byte(n - 0x20) }
+            else { out.push_byte(b); out.push_byte(n) }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+test "P-CAD's brackets" {
+    let d: Vec<u8> = []
+    for c in std.bytes.of_str("ACCEL_ASCII \"x\"\r\n# not (this\n(pcbDesign \"a\" \"b\r\nc\"\n (pt 1.5 2mm) 7\n)\n") { d.push(c) }
+    assert is_pcad(d)
+    let t = read_pcad_tree(d, "x.PCB") catch { _ => PcadTree { all: [] } }
+    assert t.all.len() == 3 && (t.all[1].word ?? "") == "a b\nc" && t.all[2].text == " 1.5 2mm 7"
+    let at: u64 = 0
+    assert pcad_measure(t.all[2].text, mut at, "mil") == "1.5mil" && (pcad_length(pcad_measure(t.all[2].text, mut at, "mil")) catch { _ => 0.0 }) == 2000000.0
+    assert pcad_small("ABЯЁҐ") == "abяёґ" && pcad_whole(" -12") == .Some(-12) && pcad_whole("1x") is .None
+}

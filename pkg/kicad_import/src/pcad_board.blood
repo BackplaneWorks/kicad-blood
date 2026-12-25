@@ -1,0 +1,844 @@
+namespace kicad_import
+
+// Boards of P-CAD 200x, the way KiCad makes them (pcbnew/pcb_io/pcad).
+
+@derive(Copy, Eq)
+enum Pcad { Part, Pad, Via, Line, Arc, Area, Cutout, Keepout, Text }
+
+/// KiCad's layer for one of P-CAD's. `kind`: 0 signal, 1 none, 2 a plane. `used` once a board has something on it.
+struct PcadLayer { id: i64, kind: u64, net: str = "", used: bool = false }
+
+/// A text and its look. `high` is P-CAD's height; `outline` for a font of Windows'.
+struct PcadWords { text: str = "", at: kicad_plot.P, turn: f64 = 0.0, high: i64 = 0, pen: i64 = 0, shown: bool = false, mirror: bool = false, across: i64 = -1, down: i64 = 1, bold: bool = false, italic: bool = false, outline: bool = false }
+
+struct PcadShape { kind: str = "", layer: i64, wide: i64 = 0, high: i64 = 0 }
+
+/// One thing of a board or a part. `to` is a line's end or an arc's start, `net` a name; `wired` for the net's own name, which a pad takes even when no net has it.
+/// A part has its things in `items`, its look in `words` and `value`, and in `comp` the kind of component it is.
+struct PcadThing {
+    kind: Pcad, layer: i64 = 0, at: kicad_plot.P, to: kicad_plot.P, turn: f64 = 0.0, width: i64 = 0, net: str = "", ring: Vec<kicad_plot.PF> = [], first: i64 = 100000
+    words: PcadWords, hole: i64 = 0, plated: bool = true, shapes: Vec<PcadShape> = [], number: i64 = 0, pin: str = ""
+    items: Vec<PcadThing> = [], value: PcadWords, comp: str = "", graphics: str = "", back: bool = false
+}
+
+struct PcadBoard {
+    t: PcadTree, b: Board, unit: str = "mil", library: Option<u64> = .None, layers: Map<i64, PcadLayer>, stack: Vec<(str, i64)> = [], lost: Set<i64>, rim: Vec<kicad_plot.PF> = []
+    nets: Set<str>, codes: Map<str, u64>, things: Vec<PcadThing> = [], pads: Map<str, u64>, vias: Map<str, u64>, looks: Map<str, u64>, patterns: Map<str, u64>, more_patterns: Map<str, u64>, comps: Map<str, u64>, placed: Map<str, u64>
+}
+
+fn pcad_thing(kind: Pcad, layer: i64) -> PcadThing { PcadThing { kind, layer, at: pt(0, 0), to: pt(0, 0), words: pcad_plain(), value: pcad_plain() } }
+fn pcad_plain() -> PcadWords { PcadWords { at: pt(0, 0) } }
+fn no_spaces(s: str) -> str { s.replace(" ", "_") }
+
+/// KiCad's name of a net: a tilde starts a bar, and the next one ends it.
+fn pcad_net(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let barred = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '~' { if barred { out.push_byte('}') } else { out.push_str("~{") }; barred = !barred }
+        else if c == '/' { out.push_str("{slash}") } else if c != '\n' && c != '\r' { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+// Numbers
+
+fn PcadBoard.size(o: PcadBoard, k: u64) -> i64 fails { Broken } { let at: u64 = 0; nearest(pcad_length(pcad_measure(o.t.all[k].text, mut at, o.unit))?) }
+fn PcadBoard.size_in(o: PcadBoard, k: u64, name: str, other: i64) -> i64 fails { Broken } { if o.t.find(k, name) is .Some(n) { o.size(n)? } else { other } }
+fn PcadBoard.fine_spot(o: PcadBoard, k: u64) -> kicad_plot.PF fails { Broken } {
+    let at: u64 = 0
+    let x = pcad_length(pcad_measure(o.t.all[k].text, mut at, o.unit))?
+    kicad_plot.PF { x, y: -pcad_length(pcad_measure(o.t.all[k].text, mut at, o.unit))? }
+}
+fn PcadBoard.spot(o: PcadBoard, k: u64) -> kicad_plot.P fails { Broken } { let p = o.fine_spot(k)?; pt(nearest(p.x), nearest(p.y)) }
+fn PcadBoard.spot_in(o: PcadBoard, k: u64) -> kicad_plot.P fails { Broken } { if o.t.find(k, "pt") is .Some(n) { o.spot(n)? } else { pt(0, 0) } }
+
+/// An angle, of which KiCad keeps tenths of a degree.
+fn PcadBoard.angle_in(o: PcadBoard, k: u64, name: str, other: f64) -> f64 fails { Broken } {
+    let n = o.t.find(k, name) ?? return other
+    let v = std.f64.round(pcad_real(o.t.all[n].text)? * 10.0)
+    if std.f64.abs(v) > 1000000.0 { fail broken("") }
+    v / 10.0
+}
+
+fn PcadBoard.whole_in(o: PcadBoard, k: u64, name: str) -> i64 fails { Broken } { pcad_whole(o.t.all[o.t.find(k, name) ?? return 0].text) ?? fail broken("") }
+
+fn PcadBoard.net_in(o: PcadBoard, k: u64) -> str { o.t.word_in(k, "netNameRef") ?? "" }
+
+fn PcadBoard.ring_in(o: PcadBoard, k: u64) -> Vec<kicad_plot.PF> fails { Broken } {
+    let out: Vec<kicad_plot.PF> = []
+    let n = o.t.find(k, "pt")
+    while n is .Some(p) { if o.t.all[p].name == "pt" { out.push(o.fine_spot(p)?) }; n = o.t.after(p) }
+    out
+}
+
+// Layers
+
+/// KiCad's layer for a number of P-CAD's, the drawings' for one the file does not have.
+fn PcadBoard.layer(mut o: PcadBoard, number: i64) -> i64 {
+    if o.layers.lookup(number) is .Some(l) { return l.id }
+    if !o.lost.contains(number) { o.lost.insert(number); o.b.tell(1, "Undefined P-CAD layer ${number & 0xffffffff} substituted with the drawings layer.") }
+    DWGS
+}
+fn PcadBoard.is_plane(mut o: PcadBoard, number: i64) -> bool { let _ = o.layer(number); if o.layers.lookup(number) is .Some(l) { l.kind == 2 } else { false } }
+
+/// The order of the copper layers.
+fn PcadBoard.read_stack(mut o: PcadBoard, design: u64) fails { Broken } {
+    let name = ""
+    if o.t.find(design, "layersStackup") is .Some(s) {
+        let k = o.t.find(s, "layerStackupData")
+        while k is .Some(n) {
+            if o.t.all[n].name == "layerStackupData" { if o.t.find(n, "layerStackupName") is .Some(w) { o.t.word(w, mut name); name = pcad_small(name); o.stack.push((name.clone(), -1)) } }
+            k = o.t.after(n)
+        }
+    }
+    let missing = false
+    let k = o.t.find(design, "layerDef")
+    while k is .Some(n) {
+        k = o.t.after(n)
+        if !called(o.t.all[n].name, "layerDef") { continue }
+        let kind = o.t.find(n, "layerType") ?? continue
+        let number = if o.t.find(n, "layerNum") is .Some(_) { o.whole_in(n, "layerNum")? } else { -1 }
+        let says = trimmed_start(o.t.all[kind].text)
+        let copper = called(says, "Signal") || called(says, "Plane")
+        if number <= 0 { continue }
+        o.t.word(n, mut name)
+        name = pcad_small(name)
+        let there = o.stack.len()
+        for i in 0..o.stack.len() { if o.stack[i].0 == name { there = i; break } }
+        if there < o.stack.len() {
+            if copper { o.stack[there].1 = number } else { let left: Vec<(str, i64)> = []; for i in 0..o.stack.len() { if i != there { left.push(o.stack[i].clone()) } }; o.stack = left }
+        } else if copper { missing = true; o.stack.push((name.clone(), number)) }
+    }
+    if missing {
+        // By their numbers, and the bottom last.
+        let order: Vec<(i64, u64)> = []
+        for i in 0..o.stack.len() { order.push((if o.stack[i].1 == 2 { 9999999999 } else { o.stack[i].1 }, i)) }
+        order.sort()
+        let sorted: Vec<(str, i64)> = []
+        for w in order { sorted.push(o.stack[w.1].clone()) }
+        o.stack = sorted
+    }
+    if o.stack.len() > 32 { fail broken("KiCad only supports 32 signal layers.") }
+}
+
+fn PcadBoard.map_layer(mut o: PcadBoard, k: u64) fails { Broken } {
+    let name = ""
+    o.t.word(k, mut name)
+    name = pcad_small(name)
+    let id = match name {
+        "top assy" => F_FAB, "top silk" => F_SILK, "top paste" => F_PASTE, "top mask" => F_MASK, "top" => F_CU, "bottom" => B_CU
+        "bot mask" => B_MASK, "bot paste" => B_PASTE, "bot silk" => B_SILK, "bot assy" => B_FAB, "board" => EDGE, _ => o.stacked(name),
+    }
+    let number = o.whole_in(k, "layerNum")?
+    if number < 0 { fail broken("layerNum = $number is out of range") }
+    // KiCad takes whatever it finds for a layer without a usual kind.
+    let kind = trimmed_start(o.t.all[o.t.find(k, "layerType") ?? fail broken("")].text)
+    let l = PcadLayer { id: if id == LOST { DWGS } else { id }, kind: if called(kind, "NonSignal") { 1 } else if called(kind, "Signal") { 0 } else if called(kind, "Plane") { 2 } else { fail broken("") } }
+    if id == LOST { if o.layers.lookup(number) is .Some(was) { l.id = was.id } }
+    if o.t.word_in(k, "netNameRef") is .Some(n) { l.net = pcad_net(n) }
+    o.layers.insert(number, l)
+}
+
+/// The copper layer a name has by its place in the stack.
+fn PcadBoard.stacked(o: PcadBoard, name: str) -> i64 {
+    for i in 0..o.stack.len() {
+        if o.stack[i].0 == name { return match o.stack[i].1 { -1 => LOST, 1 => F_CU, 2 => B_CU, _ => (i.to_i64() + 1) * 2 } }
+    }
+    LOST
+}
+
+// The library
+
+/// The nodes from the first of a kind on, by their names. A node without one has that of the last before it.
+fn PcadBoard.listed(o: PcadBoard, library: u64, kind: str, change: (str) -> str, only: bool) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let name = ""
+    let k = o.t.find(library, kind)
+    while k is .Some(n) {
+        if !only || called(o.t.all[n].name, kind) { o.t.word(n, mut name); let key = change(name); if !out.contains(key) { out.insert(key, n) } }
+        k = o.t.after(n)
+    }
+    out
+}
+
+fn PcadBoard.read_library(mut o: PcadBoard) {
+    let l = o.library ?? return
+    o.pads = o.listed(l, "padStyleDef", { s => pcad_small(s) }, false)
+    o.vias = o.listed(l, "viaStyleDef", { s => pcad_small(s) }, false)
+    o.looks = o.listed(l, "textStyleDef", { s => trimmed(s) }, false)
+    o.comps = o.listed(l, "compDef", { s => s.clone() }, true)
+    // A pattern goes by either of two names.
+    let (one, two) = ("", "")
+    let k = o.t.find(l, "patternDef")
+    while k is .Some(n) {
+        if o.t.all[n].name == "patternDef" {
+            o.t.word(n, mut one)
+            if o.t.find(n, "originalName") is .Some(w) { o.t.word(w, mut two) }
+            for s in [no_spaces(one), no_spaces(two)] { if !o.patterns.contains(s) { o.patterns.insert(s.clone(), n) } }
+        }
+        k = o.t.after(n)
+    }
+    one = ""
+    k = o.t.find(l, "patternDefExtended")
+    while k is .Some(n) {
+        if o.t.all[n].name == "patternDefExtended" { o.t.word(n, mut one); let s = no_spaces(one); if !o.more_patterns.contains(s) { o.more_patterns.insert(s, n) } }
+        k = o.t.after(n)
+    }
+}
+
+// Texts
+
+fn PcadWords.set_place(mut w: PcadWords, place: str) {
+    let p = lower(place)
+    w.across = match p { "lowercenter" | "uppercenter" | "center" => 0, "lowerright" | "upperright" | "right" => 1, _ => -1 }
+    w.down = match p { "upperleft" | "uppercenter" | "upperright" => -1, "left" | "center" | "right" => 0, _ => 1 }
+}
+
+/// Gives a text the look its style has in the library.
+fn PcadBoard.style(o: PcadBoard, k: u64, mut w: PcadWords) fails { Broken } {
+    let d = o.looks.lookup(o.t.all[k].word ?? "") ?? return
+    w.outline = o.t.yes(d, "textStyleDisplayTType")
+    let f = o.t.find(d, "font") ?? fail broken("")
+    if !called(o.t.says(f, "fontType"), if w.outline { "TrueType" } else { "Stroke" }) { f = o.t.after(f) ?? return }
+    if w.outline {
+        w.italic = o.t.yes(f, "fontItalic")
+        let heavy = o.t.says(f, "fontWeight")
+        if !heavy.is_empty() { w.bold = (pcad_whole(heavy) ?? fail broken("")) >= 700 }
+    }
+    w.high = o.size_in(f, "fontHeight", w.high)?
+    if w.outline {
+        w.pen = (0.073 * w.high.to_f64()).to_i64()
+        if w.bold { w.pen = (w.pen.to_f64() * 1.6).to_i64() }
+    } else { w.pen = o.size_in(f, "strokeWidth", w.pen)? }
+}
+
+/// Reads the place and look of a part's name or value.
+fn PcadBoard.field(o: PcadBoard, k: u64, mut w: PcadWords) fails { Broken } {
+    if o.t.find(k, "pt") is .Some(p) { w.at = o.spot(p)? }
+    w.turn = o.angle_in(k, "rotation", 0.0)?
+    w.shown = o.t.yes(k, "isVisible")
+    w.set_place(o.t.says(k, "justify"))
+    w.mirror = o.t.yes(k, "isFlipped")
+    if o.t.find(k, "textStyleRef") is .Some(s) { o.style(s, mut w)? }
+}
+
+/// Finds what a placed part says of its name or value.
+fn PcadBoard.look_of(o: PcadBoard, part: u64, mut w: PcadWords, what: str) fails { Broken } {
+    let (n, other, at) = (what.clone(), "", part)
+    if o.t.find(part, "patternGraphicsNameRef") is .Some(r) {
+        let pick = trimmed(o.t.all[r].word ?? "")
+        let has = ""
+        let k = o.t.find(part, "patternGraphicsRef")
+        while k is .Some(g) {
+            if called(o.t.all[g].name, "patternGraphicsRef") {
+                if o.t.find(g, "patternGraphicsNameRef") is .Some(d) {
+                    o.t.word(d, mut has)
+                    if has == pick { at = g; other = n.clone(); n = "$n ${trimmed(w.text)}"; break }
+                }
+            }
+            k = o.t.after(g)
+        }
+    }
+    let name = ""
+    let k = o.t.find(at, "attr")
+    while k is .Some(a) {
+        o.t.word(a, mut name)
+        name = trimmed(name)
+        if name == n || name == other { o.field(a, mut w)?; return }
+        k = o.t.after(a)
+    }
+}
+
+/// Where KiCad has the middle of a text that hangs on another of its points.
+fn PcadWords.middle(w: PcadWords) -> kicad_plot.P {
+    let letters: u64 = 0
+    for i in 0..w.text.len() { if w.text.byte(i) & 0xc0 != 0x80 { letters += 1 } }
+    let half = nearest(nearest(letters.to_f64() * w.high.to_f64() * 0.5).to_f64() / 2.0)
+    let rise = nearest(w.high.to_f64() / 2.0)
+    plus(w.at, kicad_plot.spin_about(pt(-w.across * half * (if w.mirror { -1 } else { 1 }), -w.down * rise), pt(0, 0), w.turn))
+}
+
+fn PcadWords.made(w: PcadWords, layer: i64, at: kicad_plot.P, angle: f64) -> Words {
+    let (x, y): (f64, f64) = if w.outline { (0.585, 0.585) } else { (0.69, 0.656) }
+    Words { text: w.text.clone(), layer, at, angle, wide: text_size(nearest(w.high.to_f64() * x)), high: text_size(nearest(w.high.to_f64() * y)), pen: w.pen, italic: w.italic, mirror: w.mirror, room: pt(0, 0) }
+}
+
+// Pads and drawings
+
+fn PcadBoard.pad(mut o: PcadBoard, k: u64) -> PcadThing fails { Broken } {
+    let p = pcad_thing(Pcad.Pad, F_CU)
+    p.number = o.whole_in(k, "padNum")?
+    if o.t.find(k, "padStyleRef") is .Some(s) { p.words.text = trimmed_start(o.t.all[s].word ?? "") }
+    p.at = o.spot_in(k)?
+    p.turn = o.angle_in(k, "rotation", 0.0)?
+    p.net = o.net_in(k)
+    if o.t.find(k, "defaultPinDes") is .Some(d) { if o.t.all[d].word is .Some(w) { p.pin = w.clone() } }
+    if o.library is .None { fail broken("Unable to find library section") }
+    let style = o.pads.lookup(pcad_small(p.words.text)) ?? { fail broken("Unable to find padStyleDef ${p.words.text}") }
+    p.hole = o.size_in(style, "holeDiam", 0)?
+    p.plated = !called(o.t.says(style, "isHolePlated"), "False")
+    let n = o.t.find(style, "padShape")
+    while n is .Some(s) {
+        if called(o.t.all[s].name, "padShape") && o.t.find(s, "layerNumRef").is_some() { p.shapes.push(o.pad_shape(s, false)?) }
+        n = o.t.after(s)
+    }
+    p
+}
+
+fn PcadBoard.pad_shape(mut o: PcadBoard, s: u64, via: bool) -> PcadShape fails { Broken } {
+    let out = PcadShape { layer: 0 }
+    if o.t.find(s, if via { "viaShapeType" } else { "padShapeType" }) is .Some(k) { out.kind = trimmed_start(o.t.all[k].text) }
+    out.layer = o.layer(o.whole_in(s, "layerNumRef")?)
+    if via || out.kind == "Oval" || out.kind == "Rect" || out.kind == "Ellipse" || out.kind == "MtHole" || out.kind == "RndRect" {
+        out.wide = o.size_in(s, "shapeWidth", 0)?
+        out.high = o.size_in(s, "shapeHeight", 0)?
+    } else if out.kind == "Polygon" {
+        // The box around it and the pad's middle.
+        let all: Vec<kicad_plot.P> = [pt(0, 0)]
+        let k = o.t.find(o.t.find(s, "shapeOutline") ?? return out, "pt")
+        while k is .Some(p) { all.push(o.spot(p)?); k = o.t.after(p) }
+        let (low, high) = bounds(all)
+        out.wide = high.x - low.x
+        out.high = high.y - low.y
+    }
+    out
+}
+
+fn PcadBoard.via(mut o: PcadBoard, k: u64) -> PcadThing fails { Broken } {
+    let v = pcad_thing(Pcad.Via, F_CU)
+    v.words.text = o.t.word_in(k, "viaStyleRef") ?? ""
+    v.at = o.spot_in(k)?
+    v.net = o.net_in(k)
+    if o.library is .None { fail broken("Unable to find library section.") }
+    let style = o.vias.lookup(pcad_small(v.words.text)) ?? { fail broken("Unable to find viaStyleDef ${v.words.text}.") }
+    v.hole = o.size_in(style, "holeDiam", 0)?
+    let n = o.t.find(style, "viaShape")
+    while n is .Some(s) {
+        if o.t.all[s].name == "viaShape" && o.t.find(s, "layerNumRef").is_some() { v.shapes.push(o.pad_shape(s, true)?) }
+        n = o.t.after(s)
+    }
+    v
+}
+
+fn PcadBoard.line(mut o: PcadBoard, k: u64, layer: i64) -> PcadThing fails { Broken } {
+    let l = pcad_thing(Pcad.Line, o.layer(layer))
+    if o.t.find(k, "pt") is .Some(p) {
+        l.at = o.spot(p)?
+        if o.t.after(p) is .Some(q) { l.to = o.spot(q)? }
+    }
+    l.width = o.size_in(k, "width", 0)?
+    l.net = o.net_in(k)
+    l
+}
+
+fn PcadBoard.arc(mut o: PcadBoard, k: u64, layer: i64) -> PcadThing fails { Broken } {
+    let a = pcad_thing(Pcad.Arc, o.layer(layer))
+    a.width = o.size_in(k, "width", 0)?
+    if o.t.all[k].name == "arc" {
+        a.at = o.spot_in(k)?
+        let radius = o.size_in(k, "radius", 0)?
+        let from = o.angle_in(k, "startAngle", 0.0)?
+        a.turn = o.angle_in(k, "sweepAngle", 0.0)?
+        let v = kicad_plot.spin(kicad_plot.PF { x: radius.to_f64(), y: 0.0 }, from)
+        a.to = plus(a.at, pt(nearest(v.x), nearest(v.y)))
+        return a
+    }
+    let last = pt(0, 0)
+    if o.t.find(k, "pt") is .Some(p) {
+        a.at = o.spot(p)?
+        if o.t.after(p) is .Some(q) {
+            a.to = o.spot(q)?
+            if o.t.after(q) is .Some(r) { last = o.spot(r)? }
+        }
+    }
+    let (u, v) = (minus(a.to, a.at), minus(last, a.at))
+    a.turn = if alike(a.to, last) { 360.0 } else { turned(kicad_plot.bearing(u.x.to_f64(), u.y.to_f64()) - kicad_plot.bearing(v.x.to_f64(), v.y.to_f64())) }
+    a
+}
+
+fn PcadBoard.text(mut o: PcadBoard, k: u64, layer: i64) -> PcadThing fails { Broken } {
+    let t = pcad_thing(Pcad.Text, o.layer(layer))
+    t.at = o.spot_in(k)?
+    t.turn = o.angle_in(k, "rotation", 0.0)?
+    t.words.text = (o.t.all[k].word ?? "").replace("\r", "")
+    t.words.set_place(o.t.says(k, "justify"))
+    t.words.mirror = o.t.yes(k, "isFlipped")
+    if o.t.find(k, "textStyleRef") is .Some(s) { o.style(s, mut t.words)? }
+    t
+}
+
+/// Gives an area its outline. KiCad does not get past one without corners.
+fn PcadThing.enclose(mut z: PcadThing, move ring: Vec<kicad_plot.PF>) fails { Broken } {
+    if ring.is_empty() { fail broken("") }
+    z.at = pt(ring[0].x.to_i64(), ring[0].y.to_i64())
+    z.ring = move ring
+}
+
+/// A pour, a plane or a cutout; .None without an outline.
+fn PcadBoard.area(mut o: PcadBoard, k: u64, layer: i64) -> Option<PcadThing> fails { Broken } {
+    let what = o.t.all[k].name.clone()
+    let z = pcad_thing(if what == "polyCutOut" { Pcad.Cutout } else { Pcad.Area }, o.layer(layer))
+    if what == "planeObj" { z.first = 1 }
+    if what != "polyCutOut" {
+        z.net = o.net_in(k)
+        z.width = o.size_in(k, "width", 0)?
+        if what == "copperPour95" { let _ = o.size_in(k, "pourSpacing", 0)?; let _ = o.size_in(k, "thermalWidth", 0)? }
+    }
+    let ring = o.t.find(k, "pcbPoly")
+    if ring is .None && what != "polyCutOut" { ring = o.t.find(k, if what == "planeObj" { "planeOutline" } else { "pourOutline" }) }
+    let all = o.ring_in(ring ?? return .None)?
+    if all.is_empty() && what == "copperPour95" { return .None }
+    z.enclose(move all)?
+    .Some(z)
+}
+
+/// Reads what is on one layer, of the board or of a part, whose name it may give its look.
+fn PcadBoard.contents(mut o: PcadBoard, k: u64, part: bool, mut name: PcadWords) -> Vec<PcadThing> fails { Broken } {
+    let out: Vec<PcadThing> = []
+    let layer = o.whole_in(k, "layerNumRef")?
+    let plane = o.is_plane(layer)
+    if plane {
+        let z = pcad_thing(Pcad.Area, o.layer(layer))
+        if o.layers.lookup(layer) is .Some(l) { z.net = l.net.clone() }
+        if !part && !o.rim.is_empty() { z.enclose(o.rim.clone())? }
+        out.push(z)
+    }
+    let (says, width): (str, i64) = ("", 0)
+    let edges: Set<(i64, i64, i64, i64)> = Set.new()
+    let kids = o.t.all[k].kids.clone()
+    for n in kids {
+        match o.t.all[n].name.clone() {
+            "line" => { let l = o.line(n, layer)?; if layer != 3 || edges.insert((l.at.x, l.at.y, l.to.x, l.to.y)) { out.push(l) } }
+            "text" => out.push(o.text(n, layer)?)
+            "attr" => {
+                o.t.word(n, mut says)
+                says = trimmed(says)
+                if says == "RefDes" && part { if o.t.find(n, "textStyleRef") is .Some(s) { o.style(s, mut name)? } }
+            }
+            "arc" | "triplePointArc" => out.push(o.arc(n, layer)?)
+            "pcbPoly" => {
+                if plane { let _ = o.ring_in(n)?; continue }
+                let z = pcad_thing(Pcad.Area, o.layer(layer))
+                z.net = o.net_in(n)
+                z.enclose(o.ring_in(n)?)?
+                out.push(z)
+            }
+            "copperPour95" | "polyCutOut" | "planeObj" => { if o.area(n, layer)? is .Some(z) { out.push(z) } }
+            "boardOutlineObj" => {
+                if layer != 3 { continue }
+                width = o.size(o.t.find(n, "width") ?? continue)?
+                let all: Vec<kicad_plot.P> = []
+                let corners = o.t.all[o.t.find(n, "enhancedPolygon") ?? continue].kids.clone()
+                for c in corners { if o.t.all[c].name == "polyPoint" { all.push(o.spot(c)?) } }
+                if all.is_empty() { continue }
+                if !alike(all[0], all[all.len() - 1]) { all.push(all[0]) }
+                for i in 1..all.len() {
+                    let (a, b) = (all[i - 1], all[i])
+                    if !edges.insert((a.x, a.y, b.x, b.y)) { continue }
+                    let l = pcad_thing(Pcad.Line, o.layer(layer))
+                    l.at = a; l.to = b; l.width = width
+                    out.push(l)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// Parts
+
+/// The section of a pattern with its pads, by the name of the drawing a part asks for.
+fn PcadBoard.section(o: PcadBoard, pattern: u64, graphics: str) -> Option<u64> {
+    if o.t.find(pattern, "multiLayer") is .Some(m) { return .Some(m) }
+    let pick = graphics.clone()
+    if pick.is_empty() { if o.t.find(pattern, "patternGraphicsNameRef") is .Some(r) { o.t.word(r, mut pick) } }
+    let k = o.t.find(pattern, "patternGraphicsDef")
+    if pick.is_empty() { return o.t.find(k?, "multiLayer") }
+    let name = ""
+    while k is .Some(g) {
+        if o.t.all[g].name == "patternGraphicsDef" {
+            if o.t.find(g, "patternGraphicsNameDef") is .Some(d) { o.t.word(d, mut name) }
+            if name == pick { return o.t.find(g, "multiLayer") }
+        }
+        k = o.t.after(g)
+    }
+    .None
+}
+
+/// Names the pads of a part as its component does.
+fn PcadBoard.name_pins(o: PcadBoard, comp: u64, mut p: PcadThing) fails { Broken } {
+    let m = o.t.find(o.t.find(comp, "attachedPattern") ?? return, "padPinMap") ?? return
+    if o.t.all[m].said { fail broken("") }
+    let name = ""
+    let i: u64 = 0
+    let kids = o.t.all[m].kids.clone()
+    while i + 1 < kids.len() {
+        if called(o.t.all[kids[i]].name, "padNum") {
+            let number = pcad_whole(o.t.all[kids[i]].text) ?? fail broken("")
+            o.t.word(kids[i + 1], mut name)
+            for n in 0..p.items.len() { if p.items[n].kind == Pcad.Pad && p.items[n].number == number { p.items[n].words.text = name.clone() } }
+        }
+        i += 2
+    }
+}
+
+/// Reads a placed part; `comp` is the last kind of part that was named.
+fn PcadBoard.part(mut o: PcadBoard, k: u64, mut comp: str) fails { Broken } {
+    o.t.word(o.t.find(k, "patternRef") ?? fail broken(""), mut comp)
+    comp = no_spaces(comp)
+    if comp.is_empty() || o.library is .None { return }
+    let pattern = o.patterns.lookup(comp) ?? o.more_patterns.lookup(comp) ?? return
+    let p = pcad_thing(Pcad.Part, F_SILK)
+    if o.t.find(k, "patternGraphicsNameRef") is .Some(g) { o.t.word(g, mut p.graphics) }
+    p.words.text = trimmed_start(o.t.all[o.t.find(pattern, "originalName") ?? fail broken("")].word ?? "")
+    if o.t.find(pattern, "padPinMap").is_some() || o.t.find(pattern, "attachedPattern").is_some() { fail broken("") }
+    if o.section(pattern, p.graphics) is .Some(m) {
+        let kids = o.t.all[m].kids.clone()
+        for n in kids { if o.t.all[n].name == "pad" { p.items.push(o.pad(n)?) } else if o.t.all[n].name == "via" { p.items.push(o.via(n)?) } }
+        let l = o.t.find(o.t.all[m].up, "layerContents")
+        while l is .Some(n) {
+            if o.t.all[n].name == "layerContents" { let found = o.contents(n, true, mut p.words)?; for q in found { p.items.push(q.clone()) } }
+            l = o.t.after(n)
+        }
+    }
+    p.comp = comp.clone()
+    if o.t.find(k, "refDesRef") is .Some(r) {
+        o.t.word(r, mut p.words.text)
+        o.look_of(k, mut p.words, "RefDes")?
+        o.look_of(k, mut p.value, "Value")?
+    }
+    p.at = o.spot_in(k)?
+    p.turn = o.angle_in(k, "rotation", 0.0)?
+    p.back = o.t.yes(k, "isFlipped")
+    if o.placed.lookup(p.words.text) is .Some(c) {
+        if o.t.word_in(c, "compValue") is .Some(v) { p.value.text = v }
+        if o.t.word_in(c, "compRef") is .Some(r) { p.comp = r }
+    }
+    if o.comps.lookup(p.comp) is .Some(c) { o.name_pins(c, mut p)? }
+    o.things.push(p)
+}
+
+fn PcadBoard.on_all_layers(mut o: PcadBoard, k: u64) fails { Broken } {
+    let comp = ""
+    let kids = o.t.all[k].kids.clone()
+    for n in kids {
+        let what = lower(o.t.all[n].name)
+        if what == "pattern" { o.part(n, mut comp)? }
+        else if what == "pad" { let p = o.pad(n)?; o.things.push(p) }
+        else if what == "via" { let v = o.via(n)?; o.things.push(v) }
+        else if what == "polykeepout" {
+            let z = pcad_thing(Pcad.Keepout, o.layer(0))
+            let ring = o.t.find(n, "pcbPoly") ?? continue
+            z.enclose(o.ring_in(ring)?)?
+            o.things.push(z)
+        }
+    }
+}
+
+// The board
+
+/// The corners of the board's edge, each next to the one that is nearest.
+fn PcadBoard.read_rim(mut o: PcadBoard, design: u64) fails { Broken } {
+    let layer: i64 = 0
+    let kids = o.t.all[design].kids.clone()
+    for k in kids {
+        if !called(o.t.all[k].name, "layerContents") { continue }
+        if o.t.find(k, "layerNumRef").is_some() { layer = o.whole_in(k, "layerNumRef")? }
+        if o.layer(layer) != EDGE { continue }
+        let seen: Set<(i64, i64)> = Set.new()
+        let all: Vec<kicad_plot.P> = []
+        let things = o.t.all[k].kids.clone()
+        for n in things {
+            if called(o.t.all[n].name, "boardOutlineObj") {
+                let p = o.t.find(n, "enhancedPolygon") ?? continue
+                for c in o.t.all[p].kids { if called(o.t.all[c].name, "polyPoint") { let at = o.spot(c)?; if seen.insert((at.x, at.y)) { all.push(at) } } }
+            } else if called(o.t.all[n].name, "line") {
+                let p = o.t.find(n, "pt") ?? continue
+                let at = o.spot(p)?
+                if seen.insert((at.x, at.y)) { all.push(at) }
+                let to = o.spot(o.t.after(p) ?? continue)?
+                if seen.insert((to.x, to.y)) { all.push(to) }
+            }
+        }
+        if all.len() > 3 {
+            for i in 0..all.len() - 1 {
+                let (least, which) = (apart(all[i], all[i + 1]), i + 1)
+                for j in i + 2..all.len() { let far = apart(all[i], all[j]); if far < least { least = far; which = j } }
+                let was = all[i + 1]
+                all[i + 1] = all[which]
+                all[which] = was
+            }
+        }
+        for p in all { o.rim.push(kicad_plot.real(p)) }
+        return
+    }
+}
+
+/// The nets, and the pins each is on. KiCad goes on over whatever stands after the first net.
+fn PcadBoard.read_nets(o: PcadBoard) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    let list = o.t.find(0, "netlist") ?? return out
+    let k = o.t.find(list, "net")
+    while k is .Some(n) {
+        let pins: Vec<(str, str)> = []
+        let (d, word) = (o.t.find(n, "node"), "")
+        while d is .Some(p) {
+            o.t.word(p, mut word)
+            word = trimmed_start(word)
+            let at: u64 = 0
+            while at < word.len() && word.byte(at) != ' ' { at += 1 }
+            pins.push((trimmed(word[0..at]), trimmed(word[at..word.len()])))
+            word = trimmed(word[at..word.len()])
+            d = o.t.after(p)
+        }
+        out.push((pcad_net(trimmed(o.t.all[n].word ?? "")), pins))
+        k = o.t.after(n)
+    }
+    out
+}
+
+fn PcadBoard.connect(mut o: PcadBoard, nets: [(str, Vec<(str, str)>)]) {
+    let parts: Map<str, Vec<u64>> = Map.new()
+    for i in 0..o.things.len() { if o.things[i].kind == Pcad.Part { let all = parts.lookup(o.things[i].words.text) ?? []; all.push(i); parts.insert(o.things[i].words.text.clone(), all) } }
+    for n in nets { for pin in n.1 { for i in parts.lookup(pin.0) ?? [] {
+        for j in 0..o.things[i].items.len() { if o.things[i].items[j].kind == Pcad.Pad && o.things[i].items[j].words.text == pin.1 { o.things[i].items[j].net = n.0.clone() } }
+    } } }
+}
+
+fn PcadThing.over(mut p: PcadThing) {
+    if p.kind == Pcad.Text { return }
+    p.at.x = -p.at.x
+    p.to.x = -p.to.x
+    if p.kind == Pcad.Pad || p.kind == Pcad.Arc { p.turn = -p.turn }
+    for i in 0..p.shapes.len() { p.shapes[i].layer = other_side(p.shapes[i].layer, 2) }
+    if p.kind != Pcad.Pad && p.kind != Pcad.Via { p.layer = other_side(p.layer, 2) }
+}
+
+fn PcadThing.shift(mut p: PcadThing, by: kicad_plot.P) {
+    p.at = plus(p.at, by)
+    if p.kind == Pcad.Line || p.kind == Pcad.Arc { p.to = plus(p.to, by) }
+    for i in 0..p.ring.len() { p.ring[i] = kicad_plot.PF { x: p.ring[i].x + by.x.to_f64(), y: p.ring[i].y + by.y.to_f64() } }
+}
+
+/// The number of a net, a new one when nobody has asked for it yet.
+fn PcadBoard.net(mut o: PcadBoard, name: str) -> u64 {
+    if name.is_empty() { return 0 }
+    if o.codes.lookup(name) is .Some(n) { return n }
+    o.b.nets.push(name.clone())
+    o.codes.insert(name.clone(), o.b.nets.len() - 1)
+    o.b.nets.len() - 1
+}
+/// The number of a net the file has under this very name.
+fn PcadBoard.known_net(mut o: PcadBoard, name: str) -> u64 { if o.nets.contains(name) { o.net(name) } else { 0 } }
+
+/// An arc or circle; those of a part are turned around the zero and then moved.
+fn PcadThing.drawn_arc(a: PcadThing, angle: f64, by: kicad_plot.P) -> Drawn {
+    let zero = pt(0, 0)
+    if a.turn == 360.0 {
+        // KiCad gives such a circle its start for its middle, and no size.
+        let c = plus(kicad_plot.spin_about(a.to, zero, angle), by)
+        return Drawn { layer: a.layer, form: Form.Circle, a: c, m: c, b: c, width: a.width }
+    }
+    let turn = -a.turn
+    while turn < -360.0 { turn += 360.0 }
+    while turn >= 360.0 { turn -= 360.0 }
+    let end = kicad_plot.spin_about(a.to, a.at, -turn)
+    let (first, last) = if a.turn > 0.0 { (end, a.to) } else { (a.to, end) }
+    first = plus(kicad_plot.spin_about(first, zero, angle), by)
+    last = plus(kicad_plot.spin_about(last, zero, angle), by)
+    let c = plus(kicad_plot.spin_about(a.at, zero, angle), by)
+    Drawn { layer: a.layer, form: Form.Arc, a: first, m: kicad_plot.spin_about(first, c, -sweep_of(first, last, c) / 2.0), b: last, c: .Some(c), width: a.width }
+}
+
+/// A pad in a part whose angle is `own`, .None for one without a shape on the outer copper. `alone` for one that is its whole part.
+fn PcadBoard.made_pad(mut o: PcadBoard, p: PcadThing, f: Foot, alone: bool) -> Option<Pad> fails { Broken } {
+    if p.hole < 0 { fail broken("") }
+    let at = if alone { f.at } else { plus(kicad_plot.spin_about(p.at, pt(0, 0), f.angle), f.at) }
+    let land = Land { layer: F_CU, look: Look.Circle, size: pt(p.hole, p.hole), offset: pt(0, 0) }
+    let out = Pad { name: "", net: 0, at, angle: 0.0, mount: Mount.Bare, drill: pt(p.hole, p.hole), slot: false, layers: ALL_COPPER.either(layers_of([F_MASK, B_MASK])), mode: 0, lands: [] }
+    if !p.plated && p.hole != 0 {
+        if !p.shapes.is_empty() && called(p.shapes[0].kind, "MtHole") { let rim = (p.shapes[0].wide - p.hole) / 2; out.mask = .Some(rim); out.clear = .Some(rim + 254000) }
+        out.lands.push(land)
+        if !alone { out.angle = turned(f.angle) }
+        return .Some(out)
+    }
+    let s = p.shapes.find({ s => s.wide > 0 && s.high > 0 && (s.layer == F_CU || s.layer == B_CU) }) ?? return .None
+    out.mount = if p.hole != 0 { Mount.Plated } else { Mount.Smd }
+    if p.hole == 0 { out.layers = layers_of(if s.layer == F_CU { [F_CU, F_PASTE, F_MASK] } else { [B_CU, B_PASTE, B_MASK] }) }
+    out.name = if alone { p.pin.clone() } else { p.words.text.clone() }
+    land.size = pt(s.wide, s.high)
+    land.look = match lower(s.kind) {
+        "oval" | "ellipse" | "mthole" => if s.wide != s.high { Look.Oval } else { Look.Circle }
+        "rect" | "polygon" => Look.Box, "rndrect" => Look.Soft, _ => Look.Circle,
+    }
+    if land.look != Look.Circle { land.spoke = .Some(45.0) }
+    out.angle = turned(p.turn + (if alone { 0.0 } else { f.angle }))
+    out.net = o.net(p.net)
+    out.lands.push(land)
+    .Some(out)
+}
+
+fn PcadBoard.make_part(mut o: PcadBoard, p: PcadThing) fails { Broken } {
+    if p.comp.contains(":") { fail broken("") }
+    let name = p.comp.clone()
+    for c in ["<", ">", "\"", "\\", "\t", "\n", "\r"] { name = name.replace(c, "_") }
+    let f = Foot { lib: "", name: name.clone(), back: p.back, at: p.at, angle: to_half(p.turn), reference: hold_words("", F_SILK, p.at), value: hold_words("", F_SILK, p.at) }
+    for k in ["Datasheet", "Description"] { let w = hold_words("", F_FAB, p.at); w.hidden = true; w.angle = f.angle + 0.0; f.more.push((k.clone(), w)) }
+    for k in 0..2u64 {
+        let q = if k == 0 { p.words.clone() } else { p.value.clone() }
+        let side = if k == 0 { p.back } else { q.mirror }
+        let w = q.made(if side { B_SILK } else { F_SILK }, f.outside(kicad_plot.spin_about(q.middle(), pt(0, 0), -p.turn)), q.turn - p.turn)
+        w.hidden = !q.shown
+        w.free = true
+        if k == 0 {
+            // A name of digits only gets a dot.
+            let digits = !w.text.is_empty()
+            for i in 0..w.text.len() { if w.text.byte(i) < '0' || w.text.byte(i) > '9' { digits = false } }
+            if digits { w.text = ".${w.text}" }
+            f.reference = w
+        } else { f.value = w }
+    }
+    // KiCad leaves texts and lines on the board, and the texts even where the part had them.
+    for q in p.items { if q.kind == Pcad.Text { o.b.words.push(q.free_text()) } }
+    for q in p.items {
+        if q.kind == Pcad.Line { o.b.drawn.push(line(plus(kicad_plot.spin_about(q.at, pt(0, 0), p.turn), p.at), plus(kicad_plot.spin_about(q.to, pt(0, 0), p.turn), p.at), q.width, q.layer)) }
+    }
+    for q in p.items { if q.kind == Pcad.Arc { f.drawn.push(q.drawn_arc(p.turn, p.at)) } }
+    for q in p.items {
+        if q.kind != Pcad.Area || q.ring.is_empty() { continue }
+        let all: Vec<kicad_plot.P> = []
+        for c in q.ring { all.push(plus(kicad_plot.spin_about(pt(c.x.to_i64(), c.y.to_i64()), pt(0, 0), p.turn), p.at)) }
+        // KiCad keeps a last point on the first.
+        let ring = Ring.new()
+        for c in all { ring.point(c) }
+        f.drawn.push(Drawn { layer: q.layer, form: Form.Poly, a: all[0], m: all[0], b: all[0], pen: 1, rings: [ring] })
+    }
+    for kind in [Pcad.Pad, Pcad.Via] { for q in p.items { if q.kind == kind { if o.made_pad(q, f, false)? is .Some(d) { f.pads.push(d) } } } }
+    o.b.foots.push(f)
+}
+
+fn PcadThing.free_text(p: PcadThing) -> Words {
+    let w = p.words.made(p.layer, p.at, if p.words.mirror { 360.0 - p.turn } else { p.turn })
+    w.across = p.words.across
+    w.down = p.words.down
+    w
+}
+
+fn PcadBoard.make(mut o: PcadBoard, p: PcadThing) fails { Broken } {
+    match p.kind {
+        .Part => o.make_part(p)?
+        .Pad => {
+            let f = trax_foot("", "", p.at)
+            if o.made_pad(p, f, true)? is .Some(d) { f.pads.push(d) }
+            o.b.foots.push(f)
+        }
+        .Via => {
+            let s = p.shapes.find({ s => s.wide > 0 && s.high > 0 && (s.layer == F_CU || s.layer == B_CU) }) ?? return
+            o.b.vias.push(Via { at: p.at, size: s.high, drill: p.hole, from: F_CU, to: B_CU, kind: 0, net: o.known_net(p.net), locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true })
+        }
+        .Line => {
+            if is_copper(p.layer) { o.b.tracks.push(Track { a: p.at, m: p.at, b: p.to, center: p.at, round: false, width: p.width, layer: p.layer, net: o.known_net(p.net) }) }
+            else { o.b.drawn.push(line(p.at, p.to, p.width, p.layer)) }
+        }
+        .Arc => o.b.drawn.push(p.drawn_arc(0.0, pt(0, 0)))
+        .Text => o.b.words.push(p.free_text())
+        .Area | .Cutout | .Keepout => {
+            if p.ring.is_empty() { return }
+            let ring = Ring.new()
+            for c in p.ring { ring.point(pt(nearest(c.x), nearest(c.y))) }
+            let z = Zone { layers: layers_of([p.layer]), net: o.known_net(p.net), rings: [ring], priority: p.first, clear: p.width }
+            if p.kind != Pcad.Area { z.rule = true; z.no_pour = true }
+            if p.kind == Pcad.Keepout { z.no_tracks = true; z.no_vias = true; z.no_pads = true }
+            o.b.zones.push(z)
+        }
+    }
+}
+
+/// The board in a P-CAD file, with what KiCad tells before it gives up in `told`. An empty reason leaves the file to KiCad.
+pub fn read_pcad(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Broken } {
+    let t = read_pcad_tree(data, file)?
+    let o = PcadBoard { t: move t, b: Board.new(), layers: Map.new(), lost: Set.new(), nets: Set.new(), codes: Map.new(), pads: Map.new(), vias: Map.new(), looks: Map.new(), patterns: Map.new(), more_patterns: Map.new(), comps: Map.new(), placed: Map.new() }
+    o.read() catch { Broken { what } => {
+        if what.is_empty() { fail broken("") }
+        for n in o.b.notes { told.push(n.clone()) }
+        fail broken(what)
+    } }
+    let b = o.b.clone()
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    b.name_layers()
+    b
+}
+
+fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
+    o.b.thick = 1600000
+    if o.t.find(0, "asciiHeader") is .Some(h) { if o.t.find(h, "fileUnits") is .Some(u) { o.unit = trimmed(lower(o.t.all[u].text)) } }
+    let usual: [i64; 11] = [F_CU, B_CU, EDGE, F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, F_FAB, B_FAB]
+    for i in 0..11u64 { o.layers.insert(i.to_i64() + 1, PcadLayer { id: usual[i], kind: if i < 2 { 0 } else { 1 } }) }
+    let design = o.t.find(0, "pcbDesign") ?? fail broken("")
+    o.read_stack(design)?
+    let kids = o.t.all[design].kids.clone()
+    for k in kids { if called(o.t.all[k].name, "layerDef") { o.map_layer(k)? } }
+    o.library = o.t.find(0, "library")
+    o.read_library()
+    if o.t.find(0, "netlist") is .Some(l) { o.placed = o.listed(l, "compInst", { s => s.clone() }, false) }
+    o.read_rim(design)?
+    let nets = o.read_nets()
+    for n in nets { o.nets.insert(n.0.clone()) }
+    for k in kids {
+        if called(o.t.all[k].name, "multiLayer") { o.on_all_layers(k)? }
+        if !called(o.t.all[k].name, "layerContents") { continue }
+        let number = o.whole_in(k, "layerNumRef")?
+        if number <= 0 { continue }
+        let nobody = pcad_plain()
+        let found = o.contents(k, false, mut nobody)?
+        for q in found { o.things.push(q.clone()) }
+        // From here on KiCad has an unknown layer for the front's copper.
+        let l = o.layers.lookup(number) ?? PcadLayer { id: F_CU, kind: 0 }
+        l.used = true
+        o.layers.insert(number, l)
+    }
+    let numbers: Vec<i64> = []
+    for n in o.layers.keys_view() { numbers.push(n) }
+    numbers.sort()
+    for n in numbers {
+        let l = o.layers.lookup(n) ?? continue
+        if l.kind != 2 || l.used { continue }
+        let z = pcad_thing(Pcad.Area, l.id)
+        z.net = l.net.clone()
+        if !o.rim.is_empty() { z.enclose(o.rim.clone())? }
+        o.things.push(z)
+    }
+    o.connect(nets)
+    for i in 0..o.things.len() { if o.things[i].back { o.things[i].turn = -o.things[i].turn; for j in 0..o.things[i].items.len() { o.things[i].items[j].over() } } }
+    // To the sheet's corner.
+    let (x, y): (i64, i64) = (10000000, 0)
+    for q in o.things { if q.at.y < y { y = q.at.y }; if q.at.x < x && q.at.x > 0 { x = q.at.x } }
+    for i in 0..o.things.len() { o.things[i].shift(pt(10000 - x, 10000 - y)) }
+    o.b.copper = o.stack.len().to_i64()
+    if o.b.copper == 0 { fail broken("") }
+    // KiCad always has a back.
+    if o.b.copper == 1 { o.b.copper = 2 }
+    let all = std.mem.take(mut o.things)
+    for q in all { o.make(q)? }
+}
+
+test "a small P-CAD board" {
+    let text = "ACCEL_ASCII \"a.PCB\"\n(asciiHeader (fileUnits Mil) )\n(library \"l\"\n(padStyleDef \"P\" (holeDiam 0) (padShape (layerNumRef 1) (padShapeType Rect) (shapeWidth 60) (shapeHeight 20) ) )\n(patternDef \"R\" (originalName \"R\") (multiLayer (pad (padNum 1) (padStyleRef \"P\") (pt 50 0) ) ) )\n(compDef \"C\" (originalName \"C\") (compHeader (numPins 1)) (attachedPattern (patternName \"R\") (padPinMap (padNum 1) (compPinRef \"A\") ) ) )\n)\n(netlist \"n\"\n(compInst \"U1\" (compRef \"C\") (originalName \"C\") (compValue \"1k\") )\n(net \"GND\" (node \"U1\" \"A\") )\n)\n(pcbDesign \"b\"\n(layerDef \"Top\" (layerNum 1) (layerType Signal) )\n(layerDef \"Bottom\" (layerNum 2) (layerType Signal) )\n(layersStackup (layerStackupData (layerStackupName \"Top\") ) (layerStackupData (layerStackupName \"Bottom\") ) )\n(multiLayer (pattern (patternRef \"R\") (refDesRef \"U1\") (pt 1000 1000) (rotation 90) ) )\n(layerContents (layerNumRef 1) (line (pt 1000 1000) (pt 1500 1000) (width 10) (netNameRef \"GND\") ) )\n)\n"
+    let data = std.bytes.of_str(text)
+    assert is_pcad(data)
+    let told: Vec<Note> = []
+    let b = read_pcad(data, "a.PCB", mut told) catch { _ => Board.new() }
+    assert b.copper == 2 && b.foots.len() == 1 && b.tracks.len() == 1
+    let f = b.foots[0].clone()
+    assert f.reference.text == "U1" && f.angle == 90.0 && f.pads.len() == 1
+    // A part's pad lies beside its own middle, turned with the part.
+    let d = minus(f.pads[0].at, f.at)
+    assert d.x == 0 && d.y == -1270000 && f.pads[0].lands[0].size.x == 1524000
+    let lost = std.bytes.of_str(text.replace("(padStyleRef \"P\")", "(padStyleRef \"Q\")"))
+    let what = ""
+    read_pcad(lost, "a.PCB", mut told) catch { e => { what = e.what.clone(); Board.new() } }
+    assert what == "Unable to find padStyleDef Q"
+}
