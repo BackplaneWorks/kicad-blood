@@ -417,6 +417,60 @@ priv fn IgesReader.ruled_corners(q: IgesReader, own: Put, e: Entity) -> [[f64; 3
     corners
 }
 
+priv fn Put.circle_axis(m: Put) -> [f64; 3] fails { NotIges } {
+    let x = m.way([1.0, 0.0, 0.0])
+    let y = m.way([0.0, 1.0, 0.0])
+    let k = long3(x)
+    if k == 0.0 || std.f64.abs(k - long3(y)) > k * 1e-9 || std.f64.abs(dot3(x, y)) > k * k * 1e-9 {
+        fail NotIges { why: "a distorted ruled arc" }
+    }
+    unit3(cross3(x, y))
+}
+
+/// Corresponding points on concentric or coaxial arcs with the same
+/// sweep lie on one radial half-plane. Their rulings trace a plane,
+/// cylinder or cone. Check the middle too, since two arcs can share
+/// both ends but run around opposite sides.
+priv fn IgesReader.ruled_round(mut q: IgesReader, own: Put, e: Entity) -> (u64, bool) fails { NotIges } {
+    let a = q.at(e.count(0))?
+    let b = q.at(e.count(1))?
+    if b.kind != 100 || e.count(2) > 1 || e.form > 1 { fail NotIges { why: "unmatched ruled arcs" } }
+    let u = q.put(own, a)?
+    let v = q.put(own, b)?
+    let ca = u.spot([a.num(1), a.num(2), a.num(0)])
+    let cb = v.spot([b.num(1), b.num(2), b.num(0)])
+    let z = u.circle_axis()?
+    let axis = v.circle_axis()?
+    let delta = plus(cb, ca, -1.0)
+    let h = dot3(delta, z)
+    let reverse = e.count(2) == 1
+    if long3(plus(delta, z, -h)) > 1e-8 || long3(plus(z, axis, if reverse { 1.0 } else { -1.0 })) > 1e-9 {
+        fail NotIges { why: "ruled arcs on different axes" }
+    }
+    let left = q.strands(own, e.count(0))?
+    let right = q.strands(own, e.count(1))?
+    if left.len() != 1 || right.len() != 1 { fail NotIges { why: "an empty ruled arc" } }
+    let x = plus(left[0].a, ca, -1.0)
+    let r = long3(x)
+    let s = far3(right[0].a, cb)
+    for (p, t) in [(left[0].a, if reverse { right[0].b } else { right[0].a }), (left[0].mid, right[0].mid), (left[0].b, if reverse { right[0].a } else { right[0].b })] {
+        if far3(unit3(plus(p, ca, -1.0)), unit3(plus(t, cb, -1.0))) > 1e-9 { fail NotIges { why: "ruled arcs of different sweeps" } }
+    }
+    if std.f64.abs(h) < 1e-9 {
+        if std.f64.abs(s - r) < 1e-9 { fail NotIges { why: "coincident ruled arcs" } }
+        let f = q.frame(ca, z, x)
+        return (q.say("PLANE('',#$f)"), s > r)
+    }
+    let wider = if (h > 0.0) == (s > r) { z } else { times(z, -1.0) }
+    if std.f64.abs(s - r) < 1e-9 {
+        let f = q.frame(ca, z, x)
+        return (q.say("CYLINDRICAL_SURFACE('',#$f,${real(r)})"), h < 0.0)
+    }
+    let f = q.frame(ca, wider, x)
+    let angle = std.f64.atan2(std.f64.abs(s - r), std.f64.abs(h))
+    (q.say("CONICAL_SURFACE('',#$f,${real(r)},${real(angle)})"), h < 0.0)
+}
+
 /// A surface, and whether it looks the other way than the file has it.
 priv fn IgesReader.surface(mut q: IgesReader, m: Put, pointer: u64) -> (u64, bool) fails { NotIges } {
     let e = q.at(pointer)?
@@ -449,6 +503,7 @@ priv fn IgesReader.surface(mut q: IgesReader, m: Put, pointer: u64) -> (u64, boo
         return (id, false)
     }
     if e.kind == 118 {
+        if q.at(e.count(0))?.kind == 100 { return q.ruled_round(own, e)? }
         let c = q.ruled_corners(own, e)?
         let first = listed([q.spot(c[0]), q.spot(c[3])])
         let last = listed([q.spot(c[1]), q.spot(c[2])])
@@ -527,10 +582,11 @@ priv fn widest_gap(pieces: [Strand], ways: [bool]) -> f64 {
 }
 
 /// An outline of a face that stands alone. Its pieces follow each other; those that a file has the other way are turned.
-priv fn IgesReader.loop_of(mut q: IgesReader, pieces: [Strand], mut own: Alone) -> u64 fails { NotIges } {
+priv fn IgesReader.loop_of(mut q: IgesReader, pieces: [Strand], mut own: Alone, backward: Option<u64> = .None) -> u64 fails { NotIges } {
     if pieces.is_empty() { fail NotIges { why: "an outline without a curve" } }
     let n = pieces.len()
     let ways: Vec<bool> = Vec.filled(n, true)
+    if backward is .Some(i) { ways[i] = false }
     if widest_gap(pieces, ways) > 1e-4 {
         // Not all of them run the way of the outline: the start of the first one is as good as its end.
         let best = widest_gap(pieces, ways)
@@ -594,11 +650,35 @@ priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity, pointer: u64
         if natural {
             let ruled = q.at(base)?
             if ruled.kind != 118 { fail NotIges { why: "a surface without an outline" } }
-            let c = q.ruled_corners(q.put(parent, ruled)?, ruled)?
+            let placement = q.put(parent, ruled)?
             let edges: Vec<Strand> = []
-            for i in 0..4 { edges.push(q.straight(c[i], c[(i + 1) % 4])) }
-            let ring = q.loop_of(edges, mut kept)?
-            bounds.push(q.say("FACE_OUTER_BOUND('',#$ring,.T.)"))
+            let arcs = q.at(ruled.count(0))?.kind == 100
+            if arcs {
+                let left = q.strands(placement, ruled.count(0))?
+                let right = q.strands(placement, ruled.count(1))?
+                let reverse = ruled.count(2) == 1
+                if far3(left[0].a, left[0].b) < 1e-9 && far3(right[0].a, right[0].b) < 1e-9 {
+                    // No connecting edges on a complete turn. A planar
+                    // annulus must have its larger circle on the outside.
+                    let first = q.loop_of(left, mut kept)?
+                    let last = q.loop_of(right, mut kept, if reverse { .None } else { .Some(0) })?
+                    let outer = far3(left[0].a, left[0].mid) >= far3(right[0].a, right[0].mid)
+                    bounds.push(q.say("FACE_OUTER_BOUND('',#${if outer { first } else { last }},.T.)"))
+                    bounds.push(q.say("FACE_BOUND('',#${if outer { last } else { first }},.T.)"))
+                } else {
+                    edges.push(left[0].clone())
+                    edges.push(q.straight(left[0].b, if reverse { right[0].a } else { right[0].b }))
+                    edges.push(right[0].clone())
+                    edges.push(q.straight(if reverse { right[0].b } else { right[0].a }, left[0].a))
+                }
+            } else {
+                let c = q.ruled_corners(placement, ruled)?
+                for i in 0..4 { edges.push(q.straight(c[i], c[(i + 1) % 4])) }
+            }
+            if !edges.is_empty() {
+                let ring = q.loop_of(edges, mut kept, if arcs && ruled.count(2) == 0 { .Some(2) } else { .None })?
+                bounds.push(q.say("FACE_OUTER_BOUND('',#$ring,.T.)"))
+            }
         }
         let first: u64 = if natural { 1 } else { 0 }
         let holes: u64 = if bare { 0 } else { e.count(2) }
@@ -1003,4 +1083,37 @@ test "IGES explicit outline trims a ruled patch instead of also drawing the whol
     let crossed = told_iges([(118, 0, "118,3,5,0,0;"), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, "110,1.,1.,0.,0.,1.,0.;")])
     let error = iges_step(crossed, "crossed") catch { NotIges { why } => why }
     assert error == "a folded ruled surface"
+}
+
+test "IGES ruled arcs give exact circular surfaces including a complete turn" {
+    for (arc, kind, full) in [
+        ("100,2.,0.,0.,1.,0.,0.,1.;", "CYLINDRICAL_SURFACE", false)
+        ("100,-2.,0.,0.,2.,0.,0.,2.;", "CONICAL_SURFACE", false)
+        ("100,0.,0.,0.,2.,0.,0.,2.;", "PLANE", false)
+        ("100,2.,0.,0.,1.,0.,1.,0.;", "CYLINDRICAL_SURFACE", true)
+        ("100,0.,0.,0.,2.,0.,2.,0.;", "PLANE", true)
+    ] {
+        let first = if full { "100,0.,0.,0.,1.,0.,1.,0.;" } else { "100,0.,0.,0.,1.,0.,0.,1.;" }
+        let text = told_iges([(118, 0, "118,3,5,0,1;"), (100, 0, first), (100, 0, arc.clone())])
+        let out = iges_step(text, "round") catch { NotIges { why } => { assert why == ""; "" } }
+        assert out.contains("=$kind(")
+        let brep = step_brep(out) catch { NotDrawn { why } => { assert why == ""; "" } }
+        assert brep.contains("\nSurfaces 1\n")
+    }
+}
+
+test "IGES trim uses the ruled cylinder once and mismatched arcs are refused" {
+    let text = told_iges([
+        (144, 0, "144,3,1,0,5;"), (118, 1, "118,9,13,0,1;"), (142, 0, "142,0,3,0,7,2;")
+        (102, 0, "102,4,9,11,13,15;"), (100, 0, "100,0.,0.,0.,1.,0.,0.,1.;")
+        (110, 0, "110,0.,1.,0.,0.,1.,2.;"), (100, 0, "100,2.,0.,0.,1.,0.,0.,1.;")
+        (110, 0, "110,1.,0.,2.,1.,0.,0.;")
+    ])
+    let out = iges_step(text, "trim") catch { NotIges { why } => { assert why == ""; "" } }
+    assert out.split("=ADVANCED_FACE(").len() == 2
+    let brep = step_brep(out) catch { NotDrawn { why } => { assert why == ""; "" } }
+    assert brep.contains("\nCurves 4\n")
+    let bad = told_iges([(118, 0, "118,3,5,0,0;"), (100, 0, "100,0.,0.,0.,1.,0.,0.,1.;"), (100, 0, "100,2.,0.,0.,1.,0.,-1.,0.;")])
+    let error = iges_step(bad, "bad") catch { NotIges { why } => why }
+    assert error == "ruled arcs of different sweeps"
 }
