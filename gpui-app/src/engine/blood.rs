@@ -1508,6 +1508,9 @@ impl Session for Doc {
         }
         Ok(true)
     }
+    fn shown_project_dir(&self) -> Option<&Path> {
+        self.place.project_file.as_deref().and_then(Path::parent)
+    }
     fn shown_copy(&self) -> Option<(String, String)> {
         self.here.clone()
     }
