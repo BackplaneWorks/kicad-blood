@@ -245,3 +245,35 @@ test "through via follows a constrained ratsnest anchor but keeps the pair for a
     assert layer_change(b,unpaired.replace("through","micro"))? is .None
     assert layer_change(b,unpaired.replace("layers\":1","layers\":0"))? is .None
 }
+
+test "interactive routing honors Region, Regional Stack, and Allowed Copper rules" {
+    let extra = r#"(net 1 "A") (net 2 "B")
+        (segment (start 2 5) (end 8 5) (width 0.2) (layer "In1.Cu") (net 2) (uuid "rigid-obst"))
+        (segment (start 12 5) (end 18 5) (width 0.2) (layer "In1.Cu") (net 2) (uuid "flex-obst"))
+        (footprint "R" (layer "In1.Cu") (at 5 3) (uuid "fp1")
+            (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "In1.Cu") (net 1 "A") (uuid "p1")))"#
+    let b = plank(extra)?
+    assert b.construction.is_some()
+    let snap = snapshot(move b)
+    // Flex region demands 0.8 mm clearance, while Rigid keeps 0.15 mm.
+    let dru = "(version 1)\n(rule flex_gap (constraint clearance (min 0.8mm)) (condition \"A.Region == 'Mid (Flex)'\"))"
+    let ask = r#"{"net":"A","copper":150000,"edge":0,"hole":0,"rules":RULES,"path":[{"a":{"x":X0,"y":5600000},"b":{"x":X1,"y":5600000},"trace":{"net":1,"width":200000,"layers":16,"clearance":150000}}]}"#
+        .replace("RULES",std.json.encode(dru))
+    // Center-to-center 0.6 mm - 0.2 mm width = 0.4 mm gap: clear in Left (Rigid), blocked in Mid (Flex).
+    assert (snapshot_preview(mut snap,false,ask.replace("X0","2000000").replace("X1","8000000"))? ?? "") == "[]"
+    assert (snapshot_preview(mut snap,false,ask.replace("X0","12000000").replace("X1","18000000"))? ?? "").contains("flex-obst")
+
+    // Regional Stack and Allowed Copper rules also apply on interactive queries.
+    let dru_stack = "(version 1)\n(rule stack_gap (constraint clearance (min 0.8mm)) (condition \"A.Regional_Stack == 'F (0.100 mm)' && A.Allowed_Copper == 'In1.Cu, In2.Cu'\"))"
+    let ask_stack = ask.replace(std.json.encode(dru),std.json.encode(dru_stack))
+    assert (snapshot_preview(mut snap,false,ask_stack.replace("X0","2000000").replace("X1","8000000"))? ?? "") == "[]"
+    assert (snapshot_preview(mut snap,false,ask_stack.replace("X0","12000000").replace("X1","18000000"))? ?? "").contains("flex-obst")
+
+    // Moving pad p1 (at 5,3, half-size 0.25 -> edge at y=3.25) to y=4.25 leaves 0.65 mm to the y=5 track (half-width 0.1 -> y=4.9):
+    // clear in Left (Rigid) at dx=0, dy=1.25mm, blocked in Mid (Flex) at dx=10mm, dy=1.25mm.
+    let moved_rigid = r#"{"uuids":["p1"],"dx":0,"dy":1250000,"copper":150000,"edge":0,"hole":0,"slack":0,"rules":RULES}"#
+        .replace("RULES",std.json.encode(dru))
+    let moved_flex = moved_rigid.replace("\"dx\":0","\"dx\":10000000")
+    assert (snapshot_moved_hits(mut snap,moved_rigid)? ?? "") == "[]"
+    assert (snapshot_moved_hits(mut snap,moved_flex)? ?? "").contains("flex-obst")
+}
