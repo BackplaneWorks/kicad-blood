@@ -443,7 +443,7 @@ trait Session {
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
-    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>, spare: &[String]) -> Result<(), String>;
     fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
         Ok(())
     }

@@ -1758,22 +1758,22 @@ impl Session for Doc {
     fn new_drawing(&self, kind: &str, layer: &str) -> R<(String, String)> {
         Doc::new_drawing(self, kind, layer)
     }
-    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>, spare: &[String]) -> R<()> {
         // A symbol's definition goes by its name, and before what is drawn from it.
         let (defs, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|n| n.key() == "symbol" && n.get("lib_id").is_none());
-        if defs.is_empty() {
+        if defs.is_empty() && spare.is_empty() {
             return self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ());
         }
-        let mut keys = vec![];
-        for def in &defs {
-            let (name, mut hi, mut lo) = (def.arg(0), 0, 0);
-            status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
-            keys.push((hi, lo));
-        }
+        let key = |name: &str| {
+            let (mut hi, mut lo) = (0, 0);
+            status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) }).map(|_| (hi, lo))
+        };
+        let mut keys = defs.iter().map(|d| key(&d.arg(0))).collect::<R<Vec<_>>>()?;
+        let gone = spare.iter().map(|n| key(n).map(|(uuid_hi, uuid_lo)| Raw { uuid_hi, uuid_lo, ..Default::default() })).collect::<R<_>>()?;
         for n in &items {
             keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
         }
-        let batch = Batch { made: (defs.len()..defs.len() + items.len()).collect(), put: defs.into_iter().chain(items).collect(), ..Default::default() };
+        let batch = Batch { made: (defs.len()..defs.len() + items.len()).collect(), put: defs.into_iter().chain(items).collect(), gone, ..Default::default() };
         let filed = |n: &crate::editors::sexpr::Sexpr| if n.key() == "symbol" { change_symbol::filed(n) } else { sections::as_filed(n) };
         self.commit_keyed(actor, label, batch, keys, filed).map(|_| ())
     }
@@ -2073,7 +2073,7 @@ impl Session for Doc {
         }
         if let Edit::SwapPins { id, pins: [a, b] } = edit {
             let items = self.swap_two_pins(*id, [a, b])?;
-            self.put_items(actor, "Swap pins", items)?;
+            self.put_items(actor, "Swap pins", items, &[])?;
             return Ok(vec![*id]);
         }
         if let Some(mut batch) = self.rewrite(edit)? {

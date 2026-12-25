@@ -173,9 +173,9 @@ impl KicadBloodPane {
             return Err("The schematic changed meanwhile. Close this and open it again".into());
         }
         let label = form.kind.title().0;
-        let edits: HashMap<PathBuf, Vec<Sexpr>> = files.iter().map(|f| f.0.clone()).zip(form.renewed(&files)).filter(|d| !d.1.items.is_empty()).map(|(f, d)| (f, d.items)).collect();
+        let edits: HashMap<PathBuf, Renewed> = files.iter().map(|f| f.0.clone()).zip(form.renewed(&files)).filter(|d| !d.1.items.is_empty()).collect();
         let names: Vec<PathBuf> = files.into_iter().map(|f| f.0).filter(|f| edits.contains_key(f)).collect();
-        self.on_sheets(&names, |file, doc| doc.rewrite(label, &edits[file]))?;
+        self.on_sheets(&names, |file, doc| doc.rewrite_without(label, &edits[file].items, &edits[file].spare))?;
         self.message = Some(what.replacen("will change", "changed", 1));
         Ok(())
     }
