@@ -1,0 +1,216 @@
+/// Which libraries there are and where, for everything the API does with them: placing, exchanging and saving
+/// parts, reading libraries and saying which are loaded. The project's table comes first, then the person's
+/// own, then those packaged with KiCad, each with the tables it names.
+namespace kicad_ipc
+
+priv const LIB_SYMBOLS: u64 = 1
+priv const LIB_FOOTPRINTS: u64 = 2
+
+priv const LLS_LOADED: u64 = 3
+priv const LLS_ERROR: u64 = 4
+
+/// One library: its row, and the file or folder the row points to.
+priv struct LibrarySpot {
+    row: kicad_sexpr.LibraryRow
+    path: str
+    /// 1 for the global tables, 2 for the project's.
+    scope: u64
+    /// The global table that holds it, KiCad's own for a project's.
+    table: str
+}
+
+priv fn library_table_name(typ: u64) -> str {
+    if typ == LIB_SYMBOLS { "sym-lib-table" } else if typ == LIB_FOOTPRINTS { "fp-lib-table" } else { "design-block-lib-table" }
+}
+
+priv fn library_kind(typ: u64) -> str {
+    if typ == LIB_SYMBOLS { "symbol" } else if typ == LIB_FOOTPRINTS { "footprint" } else { "design_block" }
+}
+
+/// The library folders of a server that found `known` when it started, with every variable a table may use:
+/// KiCad's own, those the person set in KiCad, and above them those of the environment.
+priv fn api_library_home(known: Option<eeschema.erc.LibraryHome>) -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
+    let own = kicad_cli.erc.user_library_home()
+    let home = if known is .Some(k) { k.clone() } else { own.clone() }
+    // Without tables of the person's own the packaged ones stood in. They may have some by now.
+    if home.config == "${home.stock}/template" { home.config = own.config.clone() }
+    let bundled = kicad_cli.paths.join(home.stock, "backplane-library")
+    if std.sys.Fs.exists(bundled) ?? false { home.vars.insert("BACKPLANE_KICAD_LIBRARY", bundled) }
+    let set = kicad_plot.own_vars(std.sys.Fs.read_text(kicad_cli.paths.join(home.config, "kicad_common.json")) ?? "")
+    for key in set.keys() { home.vars.insert(key.clone(), kicad_cli.paths.portable(set.lookup(key.clone()) ?? "")) }
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() catch { _ => continue }
+        let value = e.value.to_str() catch { _ => continue }
+        if !value.is_empty() { home.vars.insert(key.clone(), kicad_cli.paths.portable(value)) }
+    }
+    home
+}
+
+/// Every library of a type, in the order of the global table: a project's row takes the place of the global one
+/// with its name, and a packaged library is there when no other table names it.
+priv fn libraries_of(home: eeschema.erc.LibraryHome, dir: str, typ: u64) -> Vec<LibrarySpot> needs { std.sys.Fs } {
+    let name = library_table_name(typ)
+    let global = kicad_cli.erc.global_table(home, name)
+    let folder = trim_trailing_slash(dir)
+    let out: Vec<LibrarySpot> = []
+    let index: Map<str, u64> = Map.new()
+    let found = eeschema.library.rows(library_kind(typ), folder, global, home.vars)
+    let mine: Vec<LibrarySpot> = []
+    for x in found {
+        let path = kicad_cli.paths.portable(x.path)
+        if !path.is_empty() && !path.contains("$${") && !kicad_cli.paths.absolute(path) { path = kicad_cli.paths.join(folder, path) }
+        let project = x.scope == "project"
+        let spot = LibrarySpot { row: x.row.clone(), path: move path, scope: if project { 2 } else { 1 }, table: global.clone() }
+        if project { mine.push(move spot); continue }
+        if index.contains(x.row.name) { continue }
+        index.insert(x.row.name.clone(), out.len())
+        out.push(move spot)
+    }
+    let taken: Set<str> = Set.new()
+    for spot in mine {
+        if taken.contains(spot.row.name) { continue }
+        let _ = taken.insert(spot.row.name.clone())
+        if index.lookup(spot.row.name) is .Some(at) { out[at] = spot.clone() }
+        else {
+            index.insert(spot.row.name.clone(), out.len())
+            out.push(spot.clone())
+        }
+    }
+    // The first of these has Backplane's own libraries as well, the second is the one KiCad starts a person with.
+    for stock in ["${home.stock}/$name", "${home.stock}/template/$name"] {
+        if stock == global { continue }
+        for x in eeschema.library.rows(library_kind(typ), "", stock, home.vars) {
+            if index.contains(x.row.name) { continue }
+            index.insert(x.row.name.clone(), out.len())
+            out.push(LibrarySpot { row: x.row.clone(), path: kicad_cli.paths.portable(x.path), scope: 1, table: stock.clone() })
+        }
+    }
+    move out
+}
+
+/// Why nothing can be read from a library, or "" when it can.
+priv fn library_trouble(spot: LibrarySpot, typ: u64) -> str needs { std.sys.Fs } {
+    let what = "${library_kind(typ)} library '${spot.row.name}'"
+    if spot.row.disabled { return "$what is disabled" }
+    if typ != 3 && spot.row.kind != "KiCad" && !spot.row.kind.is_empty() { return "$what is of type ${spot.row.kind}, which this server does not read" }
+    if spot.path.is_empty() || spot.path.contains("$${") || !(std.sys.Fs.exists(spot.path) ?? false) { return "there is nothing at '${spot.path}', where the library tables have the $what" }
+    ""
+}
+
+/// The library called `nick`, or why there is none to read.
+priv fn library_among(all: [LibrarySpot], typ: u64, nick: str) -> Result<LibrarySpot, str> needs { std.sys.Fs } {
+    for spot in all {
+        if spot.row.name != nick { continue }
+        let why = library_trouble(spot, typ)
+        return if why.is_empty() { .Ok(spot.clone()) } else { .Err(why) }
+    }
+    .Err("there is no ${library_kind(typ)} library '$nick' in the library tables")
+}
+
+/// The file of a footprint, or why there is none. The library and the part each have words of their own.
+priv fn footprint_file(all: [LibrarySpot], nick: str, entry: str) -> Result<str, str> needs { std.sys.Fs } {
+    let missing = "footprint '$nick:$entry' not found"
+    let lib = match library_among(all, LIB_FOOTPRINTS, nick) { .Ok(x) => x, .Err(why) => return .Err("$missing: $why") }
+    let path = "${lib.path}/$entry.kicad_mod"
+    if entry.contains("/") || entry.contains("\\") || !(std.sys.Fs.exists(path) ?? false) { return .Err("$missing: the library '$nick' at '${lib.path}' has no such footprint") }
+    .Ok(path)
+}
+
+/// The footprint libraries that can be read as one table with whole paths.
+priv fn footprint_table(all: [LibrarySpot]) -> str needs { std.sys.Fs } {
+    let out = "(fp_lib_table\n"
+    for spot in all {
+        if library_trouble(spot, LIB_FOOTPRINTS).is_empty() { out.push("  (lib (name ${quoted(spot.row.name)})(type \"KiCad\")(uri ${quoted(spot.path)})(options \"\")(descr \"\"))\n") }
+    }
+    out.push(")\n")
+    out
+}
+
+/// GetLibraryStatuses. What is placed is read when it is asked for, so a library is loaded as soon as it can be read.
+priv fn library_statuses(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let scope = uint(body, 2)
+    if scope < 1 || scope > 3 { return refuse(BAD, "unknown library table scope") }
+    let types = uints(body, 1)
+    if types.is_empty() { types = [1, 2, 3] }
+    let out = std.bytes.Bytes.new()
+    for typ in types {
+        if typ < 1 || typ > 3 { return refuse(BAD, "invalid library table type $typ") }
+        for spot in libraries_of(home, if scope == 1 { "" } else { dir }, typ) {
+            if spot.row.disabled || (scope == 2 && spot.scope != 2) { continue }
+            let entry = std.bytes.Bytes.new()
+            put_text(mut entry, 1, spot.row.name)
+            put_text(mut entry, 2, spot.row.uri)
+            put_uint(mut entry, 3, typ)
+            put_uint(mut entry, 4, spot.scope)
+            put_text(mut entry, 5, spot.row.descr)
+            put_bool(mut entry, 8, spot.row.hidden)
+            put_text(mut entry, 100, spot.row.kind)
+            let status = std.bytes.Bytes.new()
+            put_message(mut status, 1, entry)
+            let why = library_trouble(spot, typ)
+            put_uint(mut status, 2, if why.is_empty() { LLS_LOADED } else { LLS_ERROR })
+            if !why.is_empty() { put_text(mut status, 3, why) }
+            put_message(mut out, 1, status)
+        }
+    }
+    good("kiapi.common.commands.LibraryStatusResponse", move out)
+}
+
+priv fn sample_libraries() -> eeschema.erc.LibraryHome needs { std.sys.Fs } {
+    let home = eeschema.erc.LibraryHome.new("/cfg", "/stock")
+    for d in ["/cfg", "/prj/own.pretty", "/stock/template", "/stock/footprints/R.pretty", "/stock/footprints/C.pretty", "/mine/R.pretty"] { std.sys.Fs.make_dir_all(d) ?? () }
+    for f in ["/stock/footprints/R.pretty/R1", "/stock/footprints/C.pretty/C1", "/mine/R.pretty/R1", "/prj/own.pretty/X"] { std.sys.write_text("$f.kicad_mod", "(footprint \"x\")") ?? () }
+    std.sys.write_text("/stock/template/fp-lib-table", r#"(fp_lib_table (lib (name "R")(type "KiCad")(uri "${KICAD10_FOOTPRINT_DIR}/R.pretty")) (lib (name "C")(type "KiCad")(uri "${KICAD10_FOOTPRINT_DIR}/C.pretty")) (lib (name "Lost")(type "KiCad")(uri "${KICAD10_FOOTPRINT_DIR}/Lost.pretty")))"#) ?? ()
+    std.sys.write_text("/stock/fp-lib-table", r#"(fp_lib_table (lib (name "House")(type "KiCad")(uri "${BACKPLANE_KICAD_LIBRARY}/H.pretty")) (lib (name "KiCad")(type "Table")(uri "${KICAD10_TEMPLATE_DIR}/fp-lib-table")))"#) ?? ()
+    std.sys.Fs.make_dir_all("/stock/backplane-library/H.pretty") ?? ()
+    std.sys.write_text("/stock/backplane-library/H.pretty/H1.kicad_mod", "(footprint \"x\")") ?? ()
+    home
+}
+
+test "a stock library is found without any table of the project or the person" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let home = api_library_home(.Some(sample_libraries()))
+        let all = libraries_of(home, "/prj", LIB_FOOTPRINTS)
+        assert footprint_file(all, "House", "H1") == .Ok("/stock/backplane-library/H.pretty/H1.kicad_mod")
+        assert footprint_file(all, "R", "R1") == .Ok("/stock/footprints/R.pretty/R1.kicad_mod")
+        assert footprint_file(all, "R", "R2") == .Err("footprint 'R:R2' not found: the library 'R' at '/stock/footprints/R.pretty' has no such footprint")
+        assert footprint_file(all, "Z", "R1") == .Err("footprint 'Z:R1' not found: there is no footprint library 'Z' in the library tables")
+        assert footprint_file(all, "R", "../C.pretty/C1").is_err()
+    }
+}
+
+test "the project's library comes before the person's, and that before KiCad's" {
+    provide { std.sys.MemFs() } {
+        let home = sample_libraries()
+        std.sys.write_text("/cfg/fp-lib-table", r#"(fp_lib_table (lib (name "R")(type "KiCad")(uri "/mine/R.pretty")) (lib (name "More")(type "Table")(uri "/cfg/more")))"#) ?? ()
+        std.sys.write_text("/cfg/more", r#"(fp_lib_table (lib (name "Deep")(type "KiCad")(uri "/mine/R.pretty")))"#) ?? ()
+        let all = libraries_of(home, "/prj/", LIB_FOOTPRINTS)
+        assert footprint_file(all, "R", "R1") == .Ok("/mine/R.pretty/R1.kicad_mod")
+        assert footprint_file(all, "Deep", "R1") == .Ok("/mine/R.pretty/R1.kicad_mod")
+        assert footprint_file(all, "C", "C1") == .Ok("/stock/footprints/C.pretty/C1.kicad_mod")
+        std.sys.write_text("/prj/fp-lib-table", r#"(fp_lib_table (lib (name "R")(type "KiCad")(uri "${KIPRJMOD}/own.pretty")) (lib (name "C")(type "KiCad")(uri "x")(disabled)))"#) ?? ()
+        all = libraries_of(home, "/prj", LIB_FOOTPRINTS)
+        assert footprint_file(all, "R", "X") == .Ok("/prj/own.pretty/X.kicad_mod")
+        assert footprint_file(all, "C", "C1") == .Err("footprint 'C:C1' not found: footprint library 'C' is disabled")
+        let table = footprint_table(all)
+        assert table.contains("/prj/own.pretty") && !table.contains("/mine/R.pretty\")(options \"\")(descr \"\"))\n  (lib (name \"R\"") && !table.contains("Lost")
+    }
+}
+
+test "a library is said to be loaded only when it can be read" {
+    provide { std.sys.MemFs() } {
+        let home = sample_libraries()
+        let q = std.bytes.Bytes.new()
+        put_uint(mut q, 1, LIB_FOOTPRINTS)
+        put_uint(mut q, 2, 3)
+        let r = library_statuses(home, "/prj", q.view_of())
+        let wire = r.body.view_of()
+        let said: Map<str, u64> = Map.new()
+        for f in every(wire, 1) {
+            let one = wire[f.from..f.to]
+            said.insert(text(part(one, 1), 1), uint(one, 2))
+            assert (uint(one, 2) == LLS_ERROR) == !text(one, 3).is_empty()
+        }
+        assert said.lookup("R") == .Some(LLS_LOADED) && said.lookup("C") == .Some(LLS_LOADED) && said.lookup("Lost") == .Some(LLS_ERROR)
+    }
+}

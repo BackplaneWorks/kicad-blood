@@ -49,68 +49,47 @@ priv fn rpc_lib_rows(mut rows: Vec<RpcLibRow>, mut index: Map<str,u64>, home: ee
     true
 }
 
-priv fn rpc_lib_query(home: eeschema.erc.LibraryHome, dir: str, body: [u8], statuses: bool) -> Reply needs { std.sys.Fs } {
+priv fn rpc_lib_query(home: eeschema.erc.LibraryHome, dir: str, body: [u8]) -> Reply needs { std.sys.Fs } {
     let scope = uint(body,2)
-    let types = uints(body,1)
-    if !statuses {
-        let typ = uint(body,1)
-        if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
-        types = [typ]
-    }
+    let typ = uint(body,1)
+    if typ < 1 || typ > 3 { return refuse(BAD, "a valid library type is required") }
     if scope < 1 || scope > 3 { return refuse(BAD, "unknown library table scope") }
-    if types.is_empty() { types = [1,2,3] }
     let out = std.bytes.Bytes.new()
-    for typ in types {
-        if typ < 1 || typ > 3 { return refuse(BAD, "invalid library table type $typ") }
-        let name = if typ == 1 { "sym-lib-table" } else if typ == 2 { "fp-lib-table" } else { "design-block-lib-table" }
-        let rows: Vec<RpcLibRow> = []
-        let index: Map<str,u64> = Map.new()
-        let project = kicad_cli.paths.join(dir,name)
-        let global = kicad_cli.erc.global_table(home,name)
-        if scope != 2 && !rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0) {
-            return refuse(BAD, "invalid library table $global")
-        }
-        if scope != 1 && !dir.is_empty() && !rpc_lib_rows(mut rows, mut index, home, dir, project, 2, false, 0) {
-            return refuse(BAD, "invalid library table $project")
-        }
-        if !statuses {
-            let table = std.bytes.Bytes.new()
-            if scope == 1 { put_text(mut table,1,kicad_cli.paths.join(home.config,name)) }
-            if scope == 2 && !dir.is_empty() { put_text(mut table,1,project) }
-            put_uint(mut table,2,scope)
-            if scope == 2 && dir.is_empty() { put_text(mut table,4,"no project is currently loaded") }
-            else { put_bool(mut table,3,true) }
-            put_message(mut out,1,table)
-        }
-        for row in rows {
-            if statuses && row.disabled { continue }
-            let entry = std.bytes.Bytes.new()
-            put_text(mut entry,1,row.name)
-            if !statuses && uint(body,3) != 0 { put_text(mut entry,2,home.path(row.uri,dir)) }
-            else { put_text(mut entry,2,row.uri) }
-            put_uint(mut entry,3,typ)
-            put_uint(mut entry,4,row.scope)
-            put_text(mut entry,5,row.descr)
-            put_bool(mut entry,7,row.disabled)
-            put_bool(mut entry,8,row.hidden)
-            put_text(mut entry,100,row.plugin)
-            if statuses {
-                let status = std.bytes.Bytes.new()
-                put_message(mut status,1,entry)
-                // Headless libraries start at LLS_INVALID until an adapter loads them.
-                put_uint(mut status,2,1)
-                put_message(mut out,1,status)
-            } else { put_message(mut out,2,entry) }
-        }
+    let name = library_table_name(typ)
+    let rows: Vec<RpcLibRow> = []
+    let index: Map<str,u64> = Map.new()
+    let project = kicad_cli.paths.join(dir,name)
+    let global = kicad_cli.erc.global_table(home,name)
+    if scope != 2 && !rpc_lib_rows(mut rows, mut index, home, dir, global, 1, false, 0) {
+        return refuse(BAD, "invalid library table $global")
     }
-    if statuses { return good("kiapi.common.commands.LibraryStatusResponse", move out) }
+    if scope != 1 && !dir.is_empty() && !rpc_lib_rows(mut rows, mut index, home, dir, project, 2, false, 0) {
+        return refuse(BAD, "invalid library table $project")
+    }
+    let table = std.bytes.Bytes.new()
+    if scope == 1 { put_text(mut table,1,kicad_cli.paths.join(home.config,name)) }
+    if scope == 2 && !dir.is_empty() { put_text(mut table,1,project) }
+    put_uint(mut table,2,scope)
+    if scope == 2 && dir.is_empty() { put_text(mut table,4,"no project is currently loaded") }
+    else { put_bool(mut table,3,true) }
+    put_message(mut out,1,table)
+    for row in rows {
+        let entry = std.bytes.Bytes.new()
+        put_text(mut entry,1,row.name)
+        put_text(mut entry,2,if uint(body,3) != 0 { home.path(row.uri,dir) } else { row.uri.clone() })
+        put_uint(mut entry,3,typ)
+        put_uint(mut entry,4,row.scope)
+        put_text(mut entry,5,row.descr)
+        put_bool(mut entry,7,row.disabled)
+        put_bool(mut entry,8,row.hidden)
+        put_text(mut entry,100,row.plugin)
+        put_message(mut out,2,entry)
+    }
     good("kiapi.common.commands.LibraryTableResponse", move out)
 }
 
-priv fn rpc_libraries(s: Server, body: [u8], statuses: bool) -> Reply needs { std.sys.Fs, std.sys.Env } {
-    let home = if !statuses && uint(body,3) != 0 { lib_manage_home() } else { kicad_cli.erc.user_library_home() }
-    let dir = libops_project_dir(s)
-    rpc_lib_query(home,dir,body,statuses)
+priv fn rpc_libraries(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    rpc_lib_query(api_library_home(s.libraries), libops_project_dir(s), body)
 }
 
 test "IPC library override keeps global order and hides disabled rows from statuses" {
@@ -124,7 +103,7 @@ test "IPC library override keeps global order and hides disabled rows from statu
         put_uint(mut req,1,2)
         put_uint(mut req,2,3)
         put_bool(mut req,3,true)
-        let r = rpc_lib_query(home,"/prj",req.view_of(),false)
+        let r = rpc_lib_query(home,"/prj",req.view_of())
         let wire = r.body.view_of()
         let rows = every(wire,2)
         assert rows.len() == 2
@@ -133,12 +112,12 @@ test "IPC library override keeps global order and hides disabled rows from statu
         assert text(a,1) == "A" && text(b,1) == "B"
         assert uint(b,7) == 1 && uint(b,4) == 1
         assert text(a,2) == "/prj/a" && uint(a,4) == 2 && text(a,100) == "KiCad"
-        let st = rpc_lib_query(home,"/prj",req.view_of(),true)
+        let st = library_statuses(home,"/prj",req.view_of())
         assert every(st.body.view_of(),1).len() == 1
         let q = std.bytes.Bytes.new()
         put_uint(mut q,1,2)
         put_uint(mut q,2,2)
-        let empty = rpc_lib_query(home,"",q.view_of(),false)
+        let empty = rpc_lib_query(home,"",q.view_of())
         assert text(part(empty.body.view_of(),1),4) == "no project is currently loaded"
     }
 }
