@@ -1,0 +1,239 @@
+//! Probe the other views without selecting, switching sheets or touching undo.
+use super::*;
+
+/// IDs are local to the sending view. Only logical addresses cross documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeEvent {
+    pub document: PathBuf,
+    pub project: Option<PathBuf>,
+    /// The full KiCad instance path, including the root UUID.
+    pub sheet_path: Option<String>,
+    pub selection: Vec<u64>,
+    pub hover: Option<u64>,
+    pub references: Vec<String>,
+    /// Reference and pin number, including repeated pads of the same number.
+    pub pins: Vec<(String, String)>,
+    pub nets: Vec<String>,
+}
+
+impl EventEmitter<ProbeEvent> for KicadBloodPane {}
+
+fn usable(reference: &str) -> bool {
+    !reference.is_empty() && !reference.starts_with('#') && !reference.ends_with('?')
+}
+
+impl ProbeEvent {
+    fn collect(&mut self, doc: &mut Document) {
+        self.references.clear();
+        self.pins.clear();
+        self.nets.clear();
+        let mut seen = HashSet::new();
+        let ids = if self.hover.is_some() { self.hover.as_slice() } else { &self.selection };
+        for &id in ids {
+            let Ok(owner) = doc.owner(id) else { continue };
+            if is_pad(id) || (owner != id && doc.kind(id).is_ok_and(|k| k.0 == "pin")) {
+                let Ok(number) = doc.pin_name(id) else { continue };
+                if !number.is_empty() && let Some(reference) = reference(doc, owner) {
+                    self.pins.push((reference, number));
+                }
+                continue;
+            }
+            if !seen.insert(owner) { continue }
+            if let Ok(Some(net)) = doc.class_net(owner) && !net.is_empty() {
+                self.nets.push(net);
+            } else if let Some(name) = reference(doc, owner) {
+                self.references.push(name);
+            }
+        }
+        self.references.sort_unstable();
+        self.references.dedup();
+        self.pins.sort_unstable();
+        self.pins.dedup();
+        self.nets.sort_unstable();
+        self.nets.dedup();
+    }
+
+    fn board(&self, sheet: &mut Sheet) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for name in &self.references {
+            if let Ok(id) = sheet.doc.find(name) { ids.push(id); }
+        }
+        if self.pins.is_empty() { return ids }
+        let mut wanted = HashMap::<u64, HashSet<&str>>::new();
+        for (name, number) in &self.pins {
+            if let Ok(owner) = sheet.doc.find(name) {
+                wanted.entry(owner).or_default().insert(number);
+            }
+        }
+        let mut seen = HashSet::new();
+        for &(_, id) in sheet.scene.pieces.iter() {
+            if is_pad(id)
+                && let Ok(owner) = sheet.doc.owner(id)
+                && let Some(numbers) = wanted.get(&owner)
+                && seen.insert(id)
+                && let Ok(n) = sheet.doc.pin_name(id)
+                && numbers.contains(n.as_str())
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    fn schematic(&self, doc: &mut Document) -> Vec<u64> {
+        let mut ids = HashSet::new();
+        for name in &self.nets {
+            if !name.is_empty() && let Ok(items) = doc.net_items(name) { ids.extend(items); }
+        }
+        // One reference can have several units in this instance. find() alone
+        // rejects those as ambiguous. swappable() is cached per revision and copy.
+        let mut units = HashSet::new();
+        for name in &self.references {
+            if let Ok(id) = doc.find(name) { ids.insert(id); }
+            else { units.insert(name.to_ascii_uppercase()); }
+        }
+        if (!units.is_empty() || !self.pins.is_empty()) && let Ok(pins) = doc.swappable() {
+            let wanted: HashSet<_> = self.pins.iter().map(|(r, n)| (r.to_ascii_uppercase(), n.as_str())).collect();
+            for pin in pins.iter() {
+                let name = pin.reference.to_ascii_uppercase();
+                if units.contains(&name) { ids.insert(pin.symbol); }
+                if wanted.contains(&(name, pin.number.as_str())) && let Some(id) = pin.id { ids.insert(id); }
+            }
+        }
+        ids.into_iter().collect()
+    }
+}
+
+fn reference(doc: &mut Document, owner: u64) -> Option<String> {
+    if !matches!(doc.kind(owner).ok()?.0.as_str(), "symbol" | "footprint") { return None }
+    doc.properties(owner).ok()?.into_iter().find(|p| p.0 == "Reference" && usable(&p.1)).map(|p| p.1)
+}
+
+impl KicadBloodPane {
+    /// Apply an event from another view of this project. Receiving never emits.
+    pub fn receive_probe(&mut self, event: &ProbeEvent, center: bool, cx: &mut Context<Self>) {
+        let mode = self.mode();
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        let outside = event.project.as_ref().zip(self.project.read(cx).project())
+            .is_some_and(|(source, here)| !is_file(source, &here.file));
+        if outside {
+            if sheet.scene.set_probe(&[], &[]) { cx.notify(); }
+            return;
+        }
+        let ids = match mode {
+            EditorMode::Schematic => event.schematic(&mut sheet.doc),
+            EditorMode::Pcb => event.board(sheet),
+            _ => return,
+        };
+        let nets = if mode == EditorMode::Pcb { event.nets.as_slice() } else { &[] };
+        let mut changed = sheet.scene.set_probe(&ids, nets);
+        if center && event.hover.is_none() && let Some([x, y, r, b]) = sheet.scene.probe_bounds() {
+            let scale = sheet.view.camera().1;
+            changed |= sheet.view.set_camera([(x + r) / 2., (y + b) / 2.], scale);
+        }
+        if changed { cx.notify(); }
+    }
+
+    pub(crate) fn live_probe(&mut self, hover: Option<u64>, center: bool, cx: &mut Context<Self>) {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Schematic | EditorMode::Pcb) { return }
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        let mut event = ProbeEvent {
+            document: sheet.doc.path().to_owned(),
+            project: self.project.read(cx).project().map(|p| p.file.clone()),
+            sheet_path: if mode == EditorMode::Schematic { sheet.doc.shown_copy().or_else(|| self.hierarchy.active_instance()).map(|(_, path)| path) } else { None },
+            selection: sheet.tools.ordered(),
+            hover,
+            ..Default::default()
+        };
+        event.collect(&mut sheet.doc);
+        cx.emit(event.clone());
+        let peers = self.other_panes();
+        if peers.is_empty() { return }
+        // A parent can still be rendering its child. Update after that borrow ends.
+        cx.defer(move |cx| {
+            for peer in peers {
+                peer.update(cx, |pane, cx| pane.receive_probe(&event, center, cx));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn annotations_only() {
+        for item in ["", "#PWR02", "R?"] { assert!(!usable(item)); }
+        assert!(usable("U12"));
+    }
+
+    #[test]
+    #[ignore = "KICAD_PROBE_BOARD and KICAD_PROBE_SHEET with a common part and connected net"]
+    fn pin_pad_and_net_both_ways() {
+        let load = |key| Sheet::new(Sheet::load(Path::new(&std::env::var(key).unwrap()), None).unwrap());
+        let mut pcb = load("KICAD_PROBE_BOARD");
+        let mut sch = load("KICAD_PROBE_SHEET");
+        let pins = sch.doc.swappable().unwrap();
+        let mut checked = 0;
+        for pin in pins.iter().filter(|p| p.id.is_some() && usable(&p.reference)) {
+            let id = pin.id.unwrap();
+            let mut from_sheet = ProbeEvent { selection: vec![pin.symbol], hover: Some(id), ..Default::default() };
+            from_sheet.collect(&mut sch.doc);
+            assert_eq!(from_sheet.pins, [(pin.reference.clone(), pin.number.clone())]);
+            assert!(from_sheet.references.is_empty());
+            let pads = from_sheet.board(&mut pcb);
+            let Some(&pad) = pads.first() else { continue };
+            let mut back = ProbeEvent { selection: vec![pad], ..Default::default() };
+            back.collect(&mut pcb.doc);
+            assert!(back.schematic(&mut sch.doc).contains(&id));
+            from_sheet.hover = None;
+
+            from_sheet.collect(&mut sch.doc);
+            assert_eq!(from_sheet.board(&mut pcb), [pcb.doc.owner(pad).unwrap()]);
+            let Some(net) = pcb.doc.class_net(pad).unwrap() else { continue };
+            let mut trace = ProbeEvent { nets: vec![net.clone()], ..Default::default() };
+            let ids = trace.schematic(&mut sch.doc);
+            let Some(&wire) = ids.iter().find(|id| sch.doc.kind(**id).unwrap().0 == "wire") else { continue };
+
+            trace.selection.push(wire);
+            trace.collect(&mut sch.doc);
+            assert_eq!(trace.nets, [net]);
+            pcb.scene.set_probe(&[], &trace.nets);
+            assert!(pcb.scene.probe_bounds().is_some());
+            assert!(pcb.scene.set_probe(&[], &[]));
+            assert!(pcb.scene.probe_bounds().is_none());
+            assert!(pcb.tools.selection.is_empty() && sch.tools.selection.is_empty());
+            checked += 1;
+            if checked == 5 { break }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    #[ignore = "KICAD_PROBE_ROOT with a repeated sheet using distinct references"]
+    fn reused_file_follows_instance() {
+        let root = PathBuf::from(std::env::var_os("KICAD_PROBE_ROOT").unwrap());
+        let project = root.file_stem().unwrap().to_str().unwrap();
+        let mut nav = HierarchyNavState::default();
+        nav.load_root(&root).unwrap();
+        let tree = nav.tree.unwrap();
+        let copies = tree.nodes.iter().map(|n| tree.find_by_file(&n.file)).find(|v| v.len() > 1).unwrap();
+        let mut doc = Document::open(&copies[0].file).unwrap();
+        let refs = tree.refs_for_instance(&copies[0].instance_path);
+        let others = tree.refs_for_instance(&copies[1].instance_path);
+        let (uuid, name) = refs.iter().find(|(id, r)| usable(r) && others.get(*id).is_some_and(|b| usable(b) && b != *r)).unwrap();
+        let mut event = ProbeEvent::default();
+        for i in [0, 1, 0] {
+            doc.show_copy(project, &tree.kicad_instance_path(copies[i])).unwrap();
+            let id = doc.find(uuid).unwrap();
+            if i == 1 { assert!(!event.schematic(&mut doc).contains(&id)); }
+            event.selection = vec![id];
+            event.collect(&mut doc);
+            assert_eq!(event.references, [if i == 0 { name.clone() } else { others[uuid].clone() }]);
+            assert!(event.schematic(&mut doc).contains(&id));
+        }
+    }
+}
