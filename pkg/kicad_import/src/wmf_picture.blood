@@ -1,0 +1,507 @@
+namespace kicad_import
+
+// Windows metafiles made of lines and areas, drawn the way KiCad has libwmf and its gd library draw them.
+// The arithmetic goes through 32-bit floats where theirs does, so that every pixel comes out the same.
+// A metafile with texts, arcs, pictures or regions is not drawn here.
+
+struct WmfPen { style: u64, color: u64, w: f64, h: f64 }
+struct WmfBrush { style: u64, color: u64, hatch: u64 }
+
+/// What a slot holds: 0 nothing, 1 a pen, 2 a brush, 3 something else. A deleted object can still be in use,
+/// and is then seen through what was put in its place: in libwmf pens and brushes share their memory.
+/// A brush leaves nothing of the size of a pen that was there.
+struct WmfSlot { kind: u64, was: u64, pen: WmfPen, brush: WmfBrush }
+
+struct WmfState {
+    pen: Option<u64>
+    brush: Option<u64>
+    back: u64
+    org_x: i64
+    org_y: i64
+    wide: i64
+    tall: i64
+    unit_x: f64
+    unit_y: f64
+    mode: u64
+}
+
+struct WmfPoint { x: f32, y: f32 }
+
+struct Wmf {
+    d: Vec<u8>
+    placeable: bool
+    dpi: u64
+    start: u64
+    longest: u64
+    slots: Vec<WmfSlot>
+    s: WmfState
+    saved: Vec<WmfState>
+    view: WmfPoint
+    view_w: i64
+    view_h: i64
+    here: (i64, i64)
+    // The box of all that is drawn, found on the first way through.
+    seen: bool
+    low: WmfPoint
+    high: WmfPoint
+    // The picture, drawn on the second.
+    draw: bool
+    w: i64
+    h: i64
+    rgb: Vec<u8>
+}
+
+/// Why a metafile gives no picture: broken, which KiCad finds as well, or beyond what is drawn here.
+enum WmfEnd { Bad, Beyond }
+
+fn wmf_state() -> WmfState {
+    WmfState { pen: .None, brush: .None, back: 0xffffff, org_x: 0, org_y: 0, wide: 1024, tall: 1024, unit_x: 1.0, unit_y: 1.0, mode: 1 }
+}
+
+fn wmf_short(v: u64) -> i64 { if v >= 0x8000 { v.to_i64() - 0x10000 } else { v.to_i64() } }
+
+fn f32_abs(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+/// The record's words after its size and kind.
+struct WmfRecord { at: u64, words: u64 }
+
+fn Wmf.word(w: Wmf, r: WmfRecord, i: u64) -> u64 fails { WmfEnd } {
+    if i >= r.words { fail .Bad }
+    little(w.d, r.at + i * 2, 2)
+}
+fn Wmf.short(w: Wmf, r: WmfRecord, i: u64) -> i64 fails { WmfEnd } { wmf_short(w.word(r, i)?) }
+
+/// PixelWidth and PixelHeight: how much a unit of the metafile is, with its direction.
+fn Wmf.units(mut w: Wmf) -> (f64, f64) fails { WmfEnd } {
+    if w.s.mode is 7 | 8 {
+        if w.s.wide == 0 || w.s.tall == 0 || w.view_w == 0 || w.view_h == 0 { fail .Bad }
+        w.s.unit_x = w.view_w.to_f64() / w.s.wide.to_f64()
+        w.s.unit_y = w.view_h.to_f64() / w.s.tall.to_f64()
+        return (w.s.unit_x, w.s.unit_y)
+    }
+    (if w.s.wide < 0 { -w.s.unit_x } else { w.s.unit_x }, if w.s.tall < 0 { -w.s.unit_y } else { w.s.unit_y })
+}
+
+fn Wmf.map_mode(mut w: Wmf, mode: u64) fails { WmfEnd } {
+    // libwmf works out the scale before it takes the new mode, so a pen made next still has the old one.
+    if mode is 7 | 8 { let _ = w.units()?; w.s.mode = mode; return }
+    let each = match mode {
+        1 => 1.0
+        2 => 0.1 / 25.4 * 72.0
+        3 => 0.01 / 25.4 * 72.0
+        4 => 0.01 * 72.0
+        5 => 0.001 * 72.0
+        6 => 0.05
+        _ => {
+            if !w.placeable { fail .Bad }
+            if w.dpi == 0 { fail .Beyond }
+            1.0 / w.dpi.to_f64() * 72.0
+        }
+    }
+    w.s.mode = if mode >= 1 && mode <= 8 { mode } else { 9 }
+    w.s.unit_x = each
+    w.s.unit_y = each
+}
+
+fn Wmf.point(mut w: Wmf, x: i64, y: i64) -> WmfPoint fails { WmfEnd } {
+    let (ux, uy) = w.units()?
+    WmfPoint { x: ((x - w.s.org_x).to_f64() * ux).to_f32() - w.view.x, y: ((y - w.s.org_y).to_f64() * uy).to_f32() - w.view.y }
+}
+
+fn Wmf.pen(w: Wmf) -> WmfPen fails { WmfEnd } {
+    let i = w.s.pen ?? return WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }
+    if w.slots[i].was == 3 { fail .Beyond }
+    w.slots[i].pen.clone()
+}
+fn Wmf.brush(w: Wmf) -> WmfBrush fails { WmfEnd } {
+    let i = w.s.brush ?? return WmfBrush { style: 1, color: 0, hatch: 0 }
+    // A pattern whose bytes are a pen's size is not to be followed.
+    if w.slots[i].was == 3 || w.slots[i].was == 1 && w.slots[i].brush.style == 5 { fail .Beyond }
+    w.slots[i].brush.clone()
+}
+
+/// Widens the box by a point and half the pen around it.
+fn Wmf.note(mut w: Wmf, p: WmfPoint, pen: WmfPen) {
+    if !w.seen { w.seen = true; w.low = p.clone(); w.high = p.clone() }
+    let r = f32_abs((if pen.w > pen.h { pen.w } else { pen.h }).to_f32() / 2.0)
+    if w.low.x > p.x - r { w.low.x = p.x - r }
+    if w.low.y > p.y - r { w.low.y = p.y - r }
+    if w.high.x < p.x + r { w.high.x = p.x + r }
+    if w.high.y < p.y + r { w.high.y = p.y + r }
+}
+
+fn wmf_pixel(v: f32, low: f32, high: f32, size: i64) -> i64 { std.f64.floor((v.to_f64() - low.to_f64()) / (high.to_f64() - low.to_f64()) * size.to_f64()).to_i64() }
+fn Wmf.pixel(w: Wmf, p: WmfPoint) -> (i64, i64) { (wmf_pixel(p.x, w.low.x, w.high.x, w.w), wmf_pixel(p.y, w.low.y, w.high.y, w.h)) }
+
+/// How many pixels a pen is broad.
+fn wmf_broad(v: f64, low: f32, high: f32, size: i64) -> i64 {
+    std.num.max(1i64, std.f64.ceil((v.to_f32().to_f64() * size.to_f64() / (high.to_f64() - low.to_f64())).to_f32().to_f64()).to_i64())
+}
+
+fn wmf_scaled(v: i64, by: i64, of: i64) -> i64 { std.f64.trunc(v.to_f64() * by.to_f64() / of.to_f64()).to_i64() }
+
+/// What a line or an area is drawn with: a colour, a nib, dashes, or a hatching.
+struct WmfInk {
+    color: u64
+    nib: Option<(i64, i64)>
+    dashes: Vec<u64>
+    at: u64
+    hatch: Option<[u64; 8]>
+    back: u64
+}
+
+fn Wmf.set(mut w: Wmf, x: i64, y: i64, color: u64) {
+    if x < 0 || y < 0 || x >= w.w || y >= w.h { return }
+    let i = ((y * w.w + x) * 3).to_u64()
+    w.rgb[i] = (color & 255).to_u8()
+    w.rgb[i + 1] = (color >> 8 & 255).to_u8()
+    w.rgb[i + 2] = (color >> 16 & 255).to_u8()
+}
+
+fn Wmf.dab(mut w: Wmf, x: i64, y: i64, mut ink: WmfInk) {
+    let color = ink.color
+    if !ink.dashes.is_empty() {
+        color = ink.dashes[ink.at]
+        ink.at = (ink.at + 1) % ink.dashes.len()
+        // With a broad nib gd takes black for a gap.
+        if ink.nib is .Some(_) && color == 0 { return }
+    }
+    if ink.hatch is .Some(rows) {
+        if x < 0 || y < 0 { return }
+        w.set(x, y, if rows[(y % 8).to_u64()] >> (7 - (x % 8).to_u64()) & 1 == 1 { ink.color } else { ink.back })
+        return
+    }
+    let .Some((wide, tall)) = ink.nib else { w.set(x, y, color); return }
+    for j in 0..tall { for i in 0..wide { w.set(x - wide / 2 + i, y - tall / 2 + j, ink.color) } }
+}
+
+/// gdImageLine for a line of one pixel.
+fn Wmf.line(mut w: Wmf, a: (i64, i64), b: (i64, i64), mut ink: WmfInk) {
+    let (dx, dy) = (size_of(b.0 - a.0), size_of(b.1 - a.1))
+    let flat = dy <= dx
+    let (long, short) = if flat { (dx, dy) } else { (dy, dx) }
+    // From the end that is further left, or further up.
+    let (from, to) = if flat && a.0 > b.0 || !flat && a.1 > b.1 { (b, a) } else { (a, b) }
+    let step: i64 = if flat { if to.1 > from.1 { 1 } else { -1 } } else if to.0 > from.0 { 1 } else { -1 }
+    let (x, y) = from
+    let d = 2 * short - long
+    w.dab(x, y, mut ink)
+    for _ in 0..long {
+        if flat { x += 1 } else { y += 1 }
+        if d < 0 { d += 2 * short } else {
+            d += 2 * (short - long)
+            if flat { y += step } else { x += step }
+        }
+        w.dab(x, y, mut ink)
+    }
+}
+
+/// gdImageFilledPolygon.
+fn Wmf.fill(mut w: Wmf, p: [(i64, i64)], mut ink: WmfInk) {
+    let (top, bottom) = (p[0].1, p[0].1)
+    for q in p { top = std.num.min(top, q.1); bottom = std.num.max(bottom, q.1) }
+    for y in top..=bottom {
+        let cuts: Vec<i64> = []
+        for i in 0..p.len() {
+            let (a, b) = (p[if i == 0 { p.len() - 1 } else { i - 1 }], p[i])
+            if a.1 == b.1 { continue }
+            if a.1 > b.1 { let c = a; a = b; b = c }
+            if y >= a.1 && y < b.1 || y == bottom && y > a.1 && y <= b.1 { cuts.push((y - a.1) * (b.0 - a.0) / (b.1 - a.1) + a.0) }
+        }
+        cuts.sort()
+        let i: u64 = 0
+        while i + 1 < cuts.len() { w.line((cuts[i], y), (cuts[i + 1], y), mut ink); i += 2 }
+    }
+}
+
+const WMF_HATCH: [[u64; 8]; 6] = [
+    [0, 0, 0, 0xff, 0, 0, 0, 0],
+    [8, 8, 8, 8, 8, 8, 8, 8],
+    [1, 2, 4, 8, 16, 32, 64, 128],
+    [128, 64, 32, 16, 8, 4, 2, 1],
+    [8, 8, 8, 0xff, 8, 8, 8, 8],
+    [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81]
+]
+
+/// setbrushstyle: what areas are filled with. Patterns that the metafile never gave fill plainly.
+fn Wmf.filling(w: Wmf, b: WmfBrush) -> WmfInk {
+    let hatch: Option<[u64; 8]> = if b.style == 2 { .Some(WMF_HATCH[if b.hatch > 5 { 5 } else { b.hatch }]) } else { .None }
+    WmfInk { color: b.color, nib: .None, dashes: [], at: 0, hatch, back: w.s.back }
+}
+
+/// setlinestyle: what lines are drawn with.
+fn Wmf.stroke(w: Wmf, p: WmfPen) -> WmfInk {
+    let (wide, tall) = (wmf_broad(p.w, w.low.x, w.high.x, w.w), wmf_broad(p.h, w.low.y, w.high.y, w.h))
+    let dashes: Vec<u64> = []
+    let runs: Vec<u64> = match p.style & 15 { 1 => [5, 3], 2 => [2, 2], 3 => [4, 3, 2, 3], 4 => [4, 2, 2, 2, 2, 2], _ => [] }
+    for i in 0..runs.len() { for _ in 0..runs[i] { dashes.push(if i % 2 == 0 { p.color } else { w.s.back }) } }
+    WmfInk { color: p.color, nib: if wide == 1 && tall == 1 { .None } else { .Some((wide, tall)) }, dashes, at: 0, hatch: .None, back: 0 }
+}
+
+/// An area with its edge; either is left out when there is no brush or no pen.
+fn Wmf.area(mut w: Wmf, p: [WmfPoint], pen: Option<WmfPen>, brush: Option<WmfBrush>) {
+    if p.len() < 3 { return }
+    let q: Vec<(i64, i64)> = []
+    for v in p { q.push(w.pixel(v)) }
+    if brush is .Some(b) && b.style != 1 { let ink = w.filling(b); w.fill(q, mut ink) }
+    if pen is .Some(n) && (n.style & 15) != 5 {
+        let ink = w.stroke(n)
+        w.line(q[0], q[q.len() - 1], mut ink)
+        for i in 1..q.len() { w.line(q[i - 1], q[i], mut ink) }
+    }
+}
+
+/// Areas joined into one outline that goes from each to the next and back, as libwmf fills areas with holes.
+fn wmf_joined(all: [Vec<WmfPoint>], i: u64, mut out: Vec<WmfPoint>) {
+    let p = all[i].clone()
+    let n = p.len()
+    while n >= 3 && p[0].x == p[n - 1].x && p[0].y == p[n - 1].y { n -= 1 }
+    if n < 3 { return }
+    if i + 1 == all.len() {
+        for k in 0..n { out.push(p[k].clone()) }
+        out.push(p[0].clone())
+        return
+    }
+    let to = all[i + 1][0].clone()
+    let near: u64 = 0
+    let best = 0.0
+    for k in 0..n {
+        let (x, y) = (p[k].x.to_f64() - to.x.to_f64(), p[k].y.to_f64() - to.y.to_f64())
+        let r = x * x + y * y
+        if k == 0 || r < best { best = r; near = k }
+    }
+    for k in 0..=near { out.push(p[k].clone()) }
+    wmf_joined(all, i + 1, mut out)
+    for k in near..n { out.push(p[k].clone()) }
+    out.push(p[0].clone())
+}
+
+/// `count` corners from word `i` of a record on.
+fn Wmf.corners(mut w: Wmf, r: WmfRecord, i: u64, count: u64) -> Vec<WmfPoint> fails { WmfEnd } {
+    let out: Vec<WmfPoint> = Vec.with_capacity(count)
+    for k in 0..count { let (x, y) = (w.short(r, i + 2 * k)?, w.short(r, i + 2 * k + 1)?); out.push(w.point(x, y)?) }
+    out
+}
+
+/// Notes the corners on the first way through. True on the second, when they are to be drawn.
+fn Wmf.noted(mut w: Wmf, p: [WmfPoint]) -> bool fails { WmfEnd } {
+    if w.draw { return true }
+    if p.is_empty() { return false }
+    let pen = w.pen()?
+    for v in p { w.note(v, pen) }
+    false
+}
+
+/// Puts a new object into the first free slot.
+fn Wmf.keep(mut w: Wmf, kind: u64) -> u64 fails { WmfEnd } {
+    for i in 0..w.slots.len() {
+        if w.slots[i].kind == 0 { w.slots[i].kind = kind; w.slots[i].was = kind; return i }
+    }
+    fail .Bad
+}
+
+fn wmf_color(rg: u64, b: u64) -> u64 { rg & 0xffff | (b & 255) << 16 }
+
+fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
+    match kind {
+        0x103 => w.map_mode(w.word(r, 0)?)?
+        0x20b | 0x20c | 0x20d | 0x20e | 0x20f | 0x211 => {
+            let (x, y) = (w.short(r, 1)?, w.short(r, 0)?)
+            match kind {
+                0x20b => { w.s.org_x = x; w.s.org_y = y }
+                0x20f => { w.s.org_x += x; w.s.org_y += y }
+                0x20d => w.view = WmfPoint { x: (x.to_f64() * w.s.unit_x).to_f32(), y: (y.to_f64() * w.s.unit_y).to_f32() }
+                0x211 => { w.view.x += (x.to_f64() * w.s.unit_x).to_f32(); w.view.y += (y.to_f64() * w.s.unit_y).to_f32() }
+                0x20c => { w.s.wide = x; w.s.tall = y; let _ = w.units()? }
+                _ => { w.view_w = x; w.view_h = y; let _ = w.units()? }
+            }
+        }
+        0x410 | 0x412 => {
+            let (x2, x1, y2, y1) = (w.short(r, 3)?, w.short(r, 2)?, w.short(r, 1)?, w.short(r, 0)?)
+            if x1 == 0 || y1 == 0 { fail .Bad }
+            if kind == 0x410 { w.s.wide = wmf_scaled(w.s.wide, x2, x1); w.s.tall = wmf_scaled(w.s.tall, y2, y1) } else { w.view_w = wmf_scaled(w.view_w, x2, x1); w.view_h = wmf_scaled(w.view_h, y2, y1) }
+            if size_of(w.s.wide) > 0x7fffffff || size_of(w.s.tall) > 0x7fffffff || size_of(w.view_w) > 0x7fffffff || size_of(w.view_h) > 0x7fffffff { fail .Beyond }
+            let _ = w.units()?
+        }
+        0x214 => { let (x, y) = (w.short(r, 1)?, w.short(r, 0)?); w.here = (x, y) }
+        0x213 => {
+            let from = w.point(w.here.0, w.here.1)?
+            let (x, y) = (w.short(r, 1)?, w.short(r, 0)?)
+            let to = w.point(x, y)?
+            w.here = (x, y)
+            if w.noted([from.clone(), to.clone()])? {
+                let pen = w.pen()?
+                if (pen.style & 15) != 5 { let ink = w.stroke(pen); w.line(w.pixel(from), w.pixel(to), mut ink) }
+            }
+        }
+        0x325 => {
+            let n = w.word(r, 0)?
+            if r.words < 1 + 2 * n { fail .Bad }
+            let p = w.corners(r, 1, n)?
+            if w.noted(p)? && n > 1 {
+                let pen = w.pen()?
+                if (pen.style & 15) != 5 {
+                    let ink = w.stroke(pen)
+                    for i in 1..p.len() { w.line(w.pixel(p[i - 1]), w.pixel(p[i]), mut ink) }
+                }
+            }
+        }
+        0x324 => {
+            let n = w.word(r, 0)?
+            if r.words < 1 + 2 * n { fail .Bad }
+            let p = w.corners(r, 1, n)?
+            if w.noted(p)? { w.area(p, .Some(w.pen()?), .Some(w.brush()?)) }
+        }
+        0x538 => {
+            let n = w.word(r, 0)?
+            if n == 0 { return }
+            let counts: Vec<u64> = []
+            let sum: u64 = 0
+            let odd = false
+            for i in 0..n { let c = w.word(r, 1 + i)?; counts.push(c); sum += c; if c < 3 { odd = true } }
+            if r.words < 1 + n + 2 * sum { fail .Bad }
+            if odd { return }
+            let all: Vec<Vec<WmfPoint>> = []
+            let at = 1 + n
+            for c in counts { let p = w.corners(r, at, c)?; let _ = w.noted(p)?; all.push(p); at += 2 * c }
+            if !w.draw { return }
+            let (pen, brush) = (w.pen()?, w.brush()?)
+            let edges = (pen.style & 15) != 5
+            // While it fills it has no pen, and while it draws the edges no brush.
+            if w.s.pen is .Some(a) && w.s.brush is .Some(b) && a == b { pen.style = 1; if brush.style != 1 { brush.style = 0 } }
+            if brush.style != 1 {
+                let whole: Vec<WmfPoint> = []
+                wmf_joined(all, 0, mut whole)
+                w.area(whole, .None, .Some(brush))
+            }
+            if edges { for p in all { w.area(p, .Some(pen.clone()), .None) } }
+        }
+        0x41b => {
+            let a = w.point(w.short(r, 3)?, w.short(r, 2)?)?
+            let b = w.point(w.short(r, 1)?, w.short(r, 0)?)?
+            if !w.noted([a.clone(), b.clone()])? { return }
+            let (low, high) = (w.pixel(a), w.pixel(b))
+            let (pen, brush) = (w.pen()?, w.brush()?)
+            if brush.style != 1 {
+                let ink = w.filling(brush)
+                let y = low.1
+                while y <= high.1 { let x = low.0; while x <= high.0 { w.dab(x, y, mut ink); x += 1 }; y += 1 }
+            }
+            if (pen.style & 15) != 5 { let ink = w.stroke(pen); w.frame(low, high, mut ink) }
+        }
+        0x2fa => {
+            let style = w.word(r, 0)?
+            let wide = std.num.max(1u64, w.word(r, 1)?).to_f64()
+            let color = wmf_color(w.word(r, 3)?, w.word(r, 4)?)
+            let i = w.keep(1)?
+            w.slots[i].pen = WmfPen { style, color, w: wide * std.f64.abs(w.s.unit_x), h: wide * std.f64.abs(w.s.unit_y) }
+            w.slots[i].brush.style = style
+            w.s.pen = .Some(i)
+        }
+        0x2fc => {
+            let (style, color, hatch) = (w.word(r, 0)?, wmf_color(w.word(r, 1)?, w.word(r, 2)?), w.word(r, 3)?)
+            let i = w.keep(2)?
+            w.slots[i].brush = WmfBrush { style, color, hatch }
+            w.slots[i].pen.style = style
+            w.slots[i].pen.w = 0.0
+            w.slots[i].pen.h = 0.0
+            w.s.brush = .Some(i)
+        }
+        // A font is of no matter without text.
+        0x2fb => { let _ = w.keep(3)? }
+        0x12d => {
+            let i = w.word(r, 0)?
+            if i >= w.slots.len() { fail .Bad }
+            match w.slots[i].kind { 1 => w.s.pen = .Some(i), 2 => w.s.brush = .Some(i), _ => {} }
+        }
+        0x1f0 => {
+            let i = w.word(r, 0)?
+            if i >= w.slots.len() { fail .Bad }
+            w.slots[i].kind = 0
+        }
+        0x201 => w.s.back = wmf_color(w.word(r, 0)?, w.word(r, 1)?)
+        // Colour of texts, and modes that change no line.
+        0x209 => { let _ = w.word(r, 0)?; let _ = w.word(r, 1)? }
+        0x102 | 0x104 | 0x106 | 0x108 | 0x12e | 0x20a => { let _ = w.word(r, 0)? }
+        // The background is white again after this, until what was saved comes back.
+        0x1e => { w.saved.push(w.s.clone()); w.s.back = 0xffffff }
+        0x127 => w.s = w.saved.pop() ?? fail .Bad
+        0x12a | 0x12b | 0x12c | 0x142 | 0x220 | 0x228 | 0xf7 | 0x415 | 0x416 | 0x418 | 0x419 | 0x41f | 0x429 | 0x521 | 0x548 | 0x61c | 0x61d | 0x6ff | 0x817 | 0x81a | 0x830 | 0x940 | 0xa32 | 0xb41 | 0xd33 | 0xf43 => fail .Beyond
+        _ => {}
+    }
+}
+
+/// gdImageRectangle.
+fn Wmf.frame(mut w: Wmf, a: (i64, i64), b: (i64, i64), mut ink: WmfInk) {
+    w.line(a, (b.0, a.1), mut ink)
+    w.line((a.0, b.1), b, mut ink)
+    w.line(a, (a.0, b.1), mut ink)
+    w.line((b.0, a.1), b, mut ink)
+}
+
+/// Goes through all records once.
+fn Wmf.play(mut w: Wmf) fails { WmfEnd } {
+    w.s = wmf_state()
+    w.saved = []
+    w.view = WmfPoint { x: 0.0, y: 0.0 }
+    w.view_w = 1024
+    w.view_h = 1024
+    w.here = (0, 0)
+    for i in 0..w.slots.len() { w.slots[i].kind = 0; w.slots[i].was = 0 }
+    w.map_mode(if w.placeable { 9 } else { 1 })?
+    let at = w.start
+    loop {
+        // A file may end without its last record.
+        if at + 4 > w.d.len() || at + 6 > w.d.len() && little(w.d, at, 4) == 0 { return }
+        if at + 6 > w.d.len() { fail .Bad }
+        let (size, kind) = (little(w.d, at, 4), little(w.d, at + 4, 2))
+        if size == 3 && kind == 0 { return }
+        if size < 3 || size - 3 > w.longest || at + size * 2 > w.d.len() { fail .Bad }
+        w.record(kind, WmfRecord { at: at + 6, words: size - 3 })?
+        at += size * 2
+    }
+}
+
+/// The picture of a metafile in at most so many pixels; none for a broken one.
+fn wmf_picture(d: [u8], most_w: i64, most_h: i64) -> Option<kicad_plot.Pixels> fails { Broken } {
+    let placeable = little(d, 0, 4) == 0x9AC6CDD7
+    let at: u64 = if placeable { 22 } else { 0 }
+    if d.len() < at + 18 || little(d, at + 2, 2) != 9 { return .None }
+    let w = Wmf {
+        d: d.to_vec(), placeable, dpi: if placeable { little(d, 14, 2) } else { 0 }, start: at + 18, longest: little(d, at + 12, 4), slots: [], s: wmf_state(), saved: [],
+        view: WmfPoint { x: 0.0, y: 0.0 }, view_w: 0, view_h: 0, here: (0, 0), seen: false, low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 }, draw: false, w: 0, h: 0, rgb: []
+    }
+    let slots = little(d, at + 10, 2)
+    if w.start + slots * 6 > d.len() || w.longest > 0x7fffffff || w.start + w.longest * 2 > d.len() { return .None }
+    for _ in 0..slots { w.slots.push(WmfSlot { kind: 0, was: 0, pen: WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }, brush: WmfBrush { style: 1, color: 0, hatch: 0 } }) }
+    w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }
+
+    // The size on paper, at 144 dots an inch.
+    let (wide, tall) = if placeable { (size_of(wmf_short(little(d, 10, 2) + 0x10000 - little(d, 6, 2) & 0xffff)), size_of(wmf_short(little(d, 8, 2) + 0x10000 - little(d, 12, 2) & 0xffff))) } else { (0i64, 0i64) }
+    let (fw, fh) = if wide != 0 && tall != 0 { (wide.to_f32(), tall.to_f32()) } else { (w.high.x - w.low.x, w.high.y - w.low.y) }
+    let inch: f64 = if placeable { w.dpi.to_f64() } else if fw * fh < 1048576.0 { 72.0 } else { 1440.0 }
+    let own = (std.f64.trunc(fw.to_f64() * 144.0 / inch), std.f64.trunc(fh.to_f64() * 144.0 / inch))
+    if own.0 < 1.0 || own.1 < 1.0 { return .None }
+    if own.0 > 2147483647.0 || own.1 > 2147483647.0 || w.seen && (w.high.x == w.low.x || w.high.y == w.low.y) { fail broken("") }
+    let scale = std.f64.min(std.f64.min(most_w.to_f64() / own.0, most_h.to_f64() / own.1), 1.0)
+    w.w = std.num.max(1i64, nearest(own.0 * scale))
+    w.h = std.num.max(1i64, nearest(own.1 * scale))
+    w.rgb = Vec.filled((w.w * w.h * 3).to_u64(), 255)
+    w.draw = true
+    w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }
+    .Some(kicad_plot.Pixels { w: w.w.to_u64(), h: w.h.to_u64(), rgb: w.rgb.clone(), alpha: [] })
+}
+
+test "a filled square in a metafile" {
+    // Header, no pen, a green brush, and a square of 4 by 4 units, each a point large.
+    let words: Vec<u64> = [1, 9, 0x300, 0, 0, 2, 11, 0, 0, 8, 0, 0x2fa, 5, 0, 0, 0, 0, 7, 0, 0x2fc, 0, 0xff00, 0, 0, 12, 0, 0x324, 4, 0, 0, 4, 0, 4, 4, 0, 4, 3, 0, 0]
+    let d: Vec<u8> = []
+    for w in words { d.push((w & 255).to_u8()); d.push((w >> 8).to_u8()) }
+    let k = (try wmf_picture(d, 100, 100)).ok()
+    assert k is .Some(.Some(p)) && p.w == 10 && p.h == 10 && p.rgb[55 * 3] == 0 && p.rgb[55 * 3 + 1] == 255 && p.rgb[55 * 3 + 2] == 0
+    // One that ends in the middle of a record has no picture, one with a text is left to KiCad.
+    assert (try wmf_picture(d[0..60], 100, 100)).ok() is .Some(.None)
+    d[(9 + 2) * 2] = 0x21
+    d[(9 + 2) * 2 + 1] = 5
+    assert (try wmf_picture(d, 100, 100)).ok() is .None
+}

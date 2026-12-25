@@ -1,0 +1,174 @@
+/// Pictures read from BMP files, stretched, turned over and saved, with the bytes that KiCad saves.
+namespace kicad_plot
+
+/// A picture, and a PNG or JPEG file with the dots per inch and the kind of colours that KiCad remembers for it. No file when it knows neither.
+pub struct LoosePicture {
+    pub k: Pixels
+    pub said: Vec<u8>
+}
+
+/// The start of a PNG file with these dots per centimetre, with a list of colours or without.
+priv fn picture_facts(x: u64, y: u64, listed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
+    push_chunk(mut out, "IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, if listed { 3 } else { 2 }, 0, 0, 0])
+    let far = std.bytes.Bytes.new()
+    push_be32(mut far, x * 100)
+    push_be32(mut far, y * 100)
+    far.push_byte(1)
+    push_chunk(mut out, "pHYs", far.view_of())
+    out.into_vec()
+}
+
+/// The pixels of an uncompressed BMP file, as wxWidgets reads them. Nothing for another file.
+pub fn read_bmp(d: [u8]) -> Option<LoosePicture> {
+    if d.len() < 54 || d[0] != 'B' || d[1] != 'M' { return .None }
+    let head = le32(d, 14)
+    let tall = le32(d, 22)
+    // A negative height means that the first line is the top one.
+    let down = tall >= 0x80000000
+    let (w, h) = (le32(d, 18), if down { 0x100000000 - tall } else { tall })
+    let bits = d[28].to_u64() + d[29].to_u64() * 256
+    let from = le32(d, 10)
+    let colors = le32(d, 46)
+    if colors == 0 && bits < 16 { colors = 1 << bits }
+    if head < 40 || head > 200 || le32(d, 30) != 0 || !(bits is 1 | 4 | 8 | 16 | 24 | 32) || w == 0 || h == 0 || w > 32767 || h > 32767 || colors > 256 { return .None }
+    let line = (w * bits + 31) / 32 * 4
+    if from < 14 + head + colors * 4 || from + line * h > d.len() { return .None }
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if bits == 32 { w * h } else { 0 }) }
+    let seen = false
+    for y in 0..h {
+        let row = from + (if down { y } else { h - 1 - y }) * line
+        for x in 0..w {
+            if bits < 16 {
+                let i = d[row + x * bits / 8].to_u64() >> (8 - bits - x * bits % 8) & ((1u64 << bits) - 1)
+                if i >= colors { return .None }
+                let c = 14 + head + i * 4
+                out.rgb.push(d[c + 2])
+                out.rgb.push(d[c + 1])
+                out.rgb.push(d[c])
+            } else if bits == 16 {
+                let v = d[row + x * 2].to_u64() + d[row + x * 2 + 1].to_u64() * 256
+                for s in [10u64, 5, 0] { out.rgb.push(((v >> s & 31) << 3).to_u8()) }
+            } else {
+                let c = row + x * bits / 8
+                out.rgb.push(d[c + 2])
+                out.rgb.push(d[c + 1])
+                out.rgb.push(d[c])
+                if bits == 32 { out.alpha.push(d[c + 3]); if d[c + 3] != 0 { seen = true } }
+            }
+        }
+    }
+    // Four bytes a pixel with nothing in the fourth are no see-through picture.
+    if !seen { out.alpha = [] }
+    .Some(LoosePicture { k: out, said: picture_facts(le32(d, 38) / 100, le32(d, 42) / 100, colors > 0 && bits < 16) })
+}
+
+/// The pixels of a BMP, PNG or JPEG file.
+pub fn read_loose(d: [u8]) -> Option<LoosePicture> {
+    if d.len() > 2 && d[0] == 'B' { return read_bmp(d) }
+    let k = read_png(d) catch { _ => return .None }
+    .Some(LoosePicture { k, said: d.to_vec() })
+}
+
+priv fn cube(v: f64) -> f64 { if v <= 0.0 { 0.0 } else { v * v * v } }
+
+/// For every new pixel along one side: the four old ones it is made of, and their shares.
+priv fn spline_parts(old: u64, new: u64) -> Vec<([u64; 4], [f64; 4])> {
+    let out: Vec<([u64; 4], [f64; 4])> = Vec.with_capacity(new)
+    let last = (old - 1).to_f64()
+    let step = if new > 1 { last / (new - 1).to_f64() } else { 0.0 }
+    for i in 0..new {
+        let at = if new > 1 { i.to_f64() * step } else { last / 2.0 }
+        let part = at - std.f64.trunc(at)
+        let from: [u64; 4] = [0; 4]
+        let share: [f64; 4] = [0.0; 4]
+        for j in 0..4 {
+            let k = j.to_f64() - 1.0
+            from[j] = if at + k < 0.0 { 0 } else if at + k >= old.to_f64() { old - 1 } else { (at + k).to_u64() }
+            let v = k - part
+            share[j] = (cube(v + 2.0) - 4.0 * cube(v + 1.0) + 6.0 * cube(v) - 4.0 * cube(v - 1.0)) / 6.0
+        }
+        out.push((from, share))
+    }
+    out
+}
+
+/// wxImage.Rescale with wxIMAGE_QUALITY_HIGH, for a picture that does not get smaller both ways.
+/// The new picture knows no dots per inch and has no list of colours.
+pub fn resized(move p: LoosePicture, w: u64, h: u64) -> LoosePicture {
+    let k = p.k.clone()
+    if w == k.w && h == k.h { return p }
+    let down = spline_parts(k.h, h)
+    let over = spline_parts(k.w, w)
+    let clear = !k.alpha.is_empty()
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if clear { w * h } else { 0 }) }
+    for y in 0..h {
+        let (rows, high) = down[y]
+        for x in 0..w {
+            let (cols, wide) = over[x]
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            let a = 0.0
+            for j in 0..4 {
+                let row = rows[j] * k.w
+                for i in 0..4 {
+                    let at = row + cols[i]
+                    let share = high[j] * wide[i]
+                    if clear {
+                        let v = k.alpha[at].to_f64()
+                        r += k.rgb[at * 3].to_f64() * share * v
+                        g += k.rgb[at * 3 + 1].to_f64() * share * v
+                        b += k.rgb[at * 3 + 2].to_f64() * share * v
+                        a += v * share
+                    } else {
+                        r += k.rgb[at * 3].to_f64() * share
+                        g += k.rgb[at * 3 + 1].to_f64() * share
+                        b += k.rgb[at * 3 + 2].to_f64() * share
+                    }
+                }
+            }
+            if clear {
+                if a != 0.0 { r = r / a; g = g / a; b = b / a } else { r = 0.0; g = 0.0; b = 0.0 }
+                out.alpha.push(a.to_u8())
+            }
+            for v in [r, g, b] { out.rgb.push((v + 0.5).to_u8()) }
+        }
+    }
+    LoosePicture { k: out, said: [] }
+}
+
+/// The picture turned over: left to right, top to bottom, or both.
+pub fn turned_over(move p: LoosePicture, across: bool, down: bool) -> LoosePicture {
+    let k = p.k.clone()
+    let out = Pixels { w: k.w, h: k.h, rgb: Vec.with_capacity(k.rgb.len()), alpha: Vec.with_capacity(k.alpha.len()) }
+    for y in 0..k.h {
+        let row = (if down { k.h - 1 - y } else { y }) * k.w
+        for x in 0..k.w {
+            let at = row + if across { k.w - 1 - x } else { x }
+            for c in 0..3 { out.rgb.push(k.rgb[at * 3 + c]) }
+            if !k.alpha.is_empty() { out.alpha.push(k.alpha[at]) }
+        }
+    }
+    p.k = out
+    p
+}
+
+/// The PNG file that KiCad makes of a picture.
+pub fn picture_file(p: LoosePicture) -> Vec<u8> { pixels_png(p.k, false, p.said) }
+
+test "a picture is stretched by wxWidgets' spline" {
+    let k = Pixels { w: 2, h: 1, rgb: [0, 0, 0, 240, 240, 240], alpha: [] }
+    let p = resized(LoosePicture { k, said: picture_facts(37, 37, true) }, 3, 1)
+    // Shares 1/6 4/6 1/6 at the ends, where the edge pixel counts again; 1/48 23/48 23/48 1/48 between.
+    assert p.k.rgb == [40, 40, 40, 120, 120, 120, 200, 200, 200] && p.said.is_empty()
+}
+
+test "a picture is turned over" {
+    let k = Pixels { w: 2, h: 2, rgb: [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4], alpha: [5, 6, 7, 8] }
+    let p = turned_over(LoosePicture { k, said: [] }, true, false)
+    assert p.k.rgb == [2, 2, 2, 1, 1, 1, 4, 4, 4, 3, 3, 3] && p.k.alpha == [6, 5, 8, 7]
+    let q = turned_over(p, true, true)
+    assert q.k.rgb == [3, 3, 3, 4, 4, 4, 1, 1, 1, 2, 2, 2] && q.k.alpha == [7, 8, 5, 6]
+}

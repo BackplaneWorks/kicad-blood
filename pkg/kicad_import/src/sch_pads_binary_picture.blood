@@ -56,7 +56,7 @@ fn PbFile.read_picture(mut p: PbFile, i: u64) fails { Broken } {
     }
     let (left, bottom, right, top) = (edge[0], edge[1], edge[2], edge[3])
     let size = pt(size_of(right - left), size_of(top - bottom))
-    let pic = PbPicture { src: src.clone(), sheet: item.sheet, kind: "", data: [], at: pt(left + (right - left) / 2, top + (bottom - top) / 2), size, flip_x: right < left, flip_y: bottom < top }
+    let pic = PbPicture { src: src.clone(), sheet: item.sheet, kind: "", data: [], at: pt(left + (right - left) / 2, top + (bottom - top) / 2), size, extent: item.extent, flip_x: right < left, flip_y: bottom < top }
     // An object that does not open is KiCad's to describe.
     let c = open_compound(p.d[item.at..item.at + item.len].to_vec()) catch { _ => fail broken("") }
     if pb_picture_in(c) is .Some((kind, data)) { pic.kind = kind; pic.data = data } else { p.note(src, "embedded OLE object has no supported BMP, DIB, or WMF stream") }
@@ -73,18 +73,28 @@ fn PbFile.read_picture(mut p: PbFile, i: u64) fails { Broken } {
     p.pictures.push(move pic)
 }
 
-/// Width, height and dots for an inch of a plain BMP; nothing for what KiCad has to look at.
-fn pb_bmp(d: [u8]) -> Option<(i64, i64, i64)> {
-    if d.len() < 54 || d[0] != 'B' || d[1] != 'M' || little(d, 14, 4) != 40 || little(d, 30, 4) != 0 { return .None }
-    let (w, h, deep, from) = (little(d, 18, 4), little(d, 22, 4), little(d, 28, 2), little(d, 10, 4))
-    if w == 0 || h == 0 || w > 32767 || h > 32767 || !(deep is 24 | 32) || from + (w * deep + 31) / 32 * 4 * h > d.len() { return .None }
-    let per_cm = little(d, 38, 4) / 100
-    .Some((w.to_i64(), h.to_i64(), if per_cm > 1 { nearest(per_cm.to_f64() * 2.54) } else { 300 }))
+/// Width, height and dots for an inch of a picture that KiCad keeps as it is; nothing for what KiCad has to look at.
+fn pb_facts(d: [u8]) -> Option<(i64, i64, i64)> {
+    let p = kicad_plot.read_loose(d) ?? return .None
+    let (_, _, dots, _) = kicad_plot.png_facts(p.said) ?? return .None
+    .Some((p.k.w.to_i64(), p.k.h.to_i64(), dots))
 }
 
-/// The picture as an item of its sheet. One that has to be drawn, stretched or turned over is left to KiCad.
+/// How many lines a picture has when it is as broad as before but gets the shape of its box.
+fn pb_lines(w: i64, size: kicad_plot.P) -> i64 { std.num.max(1i64, nearest(w.to_f64() * size.y.to_f64() / size.x.to_f64())) }
+
+/// A metafile's picture: as many pixels as the object says it is large, in the shape of its box.
+fn pb_drawn(q: PbPicture) -> Option<kicad_plot.LoosePicture> fails { Broken } {
+    let (w, h) = (std.num.min(std.num.max(size_of(q.extent.0), 1), 4096), std.num.min(std.num.max(size_of(q.extent.1), 1), 4096))
+    let k = wmf_picture(q.data, w, h)? ?? return .None
+    let tall = nearest(std.f64.min(std.f64.max(w.to_f64() * q.size.y.to_f64() / q.size.x.to_f64(), 1.0), 4096.0))
+    .Some(kicad_plot.resized(kicad_plot.LoosePicture { k, said: [] }, w.to_u64(), tall.to_u64()))
+}
+
+/// The picture as an item of its sheet. One that is stretched keeps its file, one that is drawn or turned over gets a new one.
 fn PbBuild.picture(mut b: PbBuild, q: PbPicture) -> str fails { Broken } {
-    if q.kind.is_empty() {
+    let drawn: Option<kicad_plot.LoosePicture> = if q.kind == "wmf" { pb_drawn(q)? } else { .None }
+    if q.kind.is_empty() || q.kind == "wmf" && drawn.is_none() {
         if q.size.x > 0 && q.size.y > 0 { b.p.note(q.src, "embedded OLE image could not be rasterized and was skipped") } else { b.p.note(q.src, "embedded OLE image has a degenerate page box and was skipped") }
         return ""
     }
@@ -100,10 +110,22 @@ fn PbBuild.picture(mut b: PbBuild, q: PbPicture) -> str fails { Broken } {
         all.push_bytes(data.view_of())
         data = all.into_vec()
     }
-    if q.kind == "wmf" || q.flip_x || q.flip_y { fail broken("") }
-    let (w, h, dpi) = pb_bmp(data) ?? fail broken("")
-    let (wide, tall) = (pb_unit(q.size.x), pb_unit(q.size.y))
-    if std.num.max(1i64, nearest(w.to_f64() * tall.to_f64() / wide.to_f64())) != h { fail broken("") }
+    let box = pt(pb_unit(q.size.x), pb_unit(q.size.y))
+    if box.x <= 0 || box.y <= 0 { fail broken("") }
+    let (w, dpi) = (0i64, 300i64)
+    if drawn is .Some(p) { w = p.k.w.to_i64() } else {
+        let f = pb_facts(data) ?? fail broken("")
+        w = f.0
+        dpi = f.2
+        // KiCad stretches the picture to the shape of its box, but only one that is turned over is written anew.
+        if q.flip_x || q.flip_y { drawn = .Some(kicad_plot.read_loose(data) ?? fail broken("")) }
+    }
+    if drawn is .Some(p) {
+        let lines = pb_lines(w, box)
+        if lines > 32767 { fail broken("") }
+        data = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.resized(p, w.to_u64(), lines.to_u64()), q.flip_x, q.flip_y))
+    }
+    let wide = box.x
     let own = nearest(w.to_f64() * (254000.0 / dpi.to_f64()))
     let scale = eeschema.sim.general(wide.to_f64() / own.to_f64())
     let at = b.at(q.at)
