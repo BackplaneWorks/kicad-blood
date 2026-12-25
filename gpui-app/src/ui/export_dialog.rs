@@ -25,6 +25,13 @@ pub enum ExportFormat {
     Vrml,
     Glb,
     Brep,
+    Stl,
+    Ply,
+    Xao,
+    Idf,
+    Stats,
+    Stackup,
+    SchNetlist,
     Render3dPng,
 }
 
@@ -41,10 +48,17 @@ impl ExportFormat {
             Self::Pdf,
             Self::Svg,
             Self::Dxf,
+            Self::Stats,
+            Self::Stackup,
+            Self::SchNetlist,
             Self::Step3d,
             Self::Vrml,
             Self::Glb,
             Self::Brep,
+            Self::Stl,
+            Self::Ply,
+            Self::Xao,
+            Self::Idf,
             Self::Render3dPng,
         ]
     }
@@ -53,12 +67,21 @@ impl ExportFormat {
         match self {
             Self::Gerbers => Icon::Plot,
             Self::ExcellonDrill => Icon::Via,
-            Self::BomCsv => Icon::Bom,
+            Self::BomCsv | Self::Stats => Icon::Bom,
             Self::PositionCpl => Icon::PlaceFootprint,
             Self::Ipc2581 | Self::IpcD356 | Self::GenCad => Icon::Export,
             Self::Pdf => Icon::Print,
             Self::Svg | Self::Dxf => Icon::Image,
-            Self::Step3d | Self::Vrml | Self::Glb | Self::Brep => Icon::Model3d,
+            Self::Stackup => Icon::Layers,
+            Self::SchNetlist => Icon::Nets,
+            Self::Step3d
+            | Self::Vrml
+            | Self::Glb
+            | Self::Brep
+            | Self::Stl
+            | Self::Ply
+            | Self::Xao
+            | Self::Idf => Icon::Model3d,
             Self::Render3dPng => Icon::View3d,
         }
     }
@@ -75,10 +98,17 @@ impl ExportFormat {
             Self::Pdf => "PDF Plot (.pdf)",
             Self::Svg => "SVG Vector (.svg)",
             Self::Dxf => "DXF CAD Drawing (.dxf)",
+            Self::Stats => "Board Statistics (.json)",
+            Self::Stackup => "Layer Stackup (.csv)",
+            Self::SchNetlist => "Schematic Netlist (.net)",
             Self::Step3d => "STEP 3D Model (.step)",
             Self::Vrml => "VRML 3D Model (.wrl)",
             Self::Glb => "glTF Binary 3D (.glb)",
             Self::Brep => "OpenCascade BREP (.brep)",
+            Self::Stl => "STL 3D Mesh (.stl)",
+            Self::Ply => "PLY 3D Mesh (.ply)",
+            Self::Xao => "OpenCascade XAO (.xao)",
+            Self::Idf => "IDFv3 Mechanical CAD (.emn)",
             Self::Render3dPng => "3D Render (SexyRendr .png)",
         }
     }
@@ -95,10 +125,17 @@ impl ExportFormat {
             Self::Pdf => "export pdf",
             Self::Svg => "export svg",
             Self::Dxf => "export dxf",
+            Self::Stats => "pcb export stats",
+            Self::Stackup => "pcb export stackup",
+            Self::SchNetlist => "sch export netlist",
             Self::Step3d => "pcb export step",
             Self::Vrml => "pcb export vrml",
             Self::Glb => "pcb export glb",
             Self::Brep => "pcb export brep",
+            Self::Stl => "pcb export stl",
+            Self::Ply => "pcb export ply",
+            Self::Xao => "pcb export xao",
+            Self::Idf => "pcb export idf",
             Self::Render3dPng => "pcb render",
         }
     }
@@ -110,8 +147,16 @@ impl ExportFormat {
             Self::Ipc2581 => "mfg/ipc2581",
             Self::IpcD356 => "mfg/test",
             Self::GenCad => "mfg/gencad",
-            Self::Pdf | Self::Svg | Self::Dxf => "mfg/docs",
-            Self::Step3d | Self::Vrml | Self::Glb | Self::Brep => "mfg/3d",
+            Self::Pdf | Self::Svg | Self::Dxf | Self::Stats | Self::Stackup => "mfg/docs",
+            Self::SchNetlist => "mfg/netlist",
+            Self::Step3d
+            | Self::Vrml
+            | Self::Glb
+            | Self::Brep
+            | Self::Stl
+            | Self::Ply
+            | Self::Xao
+            | Self::Idf => "mfg/3d",
             Self::Render3dPng => "mfg/renders",
         }
     }
@@ -351,15 +396,22 @@ mod tests {
     #[test]
     fn export_formats_cover_full_kicad10_outputs() {
         let all = ExportFormat::all();
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 22);
         assert_eq!(ExportFormat::Gerbers.default_subdir(), "mfg/gerbers");
         assert_eq!(ExportFormat::Step3d.cli_subcommand(), "pcb export step");
         assert_eq!(ExportFormat::Ipc2581.cli_subcommand(), "pcb export ipc2581");
         assert_eq!(ExportFormat::IpcD356.cli_subcommand(), "pcb export ipcd356");
         assert_eq!(ExportFormat::GenCad.cli_subcommand(), "pcb export gencad");
         assert_eq!(ExportFormat::Dxf.cli_subcommand(), "export dxf");
+        assert_eq!(ExportFormat::Stats.cli_subcommand(), "pcb export stats");
+        assert_eq!(ExportFormat::Stackup.cli_subcommand(), "pcb export stackup");
+        assert_eq!(ExportFormat::SchNetlist.cli_subcommand(), "sch export netlist");
         assert_eq!(ExportFormat::Vrml.cli_subcommand(), "pcb export vrml");
         assert_eq!(ExportFormat::Glb.cli_subcommand(), "pcb export glb");
         assert_eq!(ExportFormat::Brep.cli_subcommand(), "pcb export brep");
+        assert_eq!(ExportFormat::Stl.cli_subcommand(), "pcb export stl");
+        assert_eq!(ExportFormat::Ply.cli_subcommand(), "pcb export ply");
+        assert_eq!(ExportFormat::Xao.cli_subcommand(), "pcb export xao");
+        assert_eq!(ExportFormat::Idf.cli_subcommand(), "pcb export idf");
     }
 }

@@ -97,10 +97,17 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("file.export_ipcd356", "Export IPC-D-356 Netlist (.d356)", "Export", ""),
         CommandEntry::new("file.export_gencad", "Export GenCAD (.cad)", "Export", ""),
         CommandEntry::new("file.export_dxf", "Export DXF Drawing (.dxf)", "Export", ""),
+        CommandEntry::new("file.export_stats", "Export Board Statistics (.json)", "Export", ""),
+        CommandEntry::new("file.export_stackup", "Export Layer Stackup (.csv)", "Export", ""),
+        CommandEntry::new("file.export_netlist", "Export Schematic Netlist (.net)", "Export", ""),
         CommandEntry::new("file.export_step", "Export STEP 3D Model", "Export", ""),
         CommandEntry::new("file.export_vrml", "Export VRML 3D Model (.wrl)", "Export", ""),
         CommandEntry::new("file.export_glb", "Export glTF Binary 3D (.glb)", "Export", ""),
         CommandEntry::new("file.export_brep", "Export OpenCascade BREP (.brep)", "Export", ""),
+        CommandEntry::new("file.export_stl", "Export STL 3D Mesh (.stl)", "Export", ""),
+        CommandEntry::new("file.export_ply", "Export PLY 3D Mesh (.ply)", "Export", ""),
+        CommandEntry::new("file.export_xao", "Export OpenCascade XAO (.xao)", "Export", ""),
+        CommandEntry::new("file.export_idf", "Export IDFv3 Mechanical CAD (.emn)", "Export", ""),
         CommandEntry::new("edit.undo", "Undo", "Edit", "Ctrl+Z"),
         CommandEntry::new("edit.redo", "Redo", "Edit", "Ctrl+Shift+Z"),
         CommandEntry::new("view.fit", "Zoom to Fit Board / Sheet", "View", "Home"),
@@ -383,10 +390,19 @@ fn command_icon(id: &str) -> Icon {
         "file.import_graphics" => Icon::Import,
         "file.export_gerbers" => Icon::Plot,
         "file.export_drill" => Icon::Via,
-        "file.export_bom" => Icon::Bom,
+        "file.export_bom" | "file.export_stats" => Icon::Bom,
         "file.export_pos" => Icon::PlaceFootprint,
         "file.export_dxf" => Icon::Image,
-        "file.export_step" | "file.export_vrml" | "file.export_glb" | "file.export_brep" => Icon::Model3d,
+        "file.export_stackup" => Icon::Layers,
+        "file.export_netlist" => Icon::Nets,
+        "file.export_step"
+        | "file.export_vrml"
+        | "file.export_glb"
+        | "file.export_brep"
+        | "file.export_stl"
+        | "file.export_ply"
+        | "file.export_xao"
+        | "file.export_idf" => Icon::Model3d,
         "edit.undo" => Icon::Undo,
         "edit.redo" => Icon::Redo,
         "view.fit" => Icon::ZoomFit,

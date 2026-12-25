@@ -2572,6 +2572,7 @@ impl KicadBloodPane {
         let mode = match format {
             // The exporter reads one schematic file, so only the board has every sheet's parts.
             BomCsv if !self.sheets.contains_key(&EditorMode::Pcb) => EditorMode::Schematic,
+            SchNetlist => EditorMode::Schematic,
             Pdf | Svg | Dxf if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
             _ => EditorMode::Pcb,
         };
@@ -2625,7 +2626,7 @@ impl KicadBloodPane {
                 }
                 let has_subsheets = tree_has_subsheets
                     || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
-                if format != Dxf && has_subsheets {
+                if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
                 }
             }
@@ -4728,10 +4729,17 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
         "file.export_gencad" => return export(ui::ExportFormat::GenCad),
         "file.export_dxf" => return export(ui::ExportFormat::Dxf),
+        "file.export_stats" => return export(ui::ExportFormat::Stats),
+        "file.export_stackup" => return export(ui::ExportFormat::Stackup),
+        "file.export_netlist" => return export(ui::ExportFormat::SchNetlist),
         "file.export_step" => return export(ui::ExportFormat::Step3d),
         "file.export_vrml" => return export(ui::ExportFormat::Vrml),
         "file.export_glb" => return export(ui::ExportFormat::Glb),
         "file.export_brep" => return export(ui::ExportFormat::Brep),
+        "file.export_stl" => return export(ui::ExportFormat::Stl),
+        "file.export_ply" => return export(ui::ExportFormat::Ply),
+        "file.export_xao" => return export(ui::ExportFormat::Xao),
+        "file.export_idf" => return export(ui::ExportFormat::Idf),
         "edit.undo" => Command::Undo,
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
@@ -4973,10 +4981,17 @@ fn export_output_target(
                 ("dxf", dir.to_path_buf(), true)
             }
         }
+        Stats => ("stats", dir.join(format!("{stem}.stats.json")), false),
+        Stackup => ("stackup", dir.join(format!("{stem}.stackup.csv")), false),
+        SchNetlist => ("netlist", dir.join(format!("{stem}.net")), false),
         Step3d => ("step", dir.join(format!("{stem}.step")), false),
         Vrml => ("vrml", dir.join(format!("{stem}.wrl")), false),
         Glb => ("glb", dir.join(format!("{stem}.glb")), false),
         Brep => ("brep", dir.join(format!("{stem}.brep")), false),
+        Stl => ("stl", dir.join(format!("{stem}.stl")), false),
+        Ply => ("ply", dir.join(format!("{stem}.ply")), false),
+        Xao => ("xao", dir.join(format!("{stem}.xao")), false),
+        Idf => ("idf", dir.join(format!("{stem}.emn")), false),
         Render3dPng => ("render", dir.join(format!("{stem}.png")), false),
     }
 }
@@ -4989,8 +5004,11 @@ fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&
         ("pcb", "pdf") => vec!["--mode-multipage", "--layers", layers],
         // Explicit --mode-single keeps .pcb.svg / .pcb.dxf as single files rather than directories.
         ("pcb", "svg" | "dxf") => vec!["--mode-single", "--layers", layers],
-        // Boards whose footprints reference .wrl models fail non-mesh STEP/BREP export without --subst-models.
-        ("pcb", "step" | "brep") => vec!["--subst-models"],
+        // Boards whose footprints reference .wrl models fail non-mesh/solid 3D export without --subst-models.
+        ("pcb", "step" | "brep" | "stl" | "ply" | "xao") => vec!["--subst-models"],
+        ("pcb", "stats") => vec!["--format", "json"],
+        ("pcb", "stackup") => vec!["--format", "csv"],
+        ("sch", "netlist") => vec!["--format", "kicadsexpr"],
         _ => vec![],
     }
 }
@@ -5146,10 +5164,17 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
         "pdf" => Pdf,
         "svg" => Svg,
         "dxf" => Dxf,
+        "stats" => Stats,
+        "stackup" => Stackup,
+        "netlist" | "net" => SchNetlist,
         "step" => Step3d,
         "vrml" | "wrl" => Vrml,
         "glb" | "gltf" => Glb,
         "brep" => Brep,
+        "stl" => Stl,
+        "ply" => Ply,
+        "xao" => Xao,
+        "idf" | "emn" => Idf,
         "render" | "png" => Render3dPng,
         _ => return None,
     })
@@ -6556,6 +6581,35 @@ mod tests {
         assert!(pcb_dxf.ends_with("amp.pcb.dxf"));
         assert_ne!(pcb_dxf, out_dir.join("amp-pcb.dxf"), "must not collide with child sheet named pcb");
         assert_eq!(sch_dxf, out_dir);
+
+        let (v_stl, p_stl, d_stl) = export_output_target(ui::ExportFormat::Stl, "pcb", "amp", out_dir);
+        let (v_ply, p_ply, d_ply) = export_output_target(ui::ExportFormat::Ply, "pcb", "amp", out_dir);
+        let (v_xao, p_xao, d_xao) = export_output_target(ui::ExportFormat::Xao, "pcb", "amp", out_dir);
+        let (v_idf, p_idf, d_idf) = export_output_target(ui::ExportFormat::Idf, "pcb", "amp", out_dir);
+        let (v_stats, p_stats, d_stats) = export_output_target(ui::ExportFormat::Stats, "pcb", "amp", out_dir);
+        let (v_stackup, p_stackup, d_stackup) = export_output_target(ui::ExportFormat::Stackup, "pcb", "amp", out_dir);
+        let (v_net, p_net, d_net) = export_output_target(ui::ExportFormat::SchNetlist, "sch", "amp", out_dir);
+        assert!(!d_stl && !d_ply && !d_xao && !d_idf && !d_stats && !d_stackup && !d_net);
+        assert_eq!((v_stl, p_stl.file_name().unwrap().to_str().unwrap()), ("stl", "amp.stl"));
+        assert_eq!((v_ply, p_ply.file_name().unwrap().to_str().unwrap()), ("ply", "amp.ply"));
+        assert_eq!((v_xao, p_xao.file_name().unwrap().to_str().unwrap()), ("xao", "amp.xao"));
+        assert_eq!((v_idf, p_idf.file_name().unwrap().to_str().unwrap()), ("idf", "amp.emn"));
+        assert_eq!((v_stats, p_stats.file_name().unwrap().to_str().unwrap()), ("stats", "amp.stats.json"));
+        assert_eq!((v_stackup, p_stackup.file_name().unwrap().to_str().unwrap()), ("stackup", "amp.stackup.csv"));
+        assert_eq!((v_net, p_net.file_name().unwrap().to_str().unwrap()), ("netlist", "amp.net"));
+        for verb in ["stl", "ply", "xao"] {
+            assert_eq!(export_cli_extra_args("pcb", verb, "F.Cu"), vec!["--subst-models"]);
+        }
+        assert_eq!(export_cli_extra_args("pcb", "stats", "F.Cu"), vec!["--format", "json"]);
+        assert_eq!(export_cli_extra_args("pcb", "stackup", "F.Cu"), vec!["--format", "csv"]);
+        assert_eq!(export_cli_extra_args("sch", "netlist", "F.Cu"), vec!["--format", "kicadsexpr"]);
+        assert_eq!(export_format("stl"), Some(ui::ExportFormat::Stl));
+        assert_eq!(export_format("ply"), Some(ui::ExportFormat::Ply));
+        assert_eq!(export_format("xao"), Some(ui::ExportFormat::Xao));
+        assert_eq!(export_format("idf"), Some(ui::ExportFormat::Idf));
+        assert_eq!(export_format("stats"), Some(ui::ExportFormat::Stats));
+        assert_eq!(export_format("stackup"), Some(ui::ExportFormat::Stackup));
+        assert_eq!(export_format("netlist"), Some(ui::ExportFormat::SchNetlist));
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
         let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
