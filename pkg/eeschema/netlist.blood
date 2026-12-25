@@ -464,14 +464,20 @@ pub fn apply_project_netclasses(mut nl: Netlist, pro_json: str) {
 
 // Build a full connected `Netlist` (sheets, deduplicated components, and solved nets)
 // from a `SchematicProject` using `eeschema.connectivity.solve`.
-pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Netlist {
-    let nl = extract_project_components(proj.clone())
+pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject, board_only: bool = false) -> Netlist {
+    // Resolve connectivity across the full drawing to keep wires connected
+    // even when one of their attached pins is excluded from the board.
+    let excluded: Set<str> = Set.new()
+    let nl = project_components(proj,board_only,mut excluded)
     let conn = eeschema.connectivity.solve(proj)
     let code: u64 = 1
     for rnet in conn.nets {
         let nodes: Vec<NetlistNode> = []
         for p in rnet.pins {
             if p.is_power_sym || p.refdes.starts_with("#") { continue }
+            if board_only {
+                if !conn.instances[p.sym_idx].on_board || excluded.contains(conn.instances[p.sym_idx].sheet_uuid_path) { continue }
+            }
             nodes.push(NetlistNode {
                 ref_des: p.refdes.clone(),
                 pin: p.pin_number.clone(),
@@ -500,12 +506,17 @@ pub fn extract_project_netlist_with_pro(proj: eeschema.schematic.SchematicProjec
 }
 // (deduplicating multi-unit symbols by reference designator, matching KiCad BOM semantics).
 pub fn extract_project_components(proj: eeschema.schematic.SchematicProject) -> Netlist {
+    let excluded: Set<str> = Set.new()
+    project_components(proj,false,mut excluded)
+}
+
+priv fn project_components(proj: eeschema.schematic.SchematicProject, board_only: bool, mut excluded: Set<str>) -> Netlist {
     let sheets: Vec<NetlistSheet> = []
     let comps: Vec<NetlistComponent> = []
     let ref_idx: Map<str, u64> = Map.new()
     let sheet_num: u64 = 1
     let root_inst_path = "/${proj.root_uuid}"
-    collect_project_rec(proj, proj.root_path, "/", "/", root_inst_path, false, true, true, false, mut sheet_num, mut sheets, mut comps, mut ref_idx)
+    collect_project_rec(proj, proj.root_path, "/", "/", root_inst_path, false, true, true, false, board_only, mut excluded, mut sheet_num, mut sheets, mut comps, mut ref_idx)
     Netlist {
         source: proj.root_path.clone(),
         sheets,
@@ -524,12 +535,15 @@ priv fn collect_project_rec(
     parent_in_bom: bool,
     parent_on_board: bool,
     parent_no_sim: bool,
+    board_only: bool,
+    mut excluded: Set<str>,
     mut sheet_num: u64,
     mut sheets: Vec<NetlistSheet>,
     mut comps: Vec<NetlistComponent>,
     mut ref_idx: Map<str, u64>,
 ) {
     let .Some(sh) = proj.sheets_by_file.lookup(file_path) else { return }
+    if board_only && !parent_on_board { let _ = excluded.insert(inst_path.clone()) }
     let my_num = sheet_num
     sheet_num += 1
     sheets.push(NetlistSheet {
@@ -549,6 +563,7 @@ priv fn collect_project_rec(
         let eff_dnp = sym.dnp || parent_dnp
         let eff_in_bom = sym.in_bom && parent_in_bom
         let eff_on_board = sym.on_board && parent_on_board
+        if board_only && !eff_on_board { continue }
         let eff_no_sim = sym.exclude_from_sim || parent_no_sim
         if ref_idx.lookup(r) is .Some(existing) {
             // Multi-unit symbol: accumulate all unit UUIDs in `unit_tstamps` and merge missing metadata.
@@ -619,7 +634,7 @@ priv fn collect_project_rec(
             parent_in_bom && sub.in_bom,
             parent_on_board && sub.on_board,
             parent_no_sim || sub.exclude_from_sim,
-            mut sheet_num, mut sheets, mut comps, mut ref_idx,
+            board_only, mut excluded, mut sheet_num, mut sheets, mut comps, mut ref_idx,
         )
     }
 }
@@ -675,7 +690,7 @@ pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fa
             return .Some(w.finish())
         }
         if is_netlist {
-            let nl = extract_project_netlist(proj)
+            let nl = extract_project_netlist(proj,true)
             let pro_json = match v.get_view("project") {
                 .Some(pv) => pv.as_str() ?? ""
                 .None => {
