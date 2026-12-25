@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -1027,6 +1027,199 @@ pub fn world_transform_rows(inst: &MbInstance) -> [[f64; 4]; 4] {
     ]
 }
 
+fn rotate_vec3(v: [f64; 3], deg: [f64; 3]) -> [f64; 3] {
+    let (sx, cx) = deg[0].to_radians().sin_cos();
+    let y1 = v[1] * cx - v[2] * sx;
+    let z1 = v[1] * sx + v[2] * cx;
+    let (sy, cy) = deg[1].to_radians().sin_cos();
+    let x2 = v[0] * cy + z1 * sy;
+    let z2 = -v[0] * sy + z1 * cy;
+    let (sz, cz) = deg[2].to_radians().sin_cos();
+    [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2]
+}
+
+fn euler_from_basis(ex: [f64; 3], ey: [f64; 3], ez: [f64; 3]) -> [f64; 3] {
+    let cy = (ex[0] * ex[0] + ex[1] * ex[1]).sqrt();
+    let ry = (-ex[2]).atan2(cy);
+    if cy >= 1e-10 {
+        let rx = ey[2].atan2(ez[2]);
+        let rz = ex[1].atan2(ex[0]);
+        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+    } else {
+        let rx = (-ez[1]).atan2(ey[1]);
+        [rx.to_degrees(), ry.to_degrees(), 0.0]
+    }
+}
+
+fn compose_rot(parent: [f64; 3], child: [f64; 3]) -> [f64; 3] {
+    let ex = rotate_vec3(rotate_vec3([1.0, 0.0, 0.0], child), parent);
+    let ey = rotate_vec3(rotate_vec3([0.0, 1.0, 0.0], child), parent);
+    let ez = rotate_vec3(rotate_vec3([0.0, 0.0, 1.0], child), parent);
+    euler_from_basis(ex, ey, ez)
+}
+
+#[derive(Clone, Debug)]
+struct PcbConnector {
+    side_bottom: bool,
+    x: f64,
+    y: f64,
+    deg: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PcbConnectors {
+    thickness: f64,
+    parts: BTreeMap<String, PcbConnector>,
+}
+
+fn read_pcb_connectors(pcb_path: &Path) -> Result<PcbConnectors, String> {
+    let text = std::fs::read_to_string(pcb_path)
+        .map_err(|e| format!("Cannot read {}: {e}", pcb_path.display()))?;
+    let root = super::sexpr::parse(&text)
+        .map_err(|e| format!("Cannot parse {}: {e}", pcb_path.display()))?;
+    let thickness = root
+        .get("general")
+        .and_then(|g| g.get("thickness"))
+        .and_then(|t| t.num(0))
+        .unwrap_or(1.6);
+    let mut parts = BTreeMap::new();
+    for fp in root.all("footprint").chain(root.all("module")) {
+        let reference = fp
+            .all("property")
+            .find(|p| p.arg(0) == "Reference")
+            .map(|p| p.arg(1))
+            .or_else(|| {
+                fp.all("fp_text")
+                    .find(|p| p.arg(0) == "reference")
+                    .map(|p| p.arg(1))
+            })
+            .unwrap_or_default();
+        if reference.is_empty() {
+            continue;
+        }
+        let side_bottom = fp
+            .get("layer")
+            .is_some_and(|l| l.arg(0).starts_with("B."));
+        let (x, y, deg) = fp
+            .get("at")
+            .map(|a| {
+                (
+                    a.num(0).unwrap_or(0.0),
+                    a.num(1).unwrap_or(0.0),
+                    a.num(2).unwrap_or(0.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+        parts.insert(reference, PcbConnector { side_bottom, x, y, deg });
+    }
+    Ok(PcbConnectors { thickness, parts })
+}
+
+/// Resolves connector-mated board poses from fixed anchor instances outward, matching
+/// `pkg/pcbnew/src/mb_mates.blood:20–62`. Returns the resolved assembly or an error listing
+/// any unresolved mates (missing PCB/connector, cycle, or disconnected anchor).
+pub fn resolve_assembly_poses(a: &MbAssembly) -> Result<MbAssembly, String> {
+    let mut out = a.clone();
+    let mut boards: BTreeMap<String, PcbConnectors> = BTreeMap::new();
+    for inst in &out.instances {
+        if inst.pcb.is_empty() {
+            continue;
+        }
+        let path = resolve_rel(&out.base, &inst.pcb);
+        if path.is_file() {
+            boards.insert(inst.id.clone(), read_pcb_connectors(&path)?);
+        }
+    }
+    let mut known: BTreeSet<String> = out
+        .instances
+        .iter()
+        .filter(|x| x.fixed)
+        .map(|x| x.id.clone())
+        .collect();
+    if known.is_empty() {
+        if let Some(first) = out.instances.first() {
+            known.insert(first.id.clone());
+        }
+    }
+    let mut done = vec![false; out.mates.len()];
+    let mut errors = Vec::new();
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for i in 0..out.mates.len() {
+            if done[i] {
+                continue;
+            }
+            let m = out.mates[i].clone();
+            let (Some(from_idx), Some(to_idx)) = (
+                out.instance_index(&m.from_instance),
+                out.instance_index(&m.to_instance),
+            ) else {
+                errors.push(format!("Mate '{}' references unknown board instance.", m.id));
+                done[i] = true;
+                continue;
+            };
+            if !known.contains(&m.from_instance) {
+                continue;
+            }
+            done[i] = true;
+            let Some(fb) = boards.get(&m.from_instance) else {
+                errors.push(format!(
+                    "Mate '{}' could not load board PCB for '{}'.",
+                    m.id, m.from_instance
+                ));
+                continue;
+            };
+            let Some(tb) = boards.get(&m.to_instance) else {
+                errors.push(format!(
+                    "Mate '{}' could not load board PCB for '{}'.",
+                    m.id, m.to_instance
+                ));
+                continue;
+            };
+            let (Some(f), Some(t)) = (fb.parts.get(&m.from_connector), tb.parts.get(&m.to_connector))
+            else {
+                errors.push(format!(
+                    "Mate '{}' could not find connectors {}:{} / {}:{}.",
+                    m.id, m.from_instance, m.from_connector, m.to_instance, m.to_connector
+                ));
+                continue;
+            };
+            let parent_at = out.instances[from_idx].at;
+            let parent_rot = out.instances[from_idx].deg;
+            let z = if f.side_bottom {
+                -m.standoff
+            } else {
+                fb.thickness + m.standoff
+            };
+            let d = rotate_vec3([f.x + m.offset[0], -f.y + m.offset[1], z], parent_rot);
+            let goal = [parent_at[0] + d[0], parent_at[1] + d[1], parent_at[2] + d[2]];
+            let turn = [0.0, if m.flip { 180.0 } else { 0.0 }, f.deg - t.deg + m.deg];
+            let rot = compose_rot(parent_rot, turn);
+            let own = rotate_vec3(
+                [t.x, -t.y, if t.side_bottom { 0.0 } else { tb.thickness }],
+                rot,
+            );
+            out.instances[to_idx].deg = rot;
+            out.instances[to_idx].at = [goal[0] - own[0], goal[1] - own[1], goal[2] - own[2]];
+            known.insert(m.to_instance.clone());
+            progress = true;
+        }
+    }
+    for (i, finished) in done.iter().enumerate() {
+        if !finished {
+            errors.push(format!(
+                "Mate '{}' could not be resolved (cyclic or disconnected anchor).",
+                out.mates[i].id
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join(" "));
+    }
+    Ok(out)
+}
+
 // ---- interactive editor state (`.kicad_mbsch`)
 
 #[derive(Clone, Debug)]
@@ -1534,6 +1727,18 @@ impl MbAssemblyEditor {
             self.selected_mate = None;
         }
         removed
+    }
+
+    /// Resolves the current unsaved assembly poses first, freezes `instance_id`'s solved pose,
+    /// and removes all incoming mates in one undo step. Refuses without mutating if the pose
+    /// cannot be resolved (e.g., missing child PCB or connector).
+    pub fn detach_instance_resolved(&mut self, instance_id: &str) -> Result<usize, String> {
+        let solved = resolve_assembly_poses(&self.assembly)?;
+        let idx = solved
+            .instance_index(instance_id)
+            .ok_or_else(|| format!("Unknown board instance '{instance_id}'"))?;
+        let pose = (solved.instances[idx].at, solved.instances[idx].deg);
+        Ok(self.detach_instance(instance_id, Some(pose)))
     }
 
     /// Nudges `instance_id` along `axis` (0=X, 1=Y, 2=Z). For mate-driven target boards,

@@ -285,14 +285,19 @@ impl AssemblyView {
 
     pub fn detach_selected_instance(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.editor.selected_instance.clone() else { return };
-        let removed = self.editor.detach_instance(&id, None);
-        if removed > 0 {
-            self.message = Some(format!(
-                "Detached {removed} incoming mate(s) from '{id}' for free placement"
-            ));
-            self.sync_viewer(cx);
-            cx.notify();
+        match self.editor.detach_instance_resolved(&id) {
+            Ok(removed) if removed > 0 => {
+                self.message = Some(format!(
+                    "Detached {removed} incoming mate(s) from '{id}' (solved pose frozen)"
+                ));
+                self.sync_viewer(cx);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.message = Some(format!("Cannot detach '{id}': {e}"));
+            }
         }
+        cx.notify();
     }
 
     pub fn nudge_selected_mate_offset(&mut self, axis: usize, delta: f64, cx: &mut Context<Self>) {
@@ -1490,5 +1495,36 @@ mod tests {
         let after = summary_for_assembly(&ed);
         assert_ne!(before, after);
         assert!(ed.assembly.to_sexpr_text().contains("(standoff 12.5)"));
+    }
+
+    #[test]
+    fn public_sample_detach_freezes_solved_pose_and_declines_when_unresolvable() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/multiboard_sample/system.kicad_mbasm");
+        if !sample.is_file() {
+            return;
+        }
+        let mut ed = MbAssemblyEditor::open(sample).unwrap();
+        // Change standoff from 10 to 12 on daughter, then detach via the UI button's helper.
+        ed.nudge_instance_translation("daughter", 2, 2.0).unwrap();
+        assert!((ed.assembly.mates[0].standoff - 12.0).abs() < 1e-9);
+        let removed = ed.detach_instance_resolved("daughter").unwrap();
+        assert_eq!(removed, 1);
+        assert!(ed.assembly.mates.is_empty());
+        // Carrier thickness 1.6 + standoff 12.0 = 13.6 mm (not stored Z=10).
+        let daughter = &ed.assembly.instances[1];
+        assert!((daughter.at[0] - 15.0).abs() < 1e-6);
+        assert!((daughter.at[1] - (-10.0)).abs() < 1e-6);
+        assert!((daughter.at[2] - 13.6).abs() < 1e-6);
+
+        // Single Undo restores both the original stored Z=10 and MATE_J1.
+        assert!(ed.undo());
+        assert_eq!(ed.assembly.mates.len(), 1);
+        assert!((ed.assembly.instances[1].at[2] - 10.0).abs() < 1e-6);
+
+        // Unresolvable PCB declines Detach without dropping the mate.
+        ed.assembly.instances[1].pcb = "missing/board.kicad_pcb".into();
+        assert!(ed.detach_instance_resolved("daughter").is_err());
+        assert_eq!(ed.assembly.mates.len(), 1);
     }
 }
