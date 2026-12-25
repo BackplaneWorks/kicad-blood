@@ -1,0 +1,212 @@
+/// `sym upgrade` and `fp upgrade`: libraries in the current format.
+namespace kicad_cli.upgrade;
+
+/// A symbol library as KiCad 10.99 would save it, or why this cannot do it.
+pub fn upgrade_symbols(src: str) -> str fails { NoUpgrade } {
+    let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let version = whole.value("version", 0)
+    if whole.head() != "kicad_symbol_lib" { fail NoUpgrade { what: "a file that is no symbol library" } }
+    if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "library format $version" } }
+    let on = Sheet { root: "", project: "", wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: false, dashed: false, rename: false, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: false }
+    // A name used again takes the place of the first.
+    let parts: Map<str, kicad_sexpr.Tree> = Map.new()
+    for x in whole.items() {
+        if x is .Atom(_) { continue }
+        match x.head() {
+            "version" | "generator" | "generator_version" | "host" => {}
+            "symbol" => {
+                // Libraries made to rescue a schematic have names with a library.
+                let name = x.arg(0).split(":")
+                let one = kicad_sexpr.Tree.List([x.items()[0].clone(), kicad_sexpr.quoted(name[name.len() - 1])])
+                for i in 2..x.items().len() { one = plus(one, x.items()[i]) }
+                parts.insert(name[name.len() - 1].clone(), derived(sheet_item(one, "lib_symbols", on)?))
+            }
+            _ => fail NoUpgrade { what: "a ${x.head()} in a symbol library" },
+        }
+    }
+    // The symbols that others derive from come first.
+    let keys: Vec<str> = []
+    for name in parts.keys() {
+        let depth: u64 = 0
+        let up = parts.lookup(name)
+        while up is .Some(p) {
+            let parent = p.value("extends", 0)
+            if parent.is_empty() { break }
+            up = parts.lookup(parent)
+            if up is .None { fail NoUpgrade { what: "a symbol derived from one that is not there" } }
+            depth += 1
+            if depth > parts.len() { fail NoUpgrade { what: "symbols derived from each other" } }
+        }
+        keys.push("${wide(depth, 5)}$name")
+    }
+    keys.sort()
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_symbol_lib"), node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["kicad_symbol_editor"]), kicad_sexpr.strings("generator_version", ["10.99"])]
+    for k in keys { if parts.lookup(k[5..k.len()].clone()) is .Some(p) { out.push(p.clone()) } }
+    kicad_sexpr.Tree.List(move out).pretty()
+}
+
+priv fn plus(t: kicad_sexpr.Tree, x: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let items = t.items().clone()
+    items.push(x.clone())
+    .List(move items)
+}
+
+/// A symbol derived from another has no drawings of its own.
+priv fn derived(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find("extends") is .None { return t.clone() }
+    let out = t.without(["symbol"])
+    let known = false
+    for x in out.items() { if is_list(x, "property") && x.arg(0) == "Description" { known = true } }
+    if !known {
+        let rows: Vec<kicad_sexpr.Tree> = []
+        let added = false
+        for x in out.items() {
+            rows.push(x.clone())
+            if added || !is_list(x, "property") || x.arg(0) != "Datasheet" { continue }
+            added = true
+            rows.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted("Description"), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+                node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()]))
+        }
+        out = .List(move rows)
+    }
+    if out.find("embedded_fonts") is .None { out = plus(out, node("embedded_fonts", "no")) }
+    out
+}
+
+/// The library, the output and whether to write it in any case.
+priv fn library_args(args: [str]) -> (str, str, bool) fails { NoUpgrade } {
+    let input = ""
+    let output = ""
+    let force = false
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--force" { force = true }
+        else if word == "-o" || word == "--output" {
+            if i == args.len() { fail NoUpgrade { what: "option without a value" } }
+            output = kicad_cli.paths.portable(args[i])
+            i += 1
+        }
+        else if word.starts_with("-") || !input.is_empty() { fail NoUpgrade { what: "option $word" } }
+        else { input = kicad_cli.paths.portable(word) }
+    }
+    if input.is_empty() { fail NoUpgrade { what: "command without a file" } }
+    (input, output, force)
+}
+
+priv fn needs_output() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Output path must be specified to convert legacy and non-KiCad libraries")
+    4
+}
+
+priv fn holds_footprints(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    for e in entries { if e.name.ends_with(".kicad_mod") { return true } }
+    false
+}
+
+/// `sym upgrade [-o OUTPUT] [--force] LIBRARY`
+pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { NoUpgrade } {
+    let (input, output, force) = library_args(args)?
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Symbol library does not exist or is not accessible"); return 3 }
+    if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
+    if !input.ends_with(".kicad_sym") { fail NoUpgrade { what: "library that is not a .kicad_sym file" } }
+    if !output.is_empty() && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
+    let src = std.sys.Fs.read_text(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
+    let text = upgrade_symbols(src)?
+    std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
+    if output.is_empty() { output = input }
+    std.sys.Fs.write_atomic(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+    0
+}
+
+/// A footprint of a library as KiCad 10.99 would save it. `name` is that of its file.
+pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
+    let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let version = whole.value("version", 0)
+    let one = if whole.head() == "kicad_footprint_lib" { whole.find("footprint") ?? fail NoUpgrade { what: "a file without a footprint" } } else { whole.clone() }
+    if one.head() != "footprint" { fail NoUpgrade { what: "a footprint from KiCad 5" } }
+    if version.is_empty() { fail NoUpgrade { what: "a footprint without a version" } }
+    // On an empty board it is converted like any other.
+    let f = plus((if version < FIELDS_PLACED { library_fields(one) } else { one }).without(["version", "generator", "generator_version", "path", "at", "transform"]), if version < TRANSFORMED { kicad_sexpr.atoms("at", ["0", "0"]) } else { kicad_sexpr.tree("(transform (translate 0 0) (rotate 0) (scale 1 1))") catch { _ => .List([]) } })
+    // A library has every copper layer there can be.
+    let old = version < LAYERS_RENUMBERED
+    let layers = "(0 \"F.Cu\" signal)"
+    for i in 1..31 { layers.push(" (${if old { i } else { 2 * i + 2 }} \"In$i.Cu\" signal)") }
+    layers.push(if old { " (31 \"B.Cu\" signal)" } else { " (2 \"B.Cu\" signal)" })
+    let board = "(kicad_pcb (version $version) (generator \"pcbnew\") (general (thickness 1.6)) (paper \"A4\") (layers $layers) (setup (pad_to_mask_clearance 0)) ${f.pretty()})"
+    let made = upgraded_board(board)?.tree.find("footprint") ?? fail NoUpgrade { what: "a footprint that is lost" }
+    let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name)]
+    for i in 2..made.items().len() {
+        let x = made.items()[i]
+        if is_list(x, "uuid") || is_list(x, "transform") || is_list(x, "path") || is_list(x, "locked") { continue }
+        rows.push(if is_list(x, "pad") || is_list(x, "zone") { x.without(["net", "net_name", "pinfunction", "pintype"]) } else { x.clone() })
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_footprint_lib"), node("version", BOARD_FORMAT), kicad_sexpr.strings("generator", ["kicad_footprint_editor"]), kicad_sexpr.strings("generator_version", ["10.99"]), .List(move rows)]
+    kicad_sexpr.Tree.List(move out).pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+}
+
+/// `fp upgrade [-o OUTPUT] [--force] LIBRARY.pretty`. Every footprint is converted before the first is written.
+pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { NoUpgrade } {
+    let (input, output, force) = library_args(args)?
+    while input.len() > 1 && input.ends_with("/") { input = input[0..input.len() - 1].clone() }
+    if output.is_empty() && !holds_footprints(input) { return needs_output() }
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Footprint library path does not exist or is not accessible"); return 3 }
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(input) catch { _ => fail NoUpgrade { what: "library that is not a folder" } }
+    if !output.is_empty() && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    let made: Vec<(str, str)> = []
+    let old = force
+    for n in names {
+        if !n.ends_with(".kicad_mod") { continue }
+        let src = std.sys.Fs.read_text("$input/$n") catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+        let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+        if whole.value("version", 0) < BOARD_FORMAT { old = true }
+        made.push((n.clone(), upgrade_footprint(src, n[0..n.len() - 10])?))
+    }
+    if made.is_empty() { fail NoUpgrade { what: "library without footprints" } }
+    if !old { std.sys.Stdio.eprintln("Footprint library was not updated"); return 0 }
+    if output.is_empty() { output = input.clone() }
+    else { std.sys.Fs.create_dir(output) catch { _ => { std.sys.Stdio.eprintln("Unable to save library"); return 2 } } }
+    for m in made { std.sys.Fs.write_atomic("$output/${m.0}", std.bytes.of_str(m.1)) catch { _ => { std.sys.Stdio.eprintln("Unable to save library"); return 2 } } }
+    0
+}
+
+test "a symbol library puts parents first and drops the library from names" {
+    let text = upgrade_symbols("(kicad_symbol_lib (version 20211014) (generator x) (symbol \"l:B\" (extends \"C\") (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"C\" (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27))))))") catch { _ => { assert false; "" } }
+    let t = kicad_sexpr.tree(text) catch { _ => .List([]) }
+    let names: Vec<str> = []
+    for x in t.items() { if is_list(x, "symbol") { names.push(x.arg(0)) } }
+    assert names.len() == 2 && names[0] == "C" && names[1] == "B"
+    assert t.value("version", 0) == SCHEMATIC_FORMAT
+}
+
+test "a symbol derived from nothing is refused" {
+    let refused = false
+    let _ = upgrade_symbols("(kicad_symbol_lib (version 20211014) (generator x) (symbol \"B\" (extends \"C\")))") catch { _ => { refused = true; "" } }
+    assert refused
+}
+
+test "a footprint of a library keeps every copper layer, plain old fields and no place" {
+    let text = upgrade_footprint("(footprint \"old\" (version 20211014) (generator pcbnew) (layer \"F.Cu\") (property \"LCSC\" \"C1\") (fp_text user \"b\" (at 2 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15)) (justify left))) (fp_text user \"a\" (at 1 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15)))) (zone (net 0) (net_name \"\") (layers *.Cu) (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))", "new") catch { _ => { assert false; "" } }
+    let t = kicad_sexpr.tree(text) catch { _ => .List([]) }
+    let f = t.find("footprint") ?? .List([])
+    assert f.arg(0) == "new" && f.find("transform") is .None && f.find("uuid") is .None
+    assert text.contains("\"In30.Cu\"")
+    let texts: Vec<str> = []
+    for x in f.items() {
+        if is_list(x, "fp_text") { texts.push(x.arg(1)) }
+        if is_list(x, "property") && x.arg(0) == "LCSC" { assert x.find("unlocked") is .None && x.value("hide", 0) == "yes" }
+    }
+    assert texts.len() == 2 && texts[0] == "a" && texts[1] == "b"
+}
+
+test "a hidden text of a footprint becomes a field" {
+    let text = upgrade_footprint("(footprint \"old\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\") (fp_text user \"30\" (at 1 2 0) (layer \"F.SilkS\") (hide yes) (uuid \"00000000-0000-0000-0000-000000000001\") (effects (font (size 1 1) (thickness 0.15)))))", "new") catch { _ => { assert false; "" } }
+    assert text.contains("(property \"Field4\" \"30\"") && !text.contains("fp_text")
+}
