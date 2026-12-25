@@ -1,0 +1,541 @@
+/// What an ODB++ job is asked to hold, how its numbers are written, and where it goes.
+namespace kicad_cli.odb
+
+/// What is asked of one ODB++ job.
+pub struct OdbOptions {
+    pub inches: bool = false
+    pub precision: i64 = 6
+    /// "aux" or "grid", or else the board's own zero.
+    pub origin: str = ""
+    /// Nets by number.
+    pub anonymous: bool = false
+    /// The letters of what it holds; all of it when none are given.
+    pub sections: Option<str> = .None
+    /// The field a part's number is read from.
+    pub part_field: str = ""
+    /// What the job calls the product, when it says so.
+    pub model: str = ""
+    pub variant: str = ""
+    pub metadata: bool = true
+    pub layers: Vec<LayerWish> = []
+}
+
+/// A layer of the board as a job file wants it: left out, or with a name or type of its own.
+pub struct LayerWish { pub layer: str, pub shown: bool = true, pub name: str = "", pub kind: str = "" }
+
+/// Layer wishes as jobs write them in one argument: a line for each, with its words between tabs.
+pub fn layer_wishes(text: str) -> Vec<LayerWish> {
+    let out: Vec<LayerWish> = []
+    if text.is_empty() { return out }
+    for line in text.split("\n") {
+        let w = line.split("\t")
+        if w.len() == 4 { out.push(LayerWish { layer: w[0].clone(), shown: w[1] != "no", name: w[2].clone(), kind: w[3].clone() }) }
+    }
+    move out
+}
+
+/// How numbers are written.
+@derive(Copy)
+priv struct Form { inches: bool = false, digits: u64 = 6, x: i64 = 0, y: i64 = 0 }
+
+priv fn shows(want: OdbOptions, letter: str) -> bool { match want.sections { .Some(has) => has.contains(letter), .None => true } }
+
+priv fn form_of(mut want: OdbOptions, src: str, mut told: Vec<str>) -> Form {
+    if want.sections is .Some(has) && has.contains("A") && !has.contains("C") {
+        want.sections = .Some("${has}C")
+        told.push("ODB++ package section added because components reference packages.")
+    }
+    let known: Vec<LayerWish> = []
+    for x in want.layers { if x.layer.is_empty() { told.push("Ignoring invalid ODB++ layer override.") } else { known.push(x.clone()) } }
+    want.layers = move known
+    let least: i64 = if want.inches { 4 } else { 3 }
+    let digits = std.num.max(least, std.num.min(16, want.precision))
+    if want.precision < least { told.push("ODB++ precision ${want.precision} is below the minimum of $least for these units; using $digits.") }
+    if want.precision > 16 { told.push("ODB++ precision ${want.precision} is above the maximum of 16; using 16.") }
+    let at: (i64, i64) = if want.origin == "aux" { setup_point(src, "aux_axis_origin") } else if want.origin == "grid" { setup_point(src, "grid_origin") } else { (0, 0) }
+    Form { inches: want.inches, digits: digits.to_u64(), x: at.0, y: at.1 }
+}
+
+/// A place the board's setup names.
+priv fn setup_point(src: str, key: str) -> (i64, i64) {
+    if !src.contains("($key") { return (0, 0) }
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return (0, 0) } }
+    if nodes.is_empty() { return (0, 0) }
+    let .Some(setup) = kicad_sexpr.child(src, nodes, 0, "setup") else { return (0, 0) }
+    let .Some(i) = kicad_sexpr.child(src, nodes, setup, key) else { return (0, 0) }
+    if i + 3 >= nodes[i].after { return (0, 0) }
+    (kicad_sexpr.fixed(src[nodes[i + 2].start..nodes[i + 2].end], 6) ?? 0, kicad_sexpr.fixed(src[nodes[i + 3].start..nodes[i + 3].end], 6) ?? 0)
+}
+
+priv fn unit_word(f: Form) -> str { if f.inches { "INCH" } else { "MM" } }
+
+/// Millionths, of whose decimals one nought stays after the last other digit.
+priv fn push_millionths(mut out: std.bytes.Bytes, n: i64) {
+    let (digits, rest) = (6u64, n)
+    while digits > 1 && rest % 100 == 0 { digits -= 1; rest /= 10 }
+    kicad_cli.model.push_nm_mm(mut out, n, digits)
+}
+
+/// The same for any number of decimals.
+priv fn push_value(mut out: std.bytes.Bytes, f: Form, v: f64) {
+    let text = if f.digits < 16 { kicad_plot.fixed_text(v, f.digits) } else { sixteen(v) }
+    let end = text.len()
+    let least = end - f.digits + 1
+    while end > least && text.byte(end - 1) == '0' && text.byte(end - 2) == '0' { end -= 1 }
+    let start: u64 = 0
+    if text.byte(0) == '-' {
+        start = 1
+        for i in 1..end { if text.byte(i) != '0' && text.byte(i) != '.' { start = 0; break } }
+    }
+    out.push_str(text[start..end])
+}
+
+/// Sixteen decimals, of which a double cannot hold all in one piece.
+priv fn sixteen(v: f64) -> str {
+    let a = std.f64.abs(v)
+    let whole = std.f64.floor(a)
+    let half = 100000000.0
+    let high = std.f64.floor((a - whole) * half)
+    let left = std.f64.fma(a - whole, half, -high)
+    if left < 0.0 { high -= 1.0; left += 1.0 }
+    let low = kicad_plot.fixed_text(left * half, 0)
+    if low.len() > 8 { low = "00000000"; high += 1.0 }
+    if high >= half { high = 0.0; whole += 1.0 }
+    let upper = kicad_plot.fixed_text(high, 0)
+    "${if v < 0.0 { "-" } else { "" }}${kicad_plot.fixed_text(whole, 0)}.${"00000000"[0..8 - upper.len()]}$upper${"00000000"[0..8 - low.len()]}$low"
+}
+
+priv fn scale_of(f: Form) -> f64 { if f.inches { 1.0 / 25.4 / 1000000.0 } else { 1.0 / 1000000.0 } }
+
+priv fn plain_form(f: Form) -> bool { !f.inches && f.digits == 6 }
+
+/// A length.
+priv fn push_num(mut out: std.bytes.Bytes, f: Form, nm: i64) { if plain_form(f) { push_millionths(mut out, nm) } else { push_value(mut out, f, scale_of(f) * nm.to_f64()) } }
+
+/// A place on the board.
+priv fn push_at(mut out: std.bytes.Bytes, f: Form, x: i64, y: i64) { push_num(mut out, f, x - f.x); out.push_byte(32); push_num(mut out, f, f.y - y) }
+
+/// An angle.
+priv fn push_turn(mut out: std.bytes.Bytes, f: Form, mdeg: i64) {
+    if f.digits <= 6 { push_millionths(mut out, mdeg * 1000); return }
+    push_value(mut out, f, if mdeg == 0 { 0.0 } else { 360.0 - (360000 - mdeg).to_f64() / 1000.0 })
+}
+
+priv fn fmt_mm_odb(f: Form, nm: i64) -> str { let b = std.bytes.Bytes.new(); push_num(mut b, f, nm); b.to_str() ?? "0.0" }
+
+priv fn x_text(f: Form, x: i64) -> str { fmt_mm_odb(f, x - f.x) }
+
+priv fn y_text(f: Form, y: i64) -> str { fmt_mm_odb(f, f.y - y) }
+
+/// The size of a symbol: micrometres or thousandths of an inch.
+priv fn fmt_um(f: Form, nm: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = std.num.max(nm, 0)
+    if plain_form(f) { push_millionths(mut b, n * 1000) } else { push_value(mut b, f, (if f.inches { 1.0 / 25.4 / 1000.0 } else { 1.0 / 1000.0 }) * n.to_f64()) }
+    b.to_str() ?? "0.0"
+}
+
+/// The same for a length that KiCad scales first.
+priv fn thickness_text(f: Form, nm: i64) -> str { if plain_form(f) { fmt_um(f, nm) } else { value_text(f, scale_of(f) * nm.to_f64() * 1000.0) } }
+
+/// The same with a set number of decimals.
+priv fn size_text(f: Form, nm: i64, digits: u64) -> str { if f.inches { kicad_plot.fixed_text(1.0 / 25.4 / 1000.0 * nm.to_f64(), digits) } else { fmt_mm_fixed(nm * 1000, digits) } }
+
+priv fn value_text(f: Form, v: f64) -> str { let b = std.bytes.Bytes.new(); push_value(mut b, f, v); b.to_str() ?? "0.0" }
+
+/// A number the board gives without a unit.
+priv fn plain_text(f: Form, word: str) -> str { value_text(f, std.num.parse_f64(word) ?? 0.0) }
+
+/// Ounces of copper on a square foot.
+priv fn ounces(f: Form, nm: i64) -> str { value_text(f, nm.to_f64() / 1000000.0 / 0.035) }
+
+priv fn copper_weight(f: Form, nm: i64) -> str { if f.inches { ounces(f, nm) } else if plain_form(f) { fmt_um(f, nm) } else { value_text(f, nm.to_f64() / 1000000.0 * 1000.0) } }
+
+/// The number of a part, or its footprint when it has none.
+priv fn part_number(want: OdbOptions, fp: kicad_cli.model.Footprint) -> str {
+    let own = if want.part_field.is_empty() { "" } else { kicad_cli.ipc2581.field_of(fp, want.part_field) ?? "" }
+    if own.is_empty() { own = odb_part_name(fp.lib_id) }
+    legal_net_name(own.trim())
+}
+
+/// Whether a part joins nets on purpose.
+priv fn has_shorts(board: kicad_cli.model.BoardModel) -> bool {
+    for fp in board.footprints {
+        for g in fp.tie_groups {
+            let net = ""
+            for pad in fp.pads {
+                if pad.net.is_empty() || pad.kind == "np_thru_hole" { continue }
+                let member = false
+                for n in g.split(",") { if n.trim() == pad.num { member = true } }
+                if !member { continue }
+                if !net.is_empty() && net != pad.net { return true }
+                net = pad.net.clone()
+            }
+        }
+    }
+    false
+}
+
+/// The section a layer of the matrix belongs to.
+priv fn row_section(r: Row) -> str {
+    match r.what {
+        .Parts => { return "A" }
+        .Holes | .Again | .Rout => { return "R" }
+        .Guard | .Treated => { return "F" }
+        _ => {}
+    }
+    if r.lay.ends_with(".Cu") { return if r.lay == "F.Cu" || r.lay == "B.Cu" { "O" } else { "I" } }
+    match r.kind { "DIELECTRIC" => "E", "SOLDER_MASK" => "M", "SOLDER_PASTE" => "P", "SILK_SCREEN" => "L", _ => "D" }
+}
+
+/// The rows asked for, by section and by layer. A hole keeps its place only while the copper at both its ends is there.
+priv fn shown_rows(mut board: kicad_cli.model.BoardModel, want: OdbOptions, move rows: Vec<Row>, mut told: Vec<str>) -> Vec<Row> {
+    if want.sections is .None && want.layers.is_empty() { return rows }
+    let kept: Vec<Row> = []
+    for r in rows {
+        let left_out = false
+        for x in want.layers { if !x.shown && row_layer(r) == canon_layer(x.layer) { left_out = true } }
+        if !left_out && shows(want, row_section(r)) { kept.push(r.clone()) }
+    }
+    if !want.layers.is_empty() { unlike_names(mut board, mut kept); rename_rows(mut board, mut kept, want.layers, mut told) }
+    let copper: Vec<str> = []
+    for l in board.layers { if l.name.ends_with(".Cu") { copper.push(l.name.clone()) } }
+    let there: Map<str, str> = Map.new()
+    for r in kept { if r.what is .Drawn && r.lay.ends_with(".Cu") { there.insert(r.lay.clone(), r.name.clone()) } }
+    let out: Vec<Row> = []
+    for r in kept {
+        let row = r.clone()
+        if r.more.contains("START_NAME=") {
+            let ends: Vec<str> = []
+            for at in [r.drill.first, r.drill.last] { if at >= 1 && at <= copper.len().to_i64() && there.lookup(copper[(at - 1).to_u64()]) is .Some(name) { ends.push(name) } }
+            if ends.len() == 2 { row.drill.top = ends[0].clone(); row.drill.bottom = ends[1].clone() } else {
+                if !(r.what is .Rout) && !(r.what is .Holes && r.drill.first == 1 && r.drill.last == board.copper_layers) {
+                    told.push("ODB++ partial drill layer omitted because a span layer is excluded.")
+                    continue
+                }
+                row.drill.top = ""; row.drill.bottom = ""
+            }
+            row.more = span_lines(row.drill)
+        }
+        out.push(move row)
+    }
+    move out
+}
+
+/// The board's layer a row stands for, if it is one of its own.
+priv fn row_layer(r: Row) -> str {
+    match r.what { .Drawn => canon_layer(r.lay), .Guard => if r.plated { "F.Cu" } else { "B.Cu" }, _ => "" }
+}
+
+/// Gives layers the names and types asked for, where they may have them.
+priv fn rename_rows(mut board: kicad_cli.model.BoardModel, mut rows: Vec<Row>, layers: [LayerWish], mut told: Vec<str>) {
+    let used: Set<str> = Set.new()
+    for r in rows { used.insert(r.name.clone()) }
+    for i in 0..rows.len() {
+        if !(rows[i].what is .Drawn) { continue }
+        for x in layers {
+            if canon_layer(x.layer) != canon_layer(rows[i].lay) { continue }
+            if !x.name.is_empty() {
+                let name = legal_entity(x.name)
+                let old = rows[i].name.clone()
+                if name.is_empty() || name != old && used.contains(name) { told.push("ODB++ layer name override is empty or collides; using automatic name.") } else {
+                    let _ = used.remove(old)
+                    used.insert(name.clone())
+                    rows[i].name = name.clone()
+                    for k in 0..board.layers.len() { if canon_layer(board.layers[k].name) == canon_layer(x.layer) { board.layers[k].label = name.clone() } }
+                    for k in 0..rows.len() { rows[k].attrs = rows[k].attrs.replace("stop_layer=$old\n", "stop_layer=$name\n") }
+                }
+            }
+            if !x.kind.is_empty() && x.kind != rows[i].kind {
+                let fits = if rows[i].lay.ends_with(".Cu") { x.kind == "SIGNAL" || x.kind == "POWER_GROUND" || x.kind == "MIXED" }
+                    else { x.kind == "SILK_SCREEN" || x.kind == "SOLDER_MASK" || x.kind == "SOLDER_PASTE" || x.kind == "DOCUMENT" || x.kind == "MASK" || x.kind == "CONDUCTIVE_PASTE" }
+                if !fits { told.push("Invalid ODB++ layer type override; using automatic type."); continue }
+                rows[i].kind = x.kind.clone()
+                if rows[i].sub.ends_with("_FLEX") { rows[i].sub = if x.kind == "POWER_GROUND" { "PG_FLEX" } else { "${x.kind}_FLEX" } }
+                if x.kind != "SILK_SCREEN" && x.kind != "SOLDER_MASK" && x.kind != "SOLDER_PASTE" { rows[i].beside = "" }
+            }
+        }
+    }
+}
+
+/// The sections of a data set with those asked for in place of its own; none for a job that holds everything.
+pub fn odb_sections(mode: str, asked: str) -> Result<Option<str>, str> {
+    let own = match mode.lower() {
+        "userdef" => "", "stackup" => "SOIE", "fabrication" => "KSUMLROIEFY", "assembly" => "KBCAUPLRO", "test" => "BCAULROY"
+        _ => { return .Err("Unsupported ODB++ data set.") }
+    }
+    for i in 0..asked.len() { if asked.byte(i) >= 128 || !"KBCASUMPLRDOIEFGYX".contains(asked[i..i + 1]) { return .Err("Unknown ODB++ section key.") } }
+    let has = if asked.is_empty() { own } else { asked.clone() }
+    .Ok(if has.is_empty() { .None } else { .Some(has) })
+}
+
+/// Whether an option of a job may have this value; nothing for one that is not an option of a job.
+pub fn odb_choice(name: str, value: str) -> Option<bool> {
+    match name {
+        "--compression" => .Some(value == "none" || value == "zip" || value == "tgz")
+        "--variant-packaging" => .Some(value == "separate" || value == "combined")
+        "--origin" => .Some(value == "absolute" || value == "aux" || value == "grid")
+        "--net-names" => .Some(value == "include" || value == "anonymize")
+        "--precision" => { let n: Option<i64> = try std.num.parse_i64(value); .Some(n is .Some(_)) }
+        "--product-name" | "--data-set" | "--sections" | "--bom-col-mfg-pn" | "--board-metadata" | "--layer-overrides" => .Some(true)
+        _ => .None
+    }
+}
+
+const NO_VARIANT: str = "< default >"
+
+/// One package to write: the variant, where to and the product's name.
+pub struct OdbPackage { pub variant: str, pub path: str, pub product: str }
+
+/// The packages asked for: one, or one for each variant.
+pub fn odb_packages(src: str, stem: str, variants: [str], together: bool, path: str, product: str) -> Result<Vec<OdbPackage>, str> {
+    let known: Vec<str> = []
+    if !variants.is_empty() && src.contains("(variants") { known = kicad_cli.model.parse_board(src, stem).variants }
+    let pairs = legal_variant_pairs(known)
+    let own = legal_entity(product)
+    let base = if own.is_empty() { product_name(stem) } else { own }
+    let separate = !together && variants.len() > 1
+    let out: Vec<OdbPackage> = []
+    let (tokens, products): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    let alike = false
+    for v in variants {
+        let (name, legal) = ("", "default")
+        if !v.is_empty() && v.lower() != NO_VARIANT {
+            for p in pairs { if p.0.lower() == v.lower() && name.is_empty() { name = p.0.clone(); legal = p.1.clone() } }
+            if name.is_empty() { return .Err("Unknown board variant '$v'.") }
+        }
+        let token = file_token(name)
+        if !separate { out.push(OdbPackage { variant: name, path: path.replace(r#"${VARIANT}"#, token), product: if product.is_empty() { "" } else { base.clone() } }); break }
+        if token.is_empty() { token = "default" }
+        if !tokens.insert(token.lower()) { alike = true }
+        let tail = legal[0..std.num.min(62, legal.len())].clone()
+        let called = "${base[0..std.num.min(base.len(), 63 - tail.len())]}_$tail"
+        let n: u64 = 2
+        while !products.insert(called.clone()) {
+            let number = "_$n"
+            tail = "${legal[0..std.num.min(62 - number.len(), legal.len())]}$number"
+            called = "${base[0..std.num.min(base.len(), 63 - tail.len())]}_$tail"
+            n += 1
+        }
+        let to = path.clone()
+        if to.contains(r#"${VARIANT}"#) { to = to.replace(r#"${VARIANT}"#, token) } else {
+            while to.len() > 1 && to.ends_with("/") { to = to[0..to.len() - 1].clone() }
+            let leaf = kicad_cli.paths.leaf(to)
+            let dot = leaf.len()
+            for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i } }
+            to = "${to[0..to.len() - leaf.len()]}${leaf[0..dot]}-$token${leaf[dot..leaf.len()]}"
+        }
+        out.push(OdbPackage { variant: if name.is_empty() { NO_VARIANT.clone() } else { name }, path: move to, product: called })
+    }
+    if alike { return .Err("ODB++ variant output names collide after conversion.") }
+    if out.is_empty() { out.push(OdbPackage { variant: "", path: path.replace(r#"${VARIANT}"#, ""), product: if product.is_empty() { "" } else { base } }) }
+    .Ok(move out)
+}
+
+/// A variant's name as part of a file's name.
+priv fn file_token(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { let c = name.byte(i); out.push_byte(if c == '\\' || c == '/' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' { '_' } else { c }) }
+    out.into_str_lossy()
+}
+
+/// The arguments of a run of its own for one package.
+pub fn odb_arguments(args: [str], one: OdbPackage) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-o" || args[i] == "--output" || args[i] == "--variant" || args[i] == "--product-name" { i += 2; continue }
+        out.push(args[i].clone())
+        i += 1
+    }
+    for word in ["-o", one.path.clone(), "--variant", one.variant.clone(), "--product-name", one.product.clone()] { out.push(word.clone()) }
+    move out
+}
+
+/// What the variants a part says nothing of have: the state it has without any.
+pub fn keep_fitted(mut board: kicad_cli.model.BoardModel, plain: kicad_cli.model.BoardModel) {
+    if board.footprints.len() != plain.footprints.len() { return }
+    for i in 0..board.footprints.len() {
+        for v in board.variants { if board.footprints[i].variant_dnp.lookup(v) is .None { board.footprints[i].variant_dnp.insert(v.clone(), plain.footprints[i].dnp) } }
+    }
+}
+
+/// Everything an export starts from.
+pub struct OdbSource {
+    pub board: kicad_cli.model.BoardModel
+    pub heights: Map<str, i64> = Map.new()
+    pub hidden: Set<str> = Set.new()
+    pub error: i64 = 5000
+    pub text: str = ""
+    pub path: str = ""
+}
+
+/// Writes a job to a folder, a ZIP archive or, for "tgz", a compressed tar archive. What there is to say of it goes to `told`.
+pub fn export_odb(given: OdbSource, dest: str, packing: str, product: str, want: OdbOptions, mut told: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let target = dest.clone()
+    if packing == "none" {
+        while target.len() > 1 && target.ends_with("/") { target = target[0..target.len() - 1].clone() }
+        if kicad_cli.paths.parent(target).is_empty() { target = kicad_cli.paths.join(std.sys.Fs.resolve(".") ?? "", target) }
+        // An existing link stays one.
+        if (try std.sys.Fs.stat(target)).ok() is .Some(st) && st.kind == std.sys.FileKind.Symlink { target = std.sys.Fs.resolve(target) ?? target }
+        if refusal(target, given.path) is .Some(why) { return .Err("Cannot use ODB++ directory '$target'.\n$why") }
+    }
+    let stage = kicad_cli.job_archive.stage(target)
+    if stage.is_empty() { return .Err("Cannot create output directory '$target'.") }
+    let root = if packing == "none" { stage.clone() } else { kicad_cli.paths.join(stage, product_name(product)) }
+    let ok = build_job(given.board, root, given.heights, given.hidden, given.error, given.text, given.path, want, mut told)
+    if packing != "none" {
+        if packing == "tgz" {
+            ok = ok && write_tgz(stage, target)
+            std.sys.Fs.remove_tree(stage) catch { _ => { ok = false } }
+        } else { ok = kicad_cli.job_archive.finish(stage, target, ok, true) }
+        return if ok { .Ok(()) } else { .Err("Cannot write ODB++ archive '$target'.\nWrite error") }
+    }
+    let old = ""
+    if ok && (std.sys.Fs.exists(target) ?? false) {
+        old = "$stage.old"
+        std.sys.Fs.rename(target, old) catch { _ => { ok = false; old = "" } }
+    }
+    if ok {
+        std.sys.Fs.rename(stage, target) catch { _ => { ok = false } }
+        // The job that was there before comes back.
+        if !ok && !old.is_empty() { std.sys.Fs.rename(old, target) catch { _ => { return .Err("Cannot replace ODB++ directory '$target'.\nThe one before is in '$old'") } } }
+    }
+    if !ok { std.sys.Fs.remove_tree(stage) catch { _ => {} }; return .Err("Cannot replace ODB++ directory '$target'.\nWrite error") }
+    if !old.is_empty() { std.sys.Fs.remove_tree(old) catch { _ => { told.push("Cannot remove previous ODB++ directory '$old'") } } }
+    .Ok(())
+}
+
+/// Why a folder may not be replaced: it must be a job and nothing else.
+priv fn refusal(target: str, board: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(target) ?? true) { return .None }
+    let entries = std.sys.Fs.list(target) catch { _ => { return .Some("Output path is not a directory") } }
+    if entries.is_empty() { return .None }
+    if (try std.sys.Fs.stat(kicad_cli.paths.join(target, "matrix/matrix"))).is_err() { return .Some("Output directory is not an ODB++ product\nNo such file or directory") }
+    for e in entries {
+        let known = false
+        for own in ["ext", "fonts", "input", "matrix", "misc", "steps", "symbols", "user", "wheels"] { if e.name == own { known = true } }
+        if !known { return .Some("Output directory contains unrelated entry '${e.name}'") }
+    }
+    let real = std.sys.Fs.resolve(target) ?? target
+    if !board.is_empty() && (std.sys.Fs.resolve(board) ?? board).starts_with("$real/") { return .Some("Output directory contains the source board") }
+    if project_file(target) is .Some(name) { return .Some("Output directory contains project file '$name'") }
+    .None
+}
+
+priv fn project_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) catch { _ => { return .None } } {
+        if e.kind == .Dir { if project_file(kicad_cli.paths.join(dir, e.name)) is .Some(name) { return .Some(name) }; continue }
+        let low = e.name.lower()
+        if low.contains(".kicad_") || low.ends_with(".pro") || low.ends_with(".sch") || low.ends_with(".pcb") { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+/// What is under `dir`, folders before what they hold.
+priv fn gather(dir: str, prefix: str, mut out: Vec<(str, bool)>) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(kicad_cli.paths.join(dir, prefix)) catch { _ => { return false } } {
+        let name = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        out.push((name.clone(), e.kind == .Dir))
+        if e.kind == .Dir && !gather(dir, name, mut out) { return false }
+    }
+    true
+}
+
+priv fn write_tgz(dir: str, dest: str) -> bool needs { std.sys.Fs } {
+    let all: Vec<(str, bool)> = []
+    if !gather(dir, "", mut all) { return false }
+    let tar = std.bytes.Bytes.with_capacity(65536)
+    for x in all {
+        if x.1 { tar_entry(mut tar, "${x.0}/", [], '5'); continue }
+        let data = std.sys.Fs.read(kicad_cli.paths.join(dir, x.0)) catch { _ => { return false } }
+        tar_entry(mut tar, x.0, data, '0')
+    }
+    pad_zeros(mut tar, 1024)
+    let packed = std.compress.deflate.deflate_zlib(tar.view_of())
+    let out = std.bytes.Bytes.with_capacity(packed.len() + 32)
+    out.push_u32_le(0x00088b1f); out.push_u32_le(0); out.push_u16_le(0x0300)
+    out.push_bytes(packed[2..packed.len() - 4])
+    out.push_u32_le(std.hash.crc32(tar.view_of())); out.push_u32_le((tar.len() & 0xffffffff).to_u32())
+    kicad_cli.paths.put_bytes(dest, out.view_of()) catch { _ => { return false } }
+    true
+}
+
+priv fn pad_zeros(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(0) } }
+
+/// Text in a field of `width` bytes, filled up with noughts.
+priv fn tar_field(mut out: std.bytes.Bytes, text: str, width: u64) { out.push_str(text); pad_zeros(mut out, width - text.len()) }
+
+priv fn octal(n: u64, width: u64) -> str {
+    let out = ""
+    let left = n
+    for _ in 0..width { out = "${left % 8}$out"; left /= 8 }
+    out
+}
+
+/// One member. A name longer than its field goes to a record of its own before it.
+priv fn tar_entry(mut out: std.bytes.Bytes, name: str, data: [u8], kind: u8) {
+    if name.len() > 100 {
+        // The record counts itself.
+        let size = name.len() + 7
+        while "$size".len() + name.len() + 7 != size { size = "$size".len() + name.len() + 7 }
+        let line = std.bytes.Bytes.new()
+        line.push_str("$size path=$name\n")
+        tar_entry(mut out, "PaxHeaders/long", line.view_of(), 'x')
+    }
+    let h = std.bytes.Bytes.with_capacity(512)
+    tar_field(mut h, name[0..std.num.min(100u64, name.len())], 100)
+    tar_field(mut h, if kind == '5' { "0000755" } else { "0000644" }, 8)
+    tar_field(mut h, "0000000", 8); tar_field(mut h, "0000000", 8)
+    tar_field(mut h, octal(data.len(), 11), 12)
+    // The first day of 1980, as in our ZIP archives.
+    tar_field(mut h, octal(315532800, 11), 12)
+    let head = std.bytes.Bytes.with_capacity(512)
+    head.push_bytes(h.view_of()); head.push_str("        "); head.push_byte(kind)
+    pad_zeros(mut head, 100); head.push_str("ustar"); head.push_byte(0); head.push_str("00"); pad_zeros(mut head, 247)
+    let sum: u64 = 0
+    for c in head.view_of() { sum += c.to_u64() }
+    out.push_bytes(h.view_of()); out.push_str(octal(sum, 6)); out.push_byte(0); out.push_byte(32)
+    out.push_bytes(head.view_of()[156..512])
+    out.push_bytes(data)
+    pad_zeros(mut out, (512 - data.len() % 512) % 512)
+}
+
+test "ODB numbers in both units with any number of decimals" {
+    let mm = Form { digits: 3 }
+    let inch = Form { inches: true, digits: 4, x: 25400000, y: 25400000 }
+    assert fmt_mm_odb(mm, 1234567) == "1.235" && fmt_mm_odb(mm, -400) == "0.0" && fmt_um(mm, 150000) == "150.0"
+    assert fmt_mm_odb(inch, 25400000) == "1.0" && fmt_um(inch, 254000) == "10.0"
+    assert x_text(inch, 50800000) == "1.0" && y_text(inch, 0) == "1.0"
+    assert sixteen(0.1) == "0.1000000000000000" && sixteen(-1.5) == "-1.5000000000000000" && sixteen(1.2) == "1.2000000000000000" && sixteen(0.3) == "0.3000000000000000"
+    assert value_text(Form { digits: 16 }, 4.5) == "4.50"
+    assert ounces(Form {}, 35000) == "1.0"
+}
+
+test "ODB packages: names of variants, products and files" {
+    let src = r#"(kicad_pcb (variants (variant (name "Lite A")) (variant (name "Full/B"))))"#
+    let .Ok(one) = odb_packages(src, "brd", ["lite a", "Full/B"], true, r#"x${VARIANT}.zip"#, "") else { assert false; return }
+    assert one.len() == 1 && one[0].variant == "Lite A" && one[0].path == "xLite A.zip" && one[0].product.is_empty()
+    let .Ok(two) = odb_packages(src, "brd", ["Full/B", "< Default >"], false, "out/x.v.zip", "My P") else { assert false; return }
+    assert two[0].path == "out/x.v-Full_B.zip" && two[0].product == "my_p_full_b" && two[1].path == "out/x.v-default.zip" && two[1].product == "my_p_default"
+    assert odb_packages(src, "brd", ["Nope"], false, "x", "") is .Err(why) && why == "Unknown board variant 'Nope'."
+    assert odb_packages(src, "brd", ["Lite A", "lite a"], false, "x", "") is .Err(_)
+    assert odb_sections("bom", "") is .Err(_) && odb_sections("test", "Q") is .Err(_)
+    assert odb_sections("userdef", "") is .Ok(all) && all is .None
+}
+
+test "ODB folder is replaced only when it is a job" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/w/mine")?
+        std.sys.write_text("/w/mine/notes.txt", "keep")?
+        let given = OdbSource { board: kicad_cli.model.parse_board(r#"(kicad_pcb (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#, "S") }
+        let told: Vec<str> = []
+        assert export_odb(given, "/w/mine", "none", "s", OdbOptions {}, mut told) is .Err(_)
+        assert std.sys.Fs.read_text("/w/mine/notes.txt")? == "keep"
+        assert export_odb(given, "/w/job", "none", "s", OdbOptions {}, mut told) is .Ok(_)
+        assert std.sys.Fs.read_text("/w/job/matrix/matrix")?.contains("NAME=pcb")
+        assert export_odb(given, "/w/job/", "none", "s", OdbOptions { sections: .Some("O") }, mut told) is .Ok(_)
+        assert !std.sys.Fs.read_text("/w/job/matrix/matrix")?.contains("SOLDER_MASK")
+        assert std.sys.Fs.list("/w")?.len() == 2
+    }
+}

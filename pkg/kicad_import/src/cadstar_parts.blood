@@ -1,0 +1,428 @@
+namespace kicad_import
+
+// CADSTAR's library as footprints, and the parts of a board made from it.
+
+/// The lists of this name by their numbers, the first of each.
+fn Cadstar.by_number(c: Cadstar, k: u64, name: str) -> Vec<(i64, u64)> {
+    let met: Set<i64> = Set.new()
+    let out: Vec<(i64, u64)> = []
+    for i in c.all(k, name) { let id = c.n(i, 0); if met.insert(id) { out.push((id, i)) } }
+    out.sort()
+    out
+}
+
+fn node_of(all: [(i64, u64)], id: i64) -> Option<u64> { for x in all { if x.0 == id { return .Some(x.1) } }; .None }
+
+const CAD_PADS: [str; 9] = ["ANNULUS", "BULLET", "ROUND", "DIAMOND", "FINGER", "OCTAGON", "RECTANGLE", "ROUNDED", "SQUARE"]
+
+/// The shape of a pad: its kind, its size, what it is longer by to the left and the right, what is special about it, and its turn. -1 for what is not said.
+@derive(Copy)
+struct CadLook { kind: u64 = 2, size: i64 = -1, left: i64 = -1, right: i64 = -1, more: i64 = -1, turn: i64 = 0 }
+
+fn Cadstar.pad_look(c: Cadstar, k: u64) -> Option<CadLook> {
+    let name = c.nodes[k].name.clone()
+    for i in 0..9u64 {
+        if CAD_PADS[i] != name { continue }
+        let l = CadLook { kind: i, size: c.n(k, 0) }
+        if i == 0 { l.more = c.n(k, 1); return .Some(l) }
+        if i == 7 { l.more = c.n(k, 3) }
+        if i == 1 || i == 4 || i == 6 || i == 7 { l.left = c.n(k, 1); l.right = c.n(k, 2) }
+        if i != 2 && !c.nodes[k].kids.is_empty() { let first = c.nodes[k].kids[0]; if c.nodes[first].name == "ORIENT" { l.turn = c.n(first, 0) } }
+        return .Some(l)
+    }
+    .None
+}
+
+/// The other shapes a pad or a via has on some layers, in the order of the layers' ids.
+fn Cadstar.other_looks(c: Cadstar, k: u64, name: str) -> Vec<(str, CadLook)> fails { Broken } {
+    let met: Set<str> = Set.new()
+    let out: Vec<(str, CadLook)> = []
+    let order: Vec<(str, u64)> = []
+    for i in c.all(k, name) { if c.pad_look(c.nodes[i].kids[0]).is_some() { let id = c.s(i, 0); if met.insert(id.clone()) { order.push((id, i)) } } }
+    order.sort()
+    for x in order { out.push((x.0.clone(), c.pad_look(c.nodes[x.1].kids[0]) ?? continue)) }
+    out
+}
+
+/// Gives a land a shape. How far its middle is off comes back.
+fn CadLook.shape(l: CadLook, mut to: Land) -> i64 fails { Broken } {
+    let size = cad_size(l.size, 600000)
+    let long = pt(size + cad_size(l.left, 0) + cad_size(l.right, 0), size)
+    let off = (l.left / 2 - l.right / 2) * 10
+    let whole = pt(size, size)
+    match l.kind {
+        0 | 2 => { to.look = Look.Circle; to.size = whole; off = 0 }
+        1 => { to.look = Look.Cut; to.size = long; to.cuts = 5; to.ratio = 0.5; to.chamfer = 0.0 }
+        3 => { let side = (size.to_f64() * std.f64.sqrt(2.0)).to_i64(); to.look = Look.Box; to.chamfer = 0.5; to.size = pt(side, side) }
+        4 => { to.look = Look.Oval; to.size = long }
+        5 => { to.look = Look.Cut; to.cuts = 15; to.chamfer = 0.25; to.size = whole; off = 0 }
+        6 => { to.look = Look.Box; to.size = long }
+        7 => {
+            // KiCad makes a share of the radius by the size the pad had before.
+            let least = std.num.min(to.size.x, to.size.y)
+            if least > 0 { to.ratio = cad_size(l.more, 0).to_f64() / least.to_f64() }
+            to.look = Look.Soft
+            to.size = long
+        }
+        _ => { to.look = Look.Box; to.size = whole; off = 0 }
+    }
+    to.size = pt(std.num.max(to.size.x, 0), std.num.max(to.size.y, 0))
+    off
+}
+
+/// What a pad of a part or a board says of itself.
+struct CadPad { code: str, side: str, turn: i64, name: str, at: kicad_plot.P }
+
+/// A pad, `at` in the part's own coordinates.
+fn CadBoard.pad(mut o: CadBoard, q: CadPad) -> Pad fails { Broken } {
+    let k = o.pads.lookup(q.code) ?? fail broken("")
+    let title = o.c.s(k, 1)
+    let base = CadLook {}
+    for i in o.c.nodes[k].kids { if o.c.pad_look(i) is .Some(l) { base = l } }
+    let through = q.side != "TOP" && q.side != "BOTTOM"
+    let on = if q.side == "BOTTOM" { layers_of([B_CU, B_PASTE, B_MASK]) } else if q.side == "TOP" { layers_of([F_CU, F_PASTE, F_MASK]) } else { layers_of(copper_of(o.b.copper)).either(layers_of([F_MASK, B_MASK, F_PASTE, B_PASTE])) }
+    let (mask, paste) = (0i64, 0i64)
+    let others: Vec<(i64, CadLook)> = []
+    for x in o.c.other_looks(k, "PADREASSIGN")? {
+        let to = o.to.lookup(x.0) ?? -1
+        if x.1.size == 0 { if to >= 0 { on.cut(to) }; continue }
+        let more = if x.1.size != -1 && base.size != -1 { (x.1.size - base.size) * 10 / 2 } else { 0 }
+        if to == F_MASK || to == B_MASK { if size_of(mask) < size_of(more) { mask = more } }
+        else if to == F_PASTE || to == B_PASTE { if size_of(paste) < size_of(more) { paste = more } }
+        else if is_copper(to) { let i = 0u64; while i < others.len() && others[i].0 != to { i += 1 }; if i < others.len() { others[i].1 = x.1 } else { others.push((to, x.1)) } }
+    }
+    let hole = o.c.number(k, "DRILL", -1)
+    if base.size == 0 {
+        if hole == -1 && through { on = layers_of([F_MASK]) }
+        base.size = 1
+    }
+    let first = Land { layer: F_CU, look: Look.Circle, size: pt(1524000, 1524000), offset: pt(0, 0), spoke: .Some(45.0) }
+    let off = pt(base.shape(mut first)?, 0)
+    let all: Vec<Land> = [first]
+    let order: Vec<(i64, u64)> = []
+    for i in 0..others.len() { order.push((others[i].0, i)) }
+    order.sort()
+    for x in order {
+        let l = all[0].clone()
+        l.layer = x.0
+        let own = others[x.1].1.shape(mut l)?
+        l.offset = pt(off.x - own, 0)
+        if x.0 == F_CU { all[0] = l } else { all.push(l) }
+    }
+    let (gap, spoke) = (o.c.number(k, "CLEARANCE", -1), o.c.number(k, "RELIEFWIDTH", -1))
+    for i in 0..all.len() {
+        if gap != -1 { all[i].gap = .Some(gap * 10) }
+        if spoke != -1 { all[i].bridge = .Some(spoke * 10) }
+    }
+    let p = Pad { name: q.name.clone(), net: 0, at: pt(0, 0), angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: on, mode: if others.is_empty() { 0 } else { 2 }, lands: all, mask: .Some(mask), paste: .Some(paste), share: .Some(0.0) }
+    let away = pt(0, 0)
+    if hole != -1 {
+        p.drill = pt(hole * 10, hole * 10)
+        let slot = o.c.number(k, "DRILLLENGTH", -1)
+        if slot != -1 { p.slot = true; p.drill.x += slot * 10 }
+        away = pt(-o.c.number(k, "DRILLXOFFSET", 0) * 10, o.c.number(k, "DRILLYOFFSET", 0) * 10)
+        // KiCad takes the name from a pad when it becomes one without copper in its hole.
+        for d in o.c.all(k, "DRILL") { p.mount = if o.c.has(d, "NONPLATED") { Mount.Bare } else if p.mount == Mount.Bare { Mount.Bare } else { Mount.Plated } }
+        if p.mount == Mount.Bare { p.name = "" }
+        if p.mount == Mount.Plated { p.layers = p.layers.either(ALL_COPPER) }
+    }
+    let turn = o.c.number(k, "DRILLORIENTATION", 0)
+    if turn != 0 {
+        if on.both(ALL_COPPER).count() == 0 { fail broken("") }
+        let shapes: Vec<kicad_plot.PolySet> = []
+        let inside = true
+        for l in p.lands {
+            // Cut corners are drawn by other rules there.
+            if l.look == Look.Cut { fail broken("") }
+            let area = p.area(l.layer, FINE)
+            if area.polys.len() != 1 { fail broken("") }
+            area.place(0.0, minus(off, away))
+            for i in 0..area.polys[0].len() { for j in 0..area.polys[0][i].len() { area.polys[0][i][j] = kicad_plot.spin_about(area.polys[0][i][j], pt(0, 0), 180.0 - o.turn(turn)) } }
+            if !set_holds(area, pt(0, 0)) { inside = false }
+            shapes.push(area)
+        }
+        if inside {
+            for i in 0..p.lands.len() {
+                p.lands[i].look = Look.Custom
+                p.lands[i].anchor_box = true
+                p.lands[i].size = pt(4, 4)
+                p.lands[i].offset = pt(0, 0)
+                p.lands[i].parts = [Drawn { form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, rings: [ring_of(shapes[i].polys[0][0])] }]
+            }
+            off = pt(0, 0)
+        } else {
+            turn = 0
+            away = pt(0, 0)
+            if o.told.insert("pad ${q.code}") { o.b.tell(2, "The CADSTAR pad definition '$title' has import errors: \n - The CADSTAR pad definition '$title' has the hole shape outside the pad shape. The hole has been moved to the center of the pad.") }
+        }
+    } else { for i in 0..p.lands.len() { p.lands[i].offset = plus(p.lands[i].offset, away) } }
+    let way = turned(o.turn(q.turn) + o.turn(base.turn))
+    p.at = minus(minus(q.at, kicad_plot.spin_about(off, pt(0, 0), way)), kicad_plot.spin_about(away, pt(0, 0), way))
+    p.angle = turned(way + o.turn(turn))
+    p
+}
+
+/// What the file says of a pad of a symbol.
+fn CadBoard.pad_said(o: CadBoard, k: u64, home: kicad_plot.P) -> CadPad fails { Broken } {
+    let own = o.c.said(k, "PADIDENTIFIER")
+    let name = if own.is_empty() { "${o.c.n(k, 0)}" } else { own }
+    CadPad { code: o.c.s(k, 2), side: o.c.s(k, 3), turn: o.c.number(k, "ORIENT", 0), name: if o.c.has(k, "PCBONLYPAD") { "" } else { name }, at: minus(o.at_node(o.c.last(k, "PT") ?? fail broken("")), home) }
+}
+
+/// A rule area, for the board or a part.
+fn CadBoard.rule_area(mut o: CadBoard, k: u64, layer: str, name: str, tracks: bool, vias: bool, parts: bool) -> Zone fails { Broken } {
+    let z = o.zone_of(o.c.shape_in(k) ?? fail broken(""), 0)?
+    z.layers = if o.on_many(layer) { o.layer_set(layer)? } else { layers_of([o.layer(layer)?]) }
+    z.rule = true
+    z.clear = 0
+    z.name = name.clone()
+    z.no_tracks = tracks
+    z.no_pour = tracks
+    z.no_vias = vias
+    z.no_parts = parts
+    z
+}
+
+/// What an area may not have in it.
+fn Cadstar.uses(c: Cadstar, k: u64) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in c.all(k, "USAGE") { for w in c.nodes[i].words { out.insert(w.clone()) } }
+    out
+}
+
+fn CadBoard.read_areas(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "AREA") {
+        let (name, uses) = (o.c.s(x.1, 2), o.c.uses(x.1))
+        if !uses.contains("NO_VIAS") && !uses.contains("NO_TRACKS") && !uses.contains("KEEPOUT") && !uses.contains("ROUTING") {
+            o.b.tell(2, "The CADSTAR area '$name' does not have a KiCad equivalent. Pure Placement areas are not supported.")
+            continue
+        }
+        let z = o.rule_area(x.1, o.c.s(x.1, 4), name, uses.contains("NO_TRACKS"), uses.contains("NO_VIAS"), uses.contains("KEEPOUT"))?
+        o.b.zones.push(z)
+        if uses.contains("PLACEMENT") { o.b.tell(1, "The CADSTAR area '$name' is marked as a placement area in CADSTAR. Placement areas are not supported in KiCad. Only the supported elements for the area were imported.") }
+    }
+}
+
+fn CadBoard.read_library(mut o: CadBoard) fails { Broken } {
+    let all: Vec<(str, u64)> = o.symbols.clone()
+    for x in all {
+        let k = x.1
+        let (figures, texts) = (o.c.by_id([k], "FIGURE"), o.c.by_id([k], "TEXT"))
+        let first = if !figures.is_empty() { o.c.s(figures[0].1, 2) } else if !texts.is_empty() { o.c.s(texts[0].1, 3) } else { "" }
+        if !first.is_empty() && o.kind(first) == "NOLAYER" { continue }
+        o.kind_of.insert(x.0.clone(), o.library.len())
+        let part = o.library_part(k)?
+        o.b.known.push(part.foot.clone())
+        o.library.push(part)
+    }
+}
+
+fn CadBoard.library_part(mut o: CadBoard, k: u64) -> CadPart fails { Broken } {
+    let home = o.at_node(o.c.last(k, "PT") ?? fail broken(""))
+    let title = o.c.part_name(k)
+    let m = CadMove { by: pt(-home.x, -home.y), about: pt(0, 0) }
+    let own = CadPlace { part: true }
+    o.making = []
+    for f in o.c.by_id([k], "FIGURE") {
+        for layer in o.layer_set(o.c.s(f.1, 2))?.list() { o.draw_shape(o.c.shape_in(f.1) ?? fail broken(""), layer, o.width_of(o.c.s(f.1, 1))?, o.pen_of(o.c.s(f.1, 1))?, own, m)? }
+    }
+    let foot = blank_foot(easy_name(title), pt(0, 0), F_FAB)
+    for a in o.c.by_id([k], "COMPAREA") {
+        let uses = o.c.uses(a.1)
+        if !uses.contains("NO_TRACKS") && !uses.contains("NO_VIAS") {
+            o.b.tell(2, "The CADSTAR area '${a.0}' in library component '$title' does not have a KiCad equivalent. The area is neither a via nor route keepout area. The area was not imported.")
+            continue
+        }
+        // KiCad leaves them where the library has them, however far the part is from there.
+        foot.zones.push(o.rule_area(a.1, o.c.s(a.1, 3), a.0, uses.contains("NO_TRACKS"), uses.contains("NO_VIAS"), false)?)
+    }
+    let pads = o.c.by_number(k, "PAD")
+    for p in pads { foot.pads.push(o.pad(o.pad_said(p.1, home)?)?) }
+    let extra: Vec<(i64, u64)> = []
+    for c in o.c.all(k, "COMPCOPPER") {
+        let code = o.coppers.lookup(o.c.s(c, 0)) ?? fail broken("")
+        let (shape, width) = (o.c.shape_in(c) ?? fail broken(""), cad_size(o.c.n(code, 2), 200000))
+        let left = o.layer_set(o.c.s(c, 1))?
+        let metal = left.both(ALL_COPPER)
+        let mates: Vec<i64> = []
+        for a in o.c.all(c, "ASSOCPIN") { for i in 0..o.c.nodes[a].words.len() { mates.push(o.c.n(a, i)) } }
+        if !mates.is_empty() && metal.count() > 0 && o.c.nodes[shape].name == "SOLID" {
+            let chief = mates[0]
+            for id in mates { if !o.c.has(node_of(pads, id) ?? fail broken(""), "PCBONLYPAD") { chief = id; break } }
+            let from = node_of(pads, chief) ?? fail broken("")
+            let look = CadLook {}
+            for i in o.c.nodes[o.pads.lookup(o.c.s(from, 2)) ?? fail broken("")].kids { if o.c.pad_look(i) is .Some(l) { look = l } }
+            let at = minus(o.at_node(o.c.last(from, "PT") ?? fail broken("")), home)
+            let area = o.shape_area(shape, width, CadMove { by: pt(-home.x - at.x, -home.y - at.y), about: pt(0, 0) })?
+            if area.polys.any({ p => p.len() > 1 }) { area = area.fractured() }
+            let size = std.num.max(cad_size(look.size, 600000), 1)
+            let l = Land { layer: F_CU, look: Look.Custom, size: pt(size, size), offset: pt(0, 0), spoke: .Some(45.0) }
+            for p in area.polys { l.parts.push(Drawn { form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, rings: [ring_of(p[0])] }) }
+            let own_name = o.c.said(from, "PADIDENTIFIER")
+            let name = if own_name.is_empty() { "$chief" } else { own_name }
+            for id in mates { if id < 1 || id > foot.pads.len().to_i64() { fail broken("") }; foot.pads[(id - 1).to_u64()].name = name.clone() }
+            foot.pads.push(Pad { name, net: 0, at, angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: metal, mode: 0, lands: [l] })
+            extra.push((chief, foot.pads.len()))
+            left = left.less(metal)
+        }
+        for layer in left.list() { o.draw_shape(shape, layer, width, 0, own, m)? }
+    }
+    foot.drawn = std.mem.take(mut o.making)
+    foot.reference.text = "REF**"
+    foot.value.text = foot.name.clone()
+    if foot.drawn.is_empty() && foot.pads.is_empty() && foot.zones.is_empty() { fail broken("") }
+    let r = foot.extent(pt(0, 0))
+    let x = r.x0 - 200000 + (r.x1 - r.x0 + 400000) / 2
+    foot.reference.at = pt(x, r.y0 - 200000 - 635000)
+    foot.value.at = pt(x, r.y1 + 200000 + 635000)
+    for w in ["Datasheet", "Description"] { foot.more.push((w.clone(), hidden_field("", F_FAB, 0.0))) }
+    if o.c.s(k, 1).starts_with("STARPOINTNF") {
+        let names = ""
+        for i in 0..foot.pads.len() {
+            if !names.is_empty() { names.push(",") }
+            names.push(foot.pads[i].name.replace("\\", "\\\\").replace(",", "\\,"))
+            if i > 0 && foot.pads[i].mount != Mount.Smd { foot.pads[i].mount = Mount.Smd; foot.pads[i].drill = pt(0, 0); foot.pads[i].slot = false; let metal = foot.pads[i].layers.both(ALL_COPPER); if metal.count() > 1 { foot.pads[i].layers = foot.pads[i].layers.less(metal); foot.pads[i].layers.put(if metal.has(B_CU) { B_CU } else { metal.list()[0] }) } }
+        }
+        foot.ties.push(names)
+    }
+    CadPart { foot, node: k, pads, extra }
+}
+
+const CAD_SPOTS: [(str, str); 6] = [("PART_NAME", "__PART_NAME__"), ("COMP_NAME", "__COMPONENT_NAME__"), ("COMP_NAME2", "__COMPONENT_NAME_2__"), ("SYMBOL_NAME", "__SYMBOL_NAME__"), ("LINK_ORIGIN", "__LINK_ORIGIN__"), ("SIGNALNAME_ORIGIN", "__SIGNALNAME_ORIGIN__")]
+
+/// The attributes a part shows, each with its place, in KiCad's order.
+fn CadBoard.shown(o: CadBoard, k: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for a in o.c.by_id([k], "ATTR") { if o.c.last(a.1, "ATTRLOC") is .Some(at) { out.push((a.0.clone(), at)) } }
+    let met: Set<str> = Set.new()
+    let more: Vec<(str, u64)> = []
+    for t in o.c.all(k, "TEXTLOC") {
+        let id = ""
+        for s in CAD_SPOTS { if s.0 == o.c.s(t, 0) { id = s.1.clone() } }
+        if id.is_empty() { if o.c.first(t, "ATTRREF") is .Some(r) { id = o.c.s(r, 0) } }
+        if met.insert(id.clone()) { more.push((id, t)) }
+    }
+    more.sort()
+    for x in more { out.push(x.clone()) }
+    out
+}
+
+fn CadBoard.read_components(mut o: CadBoard) fails { Broken } {
+    for x in o.c.by_id(o.layout, "COMP") {
+        let k = x.1
+        if o.c.last(k, "VCOMPMASTER") is .Some(v) { if !o.c.s(v, 1).is_empty() && o.c.s(v, 0) != x.0 { continue } }
+        let kind = o.kind_of.lookup(o.c.s(k, 3)) ?? fail broken(o.lost("Unable to find component '${o.c.s(k, 1)}' in the library (Symdef ID: '${o.c.s(k, 3)}')"))
+        let f = o.library[kind].foot.clone()
+        // What a copy of a pad says in KiCad.
+        for i in 0..f.pads.len() { for l in 0..f.pads[i].lands.len() { f.pads[i].lands[l].join = .Some(-1) } }
+        o.name_pads(mut f, o.c.s(k, 2))?
+        for e in o.c.by_number(k, "PADEXCEPTION") {
+            let node = node_of(o.library[kind].pads, e.0) ?? fail broken("")
+            let home = o.at_node(o.c.last(o.library[kind].node, "PT") ?? fail broken(""))
+            let q = o.pad_said(node, home)?
+            let code = o.c.said(e.1, "PADCODEREF")
+            if !code.is_empty() { q.code = code }
+            if o.c.has(e.1, "ORIENT") { q.turn = o.c.number(e.1, "ORIENT", 0) }
+            if o.c.has(e.1, "SIDE") { q.side = o.c.said(e.1, "SIDE") }
+            if e.0 < 1 || e.0 > f.pads.len().to_i64() { fail broken("") }
+            let i = (e.0 - 1).to_u64()
+            let name = f.pads[i].name.clone()
+            f.pads[i] = o.pad(q)?
+            f.pads[i].name = name
+        }
+        f.value.text = ""
+        f.reference.text = o.c.s(k, 1)
+        f.at = o.at_node(o.c.first(k, "PT") ?? fail broken(""))
+        f.angle = to_half(o.turn(o.c.number(k, "ORIENT", 0)))
+        let back = o.c.has(k, "MIRROR")
+        if back { f.angle = to_half(-f.angle) }
+        for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + f.angle) }
+        f.reference.angle = f.angle
+        f.value.angle = f.angle
+        for i in 0..f.more.len() { f.more[i].1.angle = f.angle }
+        if back { f.other_way(o.b.copper) }
+        for a in o.shown(k) { o.show(mut f, k, a.0, a.1)? }
+        let part = o.c.s(k, 2)
+        if !part.is_empty() && part != "NO_PART" {
+            let p = o.parts.lookup(part) ?? fail broken("")
+            f.about = o.c.said(p, "PARTDEFINITION")
+        }
+        o.placed.insert(x.0.clone(), o.b.foots.len())
+        o.b.foots.push(f)
+    }
+}
+
+/// Turns a part over whose angles are the board's already.
+fn Foot.other_way(mut f: Foot, copper: i64) {
+    let before = f.angle
+    f.angle = to_half(180.0 - f.angle)
+    f.back = true
+    for i in 0..f.drawn.len() { let layer = other_side(f.drawn[i].layer, copper); f.drawn[i] = f.drawn[i].over(); f.drawn[i].layer = layer }
+    for i in 0..f.pads.len() {
+        f.pads[i].flip(copper)
+        f.pads[i].at.y = -f.pads[i].at.y
+        f.pads[i].angle = turned(f.angle - (f.pads[i].angle - before))
+    }
+    for i in 0..f.zones.len() {
+        f.zones[i].layers = f.zones[i].layers.over_on(copper)
+        for r in 0..f.zones[i].rings.len() { let way: Vec<kicad_plot.P> = []; for n in f.zones[i].rings[r].nodes { way.push(pt(n.p.x, -n.p.y)) }; f.zones[i].rings[r] = ring_of(way) }
+    }
+    f.reference.flip(copper)
+    f.value.flip(copper)
+    for i in 0..f.more.len() { f.more[i].1.flip(copper) }
+}
+
+/// Gives the pads the names the part has for its pins.
+fn CadBoard.name_pads(o: CadBoard, mut f: Foot, part: str) fails { Broken } {
+    let k = o.parts.lookup(part) ?? return
+    let pins: Vec<(i64, u64)> = []
+    let defs = o.c.all(k, "PARTDEFINITION")
+    if defs.len() > 1 { fail broken("") }
+    if defs.len() == 1 { pins = o.c.by_number(defs[0], "PARTDEFINITIONPIN") }
+    let old: Vec<str> = []
+    for p in f.pads { old.push(p.name.clone()) }
+    let done: Set<u64> = Set.new()
+    for p in pins {
+        let id = o.c.said(p.1, "PINIDENTIFIER")
+        let name = o.c.said(p.1, "PINNAME")
+        if name.is_empty() { name = id.clone() }
+        if name.is_empty() { name = "${p.0}" }
+        let to: Vec<u64> = []
+        if !id.is_empty() { for i in 0..old.len() { if old[i] == id { to.push(i) } } }
+        if to.is_empty() && pins.len() == old.len() {
+            if p.0 < 1 || p.0 > old.len().to_i64() { fail broken("") }
+            to.push((p.0 - 1).to_u64())
+        }
+        for i in to { if done.insert(i) { f.pads[i].name = name.clone() } }
+    }
+}
+
+/// Shows an attribute at its place.
+fn CadBoard.show(mut o: CadBoard, mut f: Foot, k: u64, id: str, at: u64) fails { Broken } {
+    let w = plain_words("", o.layer(o.c.s(at, if o.c.nodes[at].name == "ATTRLOC" { 1 } else { 2 }))?, o.at_node(o.c.last(at, "PT") ?? fail broken("")), 0, 0)
+    let inner = o.c.nodes[at].name == "ATTRLOC"
+    if id != "__COMPONENT_NAME__" {
+        w.hidden = true
+        w.text = if id == "__COMPONENT_NAME_2__" && !inner { "$${REFERENCE}" } else if id == "__PART_NAME__" && !inner { o.c.s(o.parts.lookup(o.c.s(k, 2)) ?? fail broken(""), 1) } else {
+            let v: Option<u64> = .None
+            for a in o.c.by_id([k], "ATTR") { if a.0 == id { v = .Some(a.1) } }
+            if v is .Some(a) { o.c.s(a, 1) } else { "" }
+        }
+    } else { w.text = f.reference.text.clone() }
+    w.mirror = o.c.has(at, "MIRROR")
+    w.angle = o.turn(o.c.number(at, "ORIENT", 0))
+    if w.mirror { w.angle = -w.angle }
+    w.free = true
+    o.look(mut w, o.c.s(at, if inner { 0 } else { 1 }))?
+    if o.c.aligned(at, mut w)? && inner && !w.text.is_empty() {
+        // Moving a text, KiCad starts from where its place in the part comes to on the board.
+        w.at = f.outside(f.seen_from(w.at))
+        w.by_first_line()
+    }
+    w.at = f.seen_from(w.at)
+    w.angle = turned(w.angle)
+    if id == "__COMPONENT_NAME__" { f.reference = w; return }
+    let value = id == "__PART_NAME__"
+    if !value && id != "__COMPONENT_NAME_2__" { value = if o.titles.lookup(id) is .Some(t) { o.c.s(t, 1) == "Value" } else { false }; if value && !f.value.text.is_empty() { fail broken("") } }
+    if value && f.value.text.is_empty() { f.value = w } else { f.more.push((id.clone(), w)) }
+}

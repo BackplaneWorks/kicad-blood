@@ -785,10 +785,121 @@ fn no_console(cmd: &mut Command) {
     let _ = cmd;
 }
 
-fn ngspice_command() -> Command {
-    let mut cmd = Command::new("ngspice");
+/// Locate the `ngspice` executable matching `pkg/eeschema/src/sim_run.blood:78-107`:
+/// 1. `KICAD_NGSPICE` env var (exact path; fails cleanly if set to a missing file)
+/// 2. App-relative bundled locations (`<exe_dir>`, `ngspice`, `ngspice/bin`,
+///    `../Resources/ngspice/bin`, `../lib/ngspice/bin`, `../libexec`)
+/// 3. `PATH` and standard platform install directories (`ngspice_con.exe` before `ngspice.exe`
+///    on Windows).
+pub fn find_ngspice() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().ok();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| !d.as_os_str().is_empty()).collect())
+        .unwrap_or_default();
+    let env_override = std::env::var_os("KICAD_NGSPICE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let win_roots: Vec<PathBuf> = if cfg!(windows) {
+        ["ProgramFiles", "ProgramFiles(x86)", "SystemDrive"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    find_ngspice_with(
+        env_override.as_deref(),
+        exe.as_deref(),
+        &path_dirs,
+        &win_roots,
+        cfg!(windows),
+    )
+}
+
+fn find_ngspice_with(
+    env_override: Option<&Path>,
+    current_exe: Option<&Path>,
+    path_dirs: &[PathBuf],
+    win_roots: &[PathBuf],
+    is_windows: bool,
+) -> Result<PathBuf, String> {
+    if let Some(p) = env_override {
+        if p.is_file() {
+            return Ok(std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.to_path_buf()));
+        }
+        return Err(format!(
+            "KICAD_NGSPICE points to a missing file: {}. Install ngspice or update KICAD_NGSPICE.",
+            p.display()
+        ));
+    }
+
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if let Some(here) = current_exe.and_then(Path::parent) {
+        for rel in [
+            "",
+            "ngspice",
+            "ngspice/bin",
+            "../Resources/ngspice/bin",
+            "../lib/ngspice/bin",
+            "../libexec",
+        ] {
+            folders.push(if rel.is_empty() {
+                here.to_path_buf()
+            } else {
+                here.join(rel)
+            });
+        }
+    }
+    folders.extend(path_dirs.iter().cloned());
+    if is_windows {
+        for root in win_roots {
+            for sub in [
+                "Spice64/bin",
+                "Spice64_dll/bin",
+                "ngspice/bin",
+                "msys64/ucrt64/bin",
+                "msys64/mingw64/bin",
+            ] {
+                folders.push(root.join(sub));
+            }
+        }
+    } else {
+        for std_dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+            "/snap/bin",
+        ] {
+            folders.push(PathBuf::from(std_dir));
+        }
+    }
+
+    let names: &[&str] = if is_windows {
+        &["ngspice_con.exe", "ngspice.exe"]
+    } else {
+        &["ngspice"]
+    };
+    for name in names {
+        for folder in &folders {
+            let cand = folder.join(name);
+            if cand.is_file() {
+                return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
+            }
+        }
+    }
+    Err("ngspice not found. Install ngspice or set KICAD_NGSPICE to the ngspice executable path.".into())
+}
+
+fn ngspice_command() -> Result<Command, String> {
+    let bin = find_ngspice()?;
+    let mut cmd = Command::new(bin);
     no_console(&mut cmd);
-    cmd
+    Ok(cmd)
 }
 
 fn spice_temp_base() -> PathBuf {
@@ -1454,7 +1565,8 @@ impl SpiceSimState {
     }
 
     pub(super) fn check_ngspice() -> bool {
-        ngspice_command().arg("--version").output().is_ok_and(|out| out.status.success())
+        ngspice_command()
+            .is_ok_and(|mut cmd| cmd.arg("--version").output().is_ok_and(|out| out.status.success()))
     }
 
     pub(super) fn checked(&mut self, ready: bool) {
@@ -1686,7 +1798,7 @@ pub fn run_ngspice_in(deck: &str, project_dir: Option<&Path>) -> Result<SpiceRun
     std::fs::write(&deck_path, deck)
         .map_err(|e| format!("Cannot write SPICE deck {}: {e}", deck_path.display()))?;
 
-    let mut cmd = ngspice_command();
+    let mut cmd = ngspice_command()?;
     if let Some(dir) = project_dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
@@ -2029,7 +2141,9 @@ pub fn render_spice_sim_dialog(
                                 })
                                 .child(match state.probe {
                                     SpiceProbe::Ready => "ngspice ready",
-                                    SpiceProbe::Unavailable => "ngspice unavailable on PATH",
+                                    SpiceProbe::Unavailable => {
+                                        "ngspice not found — install ngspice or set KICAD_NGSPICE"
+                                    }
                                     _ => "Checking ngspice…",
                                 }),
                         )
@@ -2392,5 +2506,59 @@ printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
         )
         .unwrap();
         assert!(deck.contains("LIVE_SCRATCH"), "expected live scratch marker: {deck}");
+    }
+
+    #[test]
+    fn find_ngspice_honors_override_app_bundle_and_windows_console_priority() {
+        let tmp = tempfile::Builder::new()
+            .prefix("kicad-ngspice-lookup-")
+            .tempdir_in(spice_temp_base())
+            .unwrap();
+        let app_dir = tmp.path().join("App.app/Contents/MacOS");
+        let mac_res = tmp.path().join("App.app/Contents/Resources/ngspice/bin");
+        let path_dir = tmp.path().join("sysbin");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&mac_res).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let fake_exe = app_dir.join("kicad-blood");
+        let mac_ngspice = mac_res.join("ngspice");
+        let path_ngspice = path_dir.join("ngspice");
+        let custom_ngspice = tmp.path().join("custom-ngspice");
+        std::fs::write(&mac_ngspice, "").unwrap();
+        std::fs::write(&path_ngspice, "").unwrap();
+        std::fs::write(&custom_ngspice, "").unwrap();
+
+        // 1. KICAD_NGSPICE wins over bundle and PATH
+        assert_eq!(
+            find_ngspice_with(Some(&custom_ngspice), Some(&fake_exe), &[path_dir.clone()], &[], false)
+                .unwrap(),
+            custom_ngspice
+        );
+
+        // 2. Missing KICAD_NGSPICE refuses fallback instead of silently picking another binary
+        let missing = tmp.path().join("does-not-exist");
+        let err = find_ngspice_with(Some(&missing), Some(&fake_exe), &[path_dir.clone()], &[], false)
+            .unwrap_err();
+        assert!(err.contains("KICAD_NGSPICE"), "expected KICAD_NGSPICE guidance: {err}");
+
+        // 3. macOS app-relative ../Resources/ngspice/bin/ngspice beats PATH
+        assert_eq!(
+            find_ngspice_with(None, Some(&fake_exe), &[path_dir.clone()], &[], false).unwrap(),
+            mac_ngspice
+        );
+
+        // 4. Windows prefers ngspice_con.exe over ngspice.exe
+        let win_bin = tmp.path().join("winapp/ngspice/bin");
+        std::fs::create_dir_all(&win_bin).unwrap();
+        let win_exe = tmp.path().join("winapp/kicad-blood.exe");
+        let win_gui = win_bin.join("ngspice.exe");
+        let win_con = win_bin.join("ngspice_con.exe");
+        std::fs::write(&win_gui, "").unwrap();
+        std::fs::write(&win_con, "").unwrap();
+        assert_eq!(
+            find_ngspice_with(None, Some(&win_exe), &[], &[], true).unwrap(),
+            win_con
+        );
     }
 }

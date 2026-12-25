@@ -358,9 +358,9 @@ impl OlderVersion {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.message = match answer {
-                    Ok(Ok(Some(p))) => Some(match std::fs::write(&p, text) {
+                    Ok(Ok(Some(p))) => Some(match write_report(&p, &text) {
                         Ok(()) => (false, format!("Report saved to {}", p.display())),
-                        Err(e) => (true, format!("Cannot write {}: {e}", p.display())),
+                        Err(e) => (true, e),
                     }),
                     Ok(Ok(None)) => return,
                     _ => Some((true, "No file chooser is available".into())),
@@ -487,6 +487,17 @@ impl Render for OlderVersion {
     }
 }
 
+/// Only ever makes a new file: the chooser also offers the designs in the folder.
+fn write_report(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let shown = path.display();
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{shown} already exists. Choose another name for the report"),
+        _ => format!("Cannot write {shown}: {e}"),
+    })?;
+    file.write_all(text.as_bytes()).map_err(|e| format!("Cannot write {shown}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +545,17 @@ mod tests {
         let args = |write| board.args(Path::new("r"), write).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert_eq!(args(false), "pcb downgrade a.kicad_pcb --target 9.0 --drop-approximations --dry-run --report r");
         assert!(args(true).contains("--force -o ") && !args(true).contains("--dry-run"));
+    }
+
+    #[test]
+    fn a_report_never_goes_over_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, new) = (dir.path().join("a.kicad_pcb"), dir.path().join("report.txt"));
+        std::fs::write(&board, "design").unwrap();
+        assert!(write_report(&board, "report").unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), "design");
+        write_report(&new, "report").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "report");
+        assert!(write_report(&new, "again").is_err());
     }
 }

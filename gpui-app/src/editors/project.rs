@@ -20,6 +20,7 @@ pub enum FileKind {
     Board,
     MultiBoardSchematic,
     MultiBoardAssembly,
+    Gerber,
     SymbolLibrary,
     Footprint,
     /// A folder of footprints or of unpacked symbols; it opens in the tree, not in an editor.
@@ -36,6 +37,7 @@ impl FileKind {
             Self::Board => Some(Icon::Pcb),
             Self::MultiBoardSchematic => Some(Icon::Hierarchy),
             Self::MultiBoardAssembly => Some(Icon::View3d),
+            Self::Gerber => Some(Icon::Plot),
             Self::SymbolLibrary => Some(Icon::SymbolEditor),
             Self::Footprint => Some(Icon::FootprintEditor),
             Self::Library => Some(Icon::Folder),
@@ -68,6 +70,19 @@ fn sorted(dir: &Path, extension: &str) -> Vec<PathBuf> {
     files
 }
 
+fn sorted_gerbers(dir: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let mut files: Vec<_> = files
+        .filter(|p| p.is_file() && super::gerbview::is_gerber_file(p))
+        .collect();
+    files.sort_by(|a, b| {
+        let ja = a.extension().is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
+        let jb = b.extension().is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
+        jb.cmp(&ja).then_with(|| a.cmp(b))
+    });
+    files
+}
+
 fn stem(p: &Path) -> String {
     p.file_stem().unwrap_or_default().to_string_lossy().into()
 }
@@ -94,49 +109,65 @@ pub fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
 }
 
 impl Project {
-    /// Reads a project from its `.kicad_pro`, or from any design file (including `.kicad_mbsch`/`.kicad_mbasm`) or folder holding one.
+    /// Reads a project from its `.kicad_pro`, or from any design file (including `.kicad_mbsch`/`.kicad_mbasm`/Gerbers) or folder holding one.
     pub fn load(path: &Path) -> Result<Self, String> {
         let is_mb = path
             .extension()
             .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
-        let file = if path.extension().is_some_and(|e| e == "kicad_pro") {
-            path.to_path_buf()
+        let is_gerb = super::gerbview::is_gerber_file(path);
+        let (file, dir) = if path.extension().is_some_and(|e| e == "kicad_pro") {
+            let d = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            (path.to_path_buf(), d)
         } else {
             let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
             let twin = dir.join(format!("{}.kicad_pro", stem(path)));
             let mut found = if twin.is_file() { vec![twin] } else { sorted(dir, "kicad_pro") };
             match found.len() {
-                1 => found.remove(0),
+                1 => {
+                    let f = found.remove(0);
+                    let d = f.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    (f, d)
+                }
                 0 => {
-                    if is_mb && path.is_file() {
-                        path.to_path_buf()
+                    if (is_mb || is_gerb) && path.is_file() {
+                        (path.to_path_buf(), dir.to_path_buf())
                     } else {
                         let mb: Vec<_> = sorted(dir, "kicad_mbsch")
                             .into_iter()
                             .chain(sorted(dir, "kicad_mbasm"))
                             .collect();
                         if mb.len() == 1 {
-                            mb[0].clone()
+                            (mb[0].clone(), dir.to_path_buf())
                         } else if mb.len() > 1 {
-                            mb.iter()
+                            let f = mb
+                                .iter()
                                 .find(|p| p.extension().is_some_and(|e| e == "kicad_mbsch"))
                                 .cloned()
-                                .unwrap_or_else(|| mb[0].clone())
+                                .unwrap_or_else(|| mb[0].clone());
+                            (f, dir.to_path_buf())
                         } else {
-                            return Err(format!("{} holds no KiCad project", dir.display()));
+                            let has_gerbs = !sorted_gerbers(dir).is_empty()
+                                || !sorted_gerbers(&dir.join("mfg/gerbers")).is_empty()
+                                || !sorted_gerbers(&dir.join("gerbers")).is_empty();
+                            if has_gerbs {
+                                (dir.to_path_buf(), dir.to_path_buf())
+                            } else {
+                                return Err(format!("{} holds no KiCad project", dir.display()));
+                            }
                         }
                     }
                 }
                 n => return Err(format!("{} holds {n} projects, open one of them", dir.display())),
             }
         };
-        if !file.is_file() {
+        if !file.exists() {
             return Err(format!("{} does not exist", file.display()));
         }
-        let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         let standalone_mb = file
             .extension()
             .is_some_and(|e| e == "kicad_mbsch" || e == "kicad_mbasm");
+        let standalone_gerb = file.is_dir() || super::gerbview::is_gerber_file(&file);
+        let standalone = standalone_mb || standalone_gerb;
         let mut entries = Vec::new();
         let section = |entries: &mut Vec<Entry>, label: &str| {
             entries.push(Entry {
@@ -195,7 +226,7 @@ impl Project {
         }
 
         let mut seen = BTreeSet::new();
-        if !standalone_mb {
+        if !standalone {
             section(&mut entries, "Schematic");
             let root = file.with_extension("kicad_sch");
             entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
@@ -226,6 +257,20 @@ impl Project {
         if !loose.is_empty() {
             section(&mut entries, "Not in this schematic");
             entries.extend(loose.into_iter().map(|p| entry(FileKind::Schematic, stem(&p), file_name(&p), p, 1)));
+        }
+
+        let mut gerbers: Vec<(PathBuf, String)> = Vec::new();
+        for (sub, prefix) in [(dir.clone(), ""), (dir.join("mfg/gerbers"), "mfg/gerbers/"), (dir.join("gerbers"), "gerbers/")] {
+            for p in sorted_gerbers(&sub) {
+                let note = format!("{prefix}{}", file_name(&p));
+                gerbers.push((p, note));
+            }
+        }
+        if !gerbers.is_empty() {
+            section(&mut entries, "Gerbers");
+            for (p, note) in gerbers {
+                entries.push(entry(FileKind::Gerber, stem(&p), note, p, 1));
+            }
         }
 
         for (label, tables, extension, folder) in [
@@ -951,5 +996,54 @@ mod tests {
         assert!(p.entries.iter().any(|e| e.kind == FileKind::Schematic && e.depth == 2 && !e.missing));
         assert!(p.entries.iter().any(|e| e.kind == FileKind::Board && e.depth == 2 && !e.missing));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn project_manager_discovers_gerbers_in_project_and_standalone_folder() {
+        let d = dir("gerbers");
+        std::fs::create_dir_all(d.join("mfg/gerbers")).unwrap();
+        std::fs::write(d.join("amp.kicad_pro"), "{}").unwrap();
+        std::fs::write(d.join("mfg/gerbers/amp.gbrjob"), "{}").unwrap();
+        std::fs::write(d.join("mfg/gerbers/amp-F_Cu.gbr"), "M02*\n").unwrap();
+        let p = Project::load(&d.join("amp.kicad_pro")).unwrap();
+        let gerbs: Vec<_> = p
+            .entries
+            .iter()
+            .filter(|e| e.kind == FileKind::Gerber)
+            .map(|e| e.note.as_str())
+            .collect();
+        assert_eq!(gerbs, ["mfg/gerbers/amp.gbrjob", "mfg/gerbers/amp-F_Cu.gbr"]);
+
+        let s = dir("gerbers-only");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("top.gbr"), "M02*\n").unwrap();
+        std::fs::write(s.join("holes.drl"), "M30\n").unwrap();
+        let sp = Project::load(&s.join("top.gbr")).unwrap();
+        assert_eq!(
+            sp.entries.iter().filter(|e| e.kind == FileKind::Gerber).count(),
+            2
+        );
+
+        // Standalone directory with Gerbers only in mfg/gerbers/ and gerbers/ keeps root dir for F5 reload.
+        let sub = dir("gerbers-sub");
+        std::fs::create_dir_all(sub.join("mfg/gerbers")).unwrap();
+        std::fs::create_dir_all(sub.join("gerbers")).unwrap();
+        std::fs::write(sub.join("mfg/gerbers/top.gbr"), "M02*\n").unwrap();
+        std::fs::write(sub.join("gerbers/holes.drl"), "M30\n").unwrap();
+        let sub_p = Project::load(&sub).unwrap();
+        assert_eq!(sub_p.file, sub);
+        let sub_gerbs: Vec<_> = sub_p
+            .entries
+            .iter()
+            .filter(|e| e.kind == FileKind::Gerber)
+            .map(|e| e.note.as_str())
+            .collect();
+        assert_eq!(sub_gerbs, ["mfg/gerbers/top.gbr", "gerbers/holes.drl"]);
+        let reloaded = Project::load(&sub_p.file).unwrap();
+        assert_eq!(reloaded.entries.len(), sub_p.entries.len());
+
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&s).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
     }
 }

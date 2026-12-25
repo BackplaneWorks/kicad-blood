@@ -552,3 +552,136 @@ fn shaped(change: &Change) -> String {
         Change::Plane { layer, .. } => format!("Added a plane on {layer}. It is not approved yet"),
     }
 }
+
+/// Keep the request order for layer choice and the reply. The canvas uses a set.
+#[derive(Default)]
+struct PlanPick {
+    selected: Vec<String>,
+    missing: Vec<String>,
+    layer: Option<String>,
+    bounds: Option<[f64; 4]>,
+    width: f64,
+}
+
+impl PlanPick {
+    /// PLAN_TOOL::zoomTo includes the widest corridor, then one third of the span and 2 mm.
+    fn frame(&self) -> Option<[f64; 4]> {
+        let [x, y, r, b] = self.bounds?;
+        let margin = self.width + ((r - x).max(b - y) + 2. * self.width) / 3. + 2.;
+        Some([x - margin, y - margin, r + margin, b + margin])
+    }
+}
+
+fn resolve_pick(plan: &crate::plan::Plan, ids: Vec<String>, copper: impl Fn(&str) -> bool) -> Result<PlanPick, String> {
+    let mut picked = PlanPick::default();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !plan.has(&id) {
+            picked.missing.push(id);
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if picked.layer.is_none() {
+            picked.layer = plan.layer_of(&id).filter(|l| copper(l)).map(str::to_owned);
+        }
+        if let Some([l, t, r, b]) = plan.bounds(&id) {
+            // Plan::bounds includes the half-width on each side of a corridor.
+            let width = plan.corridors.iter().find(|c| c.id == id).map_or(0., |c| c.width);
+            picked.width = picked.width.max(width);
+            let half = width / 2.;
+            let [l, t, r, b] = [l + half, t + half, r - half, b - half];
+            let [x, y, u, v] = picked.bounds.unwrap_or([l, t, r, b]);
+            picked.bounds = Some([x.min(l), y.min(t), u.max(r), v.max(b)]);
+        }
+        picked.selected.push(id);
+    }
+    if picked.selected.is_empty() {
+        return Err(if picked.missing.is_empty() { "no ids given".into() }
+            else { format!("no plan item has these ids: {}", picked.missing.join(", ")) });
+    }
+    Ok(picked)
+}
+
+impl KicadBloodPane {
+    pub(super) fn route_plan(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let Some(path) = request.document.as_deref() else {
+            return request.reply_err("Name the open board");
+        };
+        let matches = |p: &Self| p.sheets.get(&EditorMode::Pcb).is_some_and(|s| is_file(s.doc.path(), Path::new(path)));
+        let local = matches(self);
+        if !local || self.mode() != EditorMode::Pcb {
+            let peers = self.other_panes();
+            let visible = peers.iter().find(|p| p.read(cx).mode() == EditorMode::Pcb && matches(p.read(cx)));
+            if let Some(peer) = visible.or_else(|| peers.iter().find(|p| !local && matches(p.read(cx)))) {
+                return peer.update(cx, |pane, cx| pane.answer_plan(request, cx));
+            }
+        }
+        if !local {
+            return request.reply_err("Board is no longer open");
+        }
+        self.answer_plan(request, cx);
+    }
+
+    fn answer_plan(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { cmd, params } = &request.command else { unreachable!() };
+        match self.plan_request(cmd, params, cx) {
+            Ok(value) => request.reply_ok(value),
+            Err(e) => request.reply_err(e),
+        }
+    }
+
+    fn plan_request(&mut self, cmd: &str, params: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
+        if cmd == "plan.view_state" {
+            return Ok(json!({"in_plan_view": self.mode() == EditorMode::Pcb && self.ui.plan.is_open && self.ui.plan.alone}));
+        }
+        if self.plan_hand.is_some() {
+            return Err("Plan tool busy".into());
+        }
+        let ids = serde_json::from_value(params["ids"].clone()).map_err(|_| "Expected plan item ids")?;
+        let backdrop = u32::from(self.theme.canvas_bg()) >> 8;
+        let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board")?;
+        let view = sheet.read_plan(self.ui.plan.view.as_ref(), false, true, backdrop)?.ok_or("No routing plan")?;
+        let pick = resolve_pick(&view.plan, ids, |name| sheet.layers.iter().any(|l| l.copper && l.name == name))?;
+        if params["zoom"] == true && let Some(frame) = pick.frame() {
+            sheet.view.fit(frame);
+        }
+        if let Some(layer) = pick.layer {
+            sheet.tools.layer = layer;
+        }
+        let active = sheet.tools.layer.clone();
+        if self.mode() != EditorMode::Pcb {
+            self.enter(EditorMode::Pcb, cx);
+        }
+        self.ui.layers.active_layer = active.clone();
+        self.ui.plan.is_open = true;
+        self.ui.plan.alone = true;
+        self.ui.plan.view = Some(view);
+        self.pick_plan(pick.selected.iter().cloned().collect(), None);
+        self.watch_plan(cx);
+        cx.notify();
+        Ok(json!({"selected":pick.selected,"missing":pick.missing,"active_layer":active,"in_plan_view":true}))
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::resolve_pick;
+
+    #[test]
+    fn plan_request_keeps_order_and_fits_the_whole_selection() {
+        let p = crate::plan::Plan::parse(crate::plan::tests::SAMPLE).unwrap();
+        let ids = ["n-1","wrong","s-1","c-1","s-1","p-1"].map(String::from);
+        let choice = resolve_pick(&p, ids.into(), |_| true).unwrap();
+        assert_eq!(choice.selected, ["n-1","s-1","c-1","p-1"]);
+        assert_eq!(choice.missing, ["wrong"]);
+        assert_eq!(choice.layer.as_deref(), Some("In4.Cu"));
+        let second = resolve_pick(&p, vec!["s-1".into(), "c-1".into()], |name| name == "F.Cu").unwrap();
+        assert_eq!(second.layer.as_deref(), Some("F.Cu"));
+        assert_eq!(choice.bounds, Some([0.,-5.,20.,20.]));
+        let margin = 2.4 + 29.8 / 3. + 2.;
+        assert_eq!(choice.frame(), Some([-margin, -5. - margin, 20. + margin, 20. + margin]));
+        assert!(resolve_pick(&p, vec!["g-1".into()], |_| true).is_err());
+    }
+}

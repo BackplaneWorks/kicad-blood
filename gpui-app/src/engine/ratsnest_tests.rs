@@ -123,3 +123,32 @@ fn vias_are_picked_before_their_tracks() {
     assert!(covered > 0 && tracks > 0);
     eprintln!("fill: picks: {vias} vias, {covered} with tracks on them, {tracks} tracks picked beside theirs");
 }
+
+/// What is drawn over a point is told as the engine tells it, without its look at the pours.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn tracks_and_vias_cover_what_the_engine_says() {
+    let mut doc = super::super::open_doc(Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    doc.refresh().unwrap();
+    let scene = doc.scene.clone().unwrap();
+    let copper: Vec<usize> = (0..doc.items.len()).filter(|&i| matches!(doc.items[i].kind, KB_ITEM_TRACK | KB_ITEM_VIA)).collect();
+    let (mut over, mut beside, mut slowest) = (0, 0, std::time::Duration::ZERO);
+    for (n, &i) in copper.iter().step_by((copper.len() / 300).max(1)).enumerate() {
+        let t = doc.items[i];
+        let (turn, off) = (n as f64 * 2.4, [0.05, 0.1, 0.2, 0.4][n % 4]);
+        let at = [mm(t.at_x) + off * turn.cos(), mm(t.at_y) + off * turn.sin()].map(|v| (v * 1e6).round() / 1e6);
+        let began = std::time::Instant::now();
+        let near = doc.hits(at, 0.5).unwrap();
+        slowest = slowest.max(began.elapsed());
+        let under = doc.hits(at, 0.).unwrap();
+        let near: Vec<u32> = near.into_iter().filter(|k| copper.binary_search(&(*k as usize)).is_ok()).collect();
+        let covering = doc.covering(&near, at, &scene).unwrap();
+        for k in near {
+            let ours = covering.contains(&k);
+            assert_eq!(ours, under.contains(&k), "{at:?} {:?}", doc.items[k as usize]);
+            if ours { over += 1 } else { beside += 1 }
+        }
+    }
+    assert!(over > 20 && beside > 20);
+    eprintln!("fill: {over} over the point, {beside} beside it, slowest hit test {slowest:?}");
+}

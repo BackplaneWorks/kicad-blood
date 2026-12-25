@@ -985,6 +985,8 @@ pub struct KicadBloodPane {
     told: Vec<(PathBuf, (u64, u64))>,
     seen_tree: u64,
     hover: Option<u64>,
+    /// Where the pointer went since the last picture, to be looked up once for the next.
+    hover_at: Option<XY>,
     /// What the other panes light up.
     probed: (tabs::Shown, Option<u64>),
     probe_from: Option<EntityId>,
@@ -1293,6 +1295,7 @@ impl KicadBloodPane {
             told: vec![],
             seen_tree: 0,
             hover: None,
+            hover_at: None,
             probed: Default::default(),
             probe_from: None,
             probe_clear: None,
@@ -2536,36 +2539,75 @@ impl KicadBloodPane {
         let mode = match format {
             // The exporter reads one schematic file, so only the board has every sheet's parts.
             BomCsv if !self.sheets.contains_key(&EditorMode::Pcb) => EditorMode::Schematic,
-            Pdf | Svg if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
+            Pdf | Svg | Dxf if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
             _ => EditorMode::Pcb,
         };
         let started = (|| {
+            let root_sch = if mode == EditorMode::Schematic {
+                self.schematic_root_path()
+            } else {
+                None
+            };
+            let hierarchy_files: Vec<PathBuf> = if mode == EditorMode::Schematic {
+                self.hierarchy
+                    .tree
+                    .as_ref()
+                    .map(|t| t.nodes.iter().map(|n| n.file.clone()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tree_has_subsheets = self
+                .hierarchy
+                .tree
+                .as_ref()
+                .is_some_and(|t| t.nodes.len() > 1);
             let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             if sheet.doc.dirty() {
                 return Err("Save before exporting".to_string());
             }
-            if mode == EditorMode::Schematic && sheet.doc.text()?.contains("\"Sheetfile\"") {
-                return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
-            }
             let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
-            let path = sheet.doc.path().to_owned();
-            let dir = path.parent().unwrap_or(Path::new(".")).join(dir);
+            let path = if mode == EditorMode::Schematic {
+                root_sch.unwrap_or_else(|| sheet.doc.path().to_owned())
+            } else {
+                sheet.doc.path().to_owned()
+            };
+            if mode == EditorMode::Schematic {
+                let target_set: std::collections::HashSet<PathBuf> = if hierarchy_files.is_empty() {
+                    std::iter::once(path.clone())
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect()
+                } else {
+                    hierarchy_files
+                        .into_iter()
+                        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                        .collect()
+                };
+                let has_dirty_sheet = crate::engine::unsaved_files().into_iter().any(|p| {
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    target_set.contains(&canon)
+                });
+                if has_dirty_sheet {
+                    return Err("Save all open schematic sheets before exporting".to_string());
+                }
+                let has_subsheets = tree_has_subsheets
+                    || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
+                if format != Dxf && has_subsheets {
+                    return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
+                }
+            }
+            let rel_dir = if dir.as_os_str().is_empty() {
+                PathBuf::from(format.default_subdir())
+            } else {
+                dir
+            };
+            let dir = path.parent().unwrap_or(Path::new(".")).join(rel_dir);
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let domain = if mode == EditorMode::Pcb { "pcb" } else { "sch" };
-            let (verb, file) = match format {
-                Gerbers => ("gerbers", None),
-                ExcellonDrill => ("drill", None),
-                BomCsv => ("bom", Some("csv")),
-                PositionCpl => ("pos", Some("csv")),
-                Pdf => ("pdf", Some("pdf")),
-                Svg => ("svg", if domain == "pcb" { Some("svg") } else { None }),
-                Step3d => ("step", Some("step")),
-                Render3dPng => ("render", Some("png")),
-            };
-            let out = file.map_or(dir.clone(), |e| dir.join(format!("{stem}.{e}")));
-            Ok((path, dir, out, domain, verb, layers))
+            let (verb, out, is_dir_output) = export_output_target(format, domain, &stem, &dir);
+            Ok((path, dir, out, domain, verb, layers, is_dir_output))
         })();
-        let (path, dir, out, domain, verb, layers) = match started {
+        let (path, dir, out, domain, verb, layers, is_dir_output) = match started {
             Ok(v) => v,
             Err(e) => {
                 self.ui.export_dialog.last_status = Some(e.clone());
@@ -2593,19 +2635,25 @@ impl KicadBloodPane {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
+            let extra: Vec<&str> = if verb == "gerbers" {
+                // Left to itself it writes outer copper only.
+                vec!["--layers", &layers]
+            } else if domain == "pcb" && verb == "dxf" {
+                vec!["--mode-single", "--layers", &layers]
+            } else {
+                vec![]
+            };
             let run = cmd
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
-                // Left to itself it writes outer copper only.
-                .args(if verb == "gerbers" { vec!["--layers", &layers] } else { vec![] })
+                .args(extra)
                 .arg(&path)
+                .env("BLOOD_KICAD_NO_BRIDGE", "1")
                 .output()
                 .map_err(|e| format!("{}: {e}", cli.display()))?;
             // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
             let said = String::from_utf8_lossy(&run.stderr);
-            let written = std::fs::metadata(&out).is_ok_and(|m| {
-                m.is_dir() || m.modified().is_ok_and(|at| at >= began)
-            });
+            let written = fresh_export_written(&out, is_dir_output, began);
             if run.status.success() && !said.contains("exited with status") && written {
                 Ok(())
             } else {
@@ -3947,6 +3995,9 @@ impl KicadBloodPane {
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
+            return self.route_plan(request, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
@@ -4495,7 +4546,14 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
         "file.export_bom" => return export(ui::ExportFormat::BomCsv),
         "file.export_pos" => return export(ui::ExportFormat::PositionCpl),
+        "file.export_ipc2581" => return export(ui::ExportFormat::Ipc2581),
+        "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
+        "file.export_gencad" => return export(ui::ExportFormat::GenCad),
+        "file.export_dxf" => return export(ui::ExportFormat::Dxf),
         "file.export_step" => return export(ui::ExportFormat::Step3d),
+        "file.export_vrml" => return export(ui::ExportFormat::Vrml),
+        "file.export_glb" => return export(ui::ExportFormat::Glb),
+        "file.export_brep" => return export(ui::ExportFormat::Brep),
         "edit.undo" => Command::Undo,
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
@@ -4699,6 +4757,65 @@ fn fabrication_layers<'a>(layers: impl Iterator<Item = (&'a str, bool)>) -> Stri
     layers.filter(|(name, copper)| *copper || made(name)).map(|l| l.0).collect::<Vec<_>>().join(",")
 }
 
+fn export_output_target(
+    format: ui::ExportFormat,
+    domain: &str,
+    stem: &str,
+    dir: &Path,
+) -> (&'static str, PathBuf, bool) {
+    use ui::ExportFormat::*;
+    match format {
+        Gerbers => ("gerbers", dir.to_path_buf(), true),
+        ExcellonDrill => ("drill", dir.to_path_buf(), true),
+        BomCsv => ("bom", dir.join(format!("{stem}.csv")), false),
+        PositionCpl => ("pos", dir.join(format!("{stem}.pos")), false),
+        Ipc2581 => ("ipc2581", dir.join(format!("{stem}.xml")), false),
+        IpcD356 => ("ipcd356", dir.join(format!("{stem}.d356")), false),
+        GenCad => ("gencad", dir.join(format!("{stem}.cad")), false),
+        Pdf => (
+            "pdf",
+            if domain == "pcb" {
+                dir.join(format!("{stem}-pcb.pdf"))
+            } else {
+                dir.join(format!("{stem}.pdf"))
+            },
+            false,
+        ),
+        Svg => {
+            if domain == "pcb" {
+                ("svg", dir.join(format!("{stem}-pcb.svg")), false)
+            } else {
+                ("svg", dir.to_path_buf(), true)
+            }
+        }
+        Dxf => {
+            if domain == "pcb" {
+                ("dxf", dir.join(format!("{stem}-pcb.dxf")), false)
+            } else {
+                ("dxf", dir.to_path_buf(), true)
+            }
+        }
+        Step3d => ("step", dir.join(format!("{stem}.step")), false),
+        Vrml => ("vrml", dir.join(format!("{stem}.wrl")), false),
+        Glb => ("glb", dir.join(format!("{stem}.glb")), false),
+        Brep => ("brep", dir.join(format!("{stem}.brep")), false),
+        Render3dPng => ("render", dir.join(format!("{stem}.png")), false),
+    }
+}
+
+fn fresh_export_written(out: &Path, is_dir: bool, began: std::time::SystemTime) -> bool {
+    if !is_dir {
+        return std::fs::metadata(out)
+            .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|at| at >= began));
+    }
+    std::fs::read_dir(out).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|at| at >= began))
+        })
+    })
+}
+
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
     use ui::ExportFormat::*;
     Some(match name {
@@ -4706,9 +4823,16 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
         "drill" | "excellon" => ExcellonDrill,
         "bom" => BomCsv,
         "pos" => PositionCpl,
+        "ipc2581" | "ipc-2581" => Ipc2581,
+        "ipcd356" | "ipc-d-356" | "d356" => IpcD356,
+        "gencad" | "cad" => GenCad,
         "pdf" => Pdf,
         "svg" => Svg,
+        "dxf" => Dxf,
         "step" => Step3d,
+        "vrml" | "wrl" => Vrml,
+        "glb" | "gltf" => Glb,
+        "brep" => Brep,
         "render" | "png" => Render3dPng,
         _ => return None,
     })
@@ -5058,7 +5182,7 @@ impl KicadBloodPane {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let [x, y] = [e.position.x, e.position.y].map(|p| f32::from(p) as f64);
                 let inside = this.canvas_frame.get().is_some_and(|[l, t, w, h]| x >= l && y >= t && x < l + w && y < t + h);
-                if !inside && this.hover.take().is_some() {
+                if !inside && (this.hover_at.take().is_some() | this.hover.take().is_some()) {
                     cx.notify();
                 }
             }))
@@ -5936,6 +6060,44 @@ mod tests {
         assert_eq!(found_bundle, Some(bundled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_targets_avoid_collisions_and_require_fresh_directory_files() {
+        let out_dir = Path::new("/tmp/project/mfg/docs");
+        let (_, bom_out, bom_dir) = export_output_target(ui::ExportFormat::BomCsv, "pcb", "amp", out_dir);
+        let (_, pos_out, pos_dir) = export_output_target(ui::ExportFormat::PositionCpl, "pcb", "amp", out_dir);
+        assert!(!bom_dir && !pos_dir);
+        assert_ne!(bom_out, pos_out, "BOM and POS must not overwrite each other");
+        assert!(bom_out.ends_with("amp.csv"));
+        assert!(pos_out.ends_with("amp.pos"));
+
+        let (_, pcb_pdf, _) = export_output_target(ui::ExportFormat::Pdf, "pcb", "amp", out_dir);
+        let (_, sch_pdf, _) = export_output_target(ui::ExportFormat::Pdf, "sch", "amp", out_dir);
+        assert_ne!(pcb_pdf, sch_pdf, "PCB and Schematic PDFs must not collide");
+        assert!(pcb_pdf.ends_with("amp-pcb.pdf"));
+        assert!(sch_pdf.ends_with("amp.pdf"));
+
+        let (_, pcb_svg, pcb_svg_dir) = export_output_target(ui::ExportFormat::Svg, "pcb", "amp", out_dir);
+        let (_, sch_svg, sch_svg_dir) = export_output_target(ui::ExportFormat::Svg, "sch", "amp", out_dir);
+        assert!(!pcb_svg_dir && sch_svg_dir);
+        assert!(pcb_svg.ends_with("amp-pcb.svg"));
+        assert_eq!(sch_svg, out_dir);
+
+        let (_, pcb_dxf, pcb_dxf_dir) = export_output_target(ui::ExportFormat::Dxf, "pcb", "amp", out_dir);
+        let (_, sch_dxf, sch_dxf_dir) = export_output_target(ui::ExportFormat::Dxf, "sch", "amp", out_dir);
+        assert!(!pcb_dxf_dir && sch_dxf_dir);
+        assert!(pcb_dxf.ends_with("amp-pcb.dxf"));
+        assert_eq!(sch_dxf, out_dir);
+
+        let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
+        let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        assert!(
+            !fresh_export_written(tmp.path(), true, began),
+            "empty pre-created directory must not count as a successful export"
+        );
+        std::fs::write(tmp.path().join("amp.dxf"), "0\nEOF\n").unwrap();
+        assert!(fresh_export_written(tmp.path(), true, began));
     }
 }
 
