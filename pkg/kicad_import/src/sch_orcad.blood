@@ -450,12 +450,63 @@ fn OraState.apply_title_block(st: OraState, page: OraPage, mut sh: SchSheet) fai
     }
 }
 
-fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false) fails { Broken } {
-    let c = if color <= 0 || color == 47 { 40i64 } else { color }
+fn ora_overlay_props(mut eff: Map<str, str>, src: Map<str, str>, allow_empty: bool) {
+    let keys = src.keys()
+    for k in keys {
+        let v = src.lookup(k) ?? ""
+        let matched = ""
+        for ek in eff.keys() {
+            if ora_ieq(ek, k) { matched = ek.clone(); break }
+        }
+        if !matched.is_empty() {
+            let cur = eff.lookup(matched) ?? ""
+            if allow_empty || !v.is_empty() || cur.is_empty() {
+                eff.insert(matched, v)
+            }
+        } else {
+            eff.insert(k.clone(), v)
+        }
+    }
+}
+
+fn ora_format_f64_10(v: f64) -> str {
+    let scaled = nearest(v * 10000000000.0)
+    let neg = scaled < 0
+    let a = if neg { -scaled } else { scaled }
+    let whole = a / 10000000000
+    let frac = a % 10000000000
+    if frac == 0 { return if neg { "-$whole" } else { "$whole" } }
+    let fs = "$frac"
+    while fs.len() < 10 { fs = "0$fs" }
+    let end = fs.len()
+    while end > 0 && fs.byte(end - 1) == '0' { end -= 1 }
+    let trimmed_f = fs[0..end].clone()
+    if neg { "-$whole.$trimmed_f" } else { "$whole.$trimmed_f" }
+}
+
+fn ora_norm_newlines(s: str) -> str {
+    if !s.contains("\r") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < s.len() && s.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false) fails { Broken } {
+    let c = if color <= 0 || color >= 47 { 40i64 } else { color }
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, c, is_page_width)
     if prim.kind == 0 {
         for ch in prim.children {
-            ora_emit_page_prim(lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base)?
+            ora_emit_page_prim(lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx)?
         }
         return
     }
@@ -543,6 +594,7 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
     }
     if prim.kind == 8 {
         if prim.text.is_empty() { return }
+        let ptext = ora_norm_newlines(prim.text)
         let (sx0, sy0) = ora_text_size_xy(lib, prim.font_idx.to_i64(), false)
         let sx = nearest(sx0.to_f64() * scale_x)
         let sy = nearest(sy0.to_f64() * scale_y)
@@ -553,19 +605,44 @@ fn ora_emit_page_prim(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, 
         let face = ""
         let bold = false
         let italic = false
+        let src_h: i64 = 0
+        let src_w: i64 = 0
         if r > 0 && r.to_u64() <= lib.fonts.len() {
             let f = lib.fonts[r.to_u64() - 1]
             face = f.face.clone(); bold = f.bold; italic = f.italic
+            src_h = if f.height < 0 { -f.height } else { f.height }
+            src_w = if f.width < 0 { -f.width } else { f.width }
+        }
+        let multiline = ptext.contains("\n")
+        if is_page_gfx && prim.x2 > prim.x1 && prim.y2 > prim.y1 && !multiline {
+            let src_len_dbu = prim.x2 - prim.x1
+            let src_len = src_len_dbu * ORA_IU_PER_DBU
+            let ruler = eeschema.text_ruler.Ruler {}
+            let thick = if bold { nearest(sy.to_f64() / 5.0) } else { 1524i64 }
+            let rendered = ruler.box(ptext, eeschema.text_ruler.Look { w: sx, h: sy, thick, bold, italic, across: -1, down: -1 }, 0, 0).w
+            if src_len > 0 && rendered > 0 {
+                sx = nearest(sx.to_f64() * src_len.to_f64() / rendered.to_f64())
+            }
+        }
+        let ls_s = ""
+        if multiline && src_h > 0 && sy > 0 {
+            let src_interline = nearest(src_h.to_f64() * 25.4 / 96.0 * 10000.0)
+            let kicad_interline = nearest(sy.to_f64() * 1.68)
+            if kicad_interline > 0 {
+                let ratio = src_interline.to_f64() / kicad_interline.to_f64()
+                ls_s = " (line_spacing ${ora_format_f64_10(ratio)})"
+            }
         }
         let font = "(font"
         if !face.is_empty() { font.push(" (face ${quoted(face)})") }
         font.push(" (size ${ora_iu_mm(sy)} ${ora_iu_mm(sx)})")
+        if !ls_s.is_empty() { font.push(ls_s) }
         if bold { font.push(" (bold yes)") }
         if italic { font.push(" (italic yes)") }
         let (has_c, col_s) = ora_color_rgb(c)
         if has_c { font.push(" (color $col_s)") }
         font.push(")")
-        sh.ora_add("(text ${quoted(prim.text)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} 0) (effects $font (justify left top)))")?
+        sh.ora_add("(text ${quoted(ptext)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} 0) (effects $font (justify left top)))")?
     }
 }
 
@@ -591,27 +668,15 @@ fn OraState.place_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOccS
     if ref_s.is_empty() { ref_s = "?" }
 
     // Effective properties: library def -> package -> placed inst -> occurrence props
+    // Preserve existing key casing on case-insensitive match (matching KiCad effectiveProps).
     let eff: Map<str, str> = Map.new()
     if has_def {
         for k in sdef.props.keys() { eff.insert(k.clone(), sdef.props.lookup(k) ?? "") }
     }
     let (has_pkg, pkg) = st.package_for(inst)
-    if has_pkg {
-        for k in pkg.props.keys() {
-            let v = pkg.props.lookup(k) ?? ""
-            if !v.is_empty() { eff.insert(k.clone(), v) }
-        }
-    }
-    for k in inst.props.keys() {
-        let v = inst.props.lookup(k) ?? ""
-        if !v.is_empty() { eff.insert(k.clone(), v) }
-    }
-    if scope.part_props.lookup(inst.db_id) is .Some(op) {
-        for k in op.keys() {
-            let v = op.lookup(k) ?? ""
-            if !v.is_empty() { eff.insert(k.clone(), v) }
-        }
-    }
+    if has_pkg { ora_overlay_props(mut eff, pkg.props, false) }
+    ora_overlay_props(mut eff, inst.props, true)
+    if scope.part_props.lookup(inst.db_id) is .Some(op) { ora_overlay_props(mut eff, op, true) }
 
     let val_s = inst.value.clone()
     if val_s.is_empty() { val_s = eff.lookup("Value") ?? "" }
@@ -883,7 +948,7 @@ fn OraState.convert_page(mut st: OraState, page: OraPage, page_idx: u64, scope: 
     for gfx in page.graphics {
         if !gfx.has_nested { continue }
         for p in gfx.nested.primitives {
-            ora_emit_page_prim(st.lib, p, gfx.color.to_i64(), 0, 0, mut sh)?
+            ora_emit_page_prim(st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true)?
         }
     }
 
