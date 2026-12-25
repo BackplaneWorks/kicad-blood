@@ -393,6 +393,8 @@ fn blank_board() -> Sexpr {
 
 /// Sent when the person opens a file; the pane picks the editor by extension.
 pub struct Open(pub PathBuf);
+/// The project is wanted as a copy for an older KiCad.
+pub struct ExportOlder;
 
 pub struct ProjectManager {
     project: Option<Project>,
@@ -409,6 +411,7 @@ pub struct ProjectManager {
 }
 
 impl EventEmitter<Open> for ProjectManager {}
+impl EventEmitter<ExportOlder> for ProjectManager {}
 
 impl Focusable for ProjectManager {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -822,6 +825,12 @@ impl Render for ProjectManager {
                                         this.load(p.file.clone(), cx);
                                     }
                                 })),
+                        )
+                    })
+                    .when(has_project, |d| {
+                        d.child(
+                            button("export-older", Icon::Export, "For older KiCad", "Export a Copy for an Older KiCad Version", None)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ExportOlder))),
                         )
                     })
                     .child(

@@ -4,6 +4,7 @@ use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
+use super::older_version::{self, OlderVersion};
 use super::project::{self, ProjectManager};
 use super::rotation::Pressed;
 use super::schematic_dialogs::{
@@ -1060,6 +1061,8 @@ pub struct KicadBloodPane {
     variables: Option<text_variables::Variables>,
     sync_pins: Option<sync_pins::Sync>,
     printing: Option<print::Printing>,
+    /// The window for a copy for an older KiCad.
+    older: Option<Entity<OlderVersion>>,
     print_choice: print::Choice,
     /// The pages of the last preview, which its viewer may still read.
     print_preview: Option<tempfile::TempDir>,
@@ -1074,6 +1077,7 @@ pub struct KicadBloodPane {
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    spice_run_seq: u64,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
     placing: Option<origins::Origin>,
@@ -1245,6 +1249,11 @@ impl KicadBloodPane {
     ) -> Self {
         let project = cx.new(ProjectManager::new);
         cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
+        cx.subscribe(&project, |this, _, _: &project::ExportOlder, cx| {
+            let opened = this.open_older(cx);
+            this.say(opened);
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
         let (mut ipc, mut message) = (IpcBridge::in_process(), None);
@@ -1334,6 +1343,7 @@ impl KicadBloodPane {
             fields: None,
             assign: None,
             printing: None,
+            older: None,
             print_choice: Default::default(),
             print_preview: None,
             statistics: None,
@@ -1349,6 +1359,7 @@ impl KicadBloodPane {
             bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
+            spice_run_seq: 0,
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
@@ -2923,6 +2934,8 @@ impl KicadBloodPane {
         if self.spice_sim.is_open {
             if k.key == "escape" {
                 self.spice_sim.is_open = false;
+                self.spice_sim.running = false;
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
             }
             return;
@@ -3434,6 +3447,16 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
+                        let root = self.schematic_root_path();
+                        if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
+                            self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                            self.spice_sim.source_schematic = root;
+                            self.spice_sim.analysis_overridden = false;
+                            self.spice_sim.deck.clear();
+                            self.spice_sim.result = None;
+                            self.spice_sim.error = None;
+                            self.spice_sim.running = false;
+                        }
                         if self.spice_sim.open() {
                             let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
                             cx.spawn(async move |this, cx| {
@@ -3452,6 +3475,12 @@ impl KicadBloodPane {
                     Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::OlderVersion) => {
+                        let opened = self.open_older(cx);
                         self.say(opened);
                         cx.notify();
                         return;
@@ -3918,6 +3947,9 @@ impl KicadBloodPane {
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
+            return self.route_plan(request, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
@@ -4428,6 +4460,7 @@ enum Entry {
     PageSettings,
     Fields,
     Assign,
+    OlderVersion,
     Statistics,
     Bulk(bulk::Kind),
     Variables,
@@ -4454,6 +4487,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
+        "file.export_older" => return Some(OlderVersion),
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
         "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),
@@ -4722,6 +4756,7 @@ impl KicadBloodPane {
             || self.fields.is_some()
             || self.assign.is_some()
             || self.printing.is_some()
+            || self.older.is_some()
             || self.statistics.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
@@ -4731,6 +4766,9 @@ impl KicadBloodPane {
             || self.variables.is_some()
             || self.sync_pins.is_some()
             || self.board_setup.is_open;
+        if let Some(older) = self.older.as_ref().map(|o| o.focus_handle(cx)).filter(|o| !o.contains_focused(window, cx)) {
+            older.focus(window);
+        }
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
@@ -5072,6 +5110,7 @@ impl KicadBloodPane {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
+            .children(self.older.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
@@ -5091,6 +5130,35 @@ impl KicadBloodPane {
 }
 
 impl KicadBloodPane {
+    /// A copy of what is shown here, for people with an older KiCad.
+    fn open_older(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        use older_version::What;
+        let path = match self.mode() {
+            EditorMode::Project => self.project.read(cx).project().map(|p| p.file.clone()).filter(|p| What::of(p) == Some(What::Project)),
+            EditorMode::Schematic => self.schematic_root_path(),
+            EditorMode::Symbol => self.libraries.get(&EditorMode::Symbol).map(|l| l.read(cx).doc.path.clone()),
+            EditorMode::Footprint => self.libraries.get(&EditorMode::Footprint).and_then(|l| l.read(cx).doc.path.parent().map(Path::to_owned)),
+            mode => self.sheets.get(&mode).map(|s| s.doc.path().to_owned()),
+        };
+        let path = path.ok_or("Open a project, schematic, board or library first")?;
+        let what = What::of(&path).ok_or_else(|| format!("{} cannot be exported for an older KiCad", path.display()))?;
+        // The main pane knows of all that is open.
+        let main = self.group.main.upgrade().map_or(self.me.clone(), |p| p.downgrade());
+        let of = main.clone();
+        let unsaved = std::rc::Rc::new(move |cx: &mut App| of.update(cx, |p, cx| p.unsaved(cx)).unwrap_or_default());
+        let save = std::rc::Rc::new(move |cx: &mut App| main.update(cx, |p, cx| p.save_all(cx)).unwrap_or(Ok(())));
+        let theme = self.theme;
+        let view = cx.new(|cx| OlderVersion::new(what, path, theme, unsaved, save, cx));
+        cx.subscribe(&view, |this, _, _: &older_version::Close, cx| {
+            this.older = None;
+            this.refocus = true;
+            cx.notify();
+        })
+        .detach();
+        self.older = Some(view);
+        cx.notify();
+        Ok(())
+    }
     fn schematic_root_path(&self) -> Option<PathBuf> {
         self.hierarchy
             .tree
@@ -5375,6 +5443,9 @@ impl KicadBloodPane {
         for library in self.libraries.values() {
             library.update(cx, |l, cx| l.set_theme(theme, cx));
         }
+        if let Some(older) = &self.older {
+            older.update(cx, |o, cx| o.set_theme(theme, cx));
+        }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
             let peers = self.other_panes();
@@ -5516,6 +5587,34 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    fn collect_unsaved_schematic_sheets(&self, root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+        let Some(root_dir) = root.parent() else {
+            return Ok(Vec::new());
+        };
+        let canonical_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let mut out = Vec::new();
+        for p in crate::engine::unsaved_files() {
+            let is_sch = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"));
+            if !is_sch {
+                continue;
+            }
+            let in_project = p.starts_with(root_dir)
+                || std::fs::canonicalize(&p)
+                    .ok()
+                    .is_some_and(|c| c.starts_with(&canonical_root));
+            if !in_project {
+                continue;
+            }
+            let text = crate::engine::text_of(&p)
+                .map_err(|e| format!("Cannot read unsaved schematic {}: {e}", p.display()))?;
+            out.push((p, text));
+        }
+        Ok(out)
+    }
+
     fn handle_spice_action(
         &mut self,
         action: SpiceSimAction,
@@ -5525,10 +5624,16 @@ impl KicadBloodPane {
         match action {
             SpiceSimAction::Close => {
                 self.spice_sim.is_open = false;
+                self.spice_sim.running = false;
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
                 self.refocus = true;
             }
             SpiceSimAction::SetAnalysis(a) => {
                 self.spice_sim.set_analysis(a);
+                if self.spice_sim.running {
+                    self.spice_sim.running = false;
+                    self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                }
             }
             SpiceSimAction::ToggleTrace(idx) => {
                 if let Some(res) = self.spice_sim.result.as_mut() {
@@ -5538,11 +5643,73 @@ impl KicadBloodPane {
                 }
             }
             SpiceSimAction::RunSimulation => {
-                self.spice_sim.error = None;
-                match schematic_dialogs::run_ngspice(&self.spice_sim.deck) {
-                    Ok(res) => self.spice_sim.result = Some(res),
-                    Err(e) => self.spice_sim.error = Some(e),
+                let Some(root) = self.schematic_root_path() else {
+                    self.spice_sim.set_load_error(
+                        None,
+                        "Open a schematic first to run SPICE simulation.".into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                let unsaved = match self.collect_unsaved_schematic_sheets(&root) {
+                    Ok(sheets) => sheets,
+                    Err(err) => {
+                        self.spice_sim.set_load_error(Some(root), err);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let cli = find_blood_cli();
+                let same_root = self.spice_sim.source_schematic.as_deref() == Some(root.as_path());
+                if !same_root {
+                    self.spice_sim.analysis_overridden = false;
                 }
+                let mode_override = self.spice_sim.analysis_overridden.then_some(self.spice_sim.analysis);
+                let fallback_analysis = self.spice_sim.analysis;
+                self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+                let seq = self.spice_run_seq;
+                self.spice_sim.source_schematic = Some(root.clone());
+                self.spice_sim.running = true;
+                self.spice_sim.error = None;
+
+                let work = cx.background_executor().spawn(async move {
+                    let raw_deck = schematic_dialogs::export_schematic_spice_deck(
+                        &root,
+                        &unsaved,
+                        cli.as_deref(),
+                    )?;
+                    let (final_analysis, deck) = schematic_dialogs::prepare_schematic_deck(
+                        &raw_deck,
+                        mode_override,
+                        fallback_analysis,
+                    );
+                    let run_res = schematic_dialogs::run_ngspice_in(&deck, root.parent());
+                    Ok::<_, String>((root, final_analysis, deck, run_res))
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = work.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.spice_run_seq != seq {
+                            return;
+                        }
+                        match outcome {
+                            Ok((root, final_analysis, deck, run_res)) => {
+                                this.spice_sim.source_schematic = Some(root);
+                                this.spice_sim.analysis = final_analysis;
+                                this.spice_sim.deck = deck;
+                                this.spice_sim.set_run_result(run_res);
+                            }
+                            Err(err) => {
+                                this.spice_sim.set_load_error(
+                                    this.spice_sim.source_schematic.clone(),
+                                    err,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         cx.notify();

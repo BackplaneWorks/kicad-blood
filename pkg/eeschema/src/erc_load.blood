@@ -10,6 +10,8 @@ struct Src {
     /// New ids for lists whose uuid an earlier item already has.
     ids: Map<u64, str>
     version: u64
+    /// Whether to read how the fields are drawn.
+    looks: bool = false
 }
 
 /// An item's uuid, made unique within the file.
@@ -112,7 +114,7 @@ fn Src.flag(s: Src, list: u64, name: str, missing: bool) -> bool {
 }
 
 /// Millimetres as nm, on eeschema's 100 nm raster.
-priv fn coord(s: str) -> i64 {
+fn coord(s: str) -> i64 {
     let nm = eeschema.schematic.parse_mm_to_nm(s)
     let half: i64 = if nm < 0 { -50 } else { 50 }
     (nm + half) / 100 * 100
@@ -175,6 +177,8 @@ pub struct LibPart {
     pub power: u64 = 0
     pub pins: Vec<LibPin>
     pub boxes: Vec<LibBox> = []
+    /// The boxes with line widths, texts and pin marks, read only on sheets with rule areas.
+    pub extents: Vec<LibBox> = []
     pub units: u64 = 1
     pub unit_names: Map<u64, str>
     pub jumpers: bool = false
@@ -219,6 +223,8 @@ pub struct RawSymbol {
     /// flags above have both.
     pub own: [bool; 4] = [false, false, false, false]
     pub by_area: [bool; 4] = [false, false, false, false]
+    /// The rule areas around it, by their place in `Screen.rule_area_items`.
+    pub areas: Vec<u64> = []
     pub in_pos_files: bool = true
     /// The symbol's own flags where a variant changes it: not fitted, and left out of the BOM, the board, simulation and
     /// position files.
@@ -243,6 +249,10 @@ pub struct RawSheet {
     pub dnp: bool = false
     /// The flags that rule areas around it give, as for a symbol.
     pub by_area: [bool; 4] = [false, false, false, false]
+    /// The rule areas around it, by their place in `Screen.rule_area_items`.
+    pub areas: Vec<u64> = []
+    /// The width of its edge in nm, 0 for the usual one.
+    pub edge: i64 = 0
     pub fields: Vec<Field>
     pub pins: Vec<RawLabel>
     /// (parent path, page number)
@@ -256,6 +266,8 @@ pub struct RawLabel {
     pub shape: str
     pub at: Point
     pub fields: Vec<Field>
+    /// How a sheet pin is drawn, read only on sheets with rule areas.
+    pub look: Option<eeschema.text_ruler.Look> = .None
 }
 
 pub struct RawLine { pub id: str, pub bus: bool, pub a: Point, pub b: Point, pub stroke: str }
@@ -304,7 +316,32 @@ priv fn read_field(s: Src, i: u64) -> Field {
     // Of the fields only the value.
     if lower(s.arg(i, shift)) == "value" { text = s.barred(text) }
     let own: Option<str> = if s.child(i, GIVEN) is .Some(k) { .Some(s.arg(k, 0)) } else { .None }
-    Field { name: s.arg(i, shift), text, shown: "", at: s.at(i), hidden: shift == 1, own }
+    Field { name: s.arg(i, shift), text, shown: "", at: s.at(i), hidden: shift == 1, own, look: if s.looks { .Some(read_look(s, i)) } else { .None } }
+}
+
+fn read_look(s: Src, i: u64) -> eeschema.text_ruler.Look {
+    let out = eeschema.text_ruler.Look { hide: s.flag(i, "hide", false), named: s.flag(i, "show_name", false) }
+    if s.child(i, "at") is .Some(a) { out.angle = eeschema.schematic.parse_mm_to_nm(s.arg(a, 2)) / 1_000_000 }
+    let .Some(fx) = s.child(i, "effects") else { return out }
+    out.told = true
+    if s.flag(fx, "hide", false) { out.hide = true }
+    if s.child(fx, "font") is .Some(f) {
+        if s.child(f, "size") is .Some(z) { out.h = coord(s.arg(z, 0)) / 100; out.w = coord(s.arg(z, 1)) / 100 }
+        out.thick = coord(s.value(f, "thickness")) / 100
+        if s.child(f, "line_spacing").is_some() { out.spacing = std.num.parse_f64(s.value(f, "line_spacing")) catch { _ => 0.0 } }
+        out.bold = s.flag(f, "bold", false)
+        out.italic = s.flag(f, "italic", false)
+        // Until then the thickness in the file was that of the bold letters.
+        if out.bold && out.thick > 1 && s.version < 20260826 {
+            out.thick = std.f64.round(out.thick.to_f64() / 1.6).to_i64()
+            if out.thick < 2 { out.thick = 2 }
+        }
+    }
+    if s.child(fx, "justify") is .Some(j) {
+        out.across = if s.flag(j, "right", false) { 1 } else if s.flag(j, "left", false) { -1 } else { 0 }
+        out.down = if s.flag(j, "bottom", false) { 1 } else if s.flag(j, "top", false) { -1 } else { 0 }
+    }
+    out
 }
 
 priv fn read_fields(s: Src, list: u64) -> Vec<Field> {
@@ -389,6 +426,7 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         pin_maps: [], assoc_footprints: [],
         body: read_body(s, list),
     }
+    let ruler = eeschema.text_ruler.Ruler {}
     if s.child(list, "power") is .Some(p) {
         part.power = if s.arg(p, 0) == "local" { 2 } else { 1 }
     }
@@ -444,7 +482,10 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
             }
         }
         if s.is(i, "text") || s.is(i, "text_box") { part.texts.push(read_part_text(s, i)) }
-        if !s.is(i, "symbol") { continue }
+        if !s.is(i, "symbol") {
+            if s.looks { if s.extent(i, 0, 0, mut ruler) is .Some(b) { part.extents.push(b) } }
+            continue
+        }
         let words = s.arg(i, 0).split("_")
         let unit: u64 = 0
         let style: u64 = 0
@@ -455,6 +496,7 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         if unit > part.units { part.units = unit }
         if s.child(i, "unit_name") is .Some(n) { part.unit_names.insert(unit, s.arg(n, 0)) }
         for k in s.args(i) {
+            if s.looks { if s.extent(k, unit, style, mut ruler) is .Some(b) { part.extents.push(b) } }
             if s.is(k, "pin") {
                 let pin = read_lib_pin(s, k, unit, style)
                 let len = coord(s.value(k, "length"))
@@ -663,7 +705,7 @@ priv fn read_label(s: Src, i: u64, kind: Kind) -> RawLabel {
     }
     RawLabel {
         id: s.id(i), kind, text: s.barred(s.arg(i, 0)), shape: s.value(i, "shape"),
-        at: s.at(i), fields,
+        at: s.at(i), fields, look: if s.looks && kind == Kind.SheetPin { .Some(read_look(s, i)) } else { .None },
     }
 }
 
@@ -727,6 +769,7 @@ priv fn read_sheet(s: Src, list: u64) -> RawSheet {
         if f.name == "Sheetfile" || f.name == "Sheet file" { sh.file = f.text.clone() }
     }
     if s.child(list, "size") is .Some(z) { sh.size = s.point(z) }
+    if s.child(list, "stroke") is .Some(k) { sh.edge = coord(s.value(k, "width")) }
     sh.no_sim = s.flag(list, "exclude_from_sim", false)
     sh.in_bom = s.flag(list, "in_bom", true)
     sh.on_board = s.flag(list, "on_board", true)
@@ -759,7 +802,7 @@ fn Src.stroke(s: Src, list: u64) -> str {
     out
 }
 
-priv fn read_points(s: Src, list: u64) -> Vec<Point> {
+fn read_points(s: Src, list: u64) -> Vec<Point> {
     let out: Vec<Point> = []
     let .Some(pts) = s.child(list, "pts") else { return out }
     for i in s.args(pts) { if s.is(i, "xy") { out.push(s.point(i)) } }
@@ -774,6 +817,7 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
     let s = Src { text: text.clone(), nodes, ids: Map.new(), version: 0 }
     s.version = number_or(s.value(0, "version"), 0)
     s.renumber()
+    for i in s.args(0) { if s.is(i, "rule_area") { s.looks = true } }
     if !s.is(0, "kicad_sch") { fail BadSheet { file: file.clone(), at: 0 } }
     let out = Screen {
         file: file.clone(), id: s.value(0, "uuid"), version: number_or(s.value(0, "version"), 0),
@@ -870,67 +914,67 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
         }
     }
     name_missing(mut out)
-    apply_screen_rule_areas(mut out)
+    for y in 0..out.symbols.len() { out.symbols[y].own = [out.symbols[y].dnp, !out.symbols[y].in_bom, !out.symbols[y].on_board, out.symbols[y].no_sim] }
     out
 }
 
-priv fn apply_screen_rule_areas(mut sc: Screen) {
-    for k in 0..sc.symbols.len() { sc.symbols[k].own = [sc.symbols[k].dnp, !sc.symbols[k].in_bom, !sc.symbols[k].on_board, sc.symbols[k].no_sim] }
-    if sc.rule_area_items.is_empty() { return }
+priv fn area_outlines(sc: Screen) -> Vec<Vec<eeschema.schematic.Pt>> {
     let polys: Vec<Vec<eeschema.schematic.Pt>> = []
     for ra in sc.rule_area_items {
         let pts: Vec<eeschema.schematic.Pt> = []
         for p in ra.points { pts.push(eeschema.schematic.Pt { x: p.x, y: p.y }) }
         polys.push(move pts)
     }
-    for si in 0..sc.symbols.len() {
-        let y = sc.symbols[si]
-        let has = false
-        let x0 = y.at.x; let y0 = y.at.y; let x1 = y.at.x; let y1 = y.at.y
-        if sc.parts.get_view(y.part) is .Some(part) {
-            for b in part.boxes {
-                if (b.unit == 0 || y.unit == 0 || b.unit == y.unit)
-                    && (b.style == 0 || y.style == 0 || b.style == y.style) {
-                    for c in [Point { x: b.x0, y: b.y0 }, Point { x: b.x1, y: b.y0 }, Point { x: b.x1, y: b.y1 }, Point { x: b.x0, y: b.y1 }] {
-                        let p = y.place(c)
-                        if !has { x0 = p.x; y0 = p.y; x1 = p.x; y1 = p.y; has = true }
-                        else {
-                            if p.x < x0 { x0 = p.x }
-                            if p.y < y0 { y0 = p.y }
-                            if p.x > x1 { x1 = p.x }
-                            if p.y > y1 { y1 = p.y }
-                        }
-                    }
+    polys
+}
+
+/// The left upper and the right lower corner of the body of a symbol's unit with its pins.
+fn Screen.body_corners(sc: Screen, si: u64, unit: u64) -> (Point, Point) {
+    let y = sc.symbols[si]
+    let has = false
+    let a = y.at
+    let b = y.at
+    if sc.parts.get_view(y.part) is .Some(part) {
+        for q in part.extents {
+            if (q.unit == 0 || unit == 0 || q.unit == unit) && (q.style == 0 || y.style == 0 || q.style == y.style) {
+                for c in [Point { x: q.x0, y: q.y0 }, Point { x: q.x1, y: q.y1 }] {
+                    let p = y.place(c)
+                    if !has { a = p; b = p; has = true }
+                    else { a = Point { x: std.num.min(a.x, p.x), y: std.num.min(a.y, p.y) }; b = Point { x: std.num.max(b.x, p.x), y: std.num.max(b.y, p.y) } }
                 }
             }
         }
-        for ri in 0..sc.rule_area_items.len() {
-            if eeschema.schematic.poly_hits_rect(polys[ri], x0, y0, x1, y1) {
-                let ra = sc.rule_area_items[ri]
-                if ra.no_sim { sc.symbols[si].no_sim = true }
-                if !ra.in_bom { sc.symbols[si].in_bom = false }
-                if !ra.on_board { sc.symbols[si].on_board = false }
-                if ra.dnp { sc.symbols[si].dnp = true }
-                let says = [ra.dnp, !ra.in_bom, !ra.on_board, ra.no_sim]
-                for k in 0..4 { if says[k] { sc.symbols[si].by_area[k] = true } }
-            }
-        }
     }
-    for hi in 0..sc.sheets.len() {
-        let sh = sc.sheets[hi]
-        let x0 = sh.at.x; let y0 = sh.at.y
-        let x1 = sh.at.x + sh.size.x; let y1 = sh.at.y + sh.size.y
-        for ri in 0..sc.rule_area_items.len() {
-            if eeschema.schematic.poly_hits_rect(polys[ri], x0, y0, x1, y1) {
-                let ra = sc.rule_area_items[ri]
-                if ra.no_sim { sc.sheets[hi].no_sim = true }
-                if !ra.in_bom { sc.sheets[hi].in_bom = false }
-                if !ra.on_board { sc.sheets[hi].on_board = false }
-                if ra.dnp { sc.sheets[hi].dnp = true }
-                let says = [ra.dnp, !ra.in_bom, !ra.on_board, ra.no_sim]
-                for k in 0..4 { if says[k] { sc.sheets[hi].by_area[k] = true } }
-            }
-        }
+    (a, b)
+}
+
+/// Marks a symbol with what the rule areas its box touches leave out.
+fn Screen.areas_take(mut sc: Screen, polys: [Vec<eeschema.schematic.Pt>], si: u64, a: Point, b: Point) {
+    for ri in 0..sc.rule_area_items.len() {
+        if !eeschema.schematic.poly_hits_rect(polys[ri], a.x, a.y, b.x, b.y) { continue }
+        sc.symbols[si].areas.push(ri)
+        let ra = sc.rule_area_items[ri]
+        if ra.no_sim { sc.symbols[si].no_sim = true }
+        if !ra.in_bom { sc.symbols[si].in_bom = false }
+        if !ra.on_board { sc.symbols[si].on_board = false }
+        if ra.dnp { sc.symbols[si].dnp = true }
+        let says = [ra.dnp, !ra.in_bom, !ra.on_board, ra.no_sim]
+        for k in 0..4 { if says[k] { sc.symbols[si].by_area[k] = true } }
+    }
+}
+
+/// The same for a sheet symbol.
+fn Screen.areas_take_sheet(mut sc: Screen, polys: [Vec<eeschema.schematic.Pt>], hi: u64, a: Point, b: Point) {
+    for ri in 0..sc.rule_area_items.len() {
+        if !eeschema.schematic.poly_hits_rect(polys[ri], a.x, a.y, b.x, b.y) { continue }
+        sc.sheets[hi].areas.push(ri)
+        let ra = sc.rule_area_items[ri]
+        if ra.no_sim { sc.sheets[hi].no_sim = true }
+        if !ra.in_bom { sc.sheets[hi].in_bom = false }
+        if !ra.on_board { sc.sheets[hi].on_board = false }
+        if ra.dnp { sc.sheets[hi].dnp = true }
+        let says = [ra.dnp, !ra.in_bom, !ra.on_board, ra.no_sim]
+        for k in 0..4 { if says[k] { sc.sheets[hi].by_area[k] = true } }
     }
 }
 

@@ -23,6 +23,13 @@ cannot claim to be someone else. Claims, holds and undo in v1 and v2 share one d
 by side. `AtomicCommit` is refused whole when it touches an item the person holds. `UpdateItems` and `DeleteItems`
 wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
 
+## Open sheets
+
+The sheets of a design can be open at once, each file as one document however often the design uses it. Checks,
+netlists, connectivity, annotation, library updates, exports and the updates between board and schematic take the whole
+design from its root sheet, whichever sheet the request names, with every open sheet as it is now. What they change
+stays unsaved. A save, revert or question about unsaved changes covers all open sheets, or one named by its path.
+
 ## Not served
 
 - Footprints, zones, graphics, text, dimensions and groups as protobuf messages (`AS_UNIMPLEMENTED`). Their file text
@@ -30,9 +37,6 @@ wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
 - Selection, active layer and other editor state, as in `kicad-cli api-server`.
 - `plan.*`, `sim.*` and `embed.*` (`AS_UNHANDLED`).
 - Progress during a routing request. REQ/REP carries one reply, so the frames come back with the result.
-- Commands that read the saved files (`QueryStackupImpedance`, `SchGetHierarchy`, `SchQueryConnectivity`) answer
-  `AS_BUSY` while the open document has unsaved changes. `SchExportNetlist`, `SchRunErc` and `StartErcTask` work on the
-  whole design from its root sheet, with every open sheet as it is now.
 - Teardrops are not regenerated. Deleting a track drops the generated ones it touched, and undo brings them back.
   Moving or resizing a track leaves the old ones: refill in KiCad before fabrication.
 - `CommitRoute` keeps off every copper layer of a claimed area, also when the claim names one layer.

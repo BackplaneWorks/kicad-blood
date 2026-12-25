@@ -756,6 +756,8 @@ pub struct SpiceRunResult {
 pub struct SpiceSimState {
     pub is_open: bool,
     pub analysis: SpiceAnalysis,
+    /// True once the user explicitly clicked an analysis mode button for the current schematic.
+    pub analysis_overridden: bool,
     /// Root schematic file that `deck` was exported from (`None` until loaded).
     pub source_schematic: Option<PathBuf>,
     pub deck: String,
@@ -802,6 +804,7 @@ impl Default for SpiceSimState {
         Self {
             is_open: false,
             analysis: SpiceAnalysis::Transient,
+            analysis_overridden: false,
             source_schematic: None,
             deck: String::new(),
             running: false,
@@ -927,11 +930,14 @@ pub fn extract_spice_signals_and_sources(deck: &str) -> (Vec<String>, Vec<String
             }
         }
         match kind {
+            'k' => {
+                // Mutual inductance: K1 L1 L2 coupling (inductor names, not electrical nodes)
+            }
             'x' => {
-                // Subcircuit call: Xref n1 n2 ... model [param=val ...]
+                // Subcircuit call: Xref n1 n2 ... model [params: k=v ...] [k=v ...]
                 let end = tokens
                     .iter()
-                    .position(|t| t.contains('='))
+                    .position(|t| t.contains('=') || t.eq_ignore_ascii_case("params:"))
                     .unwrap_or(tokens.len())
                     .saturating_sub(1);
                 for &n in tokens.get(1..end).unwrap_or(&[]) {
@@ -943,7 +949,10 @@ pub fn extract_spice_signals_and_sources(deck: &str) -> (Vec<String>, Vec<String
                     push_node(n, &mut nodes, &mut seen_nodes);
                 }
             }
-            'm' | 'e' | 'f' | 'g' | 'h' | 's' | 'w' => {
+            // Four-terminal devices: M (MOSFET), E (VCVS), G (VCCS), S (V-switch).
+            // Note: F (CCCS), H (CCVS), and W (I-switch) have only 2 node terminals followed
+            // by a control voltage-source name and gain/model.
+            'm' | 'e' | 'g' | 's' => {
                 for &n in tokens.get(1..5.min(tokens.len())).unwrap_or(&[]) {
                     push_node(n, &mut nodes, &mut seen_nodes);
                 }
@@ -1090,6 +1099,107 @@ pub fn apply_analysis_to_deck(deck: &str, analysis: SpiceAnalysis) -> String {
     out
 }
 
+/// Prepare a freshly exported schematic SPICE deck for simulation:
+/// - If `mode_override` is `Some(mode)`, rewrites the analysis card and probes for `mode`.
+/// - Otherwise, if the deck already declares a top-level `.op`/`.tran`/`.ac`/`.dc` card,
+///   preserves that exact analysis card (and any existing `.print`), appending only a
+///   missing `.print` directive before `.end` when none is present.
+/// - Otherwise, applies `fallback_analysis`.
+pub fn prepare_schematic_deck(
+    raw_deck: &str,
+    mode_override: Option<SpiceAnalysis>,
+    fallback_analysis: SpiceAnalysis,
+) -> (SpiceAnalysis, String) {
+    if let Some(mode) = mode_override {
+        return (mode, apply_analysis_to_deck(raw_deck, mode));
+    }
+    if let Some(detected) = detect_deck_analysis(raw_deck) {
+        let mut subckt_depth = 0usize;
+        let mut control_depth = 0usize;
+        let mut has_print = false;
+        for line in raw_deck.lines() {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    ".print" if subckt_depth == 0 && control_depth == 0 => has_print = true,
+                    _ => {}
+                }
+            }
+        }
+        if has_print {
+            return (detected, raw_deck.to_string());
+        }
+        // Keep the schematic's original analysis card verbatim; only insert a `.print` line
+        // before the top-level `.end`.
+        let (nodes, _) = extract_spice_signals_and_sources(raw_deck);
+        let print_nodes: Vec<&str> = match detected {
+            SpiceAnalysis::AcSweep => {
+                let driven = voltage_source_positive_nodes(raw_deck);
+                let non_driven: Vec<&str> = nodes
+                    .iter()
+                    .filter(|n| !driven.iter().any(|d| d == &n.to_ascii_lowercase()))
+                    .take(6)
+                    .map(String::as_str)
+                    .collect();
+                if !non_driven.is_empty() {
+                    non_driven
+                } else {
+                    nodes.iter().take(6).map(String::as_str).collect()
+                }
+            }
+            _ => nodes.iter().take(6).map(String::as_str).collect(),
+        };
+        if print_nodes.is_empty() {
+            return (detected, raw_deck.to_string());
+        }
+        let mode_kw = match detected {
+            SpiceAnalysis::OperatingPoint => "op",
+            SpiceAnalysis::Transient => "tran",
+            SpiceAnalysis::AcSweep => "ac",
+            SpiceAnalysis::DcSweep => "dc",
+        };
+        let print_line = format!(
+            ".print {mode_kw} {}",
+            print_nodes
+                .iter()
+                .map(|n| format!("v({n})"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut inserted = false;
+        subckt_depth = 0;
+        control_depth = 0;
+        for line in raw_deck.lines() {
+            if let Some(tok) = first_spice_token(line) {
+                match tok.as_str() {
+                    ".subckt" => subckt_depth += 1,
+                    ".ends" => subckt_depth = subckt_depth.saturating_sub(1),
+                    ".control" => control_depth += 1,
+                    ".endc" => control_depth = control_depth.saturating_sub(1),
+                    ".end" if subckt_depth == 0 && control_depth == 0 && !inserted => {
+                        out_lines.push(print_line.clone());
+                        inserted = true;
+                    }
+                    _ => {}
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if !inserted {
+            out_lines.push(print_line);
+            out_lines.push(".end".to_string());
+        }
+        let mut out = out_lines.join("\n");
+        out.push('\n');
+        return (detected, out);
+    }
+    (fallback_analysis, apply_analysis_to_deck(raw_deck, fallback_analysis))
+}
+
 /// Discover `blood-kicad-cli` (or `kicad-cli`) for SPICE netlist export.
 pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = cli_override {
@@ -1134,14 +1244,39 @@ pub fn find_spice_cli(cli_override: Option<&Path>) -> Result<PathBuf, String> {
     Err("blood-kicad-cli not found; set KICAD_BLOOD_CLI or place it beside the app.".into())
 }
 
-fn copy_schematic_support_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+fn copy_schematic_support_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    exclude_canon: &Path,
+) -> Result<(), String> {
     std::fs::create_dir_all(dst_dir)
         .map_err(|e| format!("Cannot create staging directory {}: {e}", dst_dir.display()))?;
     let entries = std::fs::read_dir(src_dir)
         .map_err(|e| format!("Cannot read schematic directory {}: {e}", src_dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if path == exclude_canon
+            || std::fs::canonicalize(&path)
+                .ok()
+                .is_some_and(|c| c == exclude_canon || c.starts_with(exclude_canon))
+        {
+            continue;
+        }
         let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if ft.is_dir() {
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.')
+                || matches!(name_s.as_ref(), "target" | "node_modules" | "build" | "__pycache__")
+            {
+                continue;
+            }
+            copy_schematic_support_tree(&path, &dst_dir.join(&name), exclude_canon)?;
+            continue;
+        }
         if !ft.is_file() {
             continue;
         }
@@ -1154,76 +1289,97 @@ fn copy_schematic_support_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), Stri
             ext.as_str(),
             "kicad_sch" | "kicad_pro" | "kicad_sym" | "lib" | "cir" | "sp" | "mod" | "sub" | "txt"
         ) {
-            let dst = dst_dir.join(entry.file_name());
-            let _ = std::fs::copy(&path, &dst);
+            let dst = dst_dir.join(&name);
+            std::fs::copy(&path, &dst).map_err(|e| {
+                format!(
+                    "Cannot copy schematic support file {} to {}: {e}",
+                    path.display(),
+                    dst.display()
+                )
+            })?;
         }
     }
     Ok(())
 }
 
 /// Export a runnable SPICE netlist from a real schematic using `blood-kicad-cli sch export netlist
-/// --format spice`. When `unsaved_sheets` is non-empty, stages a temporary copy of the schematic
-/// folder with unsaved buffers overlaid so disk files are never modified.
+/// --format spice`. When any sheet in `unsaved_sheets` belongs to `root_sch`'s project directory,
+/// stages a temporary recursive copy of the schematic tree with unsaved buffers overlaid so disk
+/// files are never modified.
 pub fn export_schematic_spice_deck(
     root_sch: &Path,
     unsaved_sheets: &[(PathBuf, String)],
     cli_override: Option<&Path>,
 ) -> Result<String, String> {
+    export_schematic_spice_deck_in(root_sch, unsaved_sheets, cli_override, &spice_temp_base())
+}
+
+fn export_schematic_spice_deck_in(
+    root_sch: &Path,
+    unsaved_sheets: &[(PathBuf, String)],
+    cli_override: Option<&Path>,
+    temp_base: &Path,
+) -> Result<String, String> {
     let cli = find_spice_cli(cli_override)?;
     let tmp = tempfile::Builder::new()
         .prefix("kicad-spice-export-")
-        .tempdir_in(spice_temp_base())
+        .tempdir_in(temp_base)
         .map_err(|e| format!("Cannot create SPICE export temp dir: {e}"))?;
+    let exclude_canon =
+        std::fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
 
-    let input_sch = if unsaved_sheets.is_empty() {
-        root_sch.to_path_buf()
+    let root_dir = root_sch
+        .parent()
+        .ok_or_else(|| format!("Schematic path has no parent: {}", root_sch.display()))?;
+    let canonical_root_dir =
+        std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+
+    // Keep only unsaved sheets that belong to this schematic's project tree.
+    let mut relevant: Vec<(PathBuf, &str)> = Vec::new();
+    for (sheet_path, text) in unsaved_sheets {
+        let rel = sheet_path
+            .strip_prefix(root_dir)
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::fs::canonicalize(sheet_path)
+                    .ok()
+                    .and_then(|c| c.strip_prefix(&canonical_root_dir).ok().map(PathBuf::from))
+            });
+        if let Some(rel) = rel {
+            relevant.push((rel, text.as_str()));
+        }
+    }
+
+    let (input_sch, staged_root) = if relevant.is_empty() {
+        (root_sch.to_path_buf(), None)
     } else {
-        let root_dir = root_sch
-            .parent()
-            .ok_or_else(|| format!("Schematic path has no parent: {}", root_sch.display()))?;
         let root_name = root_sch
             .file_name()
             .ok_or_else(|| format!("Invalid schematic filename: {}", root_sch.display()))?;
         let work_dir = tmp.path().join("work");
-        copy_schematic_support_dir(root_dir, &work_dir)?;
-
-        let canonical_root_dir = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-        for (sheet_path, text) in unsaved_sheets {
-            let rel = sheet_path
-                .strip_prefix(root_dir)
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::fs::canonicalize(sheet_path)
-                        .ok()
-                        .and_then(|c| c.strip_prefix(&canonical_root_dir).ok().map(PathBuf::from))
-                });
-            let Some(rel) = rel else { continue };
-            let target = work_dir.join(&rel);
+        // Pass 1: copy the project schematic tree recursively so saved sub-sheets (e.g.
+        // `sub/filter.kicad_sch`) are preserved even when only the root or a sibling is dirty,
+        // while excluding our own staging tempdir so a schematic inside `temp_base` never
+        // self-copies.
+        copy_schematic_support_tree(root_dir, &work_dir, &exclude_canon)?;
+        // Pass 2: overlay all relevant unsaved sheet buffers onto the staged tree.
+        for (rel, text) in &relevant {
+            let target = work_dir.join(rel);
             if let Some(parent) = target.parent() {
-                if let Some(src_parent) = sheet_path.parent() {
-                    if src_parent != root_dir {
-                        let _ = copy_schematic_support_dir(src_parent, parent);
-                    }
-                }
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Cannot create staged subdir {}: {e}", parent.display()))?;
             }
             std::fs::write(&target, text)
                 .map_err(|e| format!("Cannot stage unsaved sheet {}: {e}", target.display()))?;
         }
-        work_dir.join(root_name)
+        (
+            work_dir.join(root_name),
+            Some((work_dir, root_dir.to_path_buf())),
+        )
     };
 
     let out_cir = tmp.path().join("schematic.cir");
-    let staged_root = if unsaved_sheets.is_empty() {
-        None
-    } else {
-        Some((
-            tmp.path().join("work"),
-            root_sch.parent().map(Path::to_path_buf),
-        ))
-    };
 
     let mut cmd = Command::new(&cli);
     no_console(&mut cmd);
@@ -1251,7 +1407,7 @@ pub fn export_schematic_spice_deck(
     }
     // Rewrite any `.include`/`.lib` paths that resolved into the temporary staging folder
     // back to the real project directory so model files remain valid after `tmp` is dropped.
-    if let Some((work_dir, Some(real_dir))) = staged_root {
+    if let Some((work_dir, real_dir)) = staged_root {
         let real_str = real_dir.to_string_lossy();
         let mut prefixes = vec![work_dir.to_string_lossy().into_owned()];
         if let Ok(canon) = std::fs::canonicalize(&work_dir) {
@@ -1311,17 +1467,13 @@ impl SpiceSimState {
         self.source_schematic = Some(root);
         self.result = None;
         self.error = None;
-        if let Some(detected) = detect_deck_analysis(&raw_deck) {
-            self.analysis = detected;
-            let has_print = raw_deck.lines().any(|l| first_spice_token(l).as_deref() == Some(".print"));
-            self.deck = if has_print {
-                raw_deck
-            } else {
-                apply_analysis_to_deck(&raw_deck, detected)
-            };
-        } else {
-            self.deck = apply_analysis_to_deck(&raw_deck, self.analysis);
-        }
+        let (mode, deck) = prepare_schematic_deck(
+            &raw_deck,
+            self.analysis_overridden.then_some(self.analysis),
+            self.analysis,
+        );
+        self.analysis = mode;
+        self.deck = deck;
     }
 
     pub fn set_run_result(&mut self, res: Result<SpiceRunResult, String>) {
@@ -1348,6 +1500,7 @@ impl SpiceSimState {
 
     pub fn set_analysis(&mut self, analysis: SpiceAnalysis) {
         self.analysis = analysis;
+        self.analysis_overridden = true;
         if !self.deck.trim().is_empty() {
             self.deck = apply_analysis_to_deck(&self.deck, analysis);
         }
@@ -2077,5 +2230,167 @@ fi
             saved_body,
             "staging must never modify the schematic on disk"
         );
+    }
+
+    #[test]
+    fn extract_signals_handles_f_h_w_k_and_x_params_cleanly() {
+        let deck = "\
+* Controlled sources, mutual inductance, and X params:
+Vsense in 0 1
+R1 in 0 1k
+F1 out 0 Vsense 2
+R2 out 0 1k
+H1 h_out 0 Vsense 3
+W1 sw_a sw_b Vsense sw_mod
+K1 Lpri Lsec 0.99
+X1 x_in x_out my_sub params: gain=2 offset=0.1
+.end
+";
+        let (nodes, v_sources) = extract_spice_signals_and_sources(deck);
+        assert_eq!(v_sources, vec!["Vsense".to_string()]);
+        for expected in ["in", "out", "h_out", "sw_a", "sw_b", "x_in", "x_out"] {
+            assert!(nodes.iter().any(|n| n == expected), "missing node {expected} in {nodes:?}");
+        }
+        for forbidden in ["Vsense", "2", "3", "sw_mod", "Lpri", "Lsec", "0.99", "my_sub", "params:"] {
+            assert!(
+                !nodes.iter().any(|n| n.eq_ignore_ascii_case(forbidden)),
+                "non-node token {forbidden} leaked into {nodes:?}"
+            );
+        }
+
+        if Command::new("ngspice").arg("--version").output().is_ok() {
+            let f_deck = "* CCCS\nVsense in 0 1\nR1 in 0 1k\nF1 out 0 Vsense 2\nR2 out 0 1k\n.end\n";
+            let tran = apply_analysis_to_deck(f_deck, SpiceAnalysis::Transient);
+            assert!(!tran.contains("v(Vsense)"), "must not print v(Vsense):\n{tran}");
+            let res = run_ngspice(&tran).unwrap();
+            assert_eq!(res.waveforms.len(), 2, "expected v(in) and v(out) table");
+            assert!(res.waveforms[0].x.len() > 10);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_schematic_spice_deck_preserves_unsaved_sibling_sheets_in_both_orders() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("kicad-spice-siblings-")
+            .tempdir_in(spice_temp_base())
+            .unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root_sch = dir.path().join("top.kicad_sch");
+        let a_sch = sub.join("a.kicad_sch");
+        let b_sch = sub.join("b.kicad_sch");
+        std::fs::write(&root_sch, "(kicad_sch)\n").unwrap();
+        std::fs::write(&a_sch, "DISK_A\n").unwrap();
+        std::fs::write(&b_sch, "DISK_B\n").unwrap();
+
+        let cli = dir.path().join("fake-cli-siblings.sh");
+        let script = r#"#!/bin/sh
+out=""
+in_file=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --format) shift 2 ;;
+    *) in_file="$1"; shift ;;
+  esac
+done
+in_dir="$(dirname "$in_file")"
+a_txt="$(cat "$in_dir/sub/a.kicad_sch" 2>/dev/null || true)"
+b_txt="$(cat "$in_dir/sub/b.kicad_sch" 2>/dev/null || true)"
+printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
+"#;
+        std::fs::write(&cli, script).unwrap();
+        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).unwrap();
+
+        let pair_ab = vec![
+            (a_sch.clone(), "LIVE_A".to_string()),
+            (b_sch.clone(), "LIVE_B".to_string()),
+        ];
+        let pair_ba = vec![
+            (b_sch.clone(), "LIVE_B".to_string()),
+            (a_sch.clone(), "LIVE_A".to_string()),
+        ];
+        for unsaved in [pair_ab, pair_ba] {
+            let deck = export_schematic_spice_deck(&root_sch, &unsaved, Some(&cli)).unwrap();
+            assert!(
+                deck.contains("LIVE_A") && deck.contains("LIVE_B"),
+                "both sibling unsaved markers must survive staging: {deck}"
+            );
+        }
+
+        // Dirty root alone must still preserve saved sub/a.kicad_sch and sub/b.kicad_sch
+        let root_only = vec![(root_sch.clone(), "(kicad_sch (root_dirty))\n".to_string())];
+        let deck = export_schematic_spice_deck(&root_sch, &root_only, Some(&cli)).unwrap();
+        assert!(
+            deck.contains("DISK_A") && deck.contains("DISK_B"),
+            "saved sub-sheets must be copied recursively when only root is dirty: {deck}"
+        );
+    }
+
+    #[test]
+    fn prepare_schematic_deck_preserves_original_analysis_across_reruns() {
+        let with_print = "* Custom tran\nV1 in 0 3.3\nR1 in out 1k\nC1 out 0 1u\n.tran 1u 20m\n.print tran v(out)\n.end\n";
+        let (mode1, deck1) = prepare_schematic_deck(with_print, None, SpiceAnalysis::OperatingPoint);
+        assert_eq!(mode1, SpiceAnalysis::Transient);
+        assert_eq!(deck1, with_print, "must preserve .tran 1u 20m and .print tran v(out)");
+
+        let no_print = "* Custom tran without print\nV1 in 0 3.3\nR1 in out 1k\nC1 out 0 1u\n.tran 1u 20m\n.end\n";
+        let (mode2, deck2) = prepare_schematic_deck(no_print, None, SpiceAnalysis::OperatingPoint);
+        assert_eq!(mode2, SpiceAnalysis::Transient);
+        assert!(deck2.contains(".tran 1u 20m"), "must keep original .tran 1u 20m:\n{deck2}");
+        assert!(!deck2.contains(".tran 10u 1m"), "must not overwrite with default tran:\n{deck2}");
+        assert!(deck2.contains(".print tran v(in) v(out)"), "must append missing .print:\n{deck2}");
+
+        // Explicit mode override switches analysis as requested
+        let (mode3, deck3) = prepare_schematic_deck(with_print, Some(SpiceAnalysis::DcSweep), SpiceAnalysis::Transient);
+        assert_eq!(mode3, SpiceAnalysis::DcSweep);
+        assert!(deck3.contains(".dc V1 0 3.3 0.1"), "explicit override must apply:\n{deck3}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_schematic_spice_deck_avoids_self_copy_when_schematic_is_in_temp_base() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared_dir = tempfile::Builder::new()
+            .prefix("kicad-spice-selfcopy-")
+            .tempdir_in(spice_temp_base())
+            .unwrap();
+        let root_sch = shared_dir.path().join("scratch.kicad_sch");
+        std::fs::write(&root_sch, "DISK_SCRATCH\n").unwrap();
+
+        let cli = shared_dir.path().join("fake-cli-selfcopy.sh");
+        let script = r#"#!/bin/sh
+out=""
+in_file=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --format) shift 2 ;;
+    *) in_file="$1"; shift ;;
+  esac
+done
+printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
+"#;
+        std::fs::write(&cli, script).unwrap();
+        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).unwrap();
+
+        // temp_base == root_sch.parent(): without excluding tmp.path(), recursive copy would
+        // recurse into kicad-spice-export-*/work forever.
+        let deck = export_schematic_spice_deck_in(
+            &root_sch,
+            &[(root_sch.clone(), "LIVE_SCRATCH".to_string())],
+            Some(&cli),
+            shared_dir.path(),
+        )
+        .unwrap();
+        assert!(deck.contains("LIVE_SCRATCH"), "expected live scratch marker: {deck}");
     }
 }

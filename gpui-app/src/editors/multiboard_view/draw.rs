@@ -39,7 +39,7 @@ fn dot([x, y]: XY, r: f64, color: Rgba, edge: Rgba) -> Div {
 }
 
 /// The text with its caret, or all of it lit when it is selected.
-pub(super) fn typed(text: &TextBox, t: &Theme) -> Div {
+pub(in crate::editors) fn typed(text: &TextBox, t: &Theme) -> Div {
     let whole = !text.selected().is_empty();
     let shown = if whole { text.text.clone() } else {
         let (a, b) = text.text.split_at(text.caret);

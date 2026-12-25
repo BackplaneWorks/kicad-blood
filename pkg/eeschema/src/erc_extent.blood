@@ -1,0 +1,203 @@
+/// How much room the drawings and pins of a library symbol take, LIB_SYMBOL::GetBodyBoundingBox.
+namespace eeschema.erc
+
+// A box in 100 nm units, downwards as on a sheet.
+@derive(Copy)
+priv struct Extent { set: bool = false, x0: i64 = 0, y0: i64 = 0, x1: i64 = 0, y1: i64 = 0 }
+
+priv fn Extent.add(mut e: Extent, x: i64, y: i64) {
+    if !e.set { e = Extent { set: true, x0: x, y0: y, x1: x, y1: y }; return }
+    e.x0 = std.num.min(e.x0, x)
+    e.y0 = std.num.min(e.y0, y)
+    e.x1 = std.num.max(e.x1, x)
+    e.y1 = std.num.max(e.y1, y)
+}
+
+priv fn Extent.grown(e: Extent, by: i64) -> Extent { Extent { set: e.set, x0: e.x0 - by, y0: e.y0 - by, x1: e.x1 + by, y1: e.y1 + by } }
+
+priv fn Src.spot(s: Src, list: u64, name: str) -> Point {
+    let .Some(k) = s.child(list, name) else { return Point { x: 0, y: 0 } }
+    let p = s.point(k)
+    Point { x: p.x / 100, y: -p.y / 100 }
+}
+
+priv fn Src.degrees(s: Src, i: u64, name: str) -> f64 { std.num.parse_f64(s.value(i, name).trim()) catch { _ => 0.0 } }
+
+// How high the letters of a pin's name or number are.
+priv fn Src.letters(s: Src, i: u64, name: str) -> i64 { if s.child(i, name) is .Some(k) { read_look(s, k).h } else { 12700 } }
+
+/// The box of one item of a library symbol, or nothing for what doesn't count.
+fn Src.extent(s: Src, i: u64, unit: u64, style: u64, mut ruler: eeschema.text_ruler.Ruler) -> Option<LibBox> {
+    let e = Extent {}
+    if s.is(i, "pin") { e = s.pin_extent(i) }
+    else if s.is(i, "text") { e = s.text_extent(i, mut ruler) }
+    else if !s.has_mark(i, "private") { e = s.shape_extent(i) }
+    if !e.set { return .None }
+    .Some(LibBox { unit, style, x0: e.x0 * 100, y0: -e.y1 * 100, x1: e.x1 * 100, y1: -e.y0 * 100 })
+}
+
+priv fn Src.has_mark(s: Src, i: u64, word: str) -> bool {
+    // The text of a box may say so too.
+    if s.is(i, "text_box") { return s.arg(i, 0) == word && !s.arg(i, 1).is_empty() }
+    s.flag(i, word, false)
+}
+
+priv fn Src.shape_extent(s: Src, i: u64) -> Extent {
+    let e = Extent {}
+    let pen: i64 = 0
+    if s.child(i, "stroke") is .Some(k) { pen = std.num.max(0, coord(s.value(k, "width")) / 100) } else if s.is(i, "text_box") { pen = 1524 }
+    if s.is(i, "rectangle") || s.is(i, "text_box") {
+        let a = s.spot(i, if s.child(i, "start").is_some() { "start" } else { "at" })
+        let b = s.spot(i, "end")
+        if s.child(i, "end").is_none() { let z = s.spot(i, "size"); b = Point { x: a.x + z.x, y: a.y + z.y } }
+        e.add(a.x, a.y)
+        e.add(b.x, b.y)
+    } else if s.is(i, "circle") {
+        let c = s.spot(i, "center")
+        e.add(c.x, c.y)
+        e = e.grown(coord(s.value(i, "radius")) / 100)
+    } else if s.is(i, "polyline") {
+        for p in read_points(s, i) { e.add(p.x / 100, -p.y / 100) }
+    } else if s.is(i, "bezier") {
+        let p = read_points(s, i)
+        if p.len() == 4 {
+            for k in 0..101 {
+                let t = k.to_f64() / 100.0
+                let u = 1.0 - t
+                let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                let x = a * p[0].x.to_f64() + b * p[1].x.to_f64() + c * p[2].x.to_f64() + d * p[3].x.to_f64()
+                let y = a * p[0].y.to_f64() + b * p[1].y.to_f64() + c * p[2].y.to_f64() + d * p[3].y.to_f64()
+                e.add(std.f64.round(x / 100.0).to_i64(), std.f64.round(-y / 100.0).to_i64())
+            }
+        }
+    } else if s.is(i, "ellipse") || s.is(i, "ellipse_arc") {
+        let c = s.child(i, "center")
+        if c is .Some(k) {
+            let o = s.point(k)
+            let b = eeschema.schematic.ellipse_bbox(o.x, o.y, coord(s.value(i, "major_radius")).abs(), coord(s.value(i, "minor_radius")).abs(), s.degrees(i, "rotation_angle"), s.is(i, "ellipse_arc"), s.degrees(i, "start_angle"), s.degrees(i, "end_angle"))
+            e.add(b.0 / 100, -b.1 / 100)
+            e.add(b.2 / 100, -b.3 / 100)
+        }
+    } else if s.is(i, "arc") { e = s.arc_extent(i) }
+    e.grown(pen / 2)
+}
+
+@derive(Copy)
+priv struct Dot { x: f64, y: f64 }
+
+priv fn real(p: Point) -> Dot { Dot { x: p.x.to_f64(), y: p.y.to_f64() } }
+priv fn dot(x: f64, y: f64) -> Dot { Dot { x: std.f64.round(x), y: std.f64.round(y) } }
+priv fn apart(a: Dot, b: Dot) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+// Degrees from 0 to below 360, clockwise on the sheet.
+priv fn bearing(o: Dot, p: Dot) -> f64 {
+    let a = std.f64.atan2(p.y - o.y, p.x - o.x) * 180.0 / std.f64.PI
+    if a < 0.0 { a + 360.0 } else { a }
+}
+
+// The angle from `a` to `b`; from a point to itself it is a whole turn.
+priv fn swept(o: Dot, a: Dot, b: Dot) -> f64 {
+    let d = bearing(o, b) - bearing(o, a)
+    if d <= 0.0 { d + 360.0 } else { d }
+}
+
+// EDA_SHAPE::computeArcBBox. KiCad keeps every arc clockwise from its start to its end.
+priv fn Src.arc_extent(s: Src, i: u64) -> Extent {
+    let e = Extent {}
+    let a = real(s.spot(i, "start"))
+    let b = real(s.spot(i, "end"))
+    let ends = (a, b)
+    let o = a
+    if s.child(i, "mid").is_some() {
+        let m = real(s.spot(i, "mid"))
+        let d = 2.0 * (a.x * (m.y - b.y) + m.x * (b.y - a.y) + b.x * (a.y - m.y))
+        let (p, q, r) = (a.x * a.x + a.y * a.y, m.x * m.x + m.y * m.y, b.x * b.x + b.y * b.y)
+        if d != 0.0 { o = dot((p * (m.y - b.y) + q * (b.y - a.y) + r * (a.y - m.y)) / d, (p * (b.x - m.x) + q * (a.x - b.x) + r * (m.x - a.x)) / d) }
+        let ring = a.x == b.x && a.y == b.y
+        if ring { o = dot((a.x + m.x) / 2.0, (a.y + m.y) / 2.0) }
+        // Too flat an arc becomes a line.
+        let far = 1073741823.0
+        if !ring && (d == 0.0 || std.f64.abs(o.x) > far || std.f64.abs(o.y) > far) {
+            e.add(a.x.to_i64(), a.y.to_i64())
+            e.add(b.x.to_i64(), b.y.to_i64())
+            return e
+        }
+        // A middle that is far from the middle of the way counts as one on the other side.
+        let half = (bearing(o, a) + swept(o, a, b) / 2.0) * std.f64.PI / 180.0
+        let r0 = apart(o, a)
+        let middle = dot(o.x + r0 * std.f64.cos(half), o.y + r0 * std.f64.sin(half))
+        if apart(middle, m) > apart(middle, o) { a = ends.1; b = ends.0 }
+        // Arcs of old symbols are kept to less than half a turn.
+        let turn = swept(o, a, b)
+        if s.version <= 20230121 && turn >= 180.0 {
+            let angle = 179.5
+            if turn > 180.0 { angle = 360.0 - turn; a = ends.1; b = ends.0 }
+            let chord = apart(a, b)
+            let sine = std.f64.sin(angle * std.f64.PI / 360.0)
+            if chord != 0.0 && sine != 0.0 {
+                let k = std.f64.cos(angle * std.f64.PI / 360.0) / sine / 2.0
+                o = Dot { x: ((a.x + b.x) / 2.0 - (b.y - a.y) * k).to_i64().to_f64(), y: ((a.y + b.y) / 2.0 + (b.x - a.x) * k).to_i64().to_f64() }
+            }
+        }
+    } else if s.child(i, "radius") is .Some(k) {
+        // An arc of the first symbols, given by its centre.
+        o = real(s.spot(k, "at"))
+        a = ends.1
+        b = ends.0
+        if swept(o, a, b) > 180.0 { a = ends.0; b = ends.1 }
+    } else { return e }
+    e.add(a.x.to_i64(), a.y.to_i64())
+    e.add(b.x.to_i64(), b.y.to_i64())
+    let (x, y) = (o.x.to_i64(), o.y.to_i64())
+    if s.child(i, "fill") is .Some(f) { if !(s.value(f, "type") is "" | "none") { e.add(x, y) } }
+    let r = std.f64.round(apart(o, a)).to_i64()
+    let from = bearing(o, a)
+    let to = from + swept(o, a, b)
+    for q in 1..8 {
+        let at = q.to_f64() * 90.0
+        if at <= from || at >= to { continue }
+        let side = q % 4
+        e.add(if side == 0 { x + r } else if side == 2 { x - r } else { x }, if side == 1 { y + r } else if side == 3 { y - r } else { y })
+    }
+    e
+}
+
+priv fn Src.text_extent(s: Src, i: u64, mut ruler: eeschema.text_ruler.Ruler) -> Extent {
+    let e = Extent {}
+    let look = read_look(s, i)
+    let private_one = s.arg(i, 0) == "private" && !s.nodes[s.args(i)[1]].list
+    if look.hide || private_one { return e }
+    let at = s.spot(i, "at")
+    let box = ruler.box(s.arg(i, 0), look, at.x, at.y)
+    // These angles are in tenths of a degree.
+    for c in [(box.x, box.y), (box.x + box.w, box.y + box.h)] {
+        if look.angle == 900 || look.angle == 2700 { e.add(at.x + c.1 - at.y, at.y - (c.0 - at.x)) } else { e.add(c.0, c.1) }
+    }
+    e
+}
+
+// SCH_PIN::GetBoundingBox without name and number, but with the circle of an open end, which library pins always have.
+priv fn Src.pin_extent(s: Src, i: u64) -> Extent {
+    let e = Extent {}
+    if s.flag(i, "hide", false) { return e }
+    let at = s.spot(i, "at")
+    let long = coord(s.value(i, "length")) / 100
+    let o = s.letters(i, "number") / 2
+    let n = if s.letters(i, "name") != 0 { s.letters(i, "name") / 2 } else { o }
+    let shape = s.arg(i, 1)
+    let kind = s.arg(i, 0)
+    e.add(0, 0)
+    e.add(long, 0)
+    if shape is "inverted" | "inverted_clock" { e.add(long - o * 2, -o); e.add(long, o) }
+    if shape is "clock" | "inverted_clock" | "clock_low" | "edge_clock_high" { e.add(long, -n); e.add(long + n, n) }
+    if shape is "input_low" | "clock_low" | "edge_clock_high" { e.add(long - o * 2, -o * 2) }
+    if shape == "non_logic" { e.add(long - o, -o); e.add(long + o, o) }
+    let angle = if s.child(i, "at") is .Some(k) { eeschema.schematic.parse_angle_deg(s.arg(k, 2)) } else { 0 }
+    let out = Extent {}
+    for c in [(e.x0, e.y0), (e.x1, e.y1)] {
+        let q = if angle == 90 { (c.1, -c.0) } else if angle == 180 { (-c.0, c.1) } else if angle == 270 { (c.1, c.0) } else { c }
+        out.add(at.x + q.0, at.y + q.1)
+    }
+    if !(kind is "no_connect" | "unconnected" | "free") { out.add(at.x - 3810, at.y - 3810); out.add(at.x + 3810, at.y + 3810) }
+    out.grown(1)
+}
