@@ -73,31 +73,47 @@ priv fn annot_matches(d: Open, spec: [u8]) -> bool {
     if uint(spec, 1) != 0 && uint(spec, 1) != d.kind { return false }
     let file = text(spec, 4)
     if !file.is_empty() && file != d.file && normalize_path(file) != normalize_path(d.path) { return false }
+    annot_project(spec, d.project, d.dir)
+}
+
+priv fn annot_project(spec: [u8], own: str, folder: str) -> bool {
     let project = part(spec, 5)
     let name = text(project, 1)
     let dir = text(project, 2)
-    (name.is_empty() || name == d.project) && (dir.is_empty() || normalize_path(dir) == normalize_path(d.dir))
+    (name.is_empty() || name == own) && (dir.is_empty() || normalize_path(dir) == normalize_path(folder))
 }
 
-priv fn annot_pair(s: Server, board: [u8], sheet: [u8], forward: bool, c: Call) -> Result<(u64, u64), Reply> {
-    let pair: Option<(u64, u64)> = .None
+/// The board and the root sheet of the schematic that belong together. Several open sheets of one design count as one,
+/// and its root is opened when only sub-sheets are.
+priv fn annot_pair(mut s: Server, board: [u8], sheet: [u8], forward: bool, c: Call) -> Result<(u64, u64), Reply> needs { std.sys.Fs, std.sys.Random } {
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return .Err(e) }
+    let pair: Option<(u64, u64, str)> = .None
     let target = false
     for i in 0..s.docs.len() {
         if s.docs[i].kind == DOC_SCH && !forward && annot_matches(s.docs[i], sheet) { target = true }
         if s.docs[i].kind != DOC_PCB || !annot_matches(s.docs[i], board) { continue }
         if forward { target = true }
         for j in 0..s.docs.len() {
-            if s.docs[j].kind != DOC_SCH || !annot_matches(s.docs[j], sheet) { continue }
-            if s.docs[i].project != s.docs[j].project || normalize_path(s.docs[i].dir) != normalize_path(s.docs[j].dir) { continue }
-            if pair.is_some() { return .Err(refuse(BAD, "ambiguous annotation project")) }
-            pair = .Some((i, j))
+            if s.docs[j].kind != DOC_SCH { continue }
+            let root = design_root(s.docs[j], texts)
+            let (dir, file) = cut(root)
+            // A sheet in a folder of its own still belongs to its design's project.
+            let named = annot_matches(s.docs[j], sheet) || (text(sheet, 4).is_empty() && annot_project(sheet, stem(file), dir))
+            if !named || (s.docs[i].project != s.docs[j].project && s.docs[i].project != stem(file)) || normalize_path(s.docs[i].dir) != normalize_path(dir) { continue }
+            if !forward { target = true }
+            if pair is .Some(had) {
+                if had.0 != i || had.2 != root { return .Err(refuse(BAD, "ambiguous annotation project")) }
+                continue
+            }
+            pair = .Some((i, j, root))
         }
     }
     if !target { return .Err(unhandled(c.kind)) }
-    let .Some(indices) = pair else {
+    let .Some(found) = pair else {
         return .Err(refuse(ANNOT_NOT_READY, if forward { "the schematic is not open" } else { "the board is not open" }))
     }
-    .Ok(indices)
+    let root = sheet_document(mut s, found.1, found.2) catch { Failed { why } => return .Err(refuse(BAD, why)) }
+    .Ok((found.0, root))
 }
 
 priv fn annot_prefix(path: str) -> str {
@@ -114,7 +130,7 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
     let board_spec = part(body, 1)
     if uint(board_spec, 1) != DOC_PCB { return unhandled(c.kind) }
     let sch_spec = part(body, 2)
-    let (pcb_idx, sch_idx) = match annot_pair(s, board_spec, sch_spec, true, c) { .Ok(pair) => pair, .Err(e) => return e }
+    let (pcb_idx, sch_idx) = match annot_pair(mut s, board_spec, sch_spec, true, c) { .Ok(pair) => pair, .Err(e) => return e }
     if !s.docs[pcb_idx].txs.is_empty() {
         return refuse(BUSY, "annotation cannot run while a commit is open")
     }
@@ -141,10 +157,10 @@ priv fn handle_update_board_from_schematic(mut s: Server, c: Call, body: [u8]) -
     good("kiapi.common.commands.ForwardAnnotationResponse", move rep.body)
 }
 
-priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let sch_spec = part(body, 1)
     if uint(sch_spec, 1) != DOC_SCH { return unhandled(c.kind) }
-    let (pcb_idx, root) = match annot_pair(s, part(body, 2), sch_spec, false, c) { .Ok(pair) => pair, .Err(e) => return e }
+    let (pcb_idx, root) = match annot_pair(mut s, part(body, 2), sch_spec, false, c) { .Ok(pair) => pair, .Err(e) => return e }
     let sheets = hierarchy_entries(s.docs[root], s.docs.view_of()) catch { Failed { why } => return refuse(BAD, why) }
     let selected = if has(sch_spec, 3) {
         let entry = resolve_sheet_entry(s.docs[root], sch_spec) catch { Failed { why } => return refuse(BAD, why) }
@@ -158,6 +174,11 @@ priv fn handle_update_schematic_from_board(mut s: Server, c: Call, body: [u8]) -
     // Publish only after every affected document has accepted its edits.
     let pending: Vec<(u64, Open)> = []
     let found = false
+    // Sheets that aren't open take their part of the changes too.
+    for entry in sheets {
+        if !selected.is_empty() && entry.uuid_path != selected { continue }
+        let _ = sheet_document(mut s, root, entry.file_path) catch { Failed { why } => return refuse(BAD, why) }
+    }
     for i in 0..s.docs.len() {
         if s.docs[i].kind != DOC_SCH { continue }
         let file = normalize_path(s.docs[i].path)

@@ -323,44 +323,58 @@ priv fn sw_open_sch_texts(s: Server) -> Result<Map<str, str>, Reply> {
     .Ok(move texts)
 }
 
-priv fn sw_apply_sch_files(mut s: Server, c: Call, label: str, files: [eeschema.workflow.FileText]) -> Option<Reply> needs { std.sys.Fs } {
-    for f in files {
-        let norm = normalize_path(f.path)
-        let matched: Option<u64> = .None
+/// The named open sheet and the root sheet of its design, both as documents. The root is opened when only
+/// sub-sheets are, for the commands that work on a design as a whole.
+priv fn design_doc(mut s: Server, spec: [u8]) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Random } {
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(_) => return .None }
+    let at = job_doc_index(s, spec, DOC_SCH)
+    if at.is_none() && text(spec, 4).is_empty() && (uint(spec, 1) == 0 || uint(spec, 1) == DOC_SCH) {
+        // A sheet in a folder of its own: the project named is its design's.
+        let project = part(spec, 5)
+        let only = ""
         for i in 0..s.docs.len() {
-            if s.docs[i].kind == DOC_SCH && normalize_path(s.docs[i].path) == norm {
-                matched = .Some(i)
-                break
-            }
-        }
-        if matched is .Some(idx) {
-            let updated = kicad_doc.open(f.text) catch {
-                _ => return .Some(refuse(INTERNAL, "invalid updated schematic"))
-            }
-            let edits: Vec<kicad_doc.Edit> = []
-            for id in kicad_doc.ids(updated.doc) {
-                let .Some(item) = kicad_doc.item(updated.doc, id) else { continue }
-                let val = item.fields.lookup("sexpr") ?? ""
-                if seen_by(s.docs[idx], c.actor, id) != .Some(val.clone()) {
-                    edits.push(edit(s.docs[idx], id, .Some(val)))
-                }
-            }
-            for id in visible(s.docs[idx], c.actor) {
-                if kicad_doc.item(updated.doc, id).is_none() {
-                    edits.push(edit(s.docs[idx], id, .None))
-                }
-            }
-            if !edits.is_empty() {
-                if apply_edits(mut s.docs[idx], c, label, move edits) is .Some(err) {
-                    return .Some(err)
-                }
-            }
-        } else {
-            kicad_cli.paths.save_bytes(f.path, std.bytes.of_str(f.text)) catch {
-                _ => return .Some(refuse(INTERNAL, "failed to write ${f.path}"))
-            }
+            if s.docs[i].kind != DOC_SCH { continue }
+            let root = design_root(s.docs[i], texts)
+            let (dir, file) = cut(root)
+            if !dir_matches(dir, text(project, 2)) || (!text(project, 1).is_empty() && stem(file) != text(project, 1)) { continue }
+            if !only.is_empty() && only != root { return .None }
+            only = root
+            at = .Some(i)
         }
     }
+    let .Some(idx) = at else { return .None }
+    let root = sheet_document(mut s, idx, design_root(s.docs[idx], texts)) catch { _ => return .None }
+    .Some((idx, root))
+}
+
+/// Puts changed sheets into their documents, opening the ones that aren't yet: like in KiCad nothing is on disk
+/// before the design is saved. Either all of them take their changes or none does.
+priv fn sw_apply_sch_files(mut s: Server, root: u64, c: Call, label: str, files: [eeschema.workflow.FileText]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
+    let pending: Vec<(u64, Open)> = []
+    for f in files {
+        let idx = sheet_document(mut s, root, normalize_path(f.path)) catch { Failed { why } => return .Some(refuse(INTERNAL, why)) }
+        let updated = kicad_doc.open(f.text) catch {
+            _ => return .Some(refuse(INTERNAL, "invalid updated schematic"))
+        }
+        let edits: Vec<kicad_doc.Edit> = []
+        for id in kicad_doc.ids(updated.doc) {
+            let .Some(item) = kicad_doc.item(updated.doc, id) else { continue }
+            let val = item.fields.lookup("sexpr") ?? ""
+            if seen_by(s.docs[idx], c.actor, id) != .Some(val.clone()) {
+                edits.push(edit(s.docs[idx], id, .Some(val)))
+            }
+        }
+        for id in visible(s.docs[idx], c.actor) {
+            if kicad_doc.item(updated.doc, id).is_none() {
+                edits.push(edit(s.docs[idx], id, .None))
+            }
+        }
+        if edits.is_empty() { continue }
+        let staged = s.docs[idx].clone()
+        if apply_edits(mut staged, c, label, move edits) is .Some(err) { return .Some(err) }
+        pending.push((idx, move staged))
+    }
+    for (i, doc) in move pending { s.docs[i] = move doc }
     .None
 }
 
@@ -387,10 +401,10 @@ priv fn sw_doc_sheet_path(doc_spec: [u8]) -> str {
     out
 }
 
-priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let .Some((idx, root)) = design_doc(mut s, doc) else { return unhandled(c.kind) }
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
     let scope = match uint(body, 2) {
         1 => "sheet",
@@ -408,7 +422,7 @@ priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply n
         _ => "incremental",
     }
     let req = eeschema.workflow.AnnotateRequest {
-        path: s.docs[idx].path.clone(),
+        path: s.docs[root].path.clone(),
         texts: move texts,
         scope,
         order,
@@ -419,11 +433,12 @@ priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply n
         recursive: uint(body, 8) != 0,
         repair_timestamps: uint(body, 9) != 0,
         sheet: sw_doc_sheet_path(doc),
+        sheet_file: normalize_path(s.docs[idx].path),
         selection: [],
     }
     let res = eeschema.workflow.annotate(req)
     if !res.error.is_empty() { return refuse(BAD, res.error) }
-    if sw_apply_sch_files(mut s, c, "AnnotateSchematic", res.files) is .Some(err) { return err }
+    if sw_apply_sch_files(mut s, root, c, "AnnotateSchematic", res.files) is .Some(err) { return err }
     let out = std.bytes.Bytes.new()
     for ch in res.changes {
         let m = std.bytes.Bytes.new()
@@ -441,10 +456,10 @@ priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply n
     good("kiapi.backplane.AnnotateSchematicResponse", move out)
 }
 
-priv fn handle_update_symbols_from_library(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_update_symbols_from_library(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let .Some((idx, root)) = design_doc(mut s, doc) else { return unhandled(c.kind) }
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
     let symbol_ids: Vec<str> = []
     for sp in every(body, 2) {
@@ -472,7 +487,7 @@ priv fn handle_update_symbols_from_library(mut s: Server, c: Call, body: [u8]) -
     let global_table = kicad_cli.erc.global_table(home, "sym-lib-table")
     let env = sw_lib_env(home)
     let req = eeschema.workflow.UpdateRequest {
-        path: s.docs[idx].path.clone(),
+        path: s.docs[root].path.clone(),
         texts: move texts,
         global_table,
         env: move env,
@@ -487,7 +502,7 @@ priv fn handle_update_symbols_from_library(mut s: Server, c: Call, body: [u8]) -
     }
     let res = eeschema.workflow.update(req)
     if !res.error.is_empty() { return refuse(BAD, res.error) }
-    if sw_apply_sch_files(mut s, c, "UpdateSymbolsFromLibrary", res.files) is .Some(err) { return err }
+    if sw_apply_sch_files(mut s, root, c, "UpdateSymbolsFromLibrary", res.files) is .Some(err) { return err }
     let out = std.bytes.Bytes.new()
     for u in res.updated {
         let m = std.bytes.Bytes.new()
@@ -533,13 +548,13 @@ priv fn sw_encode_erc_rules_response(res: eeschema.workflow.RulesReply) -> Reply
     good("kiapi.backplane.SchematicErcRulesResponse", move out)
 }
 
-priv fn handle_get_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn handle_get_schematic_erc_rules(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let .Some((idx, root)) = design_doc(mut s, doc) else { return unhandled(c.kind) }
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
     let req = eeschema.workflow.RulesRequest {
-        path: s.docs[idx].path.clone(),
+        path: s.docs[root].path.clone(),
         texts: move texts,
     }
     let res = eeschema.workflow.get_rules(req)
@@ -547,10 +562,10 @@ priv fn handle_get_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply 
     sw_encode_erc_rules_response(res)
 }
 
-priv fn handle_set_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn handle_set_schematic_erc_rules(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let .Some((idx, root)) = design_doc(mut s, doc) else { return unhandled(c.kind) }
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
     let severities: Vec<eeschema.workflow.RuleSeverity> = []
     for sp in every(body, 2) {
@@ -574,7 +589,7 @@ priv fn handle_set_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply 
         add_exclusions.push(sw_exclusion_pb_to_json(body[sp.from..sp.to]))
     }
     let req = eeschema.workflow.RulesRequest {
-        path: s.docs[idx].path.clone(),
+        path: s.docs[root].path.clone(),
         texts: move texts,
         severities: move severities,
         pin_map: move pin_map,
@@ -592,14 +607,14 @@ priv fn handle_set_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply 
     sw_encode_erc_rules_response(res)
 }
 
-priv fn handle_sync_sheet_pins(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn handle_sync_sheet_pins(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
     let doc = part(body, 1)
     if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
-    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let .Some((idx, root)) = design_doc(mut s, doc) else { return unhandled(c.kind) }
     let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
     let dry_run = uint(body, 5) != 0
     let req = eeschema.workflow.SheetPinsRequest {
-        path: s.docs[idx].path.clone(),
+        path: s.docs[root].path.clone(),
         texts: move texts,
         sheet_id: text(part(body, 2), 1),
         remove_orphan_pins: uint(body, 3) != 0,
@@ -609,7 +624,7 @@ priv fn handle_sync_sheet_pins(mut s: Server, c: Call, body: [u8]) -> Reply need
     let res = eeschema.workflow.sync_sheet_pins(req)
     if !res.error.is_empty() { return refuse(BAD, res.error) }
     if !dry_run {
-        if sw_apply_sch_files(mut s, c, "SyncSheetPins", res.files) is .Some(err) { return err }
+        if sw_apply_sch_files(mut s, root, c, "SyncSheetPins", res.files) is .Some(err) { return err }
     }
     let out = std.bytes.Bytes.new()
     for sh in res.sheets {
@@ -629,12 +644,12 @@ priv fn handle_sync_sheet_pins(mut s: Server, c: Call, body: [u8]) -> Reply need
     good("kiapi.backplane.SyncSheetPinsResponse", move out)
 }
 
-priv fn dispatch_sch_workflow(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
+priv fn dispatch_sch_workflow(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
     match c.kind {
         "kiapi.backplane.AnnotateSchematic" => .Some(handle_annotate_schematic(mut s, c, body)),
         "kiapi.backplane.UpdateSymbolsFromLibrary" => .Some(handle_update_symbols_from_library(mut s, c, body)),
-        "kiapi.backplane.GetSchematicErcRules" => .Some(handle_get_schematic_erc_rules(s, c, body)),
-        "kiapi.backplane.SetSchematicErcRules" => .Some(handle_set_schematic_erc_rules(s, c, body)),
+        "kiapi.backplane.GetSchematicErcRules" => .Some(handle_get_schematic_erc_rules(mut s, c, body)),
+        "kiapi.backplane.SetSchematicErcRules" => .Some(handle_set_schematic_erc_rules(mut s, c, body)),
         "kiapi.backplane.SyncSheetPins" => .Some(handle_sync_sheet_pins(mut s, c, body)),
         _ => .None,
     }

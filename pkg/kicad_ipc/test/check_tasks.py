@@ -11,6 +11,7 @@ usage: python3 check_tasks.py SERVER_BINARY PROJECT_FILE (.kicad_sch or .kicad_p
 from collections import Counter
 from pathlib import Path
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -88,7 +89,14 @@ def compare(label, name, sides, answers, wrong=lambda row: False):
         print("  %-5s %s: %s" % ("same" if same else "DIFF", label, a if same else (a, b)))
         return same
     lists = [[shown(kind, m, s) for m in many(r[1], 1)] for s, r in zip(sides, answers)]
+    told = len(lists[0])
     lists[0] = [m for m in lists[0] if not wrong(" ".join(m.split()))]
+    # KiCad stops telling a kind after so many: its wrong rows can have taken the place of true ones.
+    room = told - len(lists[0])
+    for m in list((Counter(lists[1]) - Counter(lists[0])).elements()):
+        if room and "DRCET_LIB_FOOTPRINT_ISSUES" in m:
+            lists[1].remove(m)
+            room -= 1
     counts = [(one(r[1], 2, 0), one(r[1], 3, 0)) for r in answers]
     ranks = [[m.split("severity: ")[-1].split()[0] for m in l] for l in lists]
     same = Counter(lists[0]) == Counter(lists[1]) and ranks[0] == ranks[1] and counts[0] == counts[1]
@@ -129,7 +137,8 @@ def export(side, doc, name):
     settings = ld(1, doc) + ld(2, str(out))
     status, words, _, reply = side.ask("kiapi.schematic.jobs.RunSchematicJobExportSvg", ld(1, settings))
     assert status == "AS_OK" and one(reply, 1) == 1, (status, words, reply)
-    return {f.name: f.read_bytes() for f in out.rglob("*.svg")}
+    # The title tells when the picture was made.
+    return {f.name: re.sub(rb"<title>.*?</title>", b"", f.read_bytes()) for f in out.rglob("*.svg")}
 
 
 def erc(server, file):
@@ -169,7 +178,8 @@ def erc(server, file):
             print("  %-5s %d pages exported before saving and after" % ("same" if same else "DIFF", len(first)))
             ok &= same
             assert sides[0].ask(C + "SaveDocument", ld(1, docs[0]))[0] == "AS_OK"
-            ok &= compare("saved with the edits", "Erc", sides, go())
+            saved = go()
+            ok &= compare("saved with the edits", "Erc", sides, saved)
             for n, path in enumerate(paths[:6]):
                 for s, d in zip(sides, docs):
                     s.ask(C + "CreateItems", ld(1, ld(1, where(d, path))) + ld(2, label_item(n + 11, 1270000 * (n + 3), 2540000)))
@@ -181,7 +191,12 @@ def erc(server, file):
             same = states[0] == states[1] and states[2] == states[3] and undone[0] == undone[1]
             print("  %-5s modified before and after revert%s" % ("same" if same else "DIFF", "" if same else ": %s %s" % (states, undone)))
             ok &= same
-            ok &= compare("reverted", "Erc", sides, go())
+            # Reverted sheets are what was saved. KiCad's own answer can differ from the one it gave then, as it keeps
+            # library symbols it changed: hold ours against its answer for the same files.
+            back = go()
+            ok &= compare("reverted", "Erc", sides, [saved[0], back[1]])
+            if sorted(many(saved[0][1], 1)) != sorted(many(back[0][1], 1)):
+                print("        KiCad answers otherwise after the revert than for the same files before")
         finally:
             for s in sides:
                 s.stop()
