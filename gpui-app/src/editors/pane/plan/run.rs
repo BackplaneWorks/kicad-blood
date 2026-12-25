@@ -224,7 +224,8 @@ impl KicadBloodPane {
         next
     }
     fn check_plan(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.ui.plan.view.as_ref().ok_or("This board has no routing plan")?;
+        // The report is about the groups as they are now. Someone may change them meanwhile.
+        let groups = self.ui.plan.view.as_ref().ok_or("This board has no routing plan")?.plan.groups.clone();
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
         let (path, revision) = (sheet.doc.path().to_owned(), sheet.doc.revision());
         let body = agents::field(1, &agents::board_spec(&path));
@@ -241,9 +242,9 @@ impl KicadBloodPane {
                 this.message = Some(match report {
                     Err(e) => e,
                     Ok(_) if sheet.doc.revision() != revision => "The board changed while it was being checked. Check again".into(),
+                    Ok(_) if this.ui.plan.view.as_ref().is_none_or(|v| v.plan.groups != groups) => "The plan changed while it was being checked. Check again".into(),
                     Ok(found) => {
                         let say = verdict(&found);
-                        let groups = this.ui.plan.view.as_ref().map(|v| v.plan.groups.clone()).unwrap_or_default();
                         this.ui.plan.checked = Some(Arc::new(Checked { board: path, revision, groups, found }));
                         say
                     }
