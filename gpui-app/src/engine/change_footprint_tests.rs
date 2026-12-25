@@ -390,3 +390,18 @@ fn parts_take_another_footprint() {
     assert!(doc.text().unwrap() == after);
     doc.save().unwrap();
 }
+
+/// Fields that read like a mark of the file keep their words.
+#[test]
+fn a_value_that_reads_hide_or_unlocked_stays() {
+    for word in ["hide", "unlocked"] {
+        let field = |rest: &str, size: &str| parse(&format!(r#"(property "Value" "{word}" (at 1 2 0{rest}) (layer "F.Fab") (effects (font (size {size} 1))))"#)).unwrap();
+        let (old, lib) = (field(" unlocked", "1"), field("", "2"));
+        let how = Taking { looks: true, layers: true, ..Taking::usual(true) };
+        let mut lib = lib;
+        lib.set(crate::editors::sexpr::list("layer", [crate::editors::sexpr::quote("F.SilkS")]));
+        let new = retold(&old, &lib, &how, false, &mut Default::default());
+        assert_eq!((new.arg(1).as_str(), new.get("layer").unwrap().arg(0).as_str(), is_free(&new)), (word, "F.SilkS", false));
+        assert_eq!(new.at(&["effects", "font", "size"]).unwrap().num(0), Some(2.));
+    }
+}

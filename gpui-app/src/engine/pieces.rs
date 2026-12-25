@@ -236,10 +236,14 @@ fn lifted(n: &Sexpr, place: &Place) -> Sexpr {
         let p = place.out(p);
         at.items_mut()[1..3].clone_from_slice(&p.map(num));
     }
+    // Older files have the reference and the value as texts, but they are fields.
+    let field = n.key() == "property" || matches!(n.arg(0).as_str(), "reference" | "value");
+    plates::words::own(&mut out, if field { "property" } else { "fp_text" });
     out
 }
 /// And back, with the kind and the name that it had.
 fn lowered(mut n: Sexpr, was: &Sexpr, place: &Place) -> Sexpr {
+    plates::words::disown(&mut n);
     let said = n.items().get(1).cloned();
     let had = words(&n).min(n.items().len());
     n.items_mut().splice(..had, was.items()[..2].iter().cloned().chain(said));

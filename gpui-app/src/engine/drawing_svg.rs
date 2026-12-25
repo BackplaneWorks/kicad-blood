@@ -92,6 +92,12 @@ fn fonts() -> &'static Arc<usvg::fontdb::Database> {
     })
 }
 
+/// The fonts of this computer, each once.
+pub(in super::super) fn font_names() -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = fonts().faces().filter_map(|f| Some(f.families.first()?.0.clone())).filter(|n| !n.starts_with('.')).collect();
+    names.into_iter().collect()
+}
+
 pub(super) fn read(bytes: &[u8]) -> R<Drawing> {
     let select = usvg::FontResolver::default_font_selector();
     let missing = std::sync::atomic::AtomicBool::new(false);

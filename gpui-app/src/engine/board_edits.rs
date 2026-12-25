@@ -1,6 +1,7 @@
 //! Edits that rewrite whole items: flip, duplicate, drag, zones, graphics, text and properties.
 //! Each becomes one Blood transaction, so one undo. The rules follow KiCad's `Flip` methods.
 use super::*;
+use crate::editors::text_style;
 use crate::editors::{
     library::uuid,
     sexpr::{Sexpr, atom, list, num, quote},
@@ -92,7 +93,7 @@ fn update_render_cache_angle(rc: &mut Sexpr, f: impl Fn(f64) -> f64) {
 
 /// Whether KiCad would auto-flip a footprint text by 180° to keep it upright at `angle`.
 fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
-    if n.flag("unlocked") {
+    if text_style::is_free(n) {
         return false;
     }
     let mut a = angle.rem_euclid(360.);
@@ -107,7 +108,7 @@ fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
 pub(super) fn settle_texts(fp: &mut Sexpr) {
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
         let angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
-        if c.flag("unlocked") || angle < 180. {
+        if text_style::is_free(c) || angle < 180. {
             continue;
         }
         map_angle(c, |_| angle - 180.);
@@ -1231,7 +1232,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
+        if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
         match key {
@@ -1272,7 +1273,9 @@ impl Doc {
                     return Ok(());
                 }
                 n.items_mut().retain(|c| c.key() != "layers");
-                n.set(list("layer", [quote(value)]));
+                // Whether it is cut out of a block stands behind the layer's name.
+                let cut = n.get("layer").filter(|l| l.flag("knockout")).map(|_| atom("knockout"));
+                n.set(list("layer", std::iter::once(quote(value)).chain(cut)));
                 if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
                     t.set(list("layer", [quote(value)]));
                 }
@@ -1326,13 +1329,9 @@ impl Doc {
                 n.items_mut()[1] = quote(value);
                 n.items_mut().retain(|c| c.key() != "render_cache");
             }
-            "Text height" => {
-                let v = positive(value)?;
-                n.get_mut("effects").and_then(|e| e.get_mut("font")).ok_or("This text has no font")?.set(list("size", [num(v), num(v)]));
-                n.items_mut().retain(|c| c.key() != "render_cache");
-            }
             "Locked" => {
-                n.items_mut().retain(|c| c.key() != "locked" && c.text() != "locked");
+                // Its words may read the same.
+                n.items_mut().retain(|c| c.key() != "locked" && !matches!(c, Sexpr::Atom(a) if a == "locked"));
                 let on = yes(value)?;
                 if on && kind == "via" {
                     pads::put(n, &padstack::VIA, "locked", Some(list("locked", [atom("yes")])));
@@ -1457,12 +1456,7 @@ impl Doc {
                     add(&key, value);
                 }
             }
-            "gr_text" => {
-                add("Text", n.arg(0));
-                if let Some(h) = n.at(&["effects", "font", "size"]) {
-                    add("Text height", h.arg(0));
-                }
-            }
+            "gr_text" => add("Text", n.arg(0)),
             "zone" => {
                 add("Zone name", of(n, "name").unwrap_or_default());
                 add("Priority", of(n, "priority").unwrap_or("0".into()));
@@ -1489,6 +1483,9 @@ impl Doc {
                 }
             }
             _ => {}
+        }
+        for (key, value) in plates::words::properties(n, self.file_version().unwrap_or(0)) {
+            add(&key, value);
         }
         add("Locked", if n.flag("locked") { "yes" } else { "no" }.into());
         out

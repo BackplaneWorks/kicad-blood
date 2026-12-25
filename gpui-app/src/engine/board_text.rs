@@ -55,7 +55,7 @@ impl Doc {
         if turned > 180. {
             turned -= 360.;
         }
-        if t.parent == KB_NONE || (turned > -90. && turned <= 90.) || own.is_some_and(|n| n.flag("unlocked")) {
+        if t.parent == KB_NONE || (turned > -90. && turned <= 90.) || own.is_some_and(crate::editors::text_style::is_free) {
             return angle;
         }
         if turned > 90. { turned - 180. } else { turned + 180. }

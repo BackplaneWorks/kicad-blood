@@ -153,3 +153,38 @@ fn a_text_box_stays_with_its_footprint() {
     assert_eq!(doc.find(&picked[2]).unwrap(), words);
     std::fs::remove_file(&file).unwrap();
 }
+
+/// Every setting of a field and of a text, on a board of today and an old one. `KICAD_TEST_OUT` gets the
+/// boards, to see what KiCad reads.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn settings_of_a_footprints_texts() {
+    let folder = std::env::var_os("KICAD_TEST_OUT").map_or(std::env::temp_dir(), PathBuf::from);
+    for version in ["20260206", "20260826"] {
+        let file = folder.join(format!("words-{version}.kicad_pcb"));
+        std::fs::write(&file, board("(at 40 50 30)").replace("20260206", version)).unwrap();
+        let mut doc = Document::open(&file).unwrap();
+        let before = doc.text().unwrap();
+        let [name, words] = [2, 4].map(|n| doc.find(&format!("11111111-0000-4000-8000-00000000000{n}")).unwrap());
+        let now = |doc: &mut Document, id: u64, key: &str| doc.properties(id).unwrap().into_iter().find(|p| p.0 == key).map(|p| p.1);
+        assert_eq!((now(&mut doc, words, "Visible"), now(&mut doc, words, "Keep upright")), (None, Some("yes".into())));
+        let wanted = [("Text width", "0.8"), ("Text height", "1.2"), ("Bold", "yes"), ("Italic", "yes"), ("Thickness", "0.1"), ("Aligned across", "left"), ("Aligned along", "bottom"), ("Mirrored", "yes"), ("Knockout", "yes"), ("Keep upright", "no")];
+        for id in [name, words] {
+            doc.apply(&Edit::SetProperties { changes: wanted.iter().map(|(k, v)| (id, k.to_string(), v.to_string())).collect() }).unwrap();
+            for (k, v) in &wanted {
+                assert_eq!(now(&mut doc, id, k).as_deref(), Some(*v), "{version} {k}");
+            }
+        }
+        // One that is hidden is not drawn, so it cannot be picked, until that is undone.
+        assert_eq!(now(&mut doc, name, "Visible").as_deref(), Some("yes"));
+        doc.apply(&Edit::SetProperty { id: name, key: "Visible".into(), value: "no".into() }).unwrap();
+        assert!(doc.properties(name).is_err());
+        assert!(!doc.text().unwrap().contains("of_a_part"));
+        doc.save().unwrap();
+        doc.undo().unwrap();
+        assert_eq!(now(&mut doc, name, "Bold").as_deref(), Some("yes"));
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+}
