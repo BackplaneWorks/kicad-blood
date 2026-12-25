@@ -2,6 +2,7 @@
 import time, fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -38,6 +39,8 @@ def check_locks(server, board):
     manifest = json.loads(subprocess.check_output([server, "--describe"]))
     caps = unique_caps(manifest["capabilities"])
     reference = json.loads(subprocess.check_output([RUNTIME + "/bin/kicad-cli", "api-server", "--describe"]))
+    for key in ("manifestVersion", "apiVersion", "kicadVersion", "fileFormats", "downgradeTargets"):
+        assert manifest[key] == reference[key], (key, manifest[key], reference[key])
     # The standalone server has no editor frames.
     unavailable = {
         "embed-autopanels", "embed-gl-fallback", "comment-key-63", "runaction-frame",
@@ -71,6 +74,10 @@ def check_locks(server, board):
                 handle = None
                 try:
                     wire = side.ask(BP + "GetCapabilities", b"")[3]
+                    info = reference if tag == "ref" else manifest
+                    assert one(wire, 4) == info["apiVersion"]
+                    assert one(wire, 7) == info["fileFormats"]["board"]
+                    assert one(wire, 8) == info["fileFormats"]["schematic"]
                     advertised = unique_caps([v.decode() for n, _, v in fields(wire) if n == 5])
                     expected = ref_caps if tag == "ref" else caps
                     assert advertised == expected, (tag, sorted(advertised ^ expected))
@@ -95,7 +102,18 @@ def check_locks(server, board):
                     if kind != 6 and tag == "local":
                         spec = ld(1, one(response, 1))
                         rendered = side.ask(C + "SaveDocumentToString", spec)
-                        assert rendered[0] == "AS_OK" and one(rendered[3], 2) == before[2]
+                        assert rendered[0] == "AS_OK", rendered[:2]
+                        text = one(rendered[3], 2)
+                        # On a UUID-less PCB, open_text gives items stable IDs in memory.
+                        # Allow only those insertions. The on-disk snapshot stays exact.
+                        if kind == 3 and b"(uuid " not in before[2] and text != before[2]:
+                            uuid = rb' \(uuid "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"\)'
+                            ids = re.findall(uuid, text)
+                            assert ids and len(set(ids)) == len(ids)
+                            assert re.sub(uuid, b"", text) == before[2]
+                            assert side.ask(C + "SaveDocumentToString", spec) == rendered
+                        else:
+                            assert text == before[2]
                         assert side.ask(C + "SaveDocument", spec)[0] == "AS_OK"
                         assert snapshot(path) == before
                 finally:
