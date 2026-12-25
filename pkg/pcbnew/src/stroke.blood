@@ -166,35 +166,110 @@ priv fn bar(mut p: Pen, x0: i64, x1: i64, y: i64) {
     if p.draw { p.out.push(Line { a, b }) }
 }
 
-/// Position after the closing brace of a group opened at `i`, or `NONE` when it never closes.
+/// Position of the brace that closes a group opened at `i`, or `NONE` when it never closes. As in KiCad, that is
+/// the first one that belongs neither to a group inside nor to a `{name}`.
 priv fn closing(b: str, i: u64) -> u64 {
-    let depth: u64 = 1
     let k = i
     while k < b.len() {
-        if b.byte(k) == '{' { depth += 1 }
-        if b.byte(k) == '}' {
-            depth -= 1
-            if depth == 0 { return k }
+        let c = b.byte(k)
+        if c == '}' { return k }
+        if opens(b, k) {
+            k = closing(b, k + 2)
+            // A group that never closes leaves nothing to close this one either.
+            if k == pcbnew.geom.NONE { return k }
+        } else if c == '{' {
+            let e = k + 1
+            while e < b.len() && (b.byte(e) == '_' || b.byte(e) >= 'a' && b.byte(e) <= 'z' || b.byte(e) >= 'A' && b.byte(e) <= 'Z' || e > k + 1 && b.byte(e) >= '0' && b.byte(e) <= '9') { e += 1 }
+            if e > k + 1 && e < b.len() && b.byte(e) == '}' { k = e }
         }
         k += 1
     }
     pcbnew.geom.NONE
 }
 
+/// Whether a `~{`, `_{` or `^{` starts at `i`.
+priv fn opens(b: str, i: u64) -> bool {
+    i + 1 < b.len() && b.byte(i + 1) == '{' && (b.byte(i) is '~' | '_' | '^')
+}
+
+/// Whether the group whose text runs from `i` to `end` holds nothing but groups that hold nothing. KiCad forgets those.
+priv fn hollow(b: str, i: u64, end: u64) -> bool {
+    let k = i
+    while k < end {
+        if !opens(b, k) { return false }
+        let e = closing(b, k + 2)
+        if e == pcbnew.geom.NONE || !hollow(b, k + 2, e) { return false }
+        k = e + 1
+    }
+    true
+}
+
+/// A group, or what is in one, without its hollow groups.
+priv fn shed(b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if opens(b, i) {
+            let end = closing(b, i + 2)
+            if end != pcbnew.geom.NONE {
+                if !hollow(b, i + 2, end) {
+                    out.push_str(b[i..i + 2])
+                    out.push_str(shed(b[i + 2..end].clone()))
+                    out.push_str("}")
+                }
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(b.byte(i))
+        i += 1
+    }
+    out.to_str() ?? b.clone()
+}
+
+/// End of the web address that starts at `i`, or `i` when none does. An address runs up to the next space and
+/// has no groups in it.
+priv fn address(b: str, i: u64) -> u64 {
+    if b.byte(i) != 'h' { return i }
+    let rest = b[i..b.len()]
+    let head: u64 = if rest.starts_with("http://") { 7 } else if rest.starts_with("https://") { 8 } else { 0 }
+    let e = i + head
+    if head == 0 || e >= b.len() || b.byte(e) == ' ' { return i }
+    while e < b.len() && b.byte(e) != ' ' { e += 1 }
+    e
+}
+
 /// Draws text with its `~{}`, `_{}` and `^{}` groups and returns the next position.
-priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) -> pcbnew.geom.P {
+priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64, inside: bool) -> pcbnew.geom.P {
     let cur = at
     let from: u64 = 0
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i)
-        if (c == '~' || c == '_' || c == '^') && i + 1 < text.len() && text.byte(i + 1) == '{' {
+        if !inside {
+            // An address is a piece of its own, which tabs count from.
+            let link = address(text, i)
+            if link > i {
+                if i > from { cur = run(f, mut p, text[from..i], cur, shift) }
+                cur = run(f, mut p, text[i..link], cur, shift)
+                i = link
+                from = i
+                continue
+            }
+        }
+        if opens(text, i) {
             let end = closing(text, i + 2)
             if end != pcbnew.geom.NONE {
                 if i > from { cur = run(f, mut p, text[from..i], cur, shift) }
+                if hollow(text, i + 2, end) {
+                    i = end + 1
+                    from = i
+                    continue
+                }
                 let start = cur
-                let level = if c == '_' { -1 } else if c == '^' { 1 } else { shift }
-                cur = marked(f, mut p, text[i + 2..end], cur, level)
+                // Lowered text stays lowered, whatever is inside it.
+                let level = if c == '_' || shift < 0 { -1 } else if c == '^' { 1 } else { shift }
+                cur = marked(f, mut p, text[i + 2..end], cur, level, true)
                 if c == '~' { bar(mut p, start.x, cur.x, start.y) }
                 i = end + 1
                 from = i
@@ -210,7 +285,65 @@ priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) ->
 /// Width of one line, as KiCad measures it for alignment.
 pub fn width(f: Font, text: str, st: Style) -> i64 {
     let p = Pen { out: [], draw: false, origin: pcbnew.geom.pt(0, 0), st }
-    marked(f, mut p, text, pcbnew.geom.pt(0, 0), 0).x
+    marked(f, mut p, text, pcbnew.geom.pt(0, 0), 0, false).x
+}
+
+// A word for line breaking, with the space after it, and its width without that.
+priv struct Word { text: str, w: i64 }
+
+/// Adds a piece to the words. It runs on from the last one unless that ended in a space.
+priv fn join(mut words: Vec<Word>, text: str, w: i64) {
+    let n = words.len()
+    if n > 0 && !words[n - 1].text.ends_with(" ") {
+        words[n - 1].text.push(text)
+        words[n - 1].w += w
+    } else { words.push(Word { text: text.clone(), w }) }
+}
+
+/// The words of plain text between groups. As from wxStringTokenizer, of the spaces at its end only one counts.
+priv fn plain_words(f: Font, mut words: Vec<Word>, text: str, st: Style) {
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        let left = false
+        for k in i..text.len() { if text.byte(k) != ' ' { left = true; break } }
+        if !left && from > 0 { return }
+        while i < text.len() && text.byte(i) != ' ' { i += 1 }
+        if i < text.len() { i += 1 }
+        let word = text[from..i].clone()
+        let bare = word.trim_end()
+        join(mut words, word, width(f, if bare.is_empty() { word } else { bare }, st))
+    }
+}
+
+priv fn words_of(f: Font, row: str, st: Style) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < row.len() {
+        let link = address(row, i)
+        if link > i {
+            plain_words(f, mut words, row[from..i].clone(), st)
+            plain_words(f, mut words, row[i..link].clone(), st)
+            i = link
+            from = i
+            continue
+        }
+        if opens(row, i) {
+            let end = closing(row, i + 2)
+            if end != pcbnew.geom.NONE {
+                plain_words(f, mut words, row[from..i].clone(), st)
+                let group = shed(row[i..end + 1].clone())
+                if !group.is_empty() { join(mut words, group, width(f, group, st)) }
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    plain_words(f, mut words, row[from..row.len()].clone(), st)
+    words
 }
 
 /// `text` broken into lines no wider than `column`, the way KiCad fits it into a text box. Only spaces break;
@@ -223,35 +356,19 @@ pub fn wrap(f: Font, text: str, column: i64, pen: i64, st: Style) -> str {
     let out = std.bytes.Bytes.new()
     for n in 0..rows.len() {
         if n > 0 { out.push_str("\n") }
-        let row = rows[n]
         let used: i64 = 0
         let pending: u64 = 0
         let bury = false
-        let i: u64 = 0
-        while i < row.len() {
-            // A word runs up to and including the next space.
-            let from = i
-            while i < row.len() && row.byte(i) != ' ' {
-                let c = row.byte(i)
-                if (c == '~' || c == '_' || c == '^') && i + 1 < row.len() && row.byte(i + 1) == '{' {
-                    let end = closing(row, i + 2)
-                    if end != pcbnew.geom.NONE { i = end }
-                }
-                i += 1
-            }
-            let word = row[from..i].clone()
-            let spaced = i < row.len()
-            if spaced { i += 1 }
-            let w = if word == "" { space } else { width(f, word, st) }
+        for word in words_of(f, rows[n], st) {
             let gap = pending.to_i64() * space
-            if used + gap + w > column - pen && pending > 0 {
+            if used + gap + word.w > column - pen && pending > 0 {
                 out.push_str("\n")
                 used = 0
                 pending = 0
                 gap = 0
                 bury = true
             }
-            if word == "" {
+            if word.text == " " {
                 pending += 1
                 continue
             }
@@ -259,9 +376,10 @@ pub fn wrap(f: Font, text: str, column: i64, pen: i64, st: Style) -> str {
                 for _ in 0..pending { out.push_str(" ") }
                 used += gap
             }
-            out.push_str(word)
+            let spaced = word.text.ends_with(" ")
+            out.push_str(if spaced { word.text[0..word.text.len() - 1].clone() } else { word.text.clone() })
             pending = if spaced { 1 } else { 0 }
-            used += w
+            used += word.w
         }
     }
     out.to_str() ?? ""
@@ -290,7 +408,7 @@ pub fn lines(f: Font, text: str, at: pcbnew.geom.P, st: Style) -> Vec<Line> {
             .Center => -width(f, rows[i], st) / 2
             .Right => -(width(f, rows[i], st) + dx)
         }
-        let _ = marked(f, mut p, rows[i], pcbnew.geom.pt(at.x + x, at.y + dy + i.to_i64() * step), 0)
+        let _ = marked(f, mut p, rows[i], pcbnew.geom.pt(at.x + x, at.y + dy + i.to_i64() * step), 0, false)
     }
     move p.out
 }

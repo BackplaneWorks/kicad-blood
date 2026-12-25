@@ -1,0 +1,933 @@
+/// Native `gerber info` (Gerber RS-274X and Excellon drill metadata, bounding box, and copper area).
+namespace kicad_cli.gerber_info
+
+priv const PI: f64 = 3.14159265358979323846
+priv const IU_PER_MM: f64 = 100000.0
+priv const ARC_MAX_ERR_IU: f64 = 200.0
+
+@derive(Copy, Eq)
+priv enum ApKind { Circle, Rect, Obround, Poly }
+
+@derive(Copy)
+priv struct Aperture {
+    kind: ApKind = .Circle
+    w_iu: i64 = 0
+    h_iu: i64 = 0
+    verts: u64 = 0
+    rot_deg: f64 = 0.0
+    hole_iu: i64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum ItemKind { Line, Arc, Flash, Region }
+
+priv struct DrawItem {
+    kind: ItemKind
+    clear: bool = false
+    x0: i64 = 0
+    y0: i64 = 0
+    x1: i64 = 0
+    y1: i64 = 0
+    cx: i64 = 0
+    cy: i64 = 0
+    ccw: bool = false
+    ap: Aperture = Aperture {}
+    pts: Vec<kicad_geom.clip.P> = []
+}
+
+priv struct ParsedFile {
+    is_excellon: bool = false
+    aperture_count: i64 = 0
+    items: Vec<DrawItem> = []
+    unsupported: bool = false
+}
+
+priv struct Box2i {
+    valid: bool = false
+    min_x: i64 = 0
+    min_y: i64 = 0
+    max_x: i64 = 0
+    max_y: i64 = 0
+}
+
+priv fn round_iu(mm: f64) -> i64 { std.f64.round(mm * IU_PER_MM).to_i64() }
+
+priv fn box_merge(a: Box2i, b: Box2i) -> Box2i {
+    if !b.valid { return a }
+    if !a.valid { return b }
+    Box2i {
+        valid: true,
+        min_x: if a.min_x < b.min_x { a.min_x } else { b.min_x },
+        min_y: if a.min_y < b.min_y { a.min_y } else { b.min_y },
+        max_x: if a.max_x > b.max_x { a.max_x } else { b.max_x },
+        max_y: if a.max_y > b.max_y { a.max_y } else { b.max_y },
+    }
+}
+
+priv fn parse_f64_str(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let neg = false
+    let i: u64 = 0
+    if t.byte(0) == '-' { neg = true; i = 1 } else if t.byte(0) == '+' { i = 1 }
+    let ip: f64 = 0.0
+    let fp: f64 = 0.0
+    let fd: f64 = 1.0
+    let in_frac = false
+    let digits: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f64()
+            if in_frac { fp = fp * 10.0 + d; fd *= 10.0 }
+            else { ip = ip * 10.0 + d }
+            digits += 1
+        } else if c == '.' && !in_frac {
+            in_frac = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    let v = ip + fp / fd
+    .Some(if neg { -v } else { v })
+}
+
+priv fn parse_i64_str(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let neg = false
+    let i: u64 = 0
+    if t.byte(0) == '-' { neg = true; i = 1 } else if t.byte(0) == '+' { i = 1 }
+    let v: i64 = 0
+    let digits: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(if neg { -v } else { v })
+}
+
+priv fn pow10_f64(n: i64) -> f64 {
+    let r: f64 = 1.0
+    let i: i64 = 0
+    while i < n { r *= 10.0; i += 1 }
+    r
+}
+
+priv fn parse_coord_num(raw: str, dec_digits: i64, scale_mm: f64) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.contains(".") {
+        let .Some(v) = parse_f64_str(t) else { return .None }
+        return .Some(v * scale_mm)
+    }
+    let .Some(iv) = parse_i64_str(t) else { return .None }
+    .Some((iv.to_f64() / pow10_f64(dec_digits)) * scale_mm)
+}
+
+priv fn find_opt(s: str, sub: str) -> Option<u64> {
+    let p = s.find(sub) catch { _ => return .None }
+    .Some(p)
+}
+
+priv fn is_excellon_path(path: str, content: str) -> bool {
+    let low = path.lower()
+    if low.ends_with(".drl") || low.ends_with(".xln") || low.ends_with(".exc") || low.ends_with(".ncd") {
+        return true
+    }
+    for line in content.split("\n") {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with(";") { continue }
+        if t == "M48" || t.starts_with("M48") { return true }
+        return false
+    }
+    false
+}
+
+priv fn parse_excellon(content: str) -> ParsedFile {
+    let res = ParsedFile { is_excellon: true }
+    let scale_mm: f64 = 25.4
+    let dec_digits: i64 = 4
+    let tools: Map<i64, i64> = Map.new()
+    let cur_dia_iu: i64 = 0
+    let in_header = false
+    for raw_line in content.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with(";") { continue }
+        if line == "M48" { in_header = true; continue }
+        if line == "%" || line == "M95" { in_header = false; continue }
+        if line == "M30" { break }
+        if line.starts_with("METRIC") {
+            scale_mm = 1.0
+            dec_digits = 3
+            continue
+        }
+        if line.starts_with("INCH") {
+            scale_mm = 25.4
+            dec_digits = 4
+            continue
+        }
+        if line.starts_with("T") {
+            let i: u64 = 1
+            while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+            let .Some(tnum) = parse_i64_str(line[1..i]) else { continue }
+            if i < line.len() && line.byte(i) == 'C' {
+                let rest = line[(i + 1)..line.len()]
+                let j: u64 = 0
+                while j < rest.len() && ((rest.byte(j) >= '0' && rest.byte(j) <= '9') || rest.byte(j) == '.' || rest.byte(j) == '-') { j += 1 }
+                if parse_f64_str(rest[0..j]) is .Some(dia) {
+                    let d_iu = round_iu(dia * scale_mm)
+                    if !tools.contains(tnum) { res.aperture_count += 1 }
+                    tools.insert(tnum, d_iu)
+                    cur_dia_iu = d_iu
+                }
+            } else if !in_header {
+                if tools.contains(tnum) { cur_dia_iu = tools.get(tnum) ?? cur_dia_iu }
+            }
+            continue
+        }
+        if in_header { continue }
+        // Check for G85 slot: X..Y..G85X..Y..
+        let g85_idx = find_opt(line, "G85")
+        if g85_idx is .Some(pos) {
+            let p1 = extract_xy(line[0..pos], dec_digits, scale_mm)
+            let p2 = extract_xy(line[(pos + 3)..line.len()], dec_digits, scale_mm)
+            if p1.0 && p1.1 && p2.0 && p2.1 {
+                res.items.push(DrawItem {
+                    kind: .Line,
+                    x0: round_iu(p1.2), y0: -round_iu(p1.3),
+                    x1: round_iu(p2.2), y1: -round_iu(p2.3),
+                    ap: Aperture { kind: .Circle, w_iu: cur_dia_iu, h_iu: cur_dia_iu },
+                })
+            }
+            continue
+        }
+        if line.contains("X") || line.contains("Y") {
+            let pt = extract_xy(line, dec_digits, scale_mm)
+            if pt.0 || pt.1 {
+                let x_iu = round_iu(pt.2)
+                let y_iu = -round_iu(pt.3)
+                res.items.push(DrawItem {
+                    kind: .Flash,
+                    x0: x_iu, y0: y_iu, x1: x_iu, y1: y_iu,
+                    ap: Aperture { kind: .Circle, w_iu: cur_dia_iu, h_iu: cur_dia_iu },
+                })
+            }
+        }
+    }
+    res
+}
+
+priv fn extract_xy(s: str, dec_digits: i64, scale_mm: f64) -> (bool, bool, f64, f64) {
+    let has_x = false
+    let has_y = false
+    let xv: f64 = 0.0
+    let yv: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 'X' || c == 'Y' {
+            let j = i + 1
+            if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+            while j < s.len() && ((s.byte(j) >= '0' && s.byte(j) <= '9') || s.byte(j) == '.') { j += 1 }
+            if parse_coord_num(s[(i + 1)..j], dec_digits, scale_mm) is .Some(v) {
+                if c == 'X' { has_x = true; xv = v }
+                else { has_y = true; yv = v }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    (has_x, has_y, xv, yv)
+}
+
+priv fn parse_gerber_add(body: str, scale_mm: f64, mut aps: Map<i64, Aperture>, mut count: i64) -> bool {
+    // body starts after "ADD"
+    let i: u64 = 0
+    while i < body.len() && body.byte(i) >= '0' && body.byte(i) <= '9' { i += 1 }
+    let .Some(dcode) = parse_i64_str(body[0..i]) else { return false }
+    let rest = body[i..body.len()]
+    let comma = find_opt(rest, ",")
+    let shape = match comma { .Some(p) => rest[0..p].clone(), .None => rest.clone() }
+    let params_str = match comma { .Some(p) => rest[(p + 1)..rest.len()].clone(), .None => "".clone() }
+    let parts: Vec<f64> = []
+    if !params_str.is_empty() {
+        for tok in params_str.split("X") {
+            if parse_f64_str(tok) is .Some(v) { parts.push(v) }
+        }
+    }
+    let ap = Aperture {}
+    if shape == "C" && parts.len() >= 1 {
+        let d = round_iu(parts[0] * scale_mm)
+        ap = Aperture { kind: .Circle, w_iu: d, h_iu: d, hole_iu: if parts.len() >= 2 { round_iu(parts[1] * scale_mm) } else { 0 } }
+    } else if shape == "R" && parts.len() >= 2 {
+        ap = Aperture { kind: .Rect, w_iu: round_iu(parts[0] * scale_mm), h_iu: round_iu(parts[1] * scale_mm), hole_iu: if parts.len() >= 3 { round_iu(parts[2] * scale_mm) } else { 0 } }
+    } else if shape == "O" && parts.len() >= 2 {
+        ap = Aperture { kind: .Obround, w_iu: round_iu(parts[0] * scale_mm), h_iu: round_iu(parts[1] * scale_mm), hole_iu: if parts.len() >= 3 { round_iu(parts[2] * scale_mm) } else { 0 } }
+    } else if shape == "P" && parts.len() >= 2 {
+        let d = round_iu(parts[0] * scale_mm)
+        let nv = std.f64.round(parts[1]).to_u64()
+        let rot = if parts.len() >= 3 { parts[2] } else { 0.0 }
+        let hole = if parts.len() >= 4 { round_iu(parts[3] * scale_mm) } else { 0 }
+        ap = Aperture { kind: .Poly, w_iu: d, h_iu: d, verts: nv, rot_deg: rot, hole_iu: hole }
+    } else {
+        // Custom aperture macro reference — bridge
+        return false
+    }
+    if !aps.contains(dcode) { count += 1 }
+    aps.insert(dcode, ap)
+    true
+}
+
+priv fn parse_gerber(content: str) -> ParsedFile {
+    let res = ParsedFile { is_excellon: false }
+    let scale_mm: f64 = 1.0
+    let x_dec: i64 = 6
+    let y_dec: i64 = 6
+    let aps: Map<i64, Aperture> = Map.new()
+    let ap_count: i64 = 0
+    let cur_ap = Aperture {}
+    let cur_x: i64 = 0
+    let cur_y: i64 = 0
+    let interp: i64 = 1 // 1=linear, 2=cw, 3=ccw
+    let clear = false
+    let in_region = false
+    let region_pts: Vec<kicad_geom.clip.P> = []
+    let multi_quad = false
+
+    let i: u64 = 0
+    let n = content.len()
+    while i < n {
+        let c = content.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue }
+        if c == '%' {
+            let j = i + 1
+            while j < n && content.byte(j) != '%' { j += 1 }
+            let param = content[(i + 1)..j].trim()
+            i = if j < n { j + 1 } else { n }
+            if param.ends_with("*") { param = param[0..(param.len() - 1)].trim() }
+            if param.starts_with("AM") || param.starts_with("AB") || param.starts_with("SR")
+                || param.starts_with("LM") || param.starts_with("LR") || param.starts_with("LS") {
+                res.unsupported = true
+                return res
+            }
+            if param.starts_with("MOMM") { scale_mm = 1.0 }
+            else if param.starts_with("MOIN") { scale_mm = 25.4 }
+            else if param.starts_with("FS") {
+                if param.len() >= 4 && param.byte(2) == 'T' { res.unsupported = true; return res }
+                if find_opt(param, "X") is .Some(xp) {
+                    if xp + 2 < param.len() { x_dec = (param.byte(xp + 2) - '0').to_i64() }
+                }
+                if find_opt(param, "Y") is .Some(yp) {
+                    if yp + 2 < param.len() { y_dec = (param.byte(yp + 2) - '0').to_i64() }
+                }
+            } else if param.starts_with("LPD") { clear = false }
+            else if param.starts_with("LPC") { clear = true }
+            else if param.starts_with("ADD") {
+                if !parse_gerber_add(param[3..param.len()], scale_mm, mut aps, mut ap_count) {
+                    res.unsupported = true
+                    return res
+                }
+            }
+            continue
+        }
+        let j = i
+        while j < n && content.byte(j) != '*' { j += 1 }
+        let cmd = content[i..j].trim()
+        i = if j < n { j + 1 } else { n }
+        if cmd.is_empty() || cmd.starts_with("G04") { continue }
+        if cmd == "M02" || cmd == "M00" { break }
+
+        // Parse tokens inside command block
+        let k: u64 = 0
+        let has_x = false
+        let has_y = false
+        let has_i = false
+        let has_j = false
+        let nx = cur_x
+        let ny = cur_y
+        let oi: i64 = 0
+        let oj: i64 = 0
+        let d_op: i64 = 0
+        while k < cmd.len() {
+            let ch = cmd.byte(k)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { k += 1; continue }
+            let s = k + 1
+            if s < cmd.len() && (cmd.byte(s) == '+' || cmd.byte(s) == '-') { s += 1 }
+            while s < cmd.len() && ((cmd.byte(s) >= '0' && cmd.byte(s) <= '9') || cmd.byte(s) == '.') { s += 1 }
+            let num_s = cmd[(k + 1)..s]
+            k = s
+            if ch == 'G' {
+                if parse_i64_str(num_s) is .Some(g) {
+                    if g == 1 { interp = 1 }
+                    else if g == 2 { interp = 2 }
+                    else if g == 3 { interp = 3 }
+                    else if g == 36 {
+                        in_region = true
+                        region_pts = []
+                    } else if g == 37 {
+                        if region_pts.len() >= 3 {
+                            res.items.push(DrawItem { kind: .Region, clear, pts: region_pts.clone() })
+                        }
+                        in_region = false
+                        region_pts = []
+                    } else if g == 74 {
+                        multi_quad = false
+                        res.unsupported = true
+                        return res
+                    } else if g == 75 {
+                        multi_quad = true
+                    } else if g == 70 { scale_mm = 25.4 }
+                    else if g == 71 { scale_mm = 1.0 }
+                }
+            } else if ch == 'D' {
+                if parse_i64_str(num_s) is .Some(d) {
+                    if d == 1 || d == 2 || d == 3 {
+                        d_op = d
+                    } else if d >= 10 {
+                        if aps.contains(d) { cur_ap = aps.get(d) ?? cur_ap }
+                    }
+                }
+            } else if ch == 'X' {
+                if parse_coord_num(num_s, x_dec, scale_mm) is .Some(v) { has_x = true; nx = round_iu(v) }
+            } else if ch == 'Y' {
+                if parse_coord_num(num_s, y_dec, scale_mm) is .Some(v) { has_y = true; ny = -round_iu(v) }
+            } else if ch == 'I' {
+                if parse_coord_num(num_s, x_dec, scale_mm) is .Some(v) { has_i = true; oi = round_iu(v) }
+            } else if ch == 'J' {
+                if parse_coord_num(num_s, y_dec, scale_mm) is .Some(v) { has_j = true; oj = -round_iu(v) }
+            }
+        }
+        let _ = multi_quad
+        if d_op == 2 {
+            if in_region && region_pts.len() >= 3 {
+                res.items.push(DrawItem { kind: .Region, clear, pts: region_pts.clone() })
+                region_pts = []
+            }
+            cur_x = nx
+            cur_y = ny
+            if in_region { region_pts.push(kicad_geom.clip.P { x: cur_x, y: cur_y }) }
+        } else if d_op == 1 {
+            if in_region {
+                if interp == 1 {
+                    if region_pts.is_empty() { region_pts.push(kicad_geom.clip.P { x: cur_x, y: cur_y }) }
+                    region_pts.push(kicad_geom.clip.P { x: nx, y: ny })
+                } else {
+                    let cx = cur_x + oi
+                    let cy = cur_y + oj
+                    append_arc_pts(mut region_pts, cur_x, cur_y, nx, ny, cx, cy, interp == 3)
+                }
+            } else {
+                if interp == 1 {
+                    res.items.push(DrawItem { kind: .Line, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, ap: cur_ap })
+                } else {
+                    let cx = cur_x + oi
+                    let cy = cur_y + oj
+                    // In Y-down coordinates, Gerber CCW (G03) is CW visually and vice versa; store Gerber CCW flag
+                    res.items.push(DrawItem { kind: .Arc, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, cx, cy, ccw: interp == 3, ap: cur_ap })
+                }
+            }
+            cur_x = nx
+            cur_y = ny
+        } else if d_op == 3 {
+            cur_x = nx
+            cur_y = ny
+            res.items.push(DrawItem { kind: .Flash, clear, x0: cur_x, y0: cur_y, x1: cur_x, y1: cur_y, ap: cur_ap })
+        } else if has_x || has_y || has_i || has_j {
+            cur_x = nx
+            cur_y = ny
+        }
+    }
+    res.aperture_count = ap_count
+    res
+}
+
+priv fn append_arc_pts(mut pts: Vec<kicad_geom.clip.P>, x0: i64, y0: i64, x1: i64, y1: i64, cx: i64, cy: i64, ccw_gerber: bool) {
+    let dx0 = (x0 - cx).to_f64()
+    let dy0 = (y0 - cy).to_f64()
+    let rad = std.f64.hypot(dx0, dy0)
+    if rad < 1.0 { pts.push(kicad_geom.clip.P { x: x1, y: y1 }); return }
+    let a0 = std.f64.atan2(dy0, dx0)
+    let a1 = std.f64.atan2((y1 - cy).to_f64(), (x1 - cx).to_f64())
+    // Gerber Y-up CCW (G03) corresponds to decreasing angle in Y-down screen space
+    let sweep = if x0 == x1 && y0 == y1 {
+        if ccw_gerber { -2.0 * PI } else { 2.0 * PI }
+    } else if ccw_gerber {
+        let d = a1 - a0
+        while d > 0.0 { d -= 2.0 * PI }
+        d
+    } else {
+        let d = a1 - a0
+        while d < 0.0 { d += 2.0 * PI }
+        d
+    }
+    let steps = std.num.max(4, std.f64.ceil(std.f64.abs(sweep) * rad / 5000.0).to_i64())
+    if steps > 128 { steps = 128 }
+    let s: i64 = 1
+    while s <= steps {
+        let a = a0 + sweep * (s.to_f64() / steps.to_f64())
+        pts.push(kicad_geom.clip.P {
+            x: cx + std.f64.round(rad * std.f64.cos(a)).to_i64(),
+            y: cy + std.f64.round(rad * std.f64.sin(a)).to_i64(),
+        })
+        s += 1
+    }
+}
+
+/// Exact `GERBER_DRAW_ITEM::GetBoundingBox()` in 10 nm IU.
+priv fn item_bbox(it: DrawItem) -> Box2i {
+    if it.kind == .Line {
+        if it.ap.kind == .Rect {
+            let hx = it.ap.w_iu / 2
+            let hy = it.ap.h_iu / 2
+            let xmin = std.num.min(it.x0, it.x1) - hx
+            let xmax = std.num.max(it.x0, it.x1) + hx
+            let ymin = std.num.min(it.y0, it.y1) - hy
+            let ymax = std.num.max(it.y0, it.y1) + hy
+            return Box2i { valid: true, min_x: xmin, min_y: ymin, max_x: xmax, max_y: ymax }
+        }
+        let r = (it.ap.w_iu + 1) / 2
+        let xmin = std.num.min(it.x0, it.x1) - r
+        let xmax = std.num.max(it.x0, it.x1) + r + 1
+        let ymin = std.num.min(it.y0, it.y1) - r
+        let ymax = std.num.max(it.y0, it.y1) + r + 1
+        return Box2i { valid: true, min_x: xmin, min_y: ymin, max_x: xmax, max_y: ymax }
+    }
+    if it.kind == .Flash {
+        if it.ap.kind == .Poly && it.ap.verts >= 3 {
+            let poly = poly_aperture_pts(it.ap, 0, 0)
+            let pmin_x: i64 = 0
+            let pmax_x: i64 = 0
+            let pmin_y: i64 = 0
+            let pmax_y: i64 = 0
+            let first = true
+            for pt in poly {
+                if first { pmin_x = pt.x; pmax_x = pt.x; pmin_y = pt.y; pmax_y = pt.y; first = false }
+                else {
+                    if pt.x < pmin_x { pmin_x = pt.x }
+                    if pt.x > pmax_x { pmax_x = pt.x }
+                    if pt.y < pmin_y { pmin_y = pt.y }
+                    if pt.y > pmax_y { pmax_y = pt.y }
+                }
+            }
+            let hx = (pmax_x - pmin_x) / 2
+            let hy = (pmax_y - pmin_y) / 2
+            return Box2i { valid: true, min_x: it.x0 - hx, min_y: it.y0 - hy, max_x: it.x0 + hx + 1, max_y: it.y0 + hy + 1 }
+        }
+        let hx = it.ap.w_iu / 2
+        let hy = if it.ap.kind == .Circle { hx } else { it.ap.h_iu / 2 }
+        return Box2i { valid: true, min_x: it.x0 - hx, min_y: it.y0 - hy, max_x: it.x0 + hx + 1, max_y: it.y0 + hy + 1 }
+    }
+    if it.kind == .Region {
+        if it.pts.is_empty() { return Box2i {} }
+        let xmin = it.pts[0].x
+        let xmax = xmin
+        let ymin = it.pts[0].y
+        let ymax = ymin
+        for pt in it.pts {
+            if pt.x < xmin { xmin = pt.x }
+            if pt.x > xmax { xmax = pt.x }
+            if pt.y < ymin { ymin = pt.y }
+            if pt.y > ymax { ymax = pt.y }
+        }
+        let hw = (xmax - xmin) / 2
+        let hh = (ymax - ymin) / 2
+        return Box2i { valid: true, min_x: xmin, min_y: ymin, max_x: xmin + 1 + 2 * hw, max_y: ymin + 1 + 2 * hh }
+    }
+    // Arc
+    let pts: Vec<kicad_geom.clip.P> = [kicad_geom.clip.P { x: it.x0, y: it.y0 }]
+    append_arc_pts(mut pts, it.x0, it.y0, it.x1, it.y1, it.cx, it.cy, it.ccw)
+    let xmin = pts[0].x
+    let xmax = xmin
+    let ymin = pts[0].y
+    let ymax = ymin
+    for pt in pts {
+        if pt.x < xmin { xmin = pt.x }
+        if pt.x > xmax { xmax = pt.x }
+        if pt.y < ymin { ymin = pt.y }
+        if pt.y > ymax { ymax = pt.y }
+    }
+    let r = it.ap.w_iu / 2
+    Box2i { valid: true, min_x: xmin - r, min_y: ymin - r, max_x: xmax + r, max_y: ymax + r }
+}
+
+priv fn circle_pts(cx: i64, cy: i64, rad: f64) -> Vec<kicad_geom.clip.P> {
+    let segs: i64 = if rad <= ARC_MAX_ERR_IU { 8 } else {
+        let ratio = 1.0 - ARC_MAX_ERR_IU / rad
+        let ang = if ratio <= -1.0 { PI } else { 2.0 * std.f64.acos(ratio) }
+        std.num.max(8, std.f64.ceil(2.0 * PI / ang).to_i64())
+    }
+    let out: Vec<kicad_geom.clip.P> = []
+    let i: i64 = 0
+    while i < segs {
+        let a = 2.0 * PI * (i.to_f64() / segs.to_f64())
+        out.push(kicad_geom.clip.P {
+            x: cx + std.f64.round(rad * std.f64.cos(a)).to_i64(),
+            y: cy + std.f64.round(rad * std.f64.sin(a)).to_i64(),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn poly_aperture_pts(ap: Aperture, cx: i64, cy: i64) -> Vec<kicad_geom.clip.P> {
+    let rad = ap.w_iu.to_f64() / 2.0
+    let rot = -ap.rot_deg * PI / 180.0
+    let out: Vec<kicad_geom.clip.P> = []
+    let i: u64 = 0
+    while i < ap.verts {
+        let a = rot + 2.0 * PI * (i.to_f64() / ap.verts.to_f64())
+        out.push(kicad_geom.clip.P {
+            x: cx + std.f64.round(rad * std.f64.cos(a)).to_i64(),
+            y: cy + std.f64.round(rad * std.f64.sin(a)).to_i64(),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn stadium_pts(x0: i64, y0: i64, x1: i64, y1: i64, rad: f64) -> Vec<kicad_geom.clip.P> {
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    let len = std.f64.hypot(dx, dy)
+    if len < 1.0 { return circle_pts(x0, y0, rad) }
+    let base = std.f64.atan2(dy, dx)
+    let half_segs: i64 = if rad <= ARC_MAX_ERR_IU { 4 } else {
+        let ratio = 1.0 - ARC_MAX_ERR_IU / rad
+        let ang = if ratio <= -1.0 { PI } else { 2.0 * std.f64.acos(ratio) }
+        std.num.max(4, std.f64.ceil(PI / ang).to_i64())
+    }
+    let out: Vec<kicad_geom.clip.P> = []
+    let i: i64 = 0
+    while i <= half_segs {
+        let a = base - PI / 2.0 + PI * (i.to_f64() / half_segs.to_f64())
+        out.push(kicad_geom.clip.P {
+            x: x1 + std.f64.round(rad * std.f64.cos(a)).to_i64(),
+            y: y1 + std.f64.round(rad * std.f64.sin(a)).to_i64(),
+        })
+        i += 1
+    }
+    i = 0
+    while i <= half_segs {
+        let a = base + PI / 2.0 + PI * (i.to_f64() / half_segs.to_f64())
+        out.push(kicad_geom.clip.P {
+            x: x0 + std.f64.round(rad * std.f64.cos(a)).to_i64(),
+            y: y0 + std.f64.round(rad * std.f64.sin(a)).to_i64(),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn add_item_polys(mut ps: kicad_geom.clip.PolySet, it: DrawItem) {
+    if it.kind == .Region {
+        if it.pts.len() >= 3 { ps.add(it.pts) }
+        return
+    }
+    if it.kind == .Line {
+        if it.ap.kind == .Rect {
+            let hx = it.ap.w_iu / 2
+            let hy = it.ap.h_iu / 2
+            let xmin = std.num.min(it.x0, it.x1) - hx
+            let xmax = std.num.max(it.x0, it.x1) + hx
+            let ymin = std.num.min(it.y0, it.y1) - hy
+            let ymax = std.num.max(it.y0, it.y1) + hy
+            ps.add([
+                kicad_geom.clip.P { x: xmin, y: ymin },
+                kicad_geom.clip.P { x: xmax, y: ymin },
+                kicad_geom.clip.P { x: xmax, y: ymax },
+                kicad_geom.clip.P { x: xmin, y: ymax },
+            ])
+        } else {
+            let rad = it.ap.w_iu.to_f64() / 2.0
+            if rad > 0.0 { ps.add(stadium_pts(it.x0, it.y0, it.x1, it.y1, rad)) }
+        }
+        return
+    }
+    if it.kind == .Arc {
+        let rad = it.ap.w_iu.to_f64() / 2.0
+        if rad <= 0.0 { return }
+        let pts: Vec<kicad_geom.clip.P> = [kicad_geom.clip.P { x: it.x0, y: it.y0 }]
+        append_arc_pts(mut pts, it.x0, it.y0, it.x1, it.y1, it.cx, it.cy, it.ccw)
+        let i: u64 = 0
+        while i + 1 < pts.len() {
+            ps.add(stadium_pts(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, rad))
+            i += 1
+        }
+        return
+    }
+    // Flash
+    let x = it.x0
+    let y = it.y0
+    if it.ap.kind == .Circle {
+        let rad = it.ap.w_iu.to_f64() / 2.0
+        if rad > 0.0 { ps.add(circle_pts(x, y, rad)) }
+    } else if it.ap.kind == .Rect {
+        let hx = it.ap.w_iu / 2
+        let hy = it.ap.h_iu / 2
+        if hx > 0 && hy > 0 {
+            ps.add([
+                kicad_geom.clip.P { x: x - hx, y: y - hy },
+                kicad_geom.clip.P { x: x + hx, y: y - hy },
+                kicad_geom.clip.P { x: x + hx, y: y + hy },
+                kicad_geom.clip.P { x: x - hx, y: y + hy },
+            ])
+        }
+    } else if it.ap.kind == .Obround {
+        let w = it.ap.w_iu
+        let h = it.ap.h_iu
+        if w >= h && h > 0 {
+            let r = h.to_f64() / 2.0
+            let half = (w - h) / 2
+            ps.add(stadium_pts(x - half, y, x + half, y, r))
+        } else if w > 0 {
+            let r = w.to_f64() / 2.0
+            let half = (h - w) / 2
+            ps.add(stadium_pts(x, y - half, x, y + half, r))
+        }
+    } else if it.ap.kind == .Poly && it.ap.verts >= 3 {
+        ps.add(poly_aperture_pts(it.ap, x, y))
+    }
+}
+
+priv fn ring_area_iu2(pts: [kicad_geom.clip.P]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        acc += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+        i += 1
+    }
+    std.f64.abs(acc) * 0.5
+}
+
+priv fn compute_copper_area_mm2(items: [DrawItem]) -> f64 {
+    if items.is_empty() { return 0.0 }
+    let merged = kicad_geom.clip.PolySet.new()
+    let pos = kicad_geom.clip.PolySet.new()
+    let neg = kicad_geom.clip.PolySet.new()
+    for it in items {
+        if it.clear {
+            if !pos.polys.is_empty() {
+                merged = if merged.polys.is_empty() { pos.simplified() } else { merged.with(.Union, pos) }
+                pos = kicad_geom.clip.PolySet.new()
+            }
+            add_item_polys(mut neg, it)
+        } else {
+            if !neg.polys.is_empty() {
+                if !merged.polys.is_empty() { merged = merged.with(.Subtract, neg) }
+                neg = kicad_geom.clip.PolySet.new()
+            }
+            add_item_polys(mut pos, it)
+            if it.kind == .Flash && it.ap.hole_iu > 0 {
+                if !pos.polys.is_empty() {
+                    merged = if merged.polys.is_empty() { pos.simplified() } else { merged.with(.Union, pos) }
+                    pos = kicad_geom.clip.PolySet.new()
+                }
+                let hole = kicad_geom.clip.PolySet.new()
+                hole.add(circle_pts(it.x0, it.y0, it.ap.hole_iu.to_f64() / 2.0))
+                if !merged.polys.is_empty() { merged = merged.with(.Subtract, hole) }
+            }
+        }
+    }
+    if !pos.polys.is_empty() {
+        merged = if merged.polys.is_empty() { pos.simplified() } else { merged.with(.Union, pos) }
+    }
+    if !neg.polys.is_empty() && !merged.polys.is_empty() {
+        merged = merged.with(.Subtract, neg)
+    }
+    let area_iu2: f64 = 0.0
+    for poly in merged.polys {
+        if poly.is_empty() { continue }
+        area_iu2 += ring_area_iu2(poly[0])
+        let h: u64 = 1
+        while h < poly.len() {
+            area_iu2 -= ring_area_iu2(poly[h])
+            h += 1
+        }
+    }
+    area_iu2 * 1e-10
+}
+
+priv fn fmt3(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000.0).to_i64()
+    let neg = scaled < 0
+    let abs_v = if neg { -scaled } else { scaled }
+    let ip = abs_v / 1000
+    let fp = abs_v % 1000
+    let frac = if fp < 10 { "00$fp" } else if fp < 100 { "0$fp" } else { "$fp" }
+    if neg { "-$ip.$frac" } else { "$ip.$frac" }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else { out.push(s[i..(i + 1)]) }
+        i += 1
+    }
+    out
+}
+
+priv fn basename_of(path: str) -> str {
+    let p = kicad_cli.paths.portable(path)
+    let last: i64 = -1
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '/' { last = i.to_i64() }
+        i += 1
+    }
+    if last < 0 { p } else { p[(last.to_u64() + 1)..p.len()].clone() }
+}
+
+pub fn format_info(filename: str, parsed: ParsedFile, json_fmt: bool, units: str, calc_area: bool) -> str {
+    let bb = Box2i {}
+    for it in parsed.items { bb = box_merge(bb, item_bbox(it)) }
+    let lscale: f64 = 1.0
+    let ascale: f64 = 1.0
+    let ustr = "mm"
+    let austr = "mm²"
+    if units == "inch" {
+        lscale = 1.0 / 25.4
+        ascale = 1.0 / (25.4 * 25.4)
+        ustr = "in"
+        austr = "in²"
+    } else if units == "mils" {
+        lscale = 1000.0 / 25.4
+        ascale = 1000000.0 / (25.4 * 25.4)
+        ustr = "mils"
+        austr = "mils²"
+    }
+    let iu_to_u = (1.0 / IU_PER_MM) * lscale
+    let ox = if bb.valid { bb.min_x.to_f64() * iu_to_u } else { 0.0 }
+    let oy = if bb.valid { bb.min_y.to_f64() * iu_to_u } else { 0.0 }
+    let w = if bb.valid { (bb.max_x - bb.min_x).to_f64() * iu_to_u } else { 0.0 }
+    let h = if bb.valid { (bb.max_y - bb.min_y).to_f64() * iu_to_u } else { 0.0 }
+    let ftype = if parsed.is_excellon { "Excellon Drill" } else { "Gerber" }
+    let icount = parsed.items.len()
+    let area = if calc_area { compute_copper_area_mm2(parsed.items) * ascale } else { 0.0 }
+
+    if json_fmt {
+        let out = "{\n".clone()
+        out.push("  \"aperture_count\": ${parsed.aperture_count},\n")
+        out.push("  \"bounding_box\": {\n")
+        out.push("    \"height\": $h,\n")
+        out.push("    \"origin_x\": $ox,\n")
+        out.push("    \"origin_y\": $oy,\n")
+        out.push("    \"width\": $w\n")
+        out.push("  },\n")
+        if calc_area { out.push("  \"copper_area\": $area,\n") }
+        out.push("  \"filename\": \"${json_escape(filename)}\",\n")
+        out.push("  \"item_count\": $icount,\n")
+        out.push("  \"type\": \"$ftype\",\n")
+        out.push("  \"units\": \"$ustr\"\n")
+        out.push("}\n")
+        return out
+    }
+    let out = "File: $filename\n".clone()
+    out.push("Type: $ftype\n")
+    out.push("Item count: $icount\n")
+    out.push("\n")
+    out.push("Bounding box:\n")
+    out.push("  Origin: (${fmt3(ox)}, ${fmt3(oy)}) $ustr\n")
+    out.push("  Size: ${fmt3(w)} x ${fmt3(h)} $ustr\n")
+    out.push("\nApertures defined: ${parsed.aperture_count}\n")
+    if calc_area { out.push("Copper area: ${fmt3(area)} $austr\n") }
+    out
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let format = "text"
+    let units = "mm"
+    let calc_area = false
+    let strict = false
+    let input = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--format" && i + 1 < args.len() { format = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--format=") { format = a[9..a.len()].clone(); i += 1 }
+        else if a == "--units" && i + 1 < args.len() { units = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--units=") { units = a[8..a.len()].clone(); i += 1 }
+        else if a == "--area" { calc_area = true; i += 1 }
+        else if a == "--strict" { strict = true; i += 1 }
+        else if a == "--" && i + 1 < args.len() { input = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("-") { return 254 }
+        else { input = a.clone(); i += 1 }
+    }
+    if format != "text" && format != "json" {
+        std.sys.Stdio.eprintln("Invalid output format: $format")
+        return 1
+    }
+    if units != "mm" && units != "inch" && units != "mils" {
+        std.sys.Stdio.eprintln("Invalid units: $units")
+        return 1
+    }
+    if input.is_empty() { return 1 }
+    let port_in = kicad_cli.paths.portable(input)
+    let content = std.sys.Fs.read_text(port_in) catch {
+        _ => {
+            let low_in = port_in.lower()
+            let is_ex = low_in.ends_with(".drl") || low_in.ends_with(".xln")
+                || low_in.ends_with(".exc") || low_in.ends_with(".ncd")
+            let kind = if is_ex { "Excellon" } else { "Gerber" }
+            std.sys.Stdio.eprintln("Failed to load $kind file: $input")
+            return 3
+        }
+    }
+    if strict { return 254 }
+    let parsed = if is_excellon_path(port_in, content) { parse_excellon(content) } else { parse_gerber(content) }
+    if parsed.unsupported { return 254 }
+    let out = format_info(basename_of(input), parsed, format == "json", units, calc_area)
+    std.sys.Stdio.write_out(out) catch { _ => {} }
+    0
+}
+
+test "gerber info parses Gerber text, json, units, and area" {
+    let gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.100000*%\nD10*\nX10000000Y-20000000D02*\nX20000000Y-20000000D01*\nM02*\n"
+    let parsed = parse_gerber(gbr)
+    assert !parsed.unsupported
+    assert !parsed.is_excellon
+    assert parsed.aperture_count == 1
+    assert parsed.items.len() == 1
+    let txt = format_info("edge.gm1", parsed, false, "mm", true)
+    assert txt.contains("File: edge.gm1\n")
+    assert txt.contains("Type: Gerber\n")
+    assert txt.contains("Item count: 1\n")
+    assert txt.contains("Origin: (9.950, 19.950) mm\n")
+    assert txt.contains("Size: 10.100 x 0.100 mm\n")
+    assert txt.contains("Apertures defined: 1\n")
+    assert txt.contains("Copper area: 1.00")
+    let js = format_info("edge.gm1", parsed, true, "mm", false)
+    assert js.contains("\"aperture_count\": 1")
+    assert js.contains("\"type\": \"Gerber\"")
+    assert !js.contains("copper_area")
+}
+
+test "gerber info parses Excellon drill file" {
+    let drl = "M48\nMETRIC\nT1C1.000\n%\nT1\nX10.0Y-20.0\nX15.0Y-20.0\nM30\n"
+    let parsed = parse_excellon(drl)
+    assert parsed.is_excellon
+    assert parsed.aperture_count == 1
+    assert parsed.items.len() == 2
+    let txt = format_info("board.drl", parsed, false, "mm", false)
+    assert txt.contains("Type: Excellon Drill\n")
+    assert txt.contains("Item count: 2\n")
+    assert txt.contains("Size: 6.000 x 1.000 mm\n")
+}

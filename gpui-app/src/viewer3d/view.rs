@@ -21,6 +21,7 @@ pub struct Viewer3dView {
     ready: bool,
     preparing: bool,
     dirty: bool,
+    force_refresh: bool,
     status: String,
     focus: Option<FocusHandle>,
     hint: Option<(&'static str, &'static str)>,
@@ -42,6 +43,7 @@ impl Viewer3dView {
             ready: false,
             preparing: false,
             dirty: true,
+            force_refresh: false,
             status: String::new(),
             focus: None,
             hint: None,
@@ -97,10 +99,20 @@ impl Viewer3dView {
         self.status = "Preparing board…".into();
         let board = self.board.clone();
         let (tx, rx) = async_channel::bounded(8);
+        let previous = if std::mem::take(&mut self.force_refresh) {
+            None
+        } else {
+            self.studio.as_ref().and_then(|s| s.scene.snapshot.clone())
+        };
         let task = cx.background_executor().spawn(async move {
-            Scene::prepare_with_progress(&board, SexcrandrBridge::discover(), move |message| {
-                let _ = tx.try_send(message);
-            })
+            Scene::prepare_with_progress(
+                &board,
+                SexcrandrBridge::discover(),
+                previous,
+                move |message| {
+                    let _ = tx.try_send(message);
+                },
+            )
         });
         cx.spawn(async move |this, cx| {
             while let Ok(message) = rx.recv().await {
@@ -177,7 +189,10 @@ impl Viewer3dView {
                                 this.stream.image = Some(image);
                                 this.stream.samples = samples;
                             }
-                            Event::Refresh => this.dirty = true,
+                            Event::Refresh => {
+                                this.force_refresh = true;
+                                this.dirty = true;
+                            }
                             Event::Escape => {
                                 if this.inspector {
                                     if let Some(s) = &this.studio {

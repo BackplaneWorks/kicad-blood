@@ -5,6 +5,7 @@ priv const BAD_ARGS: u8 = 1
 priv const REFUSED: u8 = 2
 priv const BAD_INPUT: u8 = 3
 priv const BAD_OUTPUT: u8 = 4
+priv const TAKEN: str = "The output path already exists or is inaccessible. Choose a new destination."
 
 /// The versions there is a writer for, newest first.
 priv fn targets() -> Vec<Target> {
@@ -96,13 +97,15 @@ priv fn from_root(path: str) -> str needs { std.sys.Fs } {
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
     let pcb = args[0] == "pcb"
-    if !pcb { fail kicad_cli.upgrade.NoUpgrade { what: "schematic downgrade" } }
     let input = kicad_cli.paths.portable(a.input)
     let output = kicad_cli.paths.portable(a.output)
-    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Board file does not exist or is not accessible"); return BAD_INPUT }
+    while output.len() > 1 && output.ends_with("/") { output = output[0..output.len() - 1].clone() }
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("${if pcb { "Board" } else { "Schematic" }} file does not exist or is not accessible"); return BAD_INPUT }
+    let taken = !a.dry && !output.is_empty() && (try std.sys.Fs.lstat(output)).is_ok()
     if !a.dry {
-        if output.is_empty() { std.sys.Stdio.eprintln("An output file is required. Use --output."); return BAD_ARGS }
-        if (try std.sys.Fs.lstat(output)).is_ok() { std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
+        if output.is_empty() { std.sys.Stdio.eprintln("An output ${if pcb { "file" } else { "folder" }} is required. Use --output."); return BAD_ARGS }
+        if !pcb && from_root(output) == kicad_cli.paths.parent(from_root(input)) { std.sys.Stdio.eprintln("The output folder must differ from the schematic folder."); return BAD_ARGS }
+        if pcb && taken { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
     }
     if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
     let .Some(target) = find_target(a.target) else {
@@ -114,8 +117,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_
         std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: $names")
         return BAD_ARGS
     }
+    if taken { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
     let losses: Vec<Loss> = []
-    let code = lower_board(a, input, output, target, mut losses)?
+    let code = if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
     if !a.report.is_empty() {
         std.sys.Fs.write_atomic(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
             std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")

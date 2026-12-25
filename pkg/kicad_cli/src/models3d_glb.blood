@@ -447,7 +447,7 @@ pub fn pack_glb(meshes: [Vec<GlbPrim>], nodes: [(str, u64, Vec<f64>)]) -> std.by
 
 // Report each placement before mesh deduplication. Keep the spelling
 // from the board so the user can identify unresolved project variables.
-priv fn missing_model_warning(p: pcbnew.models3d.Model3DPlacement) -> str {
+pub fn missing_model_warning(p: pcbnew.models3d.Model3DPlacement) -> str {
     if p.raw_path.is_empty() { return "" }
     "Could not add 3D model for ${p.reference}.\nFile not found: ${p.raw_path}\n"
 }
@@ -566,14 +566,16 @@ pub fn export_glb_assembly_inner(
                     }
                 }
             }
-            if prims.is_empty() && format != "glb" {
-                if ready { std.sys.Fs.remove_tree(dir) ?? () }
-                return std.bytes.Bytes.new()
-            }
             if prims.is_empty() {
-                std.sys.Stdio.eprintln("warning: using a box for ${p.resolved_path}. Check model data and BACKPLANE_STEP2GLB.")
-                let (w, d, h) = estimate_fp_size_mm(p.fpid)
-                prims.push(make_proxy_box_prim(w, d, h, p.reference))
+                if ready { std.sys.Fs.remove_tree(dir) ?? () }
+                let step = if !p.step_path.is_empty() { p.step_path.clone() } else { p.resolved_path.clone() }
+                let lower = step.lower()
+                if lower.ends_with(".step") || lower.ends_with(".stp") {
+                    std.sys.Stdio.write_err_bytes(std.bytes.of_str("error: failed to mesh STEP model ${step} (backplane-step2glb missing or failed; set BACKPLANE_STEP2GLB or install backplane-step2glb)\n")) ?? ()
+                } else {
+                    std.sys.Stdio.write_err_bytes(std.bytes.of_str("error: failed to mesh 3D model ${p.resolved_path} (check model data and backplane-step2glb)\n")) ?? ()
+                }
+                return std.bytes.Bytes.new()
             }
             meshes.push(move prims)
         }
@@ -617,7 +619,7 @@ pub fn export_assembly_glb(
     let ox = if drill_origin { board.aux_x } else { 0 }
     let oy = if drill_origin { board.aux_y } else { 0 }
     let bp = kicad_cli.mesh3d.board_body_prim(board, ox, oy)
-    if bp is .None {
+    if kicad_cli.step.profiles(board, 16).is_empty() {
         std.sys.Stdio.eprintln("Warning: Board outline is malformed. Run DRC for a full analysis.")
     }
     export_glb_assembly_inner(bp, pcb_text, board_dir, board.aux_x, board.aux_y, no_dnp, subst_models, drill_origin, selection)
@@ -630,5 +632,16 @@ test "3D model discovery uses the library home selected for DRC and ERC" {
         assert !default_env().contains("KICAD10_3DMODEL_DIR")
         std.sys.Fs.make_dir_all(models)?
         assert default_env().lookup("KICAD10_3DMODEL_DIR") == .Some(models)
+    }
+}
+
+test "GLB export refuses to emit proxy boxes when backplane-step2glb is missing" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture() } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at 20 10) (uuid "00000000-0000-4000-8000-000000000001") (property "Reference" "R1" (at 0 0 0)) (model "${KIPRJMOD}/r.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))"#
+        std.sys.Fs.make_dir_all("/proj") ?? ()
+        std.sys.Fs.write("/proj/r.step", std.bytes.of_str("ISO-10303-21;\nEND-ISO-10303-21;\n")) ?? ()
+        let glb = export_components_glb(pcb, "/proj", 0, 0, true, true, false)
+        assert glb.len() == 0
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("backplane-step2glb")
     }
 }

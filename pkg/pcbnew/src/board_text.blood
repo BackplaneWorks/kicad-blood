@@ -1,0 +1,464 @@
+namespace pcbnew.board
+
+// Escapes, variables and expressions in the texts of a board, in the steps KiCad takes: UnescapeString,
+// then ResolveTextVars, which goes over a text again until nothing asks to be filled in.
+
+/// Rounds over one text, and how deep one text may ask for another (ResolveTextRecursionDepth).
+const ROUNDS: u64 = 6
+// Stand for a variable or an expression behind a backslash while its text is worked on.
+const KEPT_NAME: u8 = 1
+const KEPT_SUM: u8 = 2
+
+/// Where a text stands, for the names that depend on it.
+@derive(Copy)
+priv struct Place {
+    // Its footprint, NONE on the board itself, or PROJECT.
+    fp: u64
+    layers: u64
+    // Row and column of a table cell, from 1; 0 elsewhere.
+    row: u64 = 0
+    column: u64 = 0
+}
+
+// Only the project's own variables are known: values of the title block are filled in that way first.
+const PROJECT: u64 = NONE - 1
+
+/// Escapes KiCad stores in names, such as `{slash}`.
+const ESCAPES: [(str, str); 14] = [
+    ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|")
+    ("comma", ","), ("colon", ":"), ("space", " "), ("dollar", "$"), ("tab", "\t"), ("return", "\n"), ("brace", "{")
+]
+
+/// A name as it is read: `a{slash}b` is `a/b`.
+pub fn unescaped(s: str) -> str {
+    if s.len() <= 2 || !s.contains("{") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let before: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '{' {
+            out.push_byte(c)
+            before = c
+            i += 1
+            continue
+        }
+        let e = closing(s, i + 1)
+        let inner: view str = s[i + 1..e]
+        let put = false
+        if e < s.len() && !(before is '$' | '~' | '^' | '_') {
+            for x in ESCAPES { if x.0 == inner { out.push_str(x.1); put = true } }
+        }
+        if !put {
+            out.push_byte('{')
+            out.push_str(unescaped(inner.to_owned()))
+            if e < s.len() { out.push_byte('}') }
+        }
+        before = '}'
+        i = e + 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Where the bracket opened just before `from` closes, or the end of the text.
+priv fn closing(s: str, from: u64) -> u64 {
+    let deep: u64 = 1
+    for i in from..s.len() {
+        if s.byte(i) == '{' { deep += 1 }
+        if s.byte(i) == '}' {
+            deep -= 1
+            if deep == 0 { return i }
+        }
+    }
+    s.len()
+}
+
+/// Text with escapes, `${...}` variables and `@{...}` expressions replaced; unknown variables stay as written.
+pub fn shown(b: Board, i: u64) -> str {
+    expand_at(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
+}
+
+/// The same with a backslash still before what was written with one, `\\${...}`, as DRC reads it.
+pub fn shown_kept(b: Board, i: u64) -> str {
+    inner(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
+}
+
+priv fn place_of(b: Board, i: u64) -> Place {
+    let it = b.items[i]
+    let w = Place { fp: it.fp, layers: it.layers }
+    if cell_place(b, i) is .Some(c) { w.row = c.0; w.column = c.1 }
+    w
+}
+
+/// The row and column of a table cell, from 1.
+pub fn cell_place(b: Board, i: u64) -> Option<(u64, u64)> {
+    if !(b.items[i].kind is .Text | .Field | .TextBox) { return .None }
+    let t = b.texts[b.items[i].sub]
+    if !t.cell || t.table >= b.items.len() { return .None }
+    let across = std.num.max(b.items[t.table].table_columns, 1)
+    .Some((t.cell_no / across + 1, t.cell_no % across + 1))
+}
+
+/// A cell's name, `B3`: columns run A to Z, then AA and so on.
+pub fn cell_name(at: (u64, u64)) -> str {
+    let name = ""
+    let n = at.1
+    while n > 0 {
+        let k = (n - 1) % 26
+        name = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k..k + 1]}$name"
+        n = (n - 1) / 26
+    }
+    "$name${at.0}"
+}
+
+/// Tells the board its file, for `${FILENAME}` and its like. Call after read_project.
+pub fn name_file(mut b: Board, path: str) {
+    if b.file == path { return }
+    b.file = path.clone()
+    for t in b.texts {
+        if t.text.contains("FILENAME") || t.text.contains("FILEPATH") || t.text.contains("PROJECTNAME") { letter(mut b, true); return }
+    }
+}
+
+/// What a field of footprint `fp` reads when it holds `text`, named like the field it is for.
+pub fn field_shown(b: Board, fp: u64, name: str, text: str) -> str {
+    expand_at(b, Place { fp, layers: field_layers(b, fp, name) }, text, 0)
+}
+
+priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str { expand_at(b, Place { fp, layers }, text, depth) }
+
+priv fn expand_at(b: Board, w: Place, text: str, depth: u64) -> str {
+    if !text.contains("{") { return text.clone() }
+    let s = filled(b, w, text, depth)
+    if s.contains("\u{1}") { s = std.text.replace(s, "\u{1}", r"${") }
+    if s.contains("\u{2}") { s = std.text.replace(s, "\u{2}", "@{") }
+    s
+}
+
+// The same for a text inside another one, which must not open what was kept closed.
+priv fn inner(b: Board, w: Place, text: str, depth: u64) -> str {
+    if !text.contains("{") { return text.clone() }
+    let s = filled(b, w, text, depth)
+    if s.contains("\u{1}") { s = std.text.replace(s, "\u{1}", r"\${") }
+    if s.contains("\u{2}") { s = std.text.replace(s, "\u{2}", "\\@{") }
+    s
+}
+
+priv fn filled(b: Board, w: Place, text: str, depth: u64) -> str {
+    let s = unescaped(text)
+    let level = depth + 1
+    while level <= ROUNDS && (s.contains(r"${") || s.contains("@{")) {
+        let now = round(b, w, s, level, 0)
+        if now.contains("@{") {
+            now = reckoned(now)
+        }
+        // What stays the same once stays the same.
+        if now == s { break }
+        s = now
+        level += 1
+    }
+    s
+}
+
+/// One time over a text (ExpandTextVars). `level` counts texts within texts, `nested` names within names.
+priv fn round(b: Board, w: Place, s: str, level: u64, nested: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == KEPT_NAME || c == KEPT_SUM {
+            let e = std.num.min(closing(s, i + 1) + 1, s.len())
+            out.push_str(s[i..e])
+            i = e
+            continue
+        }
+        if c == '\\' && i + 2 < s.len() && (s.byte(i + 1) is '$' | '@') && s.byte(i + 2) == '{' {
+            let e = std.num.min(closing(s, i + 3) + 1, s.len())
+            out.push_byte(if s.byte(i + 1) == '$' { KEPT_NAME } else { KEPT_SUM })
+            out.push_str(s[i + 3..e])
+            i = e
+            continue
+        }
+        if !(c is '$' | '@') || i + 1 >= s.len() || s.byte(i + 1) != '{' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let sum = c == '@'
+        let e = i + 2
+        let deep: u64 = 1
+        while e < s.len() {
+            let x = s.byte(e)
+            if x == KEPT_NAME || x == KEPT_SUM { e = std.num.min(closing(s, e + 1) + 1, s.len()); continue }
+            if sum {
+                let n = quoted(s, e)
+                if n > 0 { e += n; continue }
+            }
+            if x == '{' { deep += 1 }
+            if x == '}' {
+                deep -= 1
+                if deep == 0 { break }
+            }
+            e += 1
+        }
+        // The end of the text closes what is left open.
+        let key = s[i + 2..e].clone()
+        i = e + 1
+        if key.is_empty() { continue }
+        if nested < ROUNDS && (key.contains(r"${") || key.contains("@{")) {
+            key = round(b, w, key, level, nested + 1)
+            if !sum && key.contains("@{") {
+                key = reckoned(key)
+            }
+        }
+        if sum {
+            out.push_str("@{")
+            out.push_str(key)
+            out.push_byte('}')
+            continue
+        }
+        // Diagnostic directives are read by the raw DRC notes pass but draw no glyphs.
+        if key.starts_with("DRC_ERROR") || key.starts_with("DRC_WARNING") || key.starts_with("ERC_ERROR") || key.starts_with("ERC_WARNING") { continue }
+        if variable(b, w, key, level + 1) is .Some(v) { out.push_str(v) } else {
+            out.push_str(r"${")
+            out.push_str(key)
+            out.push_byte('}')
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// A text with its expressions worked out. The evaluator counts brackets, so those in strings are hidden from it.
+priv fn reckoned(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let deep: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if deep == 0 {
+            if c == '@' && i + 1 < s.len() && s.byte(i + 1) == '{' { deep = 1; out.push_byte(c); i += 1; c = '{' }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let n = quoted(s, i)
+        if n > 0 {
+            for k in i..i + n { out.push_byte(if s.byte(k) == '{' { 3 } else if s.byte(k) == '}' { 4 } else { s.byte(k) }) }
+            i += n
+            continue
+        }
+        if c == '{' { deep += 1 }
+        if c == '}' { deep -= 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    let done = kicad_doc.text_math.worked_out(out.to_str() ?? s.clone(), kicad_doc.text_math.World {}, mut asked)
+    std.text.replace(std.text.replace(done, "\u{3}", "{"), "\u{4}", "}")
+}
+
+/// The length of a string in an expression, from its opening quote, or 0 where the quote opens none:
+/// after a number it is an inch mark (ExpressionStringLiteralLength).
+priv fn quoted(s: str, at: u64) -> u64 {
+    if !(s.byte(at) is '"' | '\'') { return 0 }
+    let run = at
+    while run > 0 {
+        let c = s.byte(run - 1)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 128 || c == '"' || c == '\'') { break }
+        run -= 1
+    }
+    if run > 0 && (s.byte(run - 1) >= '0' && s.byte(run - 1) <= '9' || s.byte(run - 1) == '.') { return 0 }
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() { i += 2; continue }
+        if c == s.byte(at) { return i - at + 1 }
+        if c == '\n' { break }
+        i += 1
+    }
+    0
+}
+
+// BOARD::ResolveTextVar queries the title block before project and cached
+// variables, even when the board has no title_block section.
+priv fn title_field(key: str) -> bool {
+    key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" ||
+        (key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9')
+}
+
+priv fn layer_text(b: Board, layers: u64) -> str {
+    for l in 0..64 { if has(layers, l) { return if b.names[l].is_empty() { layer_name(l) } else { b.names[l].clone() } } }
+    ""
+}
+
+/// What a name stands for in a text of the board or of footprint `fp`. A value may hold names itself.
+priv fn variable(b: Board, w: Place, key: str, level: u64) -> Option<str> {
+    if w.fp == PROJECT { return if title_field(key) { .None } else { b.sheet_vars.lookup(key) } }
+    if w.row > 0 {
+        if key == "ROW" { return .Some("${w.row}") }
+        if key == "COL" { return .Some("${w.column}") }
+        if key == "ADDR" { return .Some(cell_name((w.row, w.column))) }
+    }
+    if key == "LAYER" { return .Some(layer_text(b, w.layers)) }
+    if w.fp != NONE {
+        if own(b, w.fp, key, level) is .Some(v) { return .Some(v) }
+        // The footprint asks its board, one step deeper, before the text does.
+        if of_board(b, key, level + 1) is .Some(v) { return .Some(v) }
+    }
+    of_board(b, key, level)
+}
+
+priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
+    if refers(b, key) is .Some(x) {
+        // Another footprint's field, by uuid or reference.
+        let name = key[x.1..key.len()].clone()
+        let who = key[0..x.1 - 1].clone()
+        // What stands for a backslash has a colon of its own in KiCad.
+        if key.byte(x.1 - 1) != ':' { return .Some("<Unresolved: $key>") }
+        if x.0 != NONE {
+            if own(b, x.0, name, level + 1) is .Some(v) { return .Some(v) }
+            if of_board(b, name, level + 2) is .Some(v) { return .Some(v) }
+            if b.fps[x.0].reference.lower() != who.lower() { who = b.fps[x.0].reference.clone() }
+        }
+        return .Some("<Unresolved: $who:$name>")
+    }
+    if !b.file.is_empty() {
+        let from: u64 = 0
+        for i in 0..b.file.len() { if b.file.byte(i) is '/' | '\\' { from = i + 1 } }
+        let leaf = b.file[from..b.file.len()].clone()
+        if key == "FILENAME" { return .Some(leaf) }
+        if key == "FILEPATH" { return .Some(b.file.clone()) }
+        if key == "PROJECTNAME" { return .Some(if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf }) }
+    }
+    if key == "VARIANT" { return .Some(b.variant.clone()) }
+    if key == "VARIANT_DESC" { return .Some(b.variant_desc.clone()) }
+    if b.vars.get_view(key) is .Some(v) {
+        if !title_field(key) { return .Some(v.to_owned()) }
+        let said = round(b, Place { fp: PROJECT, layers: 0 }, v.to_owned(), level, 0)
+        // One that only names itself stays open, and KiCad puts the value where the name was.
+        let name = "$${${key}}"
+        return .Some(if said == name { "$${${name}}" } else { said })
+    }
+    // Title block fields that are not in the file are empty. The clock is not read here:
+    // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
+    if title_field(key) { return .Some("") }
+    if key == "CURRENT_DATE" { return .Some("2000-01-01") }
+    if key == "CURRENT_TIME_HH_MM_SS" || key == "CURRENT_TIME_LOCALE" { return .Some("00:00:00") }
+    .None
+}
+
+/// The layer a field is drawn on, for its `${LAYER}`.
+priv fn field_layers(b: Board, fp: u64, name: str) -> u64 {
+    let f = b.fps[fp]
+    for k in f.first..f.first + f.count {
+        if b.items[k].kind == .Field && b.texts[b.items[k].sub].name == name { return b.items[k].layers }
+    }
+    bit(if f.back { 2 } else { 0 })
+}
+
+/// A variable of a footprint.
+priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
+    let f = b.fps[fp]
+    if key == "REFERENCE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Reference") }, f.reference, level + 1)) }
+    if key == "VALUE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Value") }, f.value, level + 1)) }
+    if key == "LAYER" { return .Some(layer_text(b, bit(if f.back { 2 } else { 0 }))) }
+    if key == "FOOTPRINT_LIBRARY" || key == "FOOTPRINT_NAME" {
+        let colon: u64 = 0
+        while colon < f.lib_id.len() && f.lib_id.byte(colon) != ':' { colon += 1 }
+        let named = colon < f.lib_id.len()
+        if key == "FOOTPRINT_NAME" { return .Some(f.lib_id[if named { colon + 1 } else { 0 }..f.lib_id.len()].clone()) }
+        return .Some(f.lib_id[0..if named { colon } else { 0 }].clone())
+    }
+    for x in ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME("] {
+        if !key.starts_with(x) { continue }
+        let e = key.len()
+        while e > x.len() && key.byte(e - 1) != ')' { e -= 1 }
+        // Without a closing bracket there is no number.
+        let number = if e > x.len() { key[x.len()..e - 1].clone() } else { "" }
+        for k in f.first..f.first + f.count {
+            if b.items[k].kind != .Pad || b.pads[b.items[k].sub].number != number { continue }
+            let net = b.nets[b.items[k].net].name.clone()
+            if x == "NET_NAME(" { return .Some(net) }
+            if x == "NET_CLASS(" { return .Some(b.class_names.lookup(net) ?? "Default") }
+            if x == "PIN_NAME(" { return .Some(b.pads[b.items[k].sub].pin_function.clone()) }
+            let from: u64 = 0
+            for i in 0..net.len() { if net.byte(i) == '/' { from = i + 1 } }
+            return .Some(net[from..net.len()].clone())
+        }
+        return .None
+    }
+    if key == "EXCLUDE_FROM_BOM" { return .Some(if f.variant_bom ?? f.no_bom { "Excluded from BOM" } else { "" }) }
+    if key == "EXCLUDE_FROM_POS_FILES" { return .Some(if f.variant_pos ?? f.no_pos { "Excluded from position files" } else { "" }) }
+    if key == "EXCLUDE_FROM_BOARD" { return .Some("") }
+    if key == "EXCLUDE_FROM_SIM" { return .Some(if f.variant_sim ?? f.no_sim { "Excluded from simulation" } else { "" }) }
+    if key == "DNP" { return .Some(if f.dnp { "DNP" } else { "" }) }
+    if f.fields.get_view(key) is .Some(v) { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, key) }, v.to_owned(), level + 1)) }
+    // Every footprint has these two, written or not.
+    if key == "Datasheet" || key == "Description" { return .Some("") }
+    .None
+}
+
+/// Splits `U1:VALUE` into a footprint number, `NONE` when there is no such part, and where the field name starts.
+priv fn refers(b: Board, key: str) -> Option<(u64, u64)> {
+    let c: u64 = 0
+    while c < key.len() && !(key.byte(c) is ':' | KEPT_NAME | KEPT_SUM) { c += 1 }
+    if c == key.len() { return .None }
+    if key.byte(c) != ':' { return .Some((NONE, c + 1)) }
+    let who = key[0..c].lower()
+    for f in 0..b.fps.len() { if b.items[b.fps[f].item].uuid.lower() == who { return .Some((f, c + 1)) } }
+    for f in 0..b.fps.len() { if b.fps[f].reference.lower() == who { return .Some((f, c + 1)) } }
+    .Some((NONE, c + 1))
+}
+
+// Net classes are only looked up for boards with a text that names one.
+priv fn name_classes(mut b: Board, root: std.json.Value) {
+    let any = false
+    for t in b.texts { if t.text.contains("NET_CLASS(") { any = true; break } }
+    if !any { for f in b.fps { if f.value.contains("NET_CLASS(") { any = true } } }
+    if !any { return }
+    let all = net_classes(b, root)
+    for n in b.nets {
+        let of = all.of(n.name, [])
+        b.class_names.insert(n.name.clone(), all.title(of))
+    }
+}
+
+// ---- drawing sheet ----
+
+// The texts of a drawing sheet: one round, variables of the title block and the project only.
+priv fn sheet_text(b: Board, text: str, depth: u64) -> str {
+    if !text.contains("{") || depth > 8 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let brace = c == '{' && (i == 0 || !(text.byte(i - 1) is '~' | '_' | '^'))
+        let open = if c == '$' && i + 1 < text.len() && text.byte(i + 1) == '{' { i + 2 } else { i + 1 }
+        if !brace && open != i + 2 {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let e = open
+        while e < text.len() && text.byte(e) != '}' { e += 1 }
+        if e == text.len() {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let key: view str = text[open..e]
+        let got: Option<str> = .None
+        if open == i + 2 {
+            if b.sheet_vars.get_view(key) is .Some(v) {
+                got = .Some(sheet_text(b, v.to_owned(), depth + 1))
+            } else if key == "VARIANT" || key == "VARIANTNAME" { got = .Some(b.variant.clone())
+            } else if key == "VARIANT_DESC" { got = .Some(b.variant_desc.clone())
+            } else if sheet_builtin(key.to_owned()) is .Some(v) { got = .Some(v) }
+        } else {
+            for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } }
+        }
+        if got is .Some(v) { out.push_str(v) } else { out.push_str(text[i..e + 1]) }
+        i = e + 1
+    }
+    out.to_str() ?? ""
+}
