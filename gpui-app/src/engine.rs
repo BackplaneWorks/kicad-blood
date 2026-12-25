@@ -242,6 +242,7 @@ use std::path::PathBuf;
 pub use blood::preview;
 pub(crate) use blood::pictures::LibraryPictures;
 use serde_json::Value;
+use crate::editors::via_stacks::Stack;
 
 type Properties = Vec<(String, String, bool)>;
 
@@ -485,6 +486,10 @@ trait Session {
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
+    fn stack_at(&mut self, ids: &[u64]) -> Result<Option<via_stacks::Placed>, String>;
+    fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> Result<via_stacks::Footing, String>;
+    fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> Result<bool, String>;
     fn outset_sources(&mut self, id: u64) -> Result<Vec<(String, outset::Source)>, String>;
     fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
@@ -1055,6 +1060,26 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.mending(ids, how)
     }
+    /// These with the rest of every microvia stack that one of them belongs to.
+    pub fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.whole_stacks(ids)
+    }
+    /// The microvia stack that these belong to.
+    pub fn stack_at(&mut self, ids: &[u64]) -> Result<Option<via_stacks::Placed>, String> {
+        let _turn = self.turn()?;
+        self.engine.stack_at(ids)
+    }
+    /// What a stack put down at `at`, or on the grid at `grid`, starts on. `stack_fits` goes by its net's rules.
+    pub fn stack_footing(&mut self, stack: &Stack, at: XY, grid: XY, reach: f64) -> Result<via_stacks::Footing, String> {
+        let _turn = agents::person();
+        self.engine.stack_footing(stack, at, grid, reach)
+    }
+    /// Whether the first `steps` vias of a stack have room, and the tracks between them.
+    pub fn stack_fits(&mut self, net: &str, stack: &Stack, steps: usize) -> Result<bool, String> {
+        let _turn = agents::person();
+        self.engine.stack_fits(net, stack, steps)
+    }
     /// What an outset can go around: a drawing, or the pads of a footprint with their numbers.
     pub fn outset_sources(&mut self, id: u64) -> Result<Vec<(String, outset::Source)>, String> {
         let _turn = self.turn()?;
@@ -1209,7 +1234,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
-pub use blood::{outset, pads, statistics, teardrops};
+pub use blood::{outset, pads, statistics, teardrops, via_stacks};
 pub(crate) use blood::look::pattern as net_pattern;
 /// The nets that a bus of this name has by itself, without aliases.
 pub(crate) fn bus_members(name: &str) -> Vec<String> {

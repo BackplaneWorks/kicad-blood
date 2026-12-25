@@ -7,7 +7,7 @@ impl KicadBloodPane {
         let mode = self.mode();
         let sheet = self.sheet()?;
         // While a track is drawn, undo takes back its last corner.
-        if !redo && sheet.tools.routing() {
+        if !redo && (sheet.tools.routing() || sheet.tools.stepping().is_some()) {
             sheet.tools.step_back();
             return Ok(());
         }

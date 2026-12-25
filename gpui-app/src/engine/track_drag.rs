@@ -630,6 +630,9 @@ impl Doc {
 
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
     pub(super) fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<Held>> {
+        if ids.len() > 1 && let Some(via) = self.stack_grip(ids, at)? {
+            return self.hold_track(&[via], at, free, alone);
+        }
         let [id] = ids[..] else { return if free { Ok(None) } else { self.hold_tracks(ids, at) } };
         let t = self.get(id)?;
         let n = self.expression(t)?;
@@ -707,7 +710,7 @@ impl Doc {
                 let (Some(here), Some(size), Some(drill)) = (n.xy("at"), n.get("size").and_then(|s| s.num(0)), n.get("drill").and_then(|s| s.num(0))) else { return Ok(None) };
                 let ends = n.get("layers").map(|l| [l.arg(0), l.arg(1)]).ok_or("A via without layers")?;
                 let through = !["blind", "buried", "micro"].iter().any(|w| n.flag(w));
-                let span = Span { ends, size, drill, micro: n.flag("micro") };
+                let span = Span { ends, size, drill, micro: n.flag("micro"), stack: None };
                 let stack = self.in_stack(t, span.micro)?;
                 // The router finds the tracks of a stack itself.
                 let layers: Vec<String> = self.layers.iter().filter(|l| l.copper && !stack).map(|l| l.name.clone()).collect();

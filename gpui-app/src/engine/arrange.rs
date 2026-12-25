@@ -18,6 +18,16 @@ pub struct Spot {
     pub reference: Option<String>,
 }
 
+/// Where a point goes with an item that is put in this place. Without a point to turn about, each
+/// item turns about its own.
+fn moved(place: &Place) -> impl Fn(XY) -> XY + use<> {
+    let (delta, turn) = (place.delta, place.about.map(|c| super::board_edits::rotate_ccw(c, place.degrees)));
+    move |p| {
+        let p = [p[0] + delta[0], p[1] + delta[1]];
+        turn.as_ref().map_or(p, |t| t(p))
+    }
+}
+
 /// The centre of the circle through three points, or their middle when they are on a line.
 fn centre(a: XY, b: XY, c: XY) -> XY {
     let (bx, by, cx, cy) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
@@ -117,6 +127,7 @@ impl Doc {
         }
         // What is written anew before it is put in place, and all places by UUID.
         let (mut batch, mut places) = (Batch::default(), vec![]);
+        let (mut together, mut done) = (vec![], HashSet::new());
         for (list, copy) in [(copies, true), (moves, false)] {
             for (id, place) in list {
                 let t = self.get(*id)?;
@@ -152,11 +163,29 @@ impl Doc {
                     let about = place.about.map_or(at, |c| [c[0] - place.delta[0], c[1] - place.delta[1]]);
                     pictures::turn(&mut n, about, place.degrees)?;
                 }
+                if copy {
+                    let old = (t.uuid_hi, t.uuid_lo);
+                    // Copies in the same place of the array belong together.
+                    match together.iter_mut().find(|g: &&mut (Place, Vec<u64>, HashMap<_, _>)| g.0 == *place && !g.2.contains_key(&old)) {
+                        Some(g) => { g.1.push(*id); g.2.insert(old, super::board_edits::identity(&n).map(|u| u.arg(0)).unwrap_or_default()); }
+                        None => together.push((*place, vec![*id], HashMap::from([(old, super::board_edits::identity(&n).map(|u| u.arg(0)).unwrap_or_default())]))),
+                    }
+                }
                 places.push((key, at, place, pictured));
                 if copy || shaped || pictured {
                     batch.put.push(n);
                 }
             }
+        }
+        // What holds a microvia stack together, for those whose vias all go the same way.
+        let mut held = vec![];
+        for (place, ids, new) in &together {
+            held.extend(self.stacks_copied(ids, new, &moved(place))?);
+        }
+        while let Some((_, place)) = moves.iter().find(|m| !done.contains(&m.0)) {
+            let ids: Vec<u64> = moves.iter().filter(|m| m.1 == *place).map(|m| m.0).collect();
+            held.extend(self.stacks_moved(&ids, &moved(place))?);
+            done.extend(ids);
         }
         let label = if copies.is_empty() { "Move exactly" } else { "Create array" };
         let a = api();
@@ -179,6 +208,7 @@ impl Doc {
                     status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, turn, units(x)?, units(y)?) })?;
                 }
             }
+            held.iter().try_for_each(|n| self.stage_node(tx, n))?;
             self.stage_drops(tx)?;
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })
         })();
@@ -187,6 +217,7 @@ impl Doc {
             unsafe { a.kb_tx_rollback(self.h, tx) };
             return Err(e);
         }
+        held.iter().for_each(|n| self.stacks.wrote(n));
         self.refresh()?;
         let mut made: Vec<u64> = places.iter().filter_map(|p| self.stable.get(&p.0).copied()).collect();
         // What was copied is part of the array, moved or not.

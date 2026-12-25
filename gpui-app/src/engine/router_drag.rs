@@ -2,7 +2,7 @@
 //! out what moves where, and writes it itself, from the same question.
 use super::track_drag::{Dragged, Held};
 use super::*;
-use crate::editors::sexpr;
+use crate::editors::sexpr::{self, Sexpr};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -11,7 +11,12 @@ fn stack_members(board: &str) -> HashSet<(u64, u64)> {
 }
 /// The members of what is generated of the kinds that `wanted` picks.
 fn made_members(board: &str, wanted: fn(&str) -> bool) -> HashSet<(u64, u64)> {
-    let mut out = HashSet::new();
+    let all = made_items(board).into_iter().filter(|n| n.get("type").is_some_and(|t| wanted(&t.arg(0))));
+    all.flat_map(|n| n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)).collect::<Vec<_>>()).collect()
+}
+/// What is generated on a board, from its text.
+pub(super) fn made_items(board: &str) -> Vec<Sexpr> {
+    let mut out = vec![];
     for (from, _) in board.match_indices("(generated") {
         let (mut depth, mut quoted, mut escaped) = (0, false, false);
         let end = board[from..].bytes().position(|c| {
@@ -26,10 +31,7 @@ fn made_members(board: &str, wanted: fn(&str) -> bool) -> HashSet<(u64, u64)> {
             depth == 0
         });
         // Words in a text on the board may look like one.
-        let Some(n) = end.and_then(|end| sexpr::parse(&board[from..=from + end]).ok()) else { continue };
-        if n.key() == "generated" && n.get("type").is_some_and(|t| wanted(&t.arg(0))) {
-            out.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
-        }
+        out.extend(end.and_then(|end| sexpr::parse(&board[from..=from + end]).ok()).filter(|n| n.key() == "generated"));
     }
     out
 }
@@ -55,7 +57,7 @@ impl Doc {
                 return Ok(true);
             }
         }
-        Ok(micro && self.stacked()?.contains(&(via.uuid_hi, via.uuid_lo)))
+        Ok(micro && self.in_made_stack(via)?)
     }
     fn drag_question(&self, held: &Held, to: XY, shove: bool) -> R<Value> {
         let (project, dru) = self.rules.texts();

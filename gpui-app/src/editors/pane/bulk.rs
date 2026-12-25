@@ -22,6 +22,8 @@ mod cleanup;
 mod cleanup_drawings;
 #[path = "outset.rs"]
 mod outset;
+#[path = "via_stacks.rs"]
+mod via_stacks;
 #[path = "text_graphics.rs"]
 mod text_graphics;
 #[path = "import_drawing.rs"]
@@ -42,6 +44,8 @@ pub(super) enum Kind {
     Neaten,
     /// Outset Items.
     Outset,
+    /// Microvia stack properties.
+    Stack,
     Layers,
     Move,
     Relative,
@@ -63,6 +67,7 @@ impl Kind {
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
+            Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -155,6 +160,7 @@ pub(super) struct Form {
     neat: cleanup_drawings::Neat,
     brought: import_drawing::Brought,
     outset: outset::Outsets,
+    stacks: via_stacks::Stacks,
 }
 
 const KEEP: &str = "leave as it is";
@@ -200,6 +206,7 @@ impl Form {
             neat: Default::default(),
             brought: Default::default(),
             outset: Default::default(),
+            stacks: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -298,7 +305,7 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
-            Kind::Outset => {}
+            Kind::Outset | Kind::Stack => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -441,6 +448,7 @@ impl Form {
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
             Kind::Outset => self.outset_edit(),
+            Kind::Stack => self.stack_edit(),
             _ => self.place(),
         }
     }
@@ -576,8 +584,10 @@ impl KicadBloodPane {
             Kind::Ink => return self.open_ink(),
             Kind::Import => return self.open_import(),
             Kind::Pad => return self.open_pad(),
+            Kind::Own if self.mode() == EditorMode::Pcb && !self.sheet()?.tools.busy() && self.open_stack_at()? => return Ok(()),
             Kind::Own => return self.open_own(),
             Kind::Outset => return self.open_outset(),
+            Kind::Stack => return self.open_stack(None, vec![]),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -707,6 +717,9 @@ impl KicadBloodPane {
         if form.kind == Kind::Import {
             return self.apply_import();
         }
+        if let Some(stack) = form.stack_to_place() {
+            return self.stack_in_hand(stack?);
+        }
         let (kind, revision, path) = (form.kind, form.revision, form.path.clone());
         let zones = form.kind == Kind::Layers && form.lines.iter().any(|l| l.class == Class::Zone);
         let (edit, what) = form.edit()?;
@@ -730,6 +743,7 @@ impl KicadBloodPane {
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Outset => self.outset_done(&what),
+            Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
             Kind::Drops => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),

@@ -140,7 +140,7 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     assert!((left[0] + 1.).abs() < 1e-9 && left[1].abs() < 1e-9, "{left:?}");
     let mut stub = lane("A", &[[1., 1.], [1., 1.]], &[]);
     stub.curve = Some((7, up));
-    let span = Span { ends: ["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, micro: false };
+    let span = Span { ends: ["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, micro: false, stack: None };
     let grip = Grip::Via { id: 9, at: [1., 1.], span, through: true };
     let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false };
     assert_eq!(held.laid([1.5, 3.]), [[[1., 1.], [1., 2.5], [1.5, 3.]]]);

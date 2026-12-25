@@ -279,6 +279,22 @@ impl Picker for Pick<'_> {
         let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill], span);
         self.ok(fits)
     }
+    fn stack_footing(&mut self, stack: &super::via_stacks::Stack, raw: XY, at: XY) -> Option<crate::engine::via_stacks::Footing> {
+        self.doc.stack_footing(stack, raw, at, self.tolerance).map_err(|e| self.error = Some(e)).ok()
+    }
+    fn stack_fits(&mut self, net: &str, stack: &super::via_stacks::Stack, steps: usize) -> bool {
+        let fits = self.doc.stack_fits(net, stack, steps);
+        self.ok(fits)
+    }
+    fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        match self.doc.whole_stacks(&ids) {
+            Ok(all) => all,
+            Err(e) => {
+                self.error = Some(e);
+                ids
+            }
+        }
+    }
     fn reach(&self) -> f64 {
         self.tolerance
     }
@@ -755,6 +771,8 @@ enum Ask {
     Corner(super::tools::Corner),
     /// The layer a via goes to, from where the cursor was: as pointed at, and on the grid.
     ViaTo { sort: routing::Sort, raw: XY, at: XY },
+    /// The preset of a microvia stack to place, or for the end of a track as `ViaTo`.
+    Stack { routed: Option<(XY, XY)> },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
 }
@@ -872,6 +890,8 @@ pub struct KicadBloodPane {
     corners: reshape::Last,
     /// What the outset form was last given, by the names of its rows.
     outset_kept: Vec<(String, String)>,
+    /// The preset of the last microvia stack.
+    stack_kept: String,
     /// For Repeat Last Item: what was last drawn on a sheet.
     last_made: Option<Edit>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
@@ -1044,6 +1064,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Convert { .. } => "convert",
         Edit::Mend { .. } => "mend",
         Edit::Outset { .. } => "outset",
+        Edit::Stack { .. } | Edit::StackFrom { .. } => "microvia_stack",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -1135,6 +1156,7 @@ impl KicadBloodPane {
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
             outset_kept: vec![],
+            stack_kept: String::new(),
             last_made: None,
             viewer: None,
             prompt: None,
@@ -1702,7 +1724,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::ChangeText { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Outset { .. } | Edit::Stack { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
@@ -1998,7 +2020,7 @@ impl KicadBloodPane {
             Mode::Route => ToolKind::RouteTrack,
             Mode::Pair => ToolKind::RoutePair,
             Mode::Tune => ToolKind::TuneLength,
-            Mode::Via => ToolKind::PlaceVia,
+            Mode::Via | Mode::Stack(_) => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
@@ -2015,6 +2037,10 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None if matches!(sheet.tools.mode(), Mode::Stack(_)) => match sheet.tools.stepping() {
+                    Some((n, of)) => format!("Microvia stack: click for via {} of {of} · Ctrl any direction, Backspace takes one back, Esc cancel", n + 1),
+                    None => "Microvia stack: click where it starts, Esc to stop".into(),
+                },
                 None if sheet.tools.in_line().is_some() => {
                     let (name, at, of) = sheet.tools.in_line().expect("just looked");
                     format!("Click to place {name} ({at} of {of}) · Tab skip, Enter or double-click stop, Esc leave the rest")
@@ -2382,6 +2408,7 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
             Ask::ViaTo { .. } => self.other_copper(),
+            Ask::Stack { .. } => self.stack_names(),
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
@@ -2509,6 +2536,10 @@ impl KicadBloodPane {
             }
             Ask::ViaTo { sort, raw, at } => {
                 let result = self.via_answer(sort, raw, at, &value);
+                return self.say(result);
+            }
+            Ask::Stack { routed } => {
+                let result = self.stack_answer(routed, &value);
                 return self.say(result);
             }
             Ask::Corner(corner) => {
@@ -2870,6 +2901,9 @@ impl KicadBloodPane {
             Paste | MicroVia if self.sheet()?.tools.routing() => self.via_by(routing::Sort::Micro, None)?,
             MicroVia | BlindVia => self.via_by(if command == BlindVia { routing::Sort::Blind } else { routing::Sort::Micro }, None)?,
             ViaTo(sort) => self.ask_via(sort)?,
+            StackHere => self.stack_at_end()?,
+            StackPlace => self.place_stack()?,
+            StackFrom => self.stack_from()?,
             Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
@@ -3442,6 +3476,7 @@ impl KicadBloodPane {
         if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);
+                tools.any_way = e.modifiers.secondary();
                 tools.guide(raw, &mut pick);
                 if pick.error.is_some() {
                     self.message = pick.error;
@@ -4064,6 +4099,9 @@ fn palette(id: &str) -> Option<Entry> {
         "layer.toggle" => Command::LayerToggle,
         "via.blind" => Command::BlindVia,
         "via.micro" => Command::MicroVia,
+        "via.stack" => Command::StackPlace,
+        "via.stack_here" => Command::StackHere,
+        "via.stack_from" => Command::StackFrom,
         "via.to" => Command::ViaTo(routing::Sort::Through),
         "via.blind_to" => Command::ViaTo(routing::Sort::Blind),
         "via.micro_to" => Command::ViaTo(routing::Sort::Micro),
@@ -4413,6 +4451,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::Stack { .. } => "Microvia stack".to_string(),
                 Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),

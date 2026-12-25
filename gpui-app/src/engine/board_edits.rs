@@ -125,7 +125,7 @@ fn settle_texts(fp: &mut Sexpr) {
 }
 
 /// Rotate a board-space point CCW by `deg` degrees around `origin` (KiCad Y-down coordinates).
-fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
+pub(super) fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
     let (s, c) = deg.to_radians().sin_cos();
     move |p: XY| {
         let [dx, dy] = [p[0] - origin[0], p[1] - origin[1]];
@@ -133,7 +133,7 @@ fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
     }
 }
 
-fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
+pub(super) fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     if n.key() == "footprint" {
         for c in n.items_mut() {
             match c.key() {
@@ -198,7 +198,7 @@ fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
 }
 
 /// The layer on the other side. Inner copper mirrors within the stack.
-fn other_side(name: &str, copper: usize) -> String {
+pub(super) fn other_side(name: &str, copper: usize) -> String {
     if let Some(rest) = name.strip_prefix("F.") {
         return format!("B.{rest}");
     }
@@ -741,8 +741,13 @@ impl Doc {
                     }
                     batch.put.push(n);
                 }
+                if board {
+                    batch.made = (0..batch.put.len()).collect();
+                    batch.put.extend(self.stacks_flipped(ids, center[0], copper)?);
+                }
             }
             Edit::Duplicate { ids, delta, numbers } => {
+                let mut copies = HashMap::new();
                 for t in self.owners(ids)? {
                     let mut n = self.expression(t)?;
                     if n.key() == "group" {
@@ -751,6 +756,7 @@ impl Doc {
                     shift(&mut n, *delta);
                     super::placement::renew(&mut n);
                     if board {
+                        copies.extend(identity(&n).map(|u| ((t.uuid_hi, t.uuid_lo), u.arg(0))));
                         // The copy is no longer the part the schematic knows.
                         n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
                     } else if n.key() == "symbol" {
@@ -762,6 +768,10 @@ impl Doc {
                         }
                     }
                     batch.put.push(n);
+                }
+                if board {
+                    batch.made = (0..batch.put.len()).collect();
+                    batch.put.extend(self.stacks_copied(ids, &copies, &|p| [p[0] + delta[0], p[1] + delta[1]])?);
                 }
                 if let Some(numbers) = numbers.as_ref().filter(|_| !board) {
                     let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
@@ -822,6 +832,8 @@ impl Doc {
             Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
             Edit::Mend { ids, how } if board => batch = self.mend(ids, *how)?.0,
             Edit::Outset { made, gone, .. } if board => batch = self.draw_outset(made, gone)?,
+            Edit::Stack { stack, net, was, .. } if board => batch = self.put_stack(stack, net, was.as_deref())?,
+            Edit::StackFrom { ids } if board => batch = self.stack_from(ids)?,
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
@@ -933,6 +945,11 @@ impl Doc {
         let schematic = self.kind == KB_DOC_SCHEMATIC;
         self.commit_keyed(actor, label, batch, keys, if schematic { sections::as_filed } else { sections::board_item })
     }
+    pub(super) fn stage_node(&self, tx: u64, n: &Sexpr) -> R<()> {
+        let (hi, lo) = uuid_words(&identity(n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+        let text = sections::board_item(n);
+        status("write", unsafe { api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })
+    }
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, mut batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
         let a = api();
@@ -965,6 +982,7 @@ impl Doc {
             unsafe { a.kb_tx_rollback(self.h, tx) };
             return Err(e);
         }
+        batch.put.iter().for_each(|n| self.stacks.wrote(n));
         self.refresh()?;
         let made: Vec<_> = if batch.made.is_empty() {
             keys
@@ -990,6 +1008,7 @@ impl Doc {
             batch.made.push(batch.put.len());
             batch.put.push(n);
         }
+        batch.put.extend(self.stacks_moved(ids, &|p| [p[0] + delta[0], p[1] + delta[1]])?);
         // Where something can be joined to what moves.
         let slack = 1000;
         let boxes: Vec<_> = self
