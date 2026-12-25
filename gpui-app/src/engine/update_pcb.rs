@@ -90,7 +90,6 @@ pub type Sheets = BTreeMap<String, Drawn>;
 
 fn read_sheets(root: &Path) -> R<Sheets> {
     let tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(root)?;
-    let top = format!("/{}", tree.nodes.first().map(|n| n.sheet_uuid.as_str()).unwrap_or_default());
     let mut sheets: BTreeMap<&Path, Sexpr> = BTreeMap::new();
     let mut out = Sheets::new();
     for node in tree.nodes.iter().filter(|n| !n.missing && !n.looped) {
@@ -98,8 +97,8 @@ fn read_sheets(root: &Path) -> R<Sheets> {
             let text = fs::read_to_string(&node.file).map_err(|e| format!("{}: {e}", node.file.display()))?;
             sheets.insert(&node.file, sexpr::parse(&text).map_err(|e| e.to_string())?);
         }
-        let here = node.instance_path.trim_end_matches('/');
-        let place = format!("{top}{here}");
+        let here = node.board_path();
+        let place = tree.kicad_instance_path(node);
         for symbol in sheets[node.file.as_path()].all("symbol") {
             let path = symbol
                 .get("instances")
@@ -654,3 +653,11 @@ impl BoardUpdate {
 #[cfg(test)]
 #[path = "update_pcb_tests.rs"]
 mod tests;
+
+#[test]
+#[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch"]
+fn separate_project_roots_use_board_links_without_the_top_uuid() {
+    let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
+    let sheets = read_sheets(Path::new(&file)).unwrap();
+    assert_eq!(sheets["C1"].units, ["/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7"]);
+}

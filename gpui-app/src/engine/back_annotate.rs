@@ -204,7 +204,7 @@ fn copies(files: &[(PathBuf, Sexpr)], tree: &HierarchyTree, project: &str) -> Ve
             out.push(Copy {
                 at: (file, i),
                 node: n,
-                link: format!("{}/{}", node.instance_path.trim_end_matches('/'), word(symbol, "uuid")),
+                link: format!("{}/{}", node.board_path(), word(symbol, "uuid")),
                 power: reference.starts_with('#') || drawn.is_some_and(|l| l.get("power").is_some()),
                 on_board: word(symbol, "on_board") != "no",
                 pins: drawn.map(|l| back_nets::pins(l, symbol, unit)).unwrap_or_default(),
