@@ -112,7 +112,7 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
 }
 
 /// What the items of a file need to know about it.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool }
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool }
 
 /// One item and all in it as KiCad writes them now.
 priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.Tree fails { NoUpgrade } {
@@ -205,9 +205,9 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "project" && words.len() == 2 && on.rename {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.parts()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.parts()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
-    if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols")? }
+    if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
         for i in 0..children.len() { if is_list(children[i], "stroke") && children[i].value("type", 0) == "default" { children[i] = children[i].with("type", node("type", "dash")) } }
     }
@@ -324,7 +324,7 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
 priv fn step_key(x: i64, y: i64) -> str { "${wide((x + 1000000000000).to_u64(), 14)}${wide((y + 1000000000000).to_u64(), 14)}" }
 
 /// The drawings of one unit in KiCad's order: shapes, texts, then pins by number.
-priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     let own = ""
@@ -339,7 +339,7 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree>
                 if own.is_empty() { own = c.pretty() }
                 if own != c.pretty() { fail NoUpgrade { what: "pins with different properties" } }
             }
-            key = "3${if x.find("custom_property") is .None { "0" } else { "1" }}${natural(number)}"
+            key = "3${if x.find("custom_property") is .None { "0" } else { "1" }}${natural(number)} ${pin_rest(x)}"
         } else if is_list(x, "text") {
             if x.find("hide") is .Some(_) && x.parts()[1].raw() == "private" { fail NoUpgrade { what: "a private hidden text in a library symbol" } }
             key = "2${drawing_key(x)?}"
@@ -351,9 +351,9 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree>
                 place = step_key(c.x, c.y)
                 x = a.tree
             }
-            if is_list(x, "polyline") { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
+            if is_list(x, "polyline") && !fresh { if x.find("fill") is .Some(f) { if f.value("type", 0) != "none" { x = ends_closed(x) } } }
             if place.is_empty() { place = drawing_key(x)? }
-            key = "1$place${shape_rest(x)}"
+            key = "1$place${shape_rest(x)}${look_rest(x)}"
         }
         keys.push("$key ${wide(i, 7)}")
         made.push(move x)
@@ -362,6 +362,35 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool) -> Vec<kicad_sexpr.Tree>
     let out: Vec<kicad_sexpr.Tree> = []
     for k in keys { out.push(made[whole_number(k[k.len() - 7..k.len()])].clone()) }
     out
+}
+
+/// Which of `words` this is, as sortable text.
+priv fn ranked(word: str, words: [str]) -> str {
+    for i in 0..words.len() { if words[i] == word { return wide(i, 2) } }
+    "99"
+}
+
+/// What tells pins with the same number apart.
+priv fn pin_rest(t: kicad_sexpr.Tree) -> str {
+    let out = step_key(steps(t.value("at", 0)), -steps(t.value("at", 1)))
+    out.push(wide((steps(t.value("length", 0)) + 100000000).to_u64(), 12))
+    out.push(ranked("${number(t.value("at", 2)).to_i64()}", ["0", "180", "90", "270"]))
+    out.push(ranked(t.arg(1), ["line", "inverted", "clock", "inverted_clock", "input_low", "clock_low", "output_low", "edge_clock_high", "non_logic"]))
+    out.push(ranked(t.arg(0), ["input", "output", "bidirectional", "tri_state", "passive", "free", "unspecified", "power_in", "power_out", "open_collector", "open_emitter", "no_connect"]))
+    out.push(if t.find("hide") is .None { "0" } else { "1" })
+    for of in ["number", "name"] {
+        let tall = "1.27"
+        if t.find(of) is .Some(n) { if n.find("effects") is .Some(e) { if e.find("font") is .Some(f) { tall = f.value("size", 0) } } }
+        out.push(wide((steps(tall) + 100000000).to_u64(), 12))
+    }
+    out
+}
+
+/// What tells shapes with the same corners apart: line width, line style and filling.
+priv fn look_rest(t: kicad_sexpr.Tree) -> str {
+    let line = t.find("stroke") ?? .List([])
+    let fill = t.find("fill") ?? .List([])
+    "${wide((steps(line.value("width", 0)) + 100000000).to_u64(), 12)}${ranked(line.value("type", 0), ["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"])}${ranked(fill.value("type", 0), ["none", "outline", "background", "color"])}"
 }
 
 /// KiCad reads an outline that ends in the same point twice as one that goes back to its start.
@@ -499,7 +528,7 @@ priv fn by_place(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
 }
 
 /// The five fields every symbol has, in that order in front of the others, and no name twice.
-priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, fresh: bool) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
     let names: [str] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
     let fixed: Map<str, kicad_sexpr.Tree> = Map.new()
@@ -523,9 +552,10 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool) 
             continue
         }
         if !own.is_empty() && part { fail NoUpgrade { what: "a library symbol with two $own fields" } }
+        if fresh && fixed.is_empty() { out.push(x.clone()); continue }
         let name = x.arg(at)
         let n: u64 = 0
-        while seen.contains(name) || (!own.is_empty() && n == 0) { n += 1; name = "${x.arg(at)}_$n" }
+        while (seen.contains(name) && !fresh) || (!own.is_empty() && n == 0) { n += 1; name = "${x.arg(at)}_$n" }
         seen.insert(name.clone(), true)
         more.push(if n == 0 { x.clone() } else { named(x, name, x.arg(at + 1)) })
     }
@@ -581,7 +611,11 @@ priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree
         keyed.insert(key.clone(), x.clone())
         keys.push(key)
     }
-    for u in 1..=units { for b in 1..=bodies {
+    // Without names for them there are two body styles at most, whatever the drawings say.
+    let named = false
+    for x in out { if is_list(x, "body_styles") && x.arg(0) != "demorgan" { named = true } }
+    let most = if !named && bodies > 2 { 2 } else { bodies }
+    for u in 1..=units { for b in 1..=most {
         let key = "${wide(u, 5)}${wide(b, 5)}"
         if keyed.contains(key) { continue }
         keyed.insert(key.clone(), kicad_sexpr.strings("symbol", ["${base}_${u}_$b"]))
@@ -657,7 +691,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "schematic format $version" } }
-    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN }
+    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN, fresh: false }
     let keyed: Map<str, u64> = Map.new()
     let rows: Vec<kicad_sexpr.Tree> = [node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["eeschema"]), kicad_sexpr.strings("generator_version", ["10.99"])]
     for x in whole.parts() {
@@ -904,7 +938,7 @@ test "a bus alias goes only when a project holds the same" {
 }
 
 test "overbars, label directions and shapes at one place as KiCad reads old sheets" {
-    let on = Sheet { root: "", project: "", wide_bold: false, tilde_empty: true, bom_turned: false, dashed: false, rename: true, mend_arcs: true, old_bars: true, pins_alike: true }
+    let on = Sheet { root: "", project: "", wide_bold: false, tilde_empty: true, bom_turned: false, dashed: false, rename: true, mend_arcs: true, old_bars: true, pins_alike: true, fresh: false }
     let read = kicad_sexpr.tree("(label \"~CS~A\" (at 1 2 0) (effects (font (size 1.27 1.27)) (justify right bottom)))")?
     let made = sheet_item(read, "kicad_sch", on)?
     assert made.arg(0) == "~{CS}A" && made.value("at", 2) == "180"

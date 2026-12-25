@@ -1,0 +1,651 @@
+/// Symbol libraries of KiCad 5 and before, `.lib` with the texts of their `.dcm`, as KiCad's
+/// SCH_IO_KICAD_LEGACY_LIB_CACHE reads them. What it makes is a library in the current format.
+namespace kicad_cli.upgrade;
+
+/// What stopped the reading: on which line and at which byte of it, and in which of the two files.
+pub struct BadLine { pub what: str, pub line: u64, pub at: u64, pub docs: bool }
+
+/// One line, with its line end, and how far it has been read.
+priv struct Cursor { s: str, line: u64, at: u64 }
+
+priv struct Lines { all: Vec<str>, next: u64 }
+
+priv struct LegacyField { name: str, text: str, x: i64, y: i64, size: i64, upright: bool, hidden: bool, side: str, italic: bool, bold: bool, order: str }
+
+priv struct LegacyPart { name: str, parent: str, head: str, fields: Vec<LegacyField>, units: i64, locked: bool, filters: str, keywords: str, drawn: Map<str, str>, groups: Vec<str> }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn Cursor.over_blanks(mut c: Cursor) { while c.at < c.s.len() && is_blank(c.s.byte(c.at)) { c.at += 1 } }
+
+priv fn Cursor.ended(c: Cursor) -> bool { c.at >= c.s.len() }
+
+priv fn Cursor.wrong(c: Cursor, what: str) -> BadLine { BadLine { what: what.clone(), line: c.line, at: c.at, docs: false } }
+
+/// Goes behind `word` if the line has it here, in either case and as a whole word.
+priv fn Cursor.takes(mut c: Cursor, word: str) -> bool {
+    let end = c.at + word.len()
+    if end > c.s.len() { return false }
+    for i in 0..word.len() { if small_letter(c.s.byte(c.at + i)) != small_letter(word.byte(i)) { return false } }
+    if end < c.s.len() && !is_blank(c.s.byte(end)) { return false }
+    c.at = end
+    c.over_blanks()
+    true
+}
+
+priv fn small_letter(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// A whole number; without a digit it is 0 and nothing is read, as with strtol.
+priv fn Cursor.whole(mut c: Cursor) -> i64 fails { BadLine } {
+    if c.ended() { fail c.wrong("unexpected end of line") }
+    let i = c.at
+    while i < c.s.len() && is_blank(c.s.byte(i)) { i += 1 }
+    let less = false
+    if i < c.s.len() && (c.s.byte(i) == '-' || c.s.byte(i) == '+') { less = c.s.byte(i) == '-'; i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < c.s.len() && c.s.byte(i) >= '0' && c.s.byte(i) <= '9' {
+        if i - from > 17 { fail c.wrong("invalid integer value") }
+        v = v * 10 + (c.s.byte(i) - '0').to_i64()
+        i += 1
+    }
+    if i > from { c.at = i }
+    c.over_blanks()
+    if less { -v } else { v }
+}
+
+priv fn Cursor.letter(mut c: Cursor) -> u8 fails { BadLine } {
+    c.over_blanks()
+    if c.ended() { fail c.wrong("unexpected end of line") }
+    if c.at + 1 >= c.s.len() || !is_blank(c.s.byte(c.at + 1)) { fail c.wrong("expected single character token") }
+    let one = c.s.byte(c.at)
+    c.at += 2
+    c.over_blanks()
+    one
+}
+
+priv fn Cursor.word(mut c: Cursor) -> str fails { BadLine } {
+    let start = c.at
+    c.over_blanks()
+    if c.ended() { c.at = start; fail c.wrong("unexpected end of line") }
+    let from = c.at
+    while c.at < c.s.len() && !is_blank(c.s.byte(c.at)) { c.at += 1 }
+    let out = c.s[from..c.at].clone()
+    c.over_blanks()
+    out
+}
+
+/// A text in quotes, or nothing at the end of the line if it may be missing.
+priv fn Cursor.in_quotes(mut c: Cursor, optional: bool) -> str fails { BadLine } {
+    let start = c.at
+    c.over_blanks()
+    if c.ended() { c.at = start; if optional { return "" }; fail c.wrong("unexpected end of line") }
+    if c.s.byte(c.at) != '"' { c.at = start; fail c.wrong("expecting opening quote") }
+    let i = c.at + 1
+    let out = std.bytes.Bytes.new()
+    while i < c.s.len() && c.s.byte(i) != '"' {
+        if c.s.byte(i) == '\\' {
+            i += 1
+            if i >= c.s.len() { c.at = start; fail c.wrong("unexpected end of line") }
+            if c.s.byte(i) != '"' && c.s.byte(i) != '\\' { out.push_byte('\\') }
+        }
+        out.push_byte(c.s.byte(i))
+        i += 1
+    }
+    if out.len() == 0 && !optional { c.at = start; fail c.wrong("expected quoted string") }
+    c.at = if i < c.s.len() { i + 1 } else { i }
+    while c.at < c.s.len() && c.s.byte(c.at) == ' ' { c.at += 1 }
+    out.into_str_lossy()
+}
+
+priv fn Lines.more(l: Lines) -> bool { l.next < l.all.len() }
+
+/// The next line; at the end of the file an empty one.
+priv fn Lines.take(mut l: Lines) -> Cursor {
+    let s = if l.next < l.all.len() { l.all[l.next].clone() } else { "" }
+    l.next += 1
+    Cursor { s: s, line: l.next, at: 0 }
+}
+
+priv fn lines_of(src: str) -> Lines {
+    let all: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..src.len() { if src.byte(i) == '\n' { all.push(src[from..i + 1].clone()); from = i + 1 } }
+    if from < src.len() { all.push(src[from..src.len()].clone()) }
+    Lines { all: all, next: 0 }
+}
+
+/// Mils as millimetres. Every number of these files is a whole one.
+priv fn from_mils(v: i64) -> str { from_steps(v * 254) }
+
+priv fn legacy_field(name: str) -> LegacyField {
+    LegacyField { name: name.clone(), text: "", x: 0, y: 0, size: 50, upright: false, hidden: name != "Reference" && name != "Value", side: "", italic: false, bold: false, order: "" }
+}
+
+/// KiCad keeps texts between a thousandth and 250 millimetres; `size` is in its own steps.
+priv fn text_size(mils: i64) -> i64 { let v = mils * 254; if v < 10 { 10 } else if v > 2500000 { 2500000 } else { v } }
+
+priv fn effects_text(size: i64, bold: bool, italic: bool, side: str) -> str {
+    let out = "(effects (font (size ${from_steps(size)} ${from_steps(size)})"
+    if bold { out.push(" (bold yes)") }
+    if italic { out.push(" (italic yes)") }
+    out.push(")")
+    if !side.is_empty() { out.push(" (justify$side)") }
+    out.push(")")
+    out
+}
+
+priv fn LegacyField.text_of(f: LegacyField) -> str {
+    let hide = if f.hidden { " (hide yes)" } else { "" }
+    "(property ${kicad_sexpr.quote(f.name)} ${kicad_sexpr.quote(f.text)} (at ${from_mils(f.x)} ${from_mils(f.y)} ${if f.upright { "90" } else { "0" }})$hide ${effects_text(text_size(f.size), f.bold, f.italic, f.side)})"
+}
+
+/// Escapes what a library name may not have.
+priv fn library_name(s: str) -> str {
+    s.replace("\\", "{backslash}").replace("<", "{lt}").replace(">", "{gt}").replace(":", "{colon}").replace("\"", "{dblquote}")
+}
+
+priv struct LegacyWords { all: Vec<str>, i: u64, at: u64, line: u64 }
+
+priv fn LegacyWords.next(mut w: LegacyWords) -> str {
+    let s = if w.i < w.all.len() { w.all[w.i].clone() } else { "" }
+    w.i += 1
+    w.at += s.len() + 1
+    s
+}
+
+priv fn LegacyWords.number(mut w: LegacyWords, what: str) -> i64 fails { BadLine } {
+    let at = w.at
+    let s = w.next()
+    std.num.parse_i64(s) catch { _ => fail BadLine { what: what.clone(), line: w.line, at: at, docs: false } }
+}
+
+priv fn LegacyWords.yes(mut w: LegacyWords) -> bool fails { BadLine } {
+    let at = w.at
+    let s = w.next()
+    if s != "Y" && s != "N" { fail BadLine { what: "expected Y or N", line: w.line, at: at, docs: false } }
+    s == "Y"
+}
+
+priv fn words_after(c: Cursor, at: u64) -> LegacyWords {
+    let all: Vec<str> = []
+    let rest = c.clone()
+    while !rest.ended() { all.push(rest.word() catch { _ => break }) }
+    LegacyWords { all: all, i: 0, at: at, line: c.line }
+}
+
+priv fn LegacyPart.set(mut p: LegacyPart, i: u64, move f: LegacyField) { p.fields[i] = f }
+
+/// `DEF` up to `ENDDEF`. The aliases it names go to `all` as they are met.
+priv fn legacy_part(mut c: Cursor, mut l: Lines, version: i64, mut all: Vec<LegacyPart>, mut named: Map<str, u64>) -> LegacyPart fails { BadLine } {
+    let w = words_after(c, 4)
+    if w.all.len() < 8 { fail c.wrong("invalid symbol definition") }
+    let name = eeschema.erc.unescape(w.next())
+    let prefix = w.next()
+    let _ = w.next()
+    let offset = w.number("invalid pin offset")?
+    let numbers = w.yes()?
+    let names = w.yes()?
+    let units = w.number("invalid unit count")?
+    let at = w.at
+    let lock = w.next()
+    if version > 202 && lock != "L" && lock != "F" && lock != "0" { fail BadLine { what: "expected L, F, or 0", line: c.line, at: at, docs: false } }
+    let fields: Vec<LegacyField> = [legacy_field("Reference"), legacy_field("Value"), legacy_field("Footprint"), legacy_field("Datasheet"), legacy_field("Description")]
+    if name.starts_with("~") { name = name[1..name.len()].clone(); fields[1].hidden = true }
+    if prefix == "~" { fields[0].hidden = true } else { fields[0].text = prefix }
+    let head = ""
+    let power_at = w.at
+    let power = w.next()
+    if power == "P" { head.push(" (power global)") }
+    else if !power.is_empty() && power != "N" { fail BadLine { what: "expected P or N", line: c.line, at: power_at, docs: false } }
+    if !numbers { head.push(" (pin_numbers (hide yes))") }
+    head.push(" (pin_names (offset ${from_mils(offset)})${if names { "" } else { " (hide yes)" }}) (exclude_from_sim no) (in_bom yes) (on_board yes)")
+    let p = LegacyPart { name: name, parent: "", head: head, fields: fields, units: if units < 1 { 1 } else { units }, locked: version > 202 && lock == "L", filters: "", keywords: "", drawn: Map.new(), groups: [] }
+    while l.more() {
+        let x = l.take()
+        if x.takes("ALIAS") {
+            let more = words_after(x, 0)
+            for a in more.all {
+                let own: Vec<LegacyField> = []
+                for i in 0..5 { own.push(p.fields[i].clone()) }
+                own[1].text = a.clone()
+                named.insert(a.clone(), all.len())
+                all.push(LegacyPart { name: a.clone(), parent: p.name.clone(), head: "", fields: own, units: 1, locked: false, filters: "", keywords: "", drawn: Map.new(), groups: [] })
+            }
+        }
+        else if x.s.starts_with("F") { read_field(mut p, mut x)? }
+        else if x.takes("DRAW") { read_drawings(mut p, mut l, version)? }
+        else if x.takes("$$FPLIST") {
+            p.filters = ""
+            let closed = false
+            while l.more() {
+                let y = l.take()
+                if y.takes("$$ENDFPLIST") { closed = true; break }
+                let one = y.word()?
+                if !p.filters.is_empty() { p.filters.push(" ") }
+                p.filters.push(one)
+            }
+            if !closed { fail BadLine { what: "File ended prematurely while loading footprint filters.", line: l.next + 1, at: 0, docs: false } }
+        }
+        else if x.takes("ENDDEF") { return p }
+    }
+    fail BadLine { what: "missing ENDDEF", line: l.next + 1, at: 0, docs: false }
+}
+
+priv fn read_field(mut p: LegacyPart, mut c: Cursor) fails { BadLine } {
+    c.at = 1
+    let from = c.at
+    while from < c.s.len() && is_blank(c.s.byte(from)) { from += 1 }
+    if from >= c.s.len() || c.s.byte(from) < '0' || c.s.byte(from) > '9' { fail c.wrong("invalid field ID") }
+    let id = c.whole()?
+    while c.at < c.s.len() && c.s.byte(c.at) != '"' { c.at += 1 }
+    if c.ended() { fail c.wrong("unexpected end of line") }
+    let f = if id < 4 { p.fields[id.to_u64()].clone() } else { legacy_field("") }
+    let text = c.in_quotes(true)?
+    f.text = if text == "~" { "" } else { eeschema.erc.new_overbars(text) }
+    f.x = c.whole()?
+    f.y = c.whole()?
+    f.size = c.whole()?
+    let turn = c.letter()?
+    if turn != 'H' && turn != 'V' { fail c.wrong("invalid field text orientation parameter") }
+    f.upright = turn == 'V'
+    let seen = c.letter()?
+    if seen != 'V' && seen != 'I' { fail c.wrong("invalid field text visibility parameter") }
+    f.hidden = seen == 'I'
+    if !c.ended() && c.s.byte(c.at) != '"' {
+        let side = c.letter()?
+        if side != 'C' && side != 'L' && side != 'R' { fail c.wrong("invalid field text horizontal justification") }
+        let look = c.word()?
+        if look.len() != 1 && look.len() != 3 { fail c.wrong("invalid field text attributes size") }
+        let up = look.byte(0)
+        if up != 'C' && up != 'B' && up != 'T' { fail c.wrong("invalid field text vertical justification") }
+        f.side = justified(side, up)
+        if look.len() == 3 {
+            // A field given twice stays slanted or bold.
+            if look.byte(1) == 'I' { f.italic = true } else if look.byte(1) != 'N' { fail c.wrong("invalid field text italic parameter") }
+            if look.byte(2) == 'B' { f.bold = true } else if look.byte(2) != 'N' { fail c.wrong("invalid field text bold parameter") }
+        }
+    }
+    if id < 4 {
+        // A symbol has its name for a value, whatever the file says.
+        if id == 1 { f.text = p.name.clone() }
+        p.set(id.to_u64(), f)
+        return
+    }
+    let name = c.in_quotes(true)?
+    if !name.is_empty() {
+        let n: u64 = 0
+        f.name = name.clone()
+        loop {
+            let used = false
+            for o in p.fields { if o.name == f.name { used = true } }
+            if !used { break }
+            n += 1
+            f.name = "${name}_$n"
+        }
+    }
+    p.fields.push(f)
+}
+
+priv fn justified(side: u8, up: u8) -> str {
+    let out = match side { 'L' => " left", 'R' => " right", _ => "" }
+    if up == 'T' { "$out top" } else if up == 'B' { "$out bottom" } else { out }
+}
+
+priv fn Cursor.fill(mut c: Cursor) -> str fails { BadLine } {
+    if c.ended() { return "(fill (type none))" }
+    let start = c.at
+    match c.letter()? {
+        'F' => "(fill (type outline))",
+        'f' => "(fill (type background))",
+        'N' => "(fill (type none))",
+        _ => { c.at = start; fail c.wrong("invalid fill type, expected f, F, or N") }
+    }
+}
+
+priv fn stroke_text(width: i64) -> str { "(stroke (width ${from_mils(width)}) (type solid))" }
+
+priv fn LegacyPart.draw(mut p: LegacyPart, unit: i64, style: i64, item: str) {
+    let key = "${unit}_$style"
+    if p.drawn.contains(key) { let old = p.drawn.lookup(key) ?? ""; old.push(item); p.drawn.insert(key, old) }
+    else { p.groups.push(key.clone()); p.drawn.insert(key, item.clone()) }
+}
+
+priv fn read_drawings(mut p: LegacyPart, mut l: Lines, version: i64) fails { BadLine } {
+    while l.more() {
+        let c = l.take()
+        if c.takes("ENDDRAW") { return }
+        let kind = c.s.byte(0)
+        if kind == '#' || kind == '\n' || kind == '\r' { continue }
+        if kind != 'A' && kind != 'C' && kind != 'T' && kind != 'S' && kind != 'X' && kind != 'P' && kind != 'B' { fail c.wrong("undefined DRAW entry") }
+        // KiCad leaves out a line that has more letters than the one it looks for.
+        if !c.takes(c.s[0..1].clone()) { continue }
+        match kind {
+            'A' => {
+                let mid = Whole { x: c.whole()? * 254, y: c.whole()? * -254 }
+                let radius = c.whole()? * 254
+                let a = in_turn(c.whole()?)
+                let b = in_turn(c.whole()?)
+                let unit = c.whole()?
+                let style = c.whole()?
+                let width = c.whole()?
+                let fill = c.fill()?
+                let start = Whole { x: 0, y: 0 }
+                let end = Whole { x: 0, y: 0 }
+                if c.ended() { start = around(mid, radius, a); end = around(mid, radius, b) }
+                else {
+                    start = Whole { x: c.whole()? * 254, y: c.whole()? * -254 }
+                    end = Whole { x: c.whole()? * 254, y: c.whole()? * -254 }
+                }
+                if ends_turned(a, b) { let k = start; start = end; end = k }
+                let via = middle(mid, start, end)
+                p.draw(unit, style, "(arc ${spot("start", start).pretty()} ${spot("mid", via).pretty()} ${spot("end", end).pretty()} ${stroke_text(width)} $fill)")
+            }
+            'C' => {
+                let x = c.whole()?
+                let y = c.whole()?
+                let radius = c.whole()?
+                let unit = c.whole()?
+                let style = c.whole()?
+                let width = c.whole()?
+                p.draw(unit, style, "(circle (center ${from_mils(x)} ${from_mils(y)}) (radius ${if radius == 0 { "0.0001" } else { from_mils(if radius < 0 { -radius } else { radius }) }}) ${stroke_text(width)} ${c.fill()?})")
+            }
+            'S' => {
+                let x = c.whole()?
+                let y = c.whole()?
+                let u = c.whole()?
+                let v = c.whole()?
+                let unit = c.whole()?
+                let style = c.whole()?
+                let width = c.whole()?
+                p.draw(unit, style, "(rectangle (start ${from_mils(x)} ${from_mils(y)}) (end ${from_mils(u)} ${from_mils(v)}) ${stroke_text(width)} ${c.fill()?})")
+            }
+            'P' | 'B' => {
+                let n = c.whole()?
+                if kind == 'B' && n != 4 { continue }
+                let unit = c.whole()?
+                let style = c.whole()?
+                let width = c.whole()?
+                let pts = ""
+                for _ in 0..(if n < 0 { 0 } else { n.to_u64() }) { let x = c.whole()?; pts.push(" (xy ${from_mils(x)} ${from_mils(c.whole()?)})") }
+                p.draw(unit, style, "(${if kind == 'B' { "bezier" } else { "polyline" }} (pts$pts) ${stroke_text(width)} ${c.fill()?})")
+            }
+            'T' => read_text(mut p, mut c, version)?,
+            _ => read_pin(mut p, c)?,
+        }
+    }
+    fail BadLine { what: "File ended prematurely loading symbol draw element.", line: l.next + 1, at: 0, docs: false }
+}
+
+/// Tenths of a degree within one turn.
+priv fn in_turn(v: i64) -> i64 { let a = v % 3600; if a < 0 { a + 3600 } else { a } }
+
+priv fn around(c: Whole, radius: i64, tenths: i64) -> Whole {
+    let (s, k) = sine_cosine(tenths.to_f64() / 10.0)
+    Whole { x: c.x + nearest(radius.to_f64() * k), y: c.y - nearest(radius.to_f64() * s) }
+}
+
+/// Whether KiCad 6 drew an arc between these angles from its end (MapAnglesV6).
+priv fn ends_turned(a: i64, b: i64) -> bool {
+    let wide_one = b - a >= 1800
+    let from = in_turn(-(if wide_one { a - 1 } else { a }))
+    let to = in_turn(-(if wide_one { b + 1 } else { b }))
+    if to < from { to += 3600 }
+    to - from > 1800
+}
+
+priv fn read_text(mut p: LegacyPart, mut c: Cursor, version: i64) fails { BadLine } {
+    let turn = c.whole()?
+    let x = c.whole()?
+    let y = c.whole()?
+    let size = c.whole()?
+    let hidden = c.whole()? != 0
+    let unit = c.whole()?
+    let style = c.whole()?
+    let text = if !c.ended() && c.s.byte(c.at) == '"' { eeschema.erc.new_overbars(c.in_quotes(false)?) } else { c.word()?.replace("~", " ") }
+    text = text.replace("''", "\"")
+    let italic = false
+    let bold = false
+    let side = ""
+    if version > 200 && !c.ended() {
+        if c.takes("Italic") { italic = true }
+        else if !c.takes("Normal") { fail c.wrong("invalid eda_text stype, expected 'Normal' or 'Italic'") }
+        bold = c.whole()? > 0
+        if !c.ended() {
+            let h = c.letter()?
+            if h != 'L' && h != 'C' && h != 'R' { fail c.wrong("invalid horizontal eda_text justication; expected L, C, or R") }
+            let v = c.letter()?
+            if v != 'T' && v != 'C' && v != 'B' { fail c.wrong("invalid vertical eda_text justication; expected T, C, or B") }
+            side = justified(h, v)
+        }
+    }
+    if hidden {
+        // A hidden text becomes a field, and KiCad forgets its words.
+        p.fields.push(LegacyField { name: "", text: "", x: x, y: y, size: size, upright: turn == 900, hidden: true, side: side, italic: italic, bold: bold, order: "${wide((unit + 1000000).to_u64(), 8)}${wide((style + 1000000).to_u64(), 8)}${step_key(x, -y)}" })
+        return
+    }
+    p.draw(unit, style, "(text ${kicad_sexpr.quote(text)} (at ${from_mils(x)} ${from_mils(y)} $turn) ${effects_text(text_size(size), bold, italic, side)})")
+}
+
+priv fn read_pin(mut p: LegacyPart, c: Cursor) fails { BadLine } {
+    let w = words_after(c, 2)
+    if w.all.len() < 11 { fail c.wrong("invalid pin definition") }
+    let name = w.next()
+    let number = w.next()
+    let x = w.number("invalid pin X coordinate")?
+    let y = w.number("invalid pin Y coordinate")?
+    let long = w.number("invalid pin length")?
+    let at = w.at
+    let turn = w.next()
+    if turn.len() > 1 { fail BadLine { what: "invalid pin orientation", line: c.line, at: at, docs: false } }
+    let number_size = w.number("invalid pin number text size")?
+    let name_size = w.number("invalid pin name text size")?
+    let unit = w.number("invalid pin unit")?
+    let style = w.number("invalid pin body style")?
+    let kind_at = w.at
+    let letter = w.next()
+    if letter.len() != 1 { fail BadLine { what: "invalid pin type", line: c.line, at: kind_at, docs: false } }
+    let kind = match letter {
+        "I" => "input", "O" => "output", "B" => "bidirectional", "T" => "tri_state", "P" => "passive", "U" => "unspecified",
+        "W" => "power_in", "w" => "power_out", "C" => "open_collector", "E" => "open_emitter", "N" => "no_connect",
+        _ => fail BadLine { what: "unknown pin type", line: c.line, at: w.at, docs: false },
+    }
+    let marks_at = w.at
+    let marks = w.next()
+    let hidden = false
+    let looks: u64 = 0
+    for i in 0..marks.len() {
+        // KiCad looks from the last letter on.
+        let bit: u64 = match marks.byte(marks.len() - 1 - i) {
+            '~' => 0,
+            'N' => { hidden = true; 0 }
+            'I' => 1, 'C' => 2, 'L' => 4, 'V' => 8, 'F' => 16, 'X' => 32,
+            _ => fail BadLine { what: "invalid pin attribut", line: c.line, at: marks_at + marks.len() + 1 + i, docs: false },
+        }
+        if looks / (if bit == 0 { 1 } else { bit }) % 2 == 0 { looks += bit }
+    }
+    let shape = match looks {
+        0 => "line", 1 => "inverted", 2 => "clock", 3 => "inverted_clock", 4 => "input_low", 6 => "clock_low", 8 => "output_low", 16 => "edge_clock_high", 32 => "non_logic",
+        _ => fail c.wrong("pin attributes do not define a valid pin shape"),
+    }
+    let angle = match turn { "U" => "90", "D" => "270", "L" => "180", _ => "0" }
+    p.draw(unit, style, "(pin $kind $shape (at ${from_mils(x)} ${from_mils(y)} $angle) (length ${from_mils(long)})${if hidden { " (hide yes)" } else { "" }} (name ${kicad_sexpr.quote(eeschema.erc.new_overbars(name))} ${effects_text(name_size * 254, false, false, "")}) (number ${kicad_sexpr.quote(eeschema.erc.new_overbars(number))} ${effects_text(number_size * 254, false, false, "")}))")
+}
+
+/// The descriptions, keywords and datasheets of the `.dcm` file beside the library.
+priv fn legacy_docs(docs: str, mut all: Vec<LegacyPart>, named: Map<str, u64>) fails { BadLine } {
+    let l = lines_of(docs)
+    if !l.more() { return }
+    let first = l.take()
+    if !first.takes("EESchema-DOCLIB  Version 2.0") { fail first.wrong("invalid document library file version formatting in header") }
+    // What is said of a symbol that is not there goes to the one before it.
+    let on: Option<u64> = .None
+    while l.more() {
+        let c = l.take()
+        if c.s.starts_with("#") { continue }
+        if !c.takes("$$CMP") { fail c.wrong("$$CMP command expected") }
+        let name = trimmed_end(c.s[c.at..c.s.len()])
+        if named.lookup(name) is .Some(i) { on = .Some(i) }
+        while l.more() {
+            let x = l.take()
+            if x.takes("$$ENDCMP") { break }
+            let kind = x.s.byte(0)
+            if kind == '\n' || kind == '\r' || kind == '#' { continue }
+            if kind != 'D' && kind != 'K' && kind != 'F' { fail x.wrong("expected token in symbol definition") }
+            let text = if x.s.len() > 2 { trimmed_end(x.s[2..x.s.len()]) } else { "" }
+            if on is .Some(i) {
+                if kind == 'D' { all[i].fields[4].text = text }
+                else if kind == 'K' { all[i].keywords = text }
+                else { all[i].fields[3].text = text }
+            }
+        }
+    }
+}
+
+priv fn trimmed_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && is_blank(s.byte(n - 1)) { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn LegacyPart.text_of(p: LegacyPart) -> str {
+    let name = library_name(p.name)
+    let out = "(symbol ${kicad_sexpr.quote(name)}"
+    if !p.parent.is_empty() { out.push(" (extends ${kicad_sexpr.quote(library_name(p.parent))})") }
+    out.push(p.head)
+    // Texts that became fields come before all others.
+    let first: Vec<str> = []
+    for i in 0..p.fields.len() { if !p.fields[i].order.is_empty() { first.push("${p.fields[i].order} ${wide(i, 7)}") } }
+    first.sort()
+    for k in first { out.push("\n"); out.push(LegacyField { name: "Field42", ..p.fields[whole_number(k[k.len() - 7..k.len()])].clone() }.text_of()) }
+    for f in p.fields {
+        if !f.order.is_empty() { continue }
+        out.push("\n")
+        out.push(if f.name.is_empty() { LegacyField { name: "Field42", ..f.clone() }.text_of() } else { f.text_of() })
+    }
+    for extra in [("ki_locked", "", p.locked), ("ki_keywords", p.keywords.clone(), !p.keywords.is_empty()), ("ki_fp_filters", p.filters.clone(), !p.filters.is_empty())] {
+        if extra.2 { out.push("\n"); out.push(LegacyField { text: extra.1.clone(), hidden: extra.0 != "ki_locked", ..legacy_field(extra.0) }.text_of()) }
+    }
+    if p.parent.is_empty() {
+        for k in p.groups { out.push("\n(symbol ${kicad_sexpr.quote("${name}_$k")} ${p.drawn.lookup(k) ?? ""})") }
+        // The last unit brings those before it.
+        if !p.drawn.contains("${p.units}_1") { out.push("\n(symbol ${kicad_sexpr.quote("${name}_${p.units}_1")})") }
+    }
+    out.push(")\n")
+    out
+}
+
+/// The library as a current one, not yet in KiCad's order.
+pub fn legacy_library(src: str, docs: str) -> str fails { BadLine } {
+    let l = lines_of(src)
+    if !l.more() { fail BadLine { what: "Unexpected end of file.", line: 0, at: 0, docs: false } }
+    let c = l.take()
+    if !c.takes("EESchema-LIBRARY Version") && !c.takes("EESchema-LIB Version") { fail c.wrong("file is not a valid symbol or symbol library file") }
+    let major = c.whole()?
+    let minor: i64 = 3
+    // Some old libraries have a date for a version.
+    if !c.ended() && c.s.byte(c.at) == '/' { major = 2 }
+    else {
+        if c.ended() || c.s.byte(c.at) != '.' { fail c.wrong("invalid file version formatting in header") }
+        c.at += 1
+        minor = c.whole()?
+    }
+    if major < 1 || minor < 0 || minor > 99 { fail c.wrong("invalid file version in header") }
+    let one = c.takes("SYMBOL")
+    let version = major * 100 + minor
+    let all: Vec<LegacyPart> = []
+    let named: Map<str, u64> = Map.new()
+    while l.more() {
+        let x = l.take()
+        if x.s.starts_with("#") || is_blank(x.s.byte(0)) { continue }
+        if !one && x.takes("$$HEADER") {
+            let closed = false
+            while l.more() { let y = l.take(); if y.takes("$$ENDHEADER") { closed = true; break } }
+            if !closed { fail BadLine { what: "$$ENDHEADER not found", line: l.next + 1, at: 0, docs: false } }
+        }
+        else if x.takes("DEF") {
+            let p = legacy_part(mut x, mut l, version, mut all, mut named)?
+            named.insert(p.name.clone(), all.len())
+            all.push(p)
+        }
+    }
+    if version <= 204 { legacy_docs(docs, mut all, named) catch { BadLine { what, line, at, .. } => fail BadLine { what: what, line: line, at: at, docs: true } } }
+    let out = "(kicad_symbol_lib (version $SCHEMATIC_FORMAT) (generator \"kicad_symbol_editor\")\n"
+    for i in 0..all.len() { if named.lookup(all[i].name) == .Some(i) { out.push(all[i].text_of()) } }
+    out.push(")")
+    out
+}
+
+/// A file as text. Bytes that are no UTF-8 are taken for Latin letters, line by line.
+priv fn legacy_text(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)).ok() is .Some(s) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < raw.len() {
+        let to = from
+        while to < raw.len() && raw[to] != '\n' { to += 1 }
+        if to < raw.len() { to += 1 }
+        let fine = (try std.text.from_utf8_slice(raw[from..to])).ok() is .Some(_)
+        for b in raw[from..to] {
+            if fine || b < 128 { out.push_byte(b) } else { out.push_byte(192 + b / 64); out.push_byte(128 + b % 64) }
+        }
+        from = to
+    }
+    out.into_str_lossy()
+}
+
+/// `sym upgrade -o OUTPUT LIBRARY.lib`
+priv fn run_legacy(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
+    let raw = std.sys.Fs.read(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    let src = legacy_text(raw)
+    if !src.lower().starts_with("eeschema") {
+        std.sys.Stdio.eprintln("Unrecognized library type")
+        std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }
+        return 2
+    }
+    let path = kicad_cli.paths.from_root(input)
+    let beside = "${path[0..path.len() - 4]}.dcm"
+    let docs = legacy_text(std.sys.Fs.read(beside) ?? [])
+    std.sys.Stdio.write_out(std.bytes.of_str("Loading symbol library '$path'\n")) catch { _ => () }
+    let plain = legacy_library(src, docs) catch { BadLine { what, line, at, docs } => {
+        std.sys.Stdio.eprintln("Library '$path' Convert err: \"$what in '${if docs { beside } else { path }}', line $line, offset $at.\"")
+        std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }
+        return 2
+    } }
+    let text = symbols_made(plain, true)?
+    kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to convert library\n")) catch { _ => () }; return 2 } }
+    0
+}
+
+priv fn read_legacy(lib: str, docs: str) -> kicad_sexpr.Tree {
+    let plain = legacy_library(lib, docs) catch { BadLine { what, .. } => { assert what == ""; "" } }
+    kicad_sexpr.tree(symbols_made(plain, true) catch { _ => "" }) catch { _ => .List([]) }
+}
+
+test "an old library gives symbols, aliases and what the .dcm says of them" {
+    let t = read_legacy("EESchema-LIBRARY Version 2.4\n#encoding utf-8\nDEF ~GND #PWR 0 0 Y N 2 L P\nF0 \"#PWR\" 0 -250 50 H I C CNN\nF1 \"x\" 0 -150 50 V V L BIB\nF2 \"~\" 0 0 50 H I C CNN\nF3 \"\" 0 0 50 H I C CNN\nF4 \"7\" 0 0 50 H I C CNN \"MPN\"\nALIAS a:b\n$$FPLIST\n R_*\n SOT?23*\n$$ENDFPLIST\nDRAW\nX ~~RST~ 1 100 0 200 L 50 40 1 2 w IC\nP 2 0 1 10 0 0 0 -50 N\nENDDRAW\nENDDEF\n#\n#End Library\n",
+        "EESchema-DOCLIB  Version 2.0\n#\n$$CMP a:b\nD Ground \nK power\nF http://x\n$$ENDCMP\n#\n#End Doc Library\n")
+    let parts: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() { if is_list(x, "symbol") { parts.push(x.clone()) } }
+    assert parts.len() == 2 && parts[0].arg(0) == "GND" && parts[1].arg(0) == "a{colon}b"
+    assert parts[1].value("extends", 0) == "GND" && parts[0].value("power", 0) == "global" && parts[0].value("body_styles", 0) == "demorgan"
+    let own: Map<str, str> = Map.new()
+    for x in parts[0].parts() { if is_list(x, "property") { own.insert(x.arg(0), x.arg(1)) } }
+    assert own.lookup("Value") == .Some("GND") && own.lookup("Footprint") == .Some("") && own.lookup("MPN") == .Some("7") && own.lookup("ki_fp_filters") == .Some("R_* SOT?23*") && own.contains("ki_locked")
+    let other: Map<str, str> = Map.new()
+    for x in parts[1].parts() { if is_list(x, "property") { other.insert(x.arg(0), x.arg(1)) } }
+    assert other.lookup("Value") == .Some("a:b") && other.lookup("Description") == .Some("Ground") && other.lookup("ki_keywords") == .Some("power") && other.lookup("Datasheet") == .Some("http://x")
+    let text = t.pretty()
+    assert text.contains("(pin power_out inverted_clock") && text.contains("(at 2.54 0 180)") && text.contains("\"GND_2_2\"")
+}
+
+test "an old arc without ends goes from its first angle to its second" {
+    let text = read_legacy("EESchema-LIBRARY Version 2.2\nDEF A A 0 40 Y Y 1 0 N\nDRAW\nA 0 0 100 0 900 0 1 10 f\nENDDRAW\nENDDEF\n", "").pretty().replace("\n", "").replace("\t", "")
+    assert text.contains("(start 0 2.54)(mid 1.7961 1.7961)(end 2.54 0)") && text.contains("(type background)")
+}
+
+test "a damaged old library says which line is wrong" {
+    let said = ""
+    let _ = legacy_library("EESchema-LIBRARY Version 2.4\nDEF A A 0 40 Y Y 1 F N\nDRAW\nP 2 0 1.5 0 0 0 1 1 N\nENDDRAW\nENDDEF\n", "") catch { BadLine { what, line, at, .. } => { said = "$what $line $at"; "" } }
+    assert said == "expected single character token 4 7"
+}
