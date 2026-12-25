@@ -79,9 +79,9 @@ fn shape(g: &Graphic, width: f64) -> R<Sexpr> {
     let at = |key: &str, p: XY| list(key, p.map(num));
     let (key, mut v) = match g {
         Graphic::Line(a, b) => ("polyline", vec![list("pts", [at("xy", *a), at("xy", *b)])]),
-        Graphic::Poly(points) => {
+        Graphic::Poly(points) | Graphic::FilledPoly(points) => {
             // Closed, as the tool draws it.
-            let closed = points.iter().chain(points.first());
+            let closed = points.iter().chain(points.first().filter(|_| points.first() != points.last()));
             ("polyline", vec![list("pts", closed.map(|p| at("xy", *p)))])
         }
         Graphic::Rect(a, b) => ("rectangle", vec![at("start", *a), at("end", *b)]),
@@ -90,7 +90,8 @@ fn shape(g: &Graphic, width: f64) -> R<Sexpr> {
         Graphic::Curve(v) => ("bezier", vec![list("pts", v.map(|p| at("xy", p)))]),
         Graphic::Arc(a, m, b) => ("arc", vec![at("start", *a), at("mid", *m), at("end", *b)]),
     };
-    let tail = [list("stroke", [list("width", [num(width)]), list("type", [atom("default")])]), list("fill", [list("type", [atom("none")])]), fresh()];
+    let fill = if matches!(g, Graphic::FilledPoly(_)) { "outline" } else { "none" };
+    let tail = [list("stroke", [list("width", [num(width)]), list("type", [atom("default")])]), list("fill", [list("type", [atom(fill)])]), fresh()];
     v.extend(if matches!(g, Graphic::Line(..)) { vec![tail[0].clone(), tail[2].clone()] } else { tail.to_vec() });
     Ok(list(key, v))
 }

@@ -40,6 +40,7 @@ pub enum Opt {
     /// A zone covers this layer too.
     Also(String),
     Solid,
+    FillPolygon,
     /// Sizes come from the net's class.
     ClassSizes,
     /// As long as the other half of the pair.
@@ -126,6 +127,7 @@ impl Opt {
             RemoveLoops => "Remove loops",
             Also(_) => "Layers",
             Solid => "Solid pads",
+            FillPolygon => "Fill",
             ClassSizes => "Net class sizes",
             RuleArea(_) => "Rule area",
             NoTracks => "Tracks",
@@ -266,6 +268,7 @@ impl Opt {
                 }
                 None => tools.zone.layers.push(layer.clone()),
             },
+            FillPolygon => flip(&mut tools.fill_polygon),
             Solid => flip(&mut tools.zone.solid),
             RuleArea(on) => tools.zone.keepout = on.then(|| tools.zone.keepout.clone().unwrap_or_default()),
             NoTracks | NoVias | NoPads | NoCopper | NoFootprints => {
@@ -295,6 +298,7 @@ impl Opt {
             Both => tools.tune.pair,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
+            FillPolygon => tools.fill_polygon,
             RuleArea(on) => no.is_some() == *on,
             NoTracks => no.is_some_and(|n| n.tracks),
             NoVias => no.is_some_and(|n| n.vias),
@@ -415,6 +419,9 @@ pub fn render(
                 .on_mouse_down(MouseButton::Left, press(Shape(k)))
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
+        if !board && kind == GraphicKind::Poly {
+            bar = bar.child(check(FillPolygon, FillPolygon.label().into(), "Fill the polygon with its outline color".into(), None));
+        }
     }
     let written = match tools.mode() {
         Mode::Text(_) => Some(None),
@@ -526,6 +533,16 @@ pub fn render(
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn polygon_fill_switch_is_independent_of_zone_settings() {
+        let mut tools = Tools::default();
+        let pads = Solid.on(&tools);
+        assert!(!FillPolygon.on(&tools));
+        assert!(FillPolygon.press(&mut tools));
+        assert!(FillPolygon.on(&tools));
+        assert_eq!(Solid.on(&tools), pads);
+    }
 
     #[test]
     fn loop_removal_defaults_on_and_is_shared_by_single_and_pair_routing() {

@@ -648,14 +648,14 @@ fn graphic(layer: &str, width: f64, shape: &Graphic) -> R<Sexpr> {
             (if o.part.is_some() { "gr_ellipse_arc" } else { "gr_ellipse" }, ellipses::nodes(o))
         }
         Graphic::Curve(v) => ("gr_curve", vec![points(v)?]),
-        Graphic::Poly(v) => ("gr_poly", vec![points(v)?]),
+        Graphic::Poly(v) | Graphic::FilledPoly(v) => ("gr_poly", vec![points(v)?]),
     };
     if !width.is_finite() || width < 0. {
         return Err("Invalid line width".into());
     }
     body.push(stroke(width));
     if !matches!(shape, Graphic::Line(..) | Graphic::Arc(..) | Graphic::Curve(..)) && !matches!(shape, Graphic::Ellipse(o) if o.part.is_some()) {
-        body.push(list("fill", [atom("no")]));
+        body.push(list("fill", [atom(if matches!(shape, Graphic::FilledPoly(_)) { "yes" } else { "no" })]));
     }
     body.extend([list("layer", [quote(layer)]), fresh()]);
     Ok(list(key, body))

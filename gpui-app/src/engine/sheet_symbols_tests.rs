@@ -2,6 +2,24 @@ use super::*;
 use crate::editors::{corners::Oval, tools::LabelKind};
 
 #[test]
+fn a_polygon_is_closed_once_and_filled_in_its_own_color() {
+    let corners = vec![[1., 2.], [5., 2.], [3., 4.]];
+    let mut closed = corners.clone();
+    closed.push(corners[0]);
+    for (g, fill) in [
+        (Graphic::Poly(corners.clone()), "none"),
+        (Graphic::FilledPoly(corners), "outline"),
+        (Graphic::FilledPoly(closed), "outline"),
+    ] {
+        let n = shape(&g, 0.15).unwrap();
+        assert_eq!(n.key(), "polyline");
+        assert_eq!(n.get("pts").unwrap().compact(), "(pts (xy 1 2) (xy 5 2) (xy 3 4) (xy 1 2))");
+        assert_eq!(n.at(&["fill", "type"]).unwrap().arg(0), fill);
+        assert_eq!(n.at(&["stroke", "width"]).unwrap().num(0), Some(0.15));
+    }
+}
+
+#[test]
 fn a_pin_goes_to_the_nearest_edge() {
     let (at, size) = ([10., 20.], [30., 10.]);
     assert_eq!(on_edge(at, size, [11., 25.]), ([10., 25.], 180.));

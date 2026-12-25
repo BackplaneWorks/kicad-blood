@@ -68,6 +68,7 @@ pub enum Graphic {
     Curve([XY; 4]),
     Ellipse(Oval),
     Poly(Vec<XY>),
+    FilledPoly(Vec<XY>),
 }
 
 /// Which way a schematic item is mirrored on itself.
@@ -823,6 +824,7 @@ pub struct Tools {
     grip: Option<Grip>,
     pub layer: String,
     pub graphic_width: f64,
+    pub fill_polygon: bool,
     pub text_height: f64,
     /// The board's sizes for the layer that `graphic_width` and `text_height` were last set by.
     sized: Option<[f64; 4]>,
@@ -893,6 +895,7 @@ impl Default for Tools {
             grip: None,
             layer: "F.Cu".into(),
             graphic_width: 0.1,
+            fill_polygon: false,
             text_height: 1.0,
             sized: None,
             grid: 0.,
@@ -2495,7 +2498,10 @@ impl Tools {
                     }
                     Mode::ZoneFrom { id, cut: true } => Edit::CutZone { id, points },
                     Mode::ZoneFrom { id, .. } => Edit::CopyZone { id, delta: [0.; 2], points: Some(points), layer: None },
-                    _ => Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) },
+                    _ => {
+                        let shape = if self.fill_polygon && layer == NOTES { Graphic::FilledPoly(points) } else { Graphic::Poly(points) };
+                        Edit::Graphic { layer, width: self.graphic_width, shape }
+                    }
                 }]
             }
             (Phase::Pairing { legs, mut drawn, vias, spans, .. }, _) => {
@@ -2848,6 +2854,21 @@ impl Tools {
                         out
                     }
                     Mode::Plate(..) => boxed(normal(last, self.cursor), color(&self.layer)),
+                    Mode::Graphic(GraphicKind::Poly) if self.fill_polygon && self.layer == NOTES => {
+                        if !same(last, self.cursor) && !same(path[0], self.cursor) {
+                            path.push(self.cursor);
+                        }
+                        let ink = color(&self.layer);
+                        if path.len() < 3 {
+                            run(&path, self.graphic_width.max(hair), ink)
+                        } else {
+                            let fill = item((ink & !0xff) | 0x60, Shape::Polygon(path.clone().into(), 0.));
+                            path.push(path[0]);
+                            let mut out = run(&path, self.graphic_width.max(hair), ink);
+                            out.insert(0, fill);
+                            out
+                        }
+                    }
                     Mode::Graphic(GraphicKind::Rect) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Circle) => {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
@@ -3161,6 +3182,28 @@ mod tests {
             assert!(click(&mut t, at, 1, NONE).is_empty());
         }
         assert_eq!(put(click(&mut t, [20., 2.], 1, NONE)), Some(Oval { part: Some([90., 360.]), ..whole }));
+    }
+
+    #[test]
+    fn polygon_fill_is_optional_and_scoped_to_sheets() {
+        for (layer, fill, close) in [(NOTES, true, true), (NOTES, true, false), (NOTES, false, true), ("F.SilkS", true, false)] {
+            let mut t = Tools { mode: Mode::Graphic(GraphicKind::Poly), layer: layer.into(), ..Tools::default() };
+            assert!(!t.fill_polygon);
+            t.fill_polygon = fill;
+            let corners = [[0., 0.], [10., 0.], [5., 5.]];
+            for at in corners {
+                assert!(click(&mut t, at, 1, NONE).is_empty());
+            }
+            let preview = t.preview(&Scene::new(vec![]), 10., &|_| 0xffffffff);
+            assert_eq!(preview.iter().any(|i| matches!(&i.shape, Shape::Polygon(_, 0.))), fill && layer == NOTES);
+            let edits = if close { click(&mut t, corners[0], 1, NONE) } else { t.finish() };
+            let [Edit::Graphic { shape, .. }] = edits.as_slice() else { panic!("expected a single graphic") };
+            match shape {
+                Graphic::FilledPoly(v) if fill && layer == NOTES => assert_eq!(v, &corners),
+                Graphic::Poly(v) if !fill || layer != NOTES => assert_eq!(v, &corners),
+                _ => panic!("unexpected polygon {shape:?}"),
+            }
+        }
     }
 
     #[test]

@@ -107,7 +107,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
                 Graphic::Circle([x, y], r) => vec![[x - r, y - r], [x + r, y + r]],
                 Graphic::Curve(points) => points.to_vec(),
                 Graphic::Ellipse(o) => o.line(),
-                Graphic::Poly(points) => points.clone(),
+                Graphic::Poly(points) | Graphic::FilledPoly(points) => points.clone(),
             },
         ),
         Edit::Annotate | Edit::FillZones | Edit::SwapLayers { .. } | Edit::UpdateFromSchematic { .. } => (vec![], vec![]),
