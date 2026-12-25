@@ -1,0 +1,181 @@
+/// `sym downgrade` and `fp downgrade`: a copy of a library for an older KiCad.
+///
+/// `library_upgrade.blood` first brings the library to today's form, so only one form has to be lowered.
+namespace kicad_cli.downgrade;
+
+/// The library `src` for `target`, and what it loses. `omit` leaves out what could only be approximated.
+pub fn downgrade_symbols(src: str, target: Target, omit: bool) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
+    let v9 = target.sheet < "20260101"
+    if new_words(src, v9) { fail refuse("text the older version reads differently") }
+    let whole = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(src)?) catch { _ => fail refuse("a file that cannot be read") }
+    let rows: Map<str, Vec<Loss>> = Map.new()
+    let parts: Map<str, kicad_sexpr.Tree> = Map.new()
+    let w = Lower { v9: v9, omit: omit, roots: [], project: "", here: "", known: Map.new() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in whole.parts() {
+        match x.head() {
+            "version" => out.push(node("version", if v9 { "20241209" } else { "20251024" })),
+            "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
+            "symbol" => {
+                let found: Vec<Loss> = []
+                let n: Map<str, u64> = Map.new()
+                if x.find("pin_maps") is .Some(_) || x.find("associated_footprints") is .Some(_) { add(mut n, "Pin-to-pad maps") }
+                sheet_tally(x.without(["pin_maps", "associated_footprints"]), "lib_symbols", mut n, v9)?
+                for r in sheet_rules() {
+                    if target.sheet >= r.since { continue }
+                    let count = n.lookup(r.what) ?? continue
+                    let drop = omit && !r.left_out.is_empty()
+                    found.push(Loss { fate: if drop { .Drop } else { r.fate }, what: r.what.clone(), note: if drop { r.left_out.clone() } else { r.note.clone() }, count: count })
+                }
+                rows.insert(x.arg(0), move found)
+                parts.insert(x.arg(0), library_part(w, x)?)
+            }
+            _ => out.push(x.clone()),
+        }
+    }
+    if src.contains("(custom_property") {
+        // Pins with properties of their own stand last. Without them they have their place among the others.
+        let bare = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(without_deep(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }, "custom_property").pretty())?) catch { _ => fail refuse("a file that cannot be read") }
+        for x in bare.parts() { if x.is("symbol") { parts.insert(x.arg(0), library_part(w, x)?) } }
+    }
+    // The older versions wrote the symbols by name, wherever the one they derive from stands.
+    let names = rows.keys()
+    names.sort()
+    let losses: Vec<Loss> = []
+    for name in names {
+        merge_losses(mut losses, rows.lookup(name) ?? [])
+        if parts.lookup(name) is .Some(p) { out.push(p.clone()) }
+    }
+    let done: kicad_sexpr.Tree = .List(move out)
+    Lowered { text: done.pretty(), losses: move losses }
+}
+
+/// The footprint file `src` for `target`. `name` is that of its file.
+pub fn downgrade_footprint(src: str, name: str, target: Target, omit: bool) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
+    let v9 = target.board < "20260101"
+    let done = downgrade_board(kicad_cli.upgrade.footprint_on_board(src)?, "", target, omit, false)?
+    if done.text.is_empty() { return done }
+    let board = kicad_sexpr.tree(done.text) catch { _ => fail refuse("a file that cannot be read") }
+    let f = board.find("footprint") ?? fail refuse("a footprint that is lost")
+    let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name), node("version", target.board),
+        kicad_sexpr.strings("generator", ["pcbnew"]), kicad_sexpr.strings("generator_version", [target.id.clone()])]
+    let bare: Vec<str> = if v9 { ["pad"] } else { ["pad", "zone"] }
+    for x in kicad_cli.upgrade.library_rows(f, ["uuid", "at", "path", "locked"], bare) { rows.push(x.clone()) }
+    let made: kicad_sexpr.Tree = .List(move rows)
+    Lowered { text: if v9 { made.pretty() } else { kicad_cli.upgrade.all_copper(made.pretty()) }, losses: done.losses.clone() }
+}
+
+/// `t` without any list called `name`, however deep.
+priv fn without_deep(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() { if !x.is(name) { out.push(without_deep(x, name)) } }
+    .List(move out)
+}
+
+priv fn merge_losses(mut losses: Vec<Loss>, more: [Loss]) {
+    for l in more {
+        let known = false
+        for i in 0..losses.len() { if losses[i].what == l.what && label(losses[i].fate) == label(l.fate) { losses[i].count += l.count; known = true } }
+        if !known { losses.push(l.clone()) }
+    }
+}
+
+/// Whether a file of a library folder is one an editor only keeps for itself.
+priv fn working_file(name: str) -> bool {
+    name.starts_with("_autosave-") || name.ends_with(".lck") || name.ends_with(".kicad_prl") || name.contains(".downgrade_tmp.") || name.contains(".downgrade_backup.")
+}
+
+/// `sym downgrade` and `fp downgrade`.
+pub fn run_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = ask(args[2..args.len()])?
+    if !a.variant.is_empty() { fail refuse("option --variant") }
+    let sym = args[0] == "sym"
+    let kind = if sym { "symbol" } else { "footprint" }
+    let input = plain_path(a.input)
+    let output = plain_path(a.output)
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("The $kind library does not exist or is not accessible"); return BAD_INPUT }
+    if !a.dry {
+        if output.is_empty() { std.sys.Stdio.eprintln("An output library is required. Use --output."); return BAD_ARGS }
+        if from_root(output) == from_root(input) { std.sys.Stdio.eprintln("The output must differ from the $kind library."); return BAD_ARGS }
+    }
+    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
+    let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }
+    let losses: Vec<Loss> = []
+    let files: Vec<(str, Vec<u8>)> = []
+    let blocked = false
+    if sym {
+        let src = std.sys.Fs.read_text(input) catch { _ => fail refuse("a file that cannot be read") }
+        let done = downgrade_symbols(src, target, a.omit)?
+        losses = done.losses.clone()
+        files.push(("", std.bytes.of_str(done.text)))
+    } else {
+        let entries = std.sys.Fs.list(input) catch { _ => { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS } }
+        for e in entries {
+            if working_file(e.name) { continue }
+            let path = "$input/${e.name}"
+            if (try std.sys.Fs.list(path)).is_ok() { fail refuse("a folder in a footprint library") }
+            if !e.name.ends_with(".kicad_mod") {
+                files.push((e.name.clone(), std.sys.Fs.read(path) catch { _ => fail refuse("a file that cannot be read") }))
+                continue
+            }
+            let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a file that cannot be read") }
+            let done = downgrade_footprint(src, e.name[0..e.name.len() - 10], target, a.omit)?
+            merge_losses(mut losses, done.losses)
+            files.push((e.name.clone(), std.bytes.of_str(done.text)))
+        }
+    }
+    for l in losses {
+        if l.fate is .Block { blocked = true }
+        say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
+    }
+    let code = if a.dry { 0 }
+        else if blocked { std.sys.Stdio.eprintln("Cannot export: the library uses features the target cannot represent."); REFUSED }
+        else if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); REFUSED }
+        else { save_library(sym, input, output, files) }
+    if !a.report.is_empty() {
+        std.sys.Fs.write_atomic(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
+            std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
+            return BAD_ARGS
+        } }
+    }
+    code
+}
+
+priv fn save_library(sym: bool, input: str, output: str, files: [(str, Vec<u8>)]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.lstat(output)).is_ok() { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
+    if !sym && from_root(output).starts_with("${from_root(input)}/") { std.sys.Stdio.eprintln("The library output must be outside the source library folder."); return BAD_ARGS }
+    if sym {
+        if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
+    } else { std.sys.Fs.make_dir_all(output) catch { _ => { std.sys.Stdio.eprintln("Could not create the library output folder."); return BAD_ARGS } } }
+    for f in files {
+        std.sys.Fs.write_atomic(if sym { output.clone() } else { "$output/${f.0}" }, f.1) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded library."); return REFUSED } }
+    }
+    say("Downgraded ${if sym { "symbol" } else { "footprint" }} library\n")
+    0
+}
+
+test "a symbol library for KiCad 9 is sorted by name and loses new words" {
+    let src = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"B\" (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27)) hide))) (symbol \"A\" (extends \"B\") (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+    let .Some(target) = find_target("9.0") else { assert false; return }
+    let done = downgrade_symbols(src, target, false) catch { _ => { assert false; Lowered { text: "", losses: [] } } }
+    let t = kicad_sexpr.tree(done.text) catch { _ => .List([]) }
+    let names: Vec<str> = []
+    for x in t.parts() { if x.is("symbol") { names.push(x.arg(0)) } }
+    assert names.len() == 2 && names[0] == "A" && names[1] == "B"
+    assert t.value("version", 0) == "20241209" && t.value("generator_version", 0) == "9.0"
+    assert done.losses.is_empty() && !done.text.contains("in_pos_files") && !done.text.contains("show_name")
+}
+
+test "a footprint for an older version stands alone in its file" {
+    let src = "(footprint \"old\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\") (duplicate_pad_numbers_are_jumpers yes) (pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers \"F&B.Cu\" \"*.Mask\")))"
+    for id in ["9.0", "10.0"] {
+        let .Some(target) = find_target(id) else { assert false; return }
+        let done = downgrade_footprint(src, "new", target, false) catch { _ => { assert false; Lowered { text: "", losses: [] } } }
+        let f = kicad_sexpr.tree(done.text) catch { _ => .List([]) }
+        assert f.is("footprint") && f.arg(0) == "new" && f.value("version", 0) == target.board && f.find("at") is .None
+        // Only KiCad 9 tells the outer layers of a pad from all of them.
+        assert done.text.contains("\"F&B.Cu\"") == (id == "9.0")
+        assert done.losses.len() == (if id == "9.0" { 1 } else { 0 })
+    }
+}
