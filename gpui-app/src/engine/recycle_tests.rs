@@ -21,6 +21,7 @@ const BOARD: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (gener
 
 fn same(doc: &mut Doc, what: &str) {
     let (scene, owners, ids, index) = (doc.scene.clone().unwrap(), doc.owners.clone(), doc.ids.clone(), doc.index.clone());
+    let pieces = doc.pieces.of.clone();
     // Nothing new to tell, so this one is drawn as a whole.
     doc.refresh().unwrap();
     let whole = doc.scene.as_ref().unwrap();
@@ -29,6 +30,7 @@ fn same(doc: &mut Doc, what: &str) {
     assert!(scene.items() == whole.items(), "{what}: shapes");
     assert!(scene.boxes() == whole.boxes() && scene.bounds() == whole.bounds(), "{what}: bounds");
     assert!(scene.nets == whole.nets && scene.classes == whole.classes, "{what}: nets and classes");
+    assert!(pieces == doc.pieces.of && scene.pieces == whole.pieces, "{what}: pieces");
 }
 
 #[test]
@@ -47,7 +49,7 @@ fn a_scene_goes_on_from_the_last() {
         };
         let (mut took, mut done, mut carried) = (vec![], 0, 0);
         for step in 0..40 {
-            let live: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.parent == KB_NONE && (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(_, id)| *id).collect();
+            let live: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.parent == KB_NONE && (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(_, id)| *id).chain(doc.pieces.of.iter().copied().filter(|p| *p != 0)).collect();
             let ids: Vec<u64> = (0..=dice(3)).map(|_| live[dice(live.len())]).collect::<BTreeSet<_>>().into_iter().collect();
             let center = [10., 10.];
             let edit = match dice(9) {

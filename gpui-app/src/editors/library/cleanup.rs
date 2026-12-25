@@ -21,17 +21,6 @@ pub(super) fn renamed(n: &Sexpr, from: &str, to: &str) -> Sexpr {
     }
     n
 }
-/// Takes these out by their places, and out of their groups.
-pub(super) fn take_out(cell: &mut Sexpr, gone: &[usize]) {
-    let went: Vec<String> = gone.iter().filter_map(|i| pad_shapes::identity(cell.items().get(*i)?)).collect();
-    let mut at = 0;
-    cell.items_mut().retain(|_| {
-        at += 1;
-        !gone.contains(&(at - 1))
-    });
-    pad_shapes::leave_groups(cell, went);
-}
-
 /// Does what is ticked, and says what it did.
 fn clean(cell: &mut Sexpr, how: Tidying, pads: bool) -> Result<String, String> {
     let mut said = vec![];
@@ -47,7 +36,7 @@ fn clean(cell: &mut Sexpr, how: Tidying, pads: bool) -> Result<String, String> {
         }
         let made: Vec<Sexpr> = found.rectangles.iter().map(|r| renamed(&r.1, "gr_", "fp_")).collect();
         said.extend((!made.is_empty()).then(|| format!("{} turned into {}", many(4 * made.len(), "line"), many(made.len(), "rectangle"))));
-        take_out(cell, &gone);
+        pad_shapes::take_out(cell, &gone);
         footprint_editor::insert(cell, made);
     }
     if pads {

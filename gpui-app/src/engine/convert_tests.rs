@@ -169,3 +169,75 @@ fn letters_codes_and_ellipses_become_shapes() {
     near(covers(&made.put), 30. + std::f64::consts::PI * 2.25, 0.05);
     assert_eq!(made.put[0].at(&["stroke", "width"]).unwrap().num(0), Some(0.3));
 }
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn letters_of_a_footprint_become_a_part_of_it() {
+    let field = |n: u8, name: &str, words: &str, y: f64| format!(r#"(property "{name}" "{words}" (at 0 {y} 30) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-00000000000{n}") (effects (font (size 1 1) (thickness 0.15))))"#);
+    let board = |place: &str| format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user)) (setup (pad_to_mask_clearance 0))
+        (footprint "a:b" (layer "F.Cu") (uuid "11111111-0000-4000-8000-000000000001") {place} {} {} {}
+        (fp_text user "TL" (at 3 2 75) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-000000000005") (effects (font (size 2 2) (thickness 0.3))))
+        (pad "1" smd rect (at 0 0 30) (size 1 1) (layers "F.Cu") (uuid "11111111-0000-4000-8000-000000000006"))
+        (group "g" (uuid "11111111-0000-4000-8000-000000000008") (members "11111111-0000-4000-8000-000000000005" "11111111-0000-4000-8000-000000000006")))
+        (gr_text "I" (at 80 80) (layer "F.SilkS") (uuid "11111111-0000-4000-8000-000000000007") (effects (font (size 2 2) (thickness 0.3)))))"#,
+        field(2, "Reference", "U1", -3.), field(3, "Value", "V1", 5.), field(4, "Note", "N1", 8.));
+    let folder = std::env::temp_dir().join(format!("kb-into-part-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("p.kicad_pcb");
+    let poly = Form::Polygon { line: false, width: None };
+    let zone = Form::Zone { spec: Default::default() };
+    for place in ["(at 40 50 30)", "(transform (translate 40 50) (rotate 30) (scale 1 1))"] {
+        std::fs::write(&file, board(place)).unwrap();
+        let mut doc = crate::engine::Document::open(&file).unwrap();
+        let before = doc.text().unwrap();
+        // The fields and the words by the last digit of their ids.
+        let id = |doc: &mut crate::engine::Document, n: u8| {
+            let scene = doc.scene().unwrap();
+            let all: std::collections::BTreeSet<u64> = scene.items().iter().map(|i| i.id).chain(scene.pieces.iter().map(|p| p.1)).collect();
+            let named: Vec<_> = all.iter().map(|i| (*i, doc.uuid(*i))).collect();
+            named.iter().find(|i| i.1.as_ref().is_ok_and(|u| u.ends_with(&format!("00000000000{n}")))).unwrap_or_else(|| panic!("{n}: {named:?}")).0
+        };
+        let texts: Vec<u64> = [2, 3, 4, 5].map(|n| id(&mut doc, n)).to_vec();
+        let free = id(&mut doc, 7);
+        let was = doc.scene().unwrap().bounds_of(&texts).unwrap();
+        let old = doc.scene().unwrap().items().len();
+        let go = |doc: &mut crate::engine::Document, ids: &[u64], to: &Form, keep| doc.apply(&crate::editors::tools::Edit::Convert { ids: ids.to_vec(), to: to.clone(), layer: "F.SilkS".into(), keep, around: None });
+        let part = |doc: &mut crate::engine::Document| crate::editors::sexpr::parse(&doc.text().unwrap()).unwrap().get("footprint").unwrap().clone();
+
+        let made = go(&mut doc, &texts, &poly, false).unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(doc.kind(made[0]).unwrap().0, "footprint");
+        let fp = part(&mut doc);
+        assert_eq!(fp.all("fp_poly").count(), 8, "two letters of each");
+        assert_eq!(fp.all("property").filter(|p| p.flag("hide")).map(|p| p.arg(0)).collect::<Vec<_>>(), ["Reference", "Value"]);
+        assert!(fp.all("property").all(|p| p.arg(0) != "Note") && fp.get("fp_text").is_none());
+        // The pad is left in its group.
+        assert_eq!(fp.at(&["group", "members"]).unwrap().items().len(), 2);
+        assert!(parsed(&doc.text().unwrap()).get("gr_poly").is_none());
+        // They are where the letters were.
+        let scene = doc.scene().unwrap();
+        assert!(scene.items().len() < old + 8 && scene.pieces.is_empty());
+        let shapes = scene.items().iter().filter(|i| matches!(&i.shape, crate::canvas::Shape::Polygon(v, _) if v.len() > 8));
+        let now = shapes.map(|i| i.bounds()).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+        (0..4).for_each(|i| assert!((was[i] - now[i]).abs() < 0.01, "{place}: {was:?} {now:?}"));
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+
+        // With the originals kept nothing else of the footprint is new.
+        go(&mut doc, &texts[3..], &poly, true).unwrap();
+        let fp = part(&mut doc);
+        assert_eq!((fp.all("fp_poly").count(), fp.all("fp_text").count(), fp.all("group").count()), (2, 1, 1));
+        doc.undo().unwrap();
+        // Zones are on the board, and so is what comes from more than the footprint.
+        go(&mut doc, &texts[3..], &Form::Zone { spec: crate::editors::tools::ZoneSpec { keepout: Some(Default::default()), ..Default::default() } }, false).unwrap();
+        assert_eq!((parsed(&doc.text().unwrap()).all("zone").count(), part(&mut doc).all("fp_text").count(), part(&mut doc).all("zone").count()), (2, 0, 0));
+        doc.undo().unwrap();
+        assert!(go(&mut doc, &texts[3..], &zone, false).is_err());
+        assert_eq!(go(&mut doc, &[texts[3], free], &poly, false).unwrap().len(), 3);
+        let all = parsed(&doc.text().unwrap());
+        assert_eq!((all.all("gr_poly").count(), all.all("gr_text").count(), part(&mut doc).all("fp_text").count(), part(&mut doc).all("fp_poly").count()), (3, 0, 0, 0));
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

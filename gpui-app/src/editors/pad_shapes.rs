@@ -281,6 +281,49 @@ pub(super) fn leave_groups(cell: &mut Sexpr, mut went: Vec<String>) {
         went = empty;
     }
 }
+/// Takes these out by their places, and out of their groups.
+pub(super) fn take_out(cell: &mut Sexpr, gone: &[usize]) {
+    let went: Vec<String> = gone.iter().filter_map(|i| identity(cell.items().get(*i)?)).collect();
+    let mut at = 0;
+    cell.items_mut().retain(|_| {
+        at += 1;
+        !gone.contains(&(at - 1))
+    });
+    leave_groups(cell, went);
+}
+
+/// These cannot go, so that they are hidden.
+const FIXED: [&str; 4] = ["Reference", "Value", "Datasheet", "Description"];
+/// New drawings, where a footprint has its own.
+pub(crate) fn put_in(cell: &mut Sexpr, made: Vec<Sexpr>) {
+    super::footprint_editor::insert(cell, made);
+}
+/// Older files have the reference and the value as texts.
+fn fixed(n: &Sexpr) -> bool {
+    match n.key() {
+        "property" => FIXED.contains(&n.arg(0).as_str()),
+        "fp_text" => matches!(n.arg(0).as_str(), "reference" | "value"),
+        _ => false,
+    }
+}
+/// The originals go, but for the fields that every footprint has.
+pub(crate) fn remove(cell: &mut Sexpr, used: &[usize]) {
+    let (stay, go): (Vec<usize>, Vec<usize>) = used.iter().partition(|i| cell.items().get(**i).is_some_and(fixed));
+    for i in stay {
+        if let Some(n) = cell.items_mut().get_mut(i) {
+            // After its kind, its name and its words, which may read the same.
+            let mut place = 0;
+            n.items_mut().retain(|c| {
+                place += 1;
+                place <= 3 || c.key() != "hide" && !matches!(c, Sexpr::Atom(a) if a == "hide")
+            });
+            let at = n.items().iter().position(|c| matches!(c.key(), "uuid" | "tstamp" | "effects")).unwrap_or(n.items().len());
+            n.items_mut().insert(at, list("hide", [atom("yes")]));
+        }
+    }
+    take_out(cell, &go);
+}
+
 /// The pad numbers of a net tie group, where a backslash takes the next letter as it is.
 fn tied(group: &str) -> Vec<String> {
     let mut all = vec![String::new()];

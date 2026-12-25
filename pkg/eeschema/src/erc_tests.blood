@@ -970,3 +970,46 @@ test "a part answers for a variant from what the variant makes of it" {
     let f = Field { name: "X", text: r"${R2:VALUE} ${R2:VALUE:B} ${R2:DNP:B}|${R2:DNP}", shown: "", at: Point { x: 0, y: 0 } }
     assert asker.field(row, m, f) == "b R2-new DNP|"
 }
+
+test "a text that a variant gives keeps its escapes, and the symbol's own text counts while the file is read" {
+    let own = r#"(symbol (lib_id "t:P") (at 0 0 0) (unit 1) (uuid c1) (dnp yes) (given_by_variant no no no no no) (property "Reference" "R1" (at 0 0 0)) (property "Value" "a{slash}b" (given_by_variant "c{slash}d") (at 0 0 0)) (property "X" "${VALUE}|${DNP}" (at 0 0 0)) (property "Y" "e{slash}f" (at 0 0 0)))"#
+    let text = r#"(kicad_sch (version 20260306) (uuid aaaa) (paper A4) (lib_symbols (symbol "t:P" (property "Reference" "R") (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "A") (number "1"))))) "#
+    let s = Settings.new()
+    s.opening = true
+    let m = Model.build([Screen.parse("a.kicad_sch", "$text $own)")?], s, "a")
+    assert said_by(m, "c1") == "Value=a{slash}b;X=a{slash}b|DNP;Y=e/f;"
+    assert m.symbols[0].opening.contains("c/d") && m.symbols[0].opening.contains("c/d|")
+}
+
+test "a use of a sheet file can have a text of its own" {
+    provide { std.sys.MemFs() } {
+        let part = r#"(symbol (lib_id "t:P") (at 0 0 0) (unit 1) (uuid c1) (property "Reference" "R1" (at 0 0 0)) (property "Value" "VAL" (at 0 0 0)))"#
+        let head = r#"(kicad_sch (version 20260306) (paper A4) (lib_symbols (symbol "t:P" (property "Reference" "R") (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "A") (number "1"))))) "#
+        let sheet = r#"(sheet (at 0 0) (size 10 10) (uuid ID) (property "Sheetname" "ID" (at 0 0 0)) (property "Sheetfile" "b.kicad_sch" (at 0 0 0)))"#
+        std.sys.write_text("/a.kicad_sch", "(kicad_sch (version 20260306) (uuid aaaa) (paper A4) ${sheet.replace("ID", "s1")} ${sheet.replace("ID", "s2")})")?
+        std.sys.write_text("/b.kicad_sch", "$head (uuid bbbb) ${part.replace("VAL", "both")})")?
+        let texts: Map<str, str> = Map.new()
+        texts.insert(use_key("/b.kicad_sch", "/aaaa/s2"), "$head (uuid bbbb) ${part.replace("VAL", "second")})")
+        let m = Model.build(load_screens_with_settings("/a.kicad_sch", texts, Settings.new())?, Settings.new(), "a")
+        let said: Vec<str> = []
+        for y in m.symbols { said.push("${m.sheets[y.sheet].uuid_path} ${y.value}") }
+        said.sort()
+        assert std.text.join(said, ", ") == "/aaaa/s1 both, /aaaa/s2 second"
+    }
+}
+
+test "the root sheet has the name the project file gives it" {
+    provide { std.sys.MemFs() } {
+        std.sys.write_text("/a.kicad_sch", r#"(kicad_sch (version 20260306) (uuid aaaa) (paper A4) (lib_symbols (symbol "t:P" (property "Reference" "R") (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "A") (number "1"))))) (symbol (lib_id "t:P") (at 0 0 0) (unit 1) (uuid c1) (property "Reference" "R1" (at 0 0 0)) (property "Value" "${SHEETNAME}|${SHEETFILE}|${PROJECTNAME}" (at 0 0 0))))"#)?
+        std.sys.write_text("/b.kicad_sch", "(kicad_sch (version 20260306) (uuid bbbb))")?
+        let said: Vec<str> = []
+        for pro in ["", "{}", r#"{"meta": {}}"#, r#"{"meta": {}, "schematic": {"top_level_sheets": [{"name": "X{slash}Y", "filename": "a.kicad_sch"}]}}"#, r#"{"meta": {}, "schematic": {"top_level_sheets": [{"name": "B", "filename": "b.kicad_sch"}]}}"#, r#"{"meta": {}, "schematic": {"top_level_sheets": [{"name": "C", "filename": "c.kicad_sch"}]}}"#] {
+            let s = Settings.new()
+            if !pro.is_empty() { std.sys.write_text("/a.kicad_pro", pro)?; s = Settings.parse(pro)? }
+            let m = Model.build(load_screens_with_settings("/a.kicad_sch", Map.new(), s)?, s, "a")
+            for f in m.symbols[0].fields { if f.name == "Value" { said.push(f.shown.clone()) } }
+        }
+        assert said[0].starts_with("Root|") && said[0].ends_with("a.kicad_sch|")
+        assert std.text.join(said[1..said.len()].to_vec(), " ") == "Root|a.kicad_sch|a a|a.kicad_sch|a X/Y|a.kicad_sch|a Root|a.kicad_sch|a a|a.kicad_sch|a"
+    }
+}

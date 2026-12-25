@@ -242,6 +242,9 @@ pub fn outset(source: &Source, how: &How, kind: &str) -> Vec<Sexpr> {
 impl Doc {
     /// What `outset` can go around: a drawing, or the pads of a footprint with their numbers.
     pub(super) fn outset_sources(&self, id: u64) -> R<Vec<(String, Source)>> {
+        if pieces::is_piece(id) {
+            return Ok(vec![]);
+        }
         let t = self.get(id)?;
         if self.kind != KB_DOC_BOARD {
             return Err("This works on a board".into());

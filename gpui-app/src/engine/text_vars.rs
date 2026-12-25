@@ -105,12 +105,14 @@ pub struct Place {
     pub name: String,
     /// `/` for the top sheet, else the names down to this one: `/Power/Input/`.
     pub path: String,
-    /// The sheets drawn on it: id, page and name.
-    pub inner: Vec<(String, String, String)>,
+    pub file: String,
+    pub projectless: bool,
+    /// The sheets drawn on it: id, page, name and file.
+    pub inner: Vec<(String, String, String, String)>,
 }
 impl Place {
     /// What `name` says here, or for a text of the sheet symbol `inner`.
-    fn says(&self, name: &str, inner: Option<&str>) -> Option<String> {
+    pub(crate) fn says(&self, name: &str, inner: Option<&str>) -> Option<String> {
         let inner = match inner {
             Some(id) => Some(self.inner.iter().find(|i| i.0 == id)?),
             None => None,
@@ -118,6 +120,7 @@ impl Place {
         Some(match name {
             "#" => inner.map_or(&self.page, |i| &i.1).clone(),
             "##" => self.count.clone(),
+            "SHEETFILE" => inner.map_or(&self.file, |i| &i.3).clone(),
             "SHEETNAME" => inner.map_or(&self.name, |i| &i.2).clone(),
             "SHEETPATH" => inner.map_or(self.path.clone(), |i| format!("{}{}/", self.path, i.2)),
             _ => return None,
@@ -308,7 +311,13 @@ impl Doc {
             if name == "LAYER" && self.kind == KB_DOC_BOARD {
                 return Some(layer.to_owned());
             }
-            if self.kind == KB_DOC_SCHEMATIC && matches!(name, "#" | "##" | "SHEETNAME" | "SHEETPATH") {
+            if self.kind == KB_DOC_SCHEMATIC && name == "PROJECTNAME" {
+                self.placed.set(true);
+                if self.place.projectless {
+                    return Some(String::new());
+                }
+            }
+            if self.kind == KB_DOC_SCHEMATIC && matches!(name, "#" | "##" | "SHEETNAME" | "SHEETPATH" | "SHEETFILE") {
                 self.placed.set(true);
                 return self.place.says(name, sheet);
             }
@@ -393,8 +402,28 @@ mod tests {
         assert_eq!(of_part(&old, None, "REFERENCE").unwrap(), "U1");
     }
     #[test]
+    fn a_schematic_outside_a_project_has_no_project_name() {
+        let mut doc = super::Doc::default();
+        doc.borrowed = true;
+        doc.kind = super::KB_DOC_SCHEMATIC;
+        let vars = std::cell::OnceCell::from(super::Vars {
+            names: [("PROJECTNAME".into(), "demo".into())].into(),
+            parts: Default::default(),
+        });
+        doc.place.name = "Power".into();
+        doc.place.file = "demo.kicad_sch".into();
+        let text = "${PROJECTNAME}:${SHEETNAME}:${SHEETFILE}";
+        assert_eq!(doc.spelled(text, "", None, &vars), "demo:Power:demo.kicad_sch");
+        doc.place.projectless = true;
+        doc.place.name = "Root".into();
+        assert_eq!(doc.spelled(text, "", None, &vars), ":Root:demo.kicad_sch");
+    }
+
+    #[test]
     fn sheets_say_where_they_are() {
-        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), inner: vec![("x".into(), "4".into(), "Fuse".into())] };
+        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), file: "in.kicad_sch".into(), projectless: false, inner: vec![("x".into(), "4".into(), "Fuse".into(), "sub/fuse.kicad_sch".into())] };
+        assert_eq!(place.says("SHEETFILE", None).unwrap(), "in.kicad_sch");
+        assert_eq!(place.says("SHEETFILE", Some("x")).unwrap(), "sub/fuse.kicad_sch");
         let says = |inner| ["#", "##", "SHEETNAME", "SHEETPATH"].map(|n| place.says(n, inner).unwrap());
         assert_eq!(says(None), ["3", "5", "In", "/Power/In/"]);
         assert_eq!(says(Some("x")), ["4", "5", "Fuse", "/Power/In/Fuse/"]);

@@ -1,5 +1,5 @@
 //! Create from Selection in the footprint editor, by the rules of a board (`engine/convert.rs`).
-use super::cleanup::{renamed, take_out};
+use super::cleanup::renamed;
 use super::outset::Asked;
 use super::*;
 use crate::{
@@ -15,8 +15,6 @@ const HOW: usize = 1;
 const GAP: usize = 2;
 const WIDTH: usize = 3;
 const DELETE: usize = 4;
-/// These cannot go, so that they are hidden.
-const FIXED: [&str; 4] = ["Reference", "Value", "Datasheet", "Description"];
 
 pub(super) fn rows() -> Vec<Field> {
     let row = |label: &str, kind, value: &str| Field { label: label.into(), path: vec![], index: 0, kind, value: value.into() };
@@ -60,32 +58,6 @@ fn made(rows: &[Field], picked: &[(&Sexpr, Vec<Shape>)], layer: &str) -> Result<
     let (new, used) = filled(&nodes.iter().collect::<Vec<_>>(), &to, layer, around, &solid)?;
     Ok((new.iter().map(|n| renamed(n, "gr_", "fp_")).collect(), used))
 }
-/// Older files have the reference and the value as texts.
-fn fixed(n: &Sexpr) -> bool {
-    match n.key() {
-        "property" => FIXED.contains(&n.arg(0).as_str()),
-        "fp_text" => matches!(n.arg(0).as_str(), "reference" | "value"),
-        _ => false,
-    }
-}
-/// The originals go, but for the fields that every footprint has.
-fn remove(cell: &mut Sexpr, used: &[usize]) {
-    let (stay, go): (Vec<usize>, Vec<usize>) = used.iter().partition(|i| cell.items().get(**i).is_some_and(fixed));
-    for i in stay {
-        if let Some(n) = cell.items_mut().get_mut(i) {
-            // After its kind, its name and its words, which may read the same.
-            let mut place = 0;
-            n.items_mut().retain(|c| {
-                place += 1;
-                place <= 3 || c.key() != "hide" && !matches!(c, Sexpr::Atom(a) if a == "hide")
-            });
-            let at = n.items().iter().position(|c| matches!(c.key(), "uuid" | "tstamp" | "effects")).unwrap_or(n.items().len());
-            n.items_mut().insert(at, list("hide", [atom("yes")]));
-        }
-    }
-    take_out(cell, &go);
-}
-
 impl LibraryEditor {
     pub(super) fn open_convert(&mut self, cx: &mut Context<Self>) {
         if self.picked().is_empty() {
@@ -116,7 +88,7 @@ impl LibraryEditor {
         let (rows, count, layer) = (rows.clone(), new.len(), self.layer);
         let what = rows[INTO].value.trim_end_matches('s').to_owned();
         let placed = self.edit(cx, |cell| {
-            remove(cell, &gone);
+            pad_shapes::remove(cell, &gone);
             Ok(footprint_editor::insert(cell, new))
         });
         if let Some(ids) = placed {
@@ -161,14 +133,14 @@ mod tests {
     #[test]
     fn the_fields_of_every_footprint_are_only_hidden() {
         let mut cell = parse("(footprint \"x\" (property \"Reference\" \"R\" (at 0 0) (layer \"F.SilkS\") (uuid \"a\") (effects (font (size 1 1)))) (property \"My\" \"1\" (at 0 0)) (fp_text user \"t\" (at 0 0)) (fp_line (start 0 0) (end 1 1)))").unwrap();
-        remove(&mut cell, &[2, 3, 4]);
+        pad_shapes::remove(&mut cell, &[2, 3, 4]);
         let mut old = parse("(module x (fp_text reference R (at 0 0) (layer F.SilkS) (effects (font (size 1 1)))) (fp_text value V (at 0 0) (layer F.Fab) hide (effects (font (size 1 1)))) (fp_text user U (at 0 0) (layer F.Fab)))").unwrap();
-        remove(&mut old, &[2, 3, 4]);
+        pad_shapes::remove(&mut old, &[2, 3, 4]);
         let kept: Vec<_> = old.all("fp_text").map(|t| (t.arg(0), t.flag("hide"))).collect();
         assert_eq!(kept, [("reference".into(), true), ("value".into(), true)]);
         for text in ["(fp_text value \"hide\" (at 0 0) hide (effects))", "(property \"Value\" \"hide\" (at 0 0) (effects))"] {
             let mut one = parse(&format!("(footprint \"x\" {text})")).unwrap();
-            remove(&mut one, &[2]);
+            pad_shapes::remove(&mut one, &[2]);
             let n = &one.items()[2];
             assert_eq!((n.arg(1).as_str(), n.flag("hide"), n.items().len()), ("hide", true, 6));
         }

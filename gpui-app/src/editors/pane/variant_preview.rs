@@ -228,7 +228,7 @@ fn alternate_preview() {
                 count: "3".into(),
                 name: name.into(),
                 path: format!("/{name}/"),
-                inner: vec![],
+                ..Default::default()
             };
             let located =
                 Document::preview_sheet(&location, &file, dir, "issue25869", &path, variant, place)

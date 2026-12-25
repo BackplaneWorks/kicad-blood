@@ -170,67 +170,65 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
     .Some(Varied { flags, cells, own: said, fields })
 }
 
-/// The sheet files as they would be if the variant were the design itself. Nothing when a file is used more than once
-/// and the variant changes one use otherwise than another, or when it renames a power symbol's net.
-priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str, drawn: bool = false) -> Option<Map<str, str>> needs { std.sys.Fs } {
+/// The sheet files as they would be if the variant were the design itself. Where it changes one use of a file otherwise
+/// than another, the later one has a text of its own under `eeschema.erc.use_key`.
+priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str, drawn: bool = false) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
-    for y in model.symbols {
-        if !y.power && !y.reference.starts_with("#") { continue }
-        let sh = model.sheets[y.sheet]
-        if v.placed(sh.file, y.id) is .Some(p) {
-            if change_of(p.changes, name, v.use_of(p, sh.uuid_path)) is .Some(c) { if !c.fields.is_empty() || !c.other.is_empty() { return .None } }
-        }
-    }
     for sh in model.sheets {
         let facts = v.facts.lookup(sh.file) ?? FileFacts {}
         let src = std.sys.Fs.read_text(sh.file) ?? ""
         let text = edited_sheet(mut v, src, facts, name, sh.uuid_path, drawn)
         if out.get_view(sh.file) is .Some(had) {
-            if had != text { return .None }
+            if had != text { out.insert(eeschema.erc.use_key(sh.file, sh.uuid_path), text) }
             continue
         }
         out.insert(sh.file.clone(), text)
     }
-    .Some(move out)
+    move out
 }
 
-/// A schematic as a variant makes it: what is said about the variant and the text of its files. The name is empty when
-/// the schematic has no such variant, and nothing comes back for what the files alone don't tell.
-pub fn schematic_in(path: str, name: str) -> Option<(str, str, Map<str, str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// A schematic as a variant makes it.
+pub struct SchematicIn {
+    /// Empty when the schematic has no such variant.
+    pub name: str = ""
+    pub about: str = ""
+    /// The text of its files.
+    pub texts: Map<str, str> = Map.new()
+    /// What its texts can ask about parts in the design and in other variants.
+    pub varied: Map<str, eeschema.erc.InVariant> = Map.new()
+}
+
+/// Nothing when the schematic cannot be read. Without a name it is the design itself.
+pub fn schematic_in(path: str, name: str) -> Option<SchematicIn> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let plain = load(path, Map.new(), ("", "")) catch { _ => return .None }
     let all = variants_of(plain.model, plain.pro, path, .Some(kicad_cli.erc.packaged_home()))
-    let .Some(about) = all.about(name) else { return .Some(("", "", Map.new())) }
-    let .Some(texts) = varied_texts(mut all, plain.model, name, true) else { return .None }
-    .Some((name.clone(), about, move texts))
+    let q = questions_of(plain.model, Map.new())
+    let .Some(about) = all.about(name) else { return .Some(SchematicIn { varied: answers_for(mut all, plain.model, q, false) }) }
+    .Some(SchematicIn { name: name.clone(), about, varied: answers_for(mut all, plain.model, q, true), texts: varied_texts(mut all, plain.model, name, true) })
 }
 
-/// A schematic's netlist in a variant. Nothing for what the files alone don't tell.
+/// A schematic's netlist in a variant.
 priv fn export_variant(path: str, format: str, name: str, home: Option<eeschema.erc.LibraryHome>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let plain = load(path, Map.new(), ("", ""))?
     let all = variants_of(plain.model, plain.pro, path, home)
     let .Some(about) = all.about(name) else { return .Some(export_netlist(path, format, Map.new(), home)?) }
     let named = (name.clone(), about.clone())
     let q = questions_of(plain.model, Map.new())
-    let .Some(answers) = answers_for(path, mut all, plain.model, q, named, true, today())? else { return .None }
+    let varied = answers_for(mut all, plain.model, q, true)
     if format == "kicadsexpr" {
         // The board editor takes the variants from the netlist, so only parts that the variant leaves off the board go.
         let gone: Set<u64> = Set.new()
         for k in 0..plain.model.symbols.len() {
             if all.symbol(plain.model, k, name) is .Some(s) { if s.flags[2] { let _ = gone.insert(k) } } else if plain.model.symbols[k].embedded { return .None }
         }
-        let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
-        let wired = load(path, texts, named, Map.new(), today(), answers)?.model
-        // The texts of the design itself name the variant and ask about parts too.
-        if q.names_variant || !answers.is_empty() { plain = load(path, Map.new(), named, Map.new(), today(), answers)? }
+        let texts = varied_texts(mut all, plain.model, name)
+        let wired = load(path, texts, named, Map.new(), today(), varied)?.model
+        // The texts of the design itself name the variant, ask about parts and show the nets of the variant.
+        plain = load(path, Map.new(), named, Map.new(), today(), varied, [], Map.new(), .Some(wired.nets.clone()))?
         return .Some(kicad_netlist(plain, path, Map.new(), home, true, .Some(gone), .Some(wired))?)
     }
-    let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
-    if format == "spice" || format == "spicemodel" {
-        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options {})?
-        if format == "spice" { return .Some(deck) }
-        return .Some(spicemodel_text(load(path, texts, named, Map.new(), today(), answers)?.model, plain.name, deck))
-    }
-    let l = load(path, texts, named, Map.new(), today(), answers)?
+    let texts = varied_texts(mut all, plain.model, name)
+    let l = load(path, texts, named, Map.new(), today(), varied)?
     .Some(netlist_of(l, path, format, texts, home)?)
 }
 

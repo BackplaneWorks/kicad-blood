@@ -784,10 +784,11 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     }
     // Selection and highlight changes must not invalidate board geometry.
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
+        let held = scene.held(&scene.selected);
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
-            let lit = scene.stands_out(i);
-            if (lit || scene.selected.contains(&item.id)) && !scene.veils(i) {
-                geometry(batch, scene, t, [x, y, x + width, y + height], lit, std::iter::once((item, area)));
+            let (lit, chosen) = (scene.stands_out(i), held.has(i, item));
+            if (lit || chosen) && !scene.veils(i) {
+                shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((item, area)));
             }
         }
     }
@@ -1025,12 +1026,16 @@ impl Batch {
     }
 }
 
-fn geometry<'a>(
+fn geometry<'a>(batch: &mut Batch, scene: &Scene, t: Transform, frame: Rect, lit: bool, items: impl Iterator<Item = (&'a super::Item, Rect)>) {
+    shapes(batch, scene, t, frame, (lit, false), items);
+}
+/// `lit` shapes stand out, `chosen` ones are selected.
+fn shapes<'a>(
     batch: &mut Batch,
     scene: &Scene,
     t: Transform,
     [x, y, r, b]: Rect,
-    lit: bool,
+    (lit, chosen): (bool, bool),
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
     let s = t.scale;
@@ -1045,10 +1050,10 @@ fn geometry<'a>(
             continue;
         }
         let color = if item.layer == super::PAD_NUMBER_LAYER
-            && (lit || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
+            && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
         {
             0x10161eff
-        } else if scene.selected.contains(&item.id) {
+        } else if chosen || scene.selected.contains(&item.id) {
             0xffe26aff
         } else if lit || scene.highlighted.contains(&item.id) {
             // Pours lie over each other, and what is on them has to stay readable.

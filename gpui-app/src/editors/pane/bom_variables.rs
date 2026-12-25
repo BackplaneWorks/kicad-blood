@@ -149,18 +149,10 @@ impl Table {
             return Some(self.of_symbol(index, c).to_owned());
         }
         match name {
-            "#" | "##" | "SHEETNAME" | "SHEETPATH" => {
-                let place = self.variables.places.get(part.instances.get(unit)?)?;
-                Some(
-                    match name {
-                        "#" => &place.page,
-                        "##" => &place.count,
-                        "SHEETNAME" => &place.name,
-                        _ => &place.path,
-                    }
-                    .clone(),
-                )
+            "#" | "##" | "SHEETNAME" | "SHEETPATH" | "SHEETFILE" => {
+                self.variables.places.get(part.instances.get(unit)?)?.says(name, None)
             }
+            "PROJECTNAME" if part.instances.get(unit).and_then(|id| self.variables.places.get(id)).is_some_and(|p| p.projectless) => Some(String::new()),
             "PROJECTNAME" => Some(self.root.file_stem()?.to_string_lossy().into_owned()),
             "FILENAME" => Some(file.file_name()?.to_string_lossy().into_owned()),
             "FILEPATH" => Some(file.display().to_string()),

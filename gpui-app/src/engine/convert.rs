@@ -4,7 +4,7 @@ use super::board_edits::{self, Batch};
 use super::corner_cuts::{center, joined, len, mm_of, nm, sub};
 use super::zone_shapes::{Area, covered};
 use super::*;
-use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
+use crate::editors::{pad_shapes, sexpr::{Sexpr, atom, list, num, quote}};
 use crate::editors::tools::Form;
 
 /// A side of an outline, in whole nanometres: from, over, to.
@@ -375,9 +375,8 @@ impl Doc {
         let copper = |l: &str| l.ends_with(".Cu");
         let mut items = vec![];
         for &id in ids {
-            let t = self.get(id)?;
-            let n = self.expression(t)?;
-            // The letters of a footprint can be copied out of it, but stay in it.
+            let (t, n) = (self.raw(id)?, self.node_of(id)?);
+            // The letters of a footprint can be converted, its other parts only in the footprint editor.
             if t.parent != KB_NONE && !(solid::is_text(&n) && matches!(to, Form::Polygon { .. } | Form::Zone { .. })) {
                 return Err("That belongs to a footprint".into());
             }
@@ -435,15 +434,47 @@ impl Doc {
                 gone.extend(used.into_iter().map(|i| items[i].0));
             }
         }
+        batch.made = (0..batch.put.len()).collect();
+        let mut parts: BTreeMap<u32, Sexpr> = BTreeMap::new();
+        let whole = |at: u32| self.expression(*self.items.get(at as usize).ok_or("That footprint is gone")?);
+        // Polygons from the letters of one footprint become a part of it. From those of several, or with
+        // others, they go on the board: KiCad takes the one that is first in its memory.
+        let homes = ids.iter().map(|id| self.raw(*id).map(|t| t.parent)).collect::<R<BTreeSet<_>>>()?;
+        let home = homes.first().copied().filter(|h| homes.len() == 1 && *h != KB_NONE && matches!(to, Form::Polygon { .. }));
+        if let Some(home) = home {
+            let mut fp = whole(home)?;
+            let place = pads::Place::of(&fp)?;
+            let made = std::mem::take(&mut batch.put).into_iter().map(|mut n| {
+                n.items_mut()[0] = atom("fp_poly");
+                for p in n.get_mut("pts").into_iter().flat_map(|p| p.items_mut()[1..].iter_mut()) {
+                    if let (Some(x), Some(y)) = (p.num(0), p.num(1)) {
+                        *p = list("xy", pads::Place::into(&place, [x, y]).map(num));
+                    }
+                }
+                n
+            }).collect();
+            pad_shapes::put_in(&mut fp, made);
+            parts.insert(home, fp);
+            // The person holds the footprint then.
+            batch.made = vec![0];
+        }
         if !keep {
-            let own = gone.iter().filter(|id| self.get(**id).is_ok_and(|t| t.parent == KB_NONE)).copied().collect::<Vec<_>>();
-            gone = own;
-            for id in self.groups.deletion(&gone) {
+            let (own, inside): (Vec<u64>, Vec<u64>) = gone.iter().partition(|id| !pieces::is_piece(**id));
+            let mut used: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+            for id in inside {
+                used.entry(self.raw(id)?.parent).or_default().push(id);
+            }
+            for (at, used) in used {
+                let mut fp = parts.remove(&at).map_or_else(|| whole(at), Ok)?;
+                let places = used.iter().map(|id| self.place_in(&fp, *id)).collect::<R<Vec<_>>>()?;
+                pad_shapes::remove(&mut fp, &places);
+                parts.insert(at, fp);
+            }
+            for id in self.groups.deletion(&own) {
                 batch.gone.push(self.get(id)?);
             }
         }
-        // What was made; nothing else is put.
-        batch.made = (0..batch.put.len()).collect();
+        batch.put.extend(parts.into_values());
         Ok(batch)
     }
 }

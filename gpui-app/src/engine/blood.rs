@@ -110,6 +110,8 @@ pub use nets::NetRow;
 mod tune;
 #[path = "ratsnest.rs"]
 mod ratsnest;
+#[path = "pieces.rs"]
+pub mod pieces;
 #[path = "recycle.rs"]
 mod recycle;
 pub use ratsnest::{Loose, RouteTarget, Unrouted};
@@ -293,6 +295,7 @@ struct Doc {
     prims: Vec<kicad_scene_Prim>,
     points: Vec<kicad_scene_Pt>,
     ids: Vec<u64>,
+    pieces: pieces::Pieces,
     index: HashMap<u64, usize>,
     stable: HashMap<(u64, u64), u64>,
     strings: Vec<u8>,
@@ -518,6 +521,11 @@ impl Doc {
                 id
             };
             self.ids.push(id)
+        }
+        // Which place is a piece holds as long as no part and no text changed.
+        let same_pieces = calm(&[KB_ITEM_TEXT, KB_ITEM_FIELD, KB_ITEM_FOOTPRINT]);
+        if !same_pieces {
+            self.read_pieces();
         }
         if !calm(&[KB_ITEM_GROUP]) {
             self.groups = groups::Groups::read(self)?;
@@ -855,6 +863,7 @@ impl Doc {
                         let nets = patched.keep.nets();
                         scene.nets = self.owners.iter().map(|&i| nets[i as usize]).collect();
                     }
+                    scene.pieces = if same_pieces && !patched.classes { patched.pieces } else { self.drawn_pieces() };
                     self.keep = Some(patched.keep.at(info.revision, spelled));
                     (self.prims, self.points) = (prims, pts);
                     profile.mark("scene_patch");
@@ -879,6 +888,7 @@ impl Doc {
         let classes = self.classes();
         let mut scene = Scene::boxed(out, boxes);
         scene.pictures = pictures.into();
+        scene.pieces = self.drawn_pieces();
         if !classes.is_empty() {
             scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
         }
@@ -1358,7 +1368,7 @@ impl Session for Doc {
         Doc::choices(self, id, key, now)
     }
     fn uuid(&self, id: u64) -> R<String> {
-        let t = self.get(id)?;
+        let t = self.raw(id)?;
         if (t.uuid_hi, t.uuid_lo) == (0, 0) {
             return Err(format!("Item {id} has no UUID"));
         }
@@ -1443,6 +1453,9 @@ impl Session for Doc {
         }
         if let Some(pair) = uuid_words(address) {
             if let Some(&id) = self.stable.get(&pair).filter(|id| self.index.contains_key(id)) {
+                return Ok(id);
+            }
+            if let Some(id) = self.piece_named(pair) {
                 return Ok(id);
             }
             // Tuning patterns are not drawn, but can be cut with their tracks.
@@ -1615,6 +1628,7 @@ impl Session for Doc {
         doc.borrowed = true;
         doc.rev = self.rev;
         doc.stable = self.stable.clone();
+        doc.pieces = self.pieces.clone();
         doc.project = self.project.clone();
         doc.folder = self.folder.clone();
         doc.page = self.page.clone();
@@ -1646,6 +1660,7 @@ impl Session for Doc {
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
         self.stable = std::mem::take(&mut doc.stable);
+        self.pieces = std::mem::take(&mut doc.pieces);
         self.strings = std::mem::take(&mut doc.strings);
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
@@ -1855,7 +1870,7 @@ impl Session for Doc {
         Doc::orientation(self, ids)
     }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
-        Doc::figure(self, id)
+        if pieces::is_piece(id) { Ok(None) } else { Doc::figure(self, id) }
     }
     fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::nearest_open(self, ids)
@@ -1945,6 +1960,11 @@ impl Session for Doc {
         Ok(false)
     }
     fn kind(&mut self, id: u64) -> R<(String, bool)> {
+        if pieces::is_piece(id) {
+            // What holds its footprint holds it too.
+            let (t, owner) = (self.raw(id)?, self.owner(id)?);
+            return Ok((kind_name(t).into(), t.flags & KB_FLAG_LOCKED != 0 || self.kind(owner)?.1));
+        }
         let t = self.get(id)?;
         let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
             true
@@ -2021,6 +2041,7 @@ impl Session for Doc {
             let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill }, *shove, *keep_loops)?;
             return self.commit_batch(actor, "Route pair", batch);
         }
+        self.takes_pieces(edit)?;
         if matches!(
             edit,
             Edit::Route { .. }
@@ -2090,16 +2111,18 @@ impl Session for Doc {
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;
+        let asked = crate::editors::shared::touches(edit).0;
+        let (pieces, whole) = self.split_pieces(&asked)?;
         let (label, ids): (&str, &[u64]) = match edit {
-            Edit::Move { ids, .. } => ("Move", ids),
-            Edit::Rotate { ids, .. } => ("Rotate", ids),
-            Edit::Delete { ids } if self.kind == KB_DOC_BOARD => {
-                let mut all = self.groups.deletion(ids);
-                all.extend(self.stacks_deleted(ids)?);
+            Edit::Move { .. } => ("Move", &whole),
+            Edit::Rotate { .. } => ("Rotate", &whole),
+            Edit::Delete { .. } if self.kind == KB_DOC_BOARD => {
+                let mut all = self.groups.deletion(&whole);
+                all.extend(self.stacks_deleted(&whole)?);
                 deletion = all;
                 ("Delete", &deletion)
             }
-            Edit::Delete { ids } => ("Delete", ids),
+            Edit::Delete { .. } => ("Delete", &whole),
             _ => {
                 return Err(format!(
                     "Blood does not support {} yet",
@@ -2110,9 +2133,10 @@ impl Session for Doc {
                 ));
             }
         };
-        if ids.is_empty() {
+        if ids.is_empty() && pieces.is_empty() {
             return Err("No items selected".into());
         }
+        let parts = self.staged_pieces(&pieces, edit)?;
         let doing = match edit {
             Edit::Move { delta, .. } => Some(Doing::Move(self.keys_of(ids)?, *delta)),
             Edit::Rotate { center, degrees, .. } => Some(Doing::Rotate(self.keys_of(ids)?, *center, *degrees)),
@@ -2158,7 +2182,7 @@ impl Session for Doc {
                 self.settle_groups(&mut batch)?;
                 all.extend(batch.put);
             }
-            all.iter().try_for_each(|n| self.stage_node(tx, n))
+            all.iter().chain(&parts).try_for_each(|n| self.stage_node(tx, n))
         });
         if let Err(e) = held.and_then(|()| self.stage_drops(tx)) {
             status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
@@ -2168,7 +2192,7 @@ impl Session for Doc {
             a.kb_tx_commit(self.h, tx, &mut self.rev)
         })?;
         self.refresh()?;
-        Ok(ids.to_vec())
+        Ok(ids.iter().copied().chain(asked.into_iter().filter(|id| pieces::is_piece(*id))).collect())
     }
     fn undo(&mut self, actor: &str) -> R<()> {
         let code = unsafe { api().kb_undo(self.h, actor.as_ptr(), actor.len()) };
@@ -2185,7 +2209,7 @@ impl Session for Doc {
         self.try_properties(id, changes)
     }
     fn properties(&mut self, id: u64) -> R<Properties> {
-        let t = self.get(id)?;
+        let t = self.raw(id)?;
         let mut fields: Properties = vec![
             ("Kind".into(), kind_name(t).into(), false),
             (
@@ -2211,7 +2235,7 @@ impl Session for Doc {
             }
         }
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
-            let node = self.expression(t)?;
+            let node = self.node_of(id)?;
             let mut last = vec![];
             if self.kind == KB_DOC_SCHEMATIC {
                 if matches!(node.key(), "table" | "text_box") {
