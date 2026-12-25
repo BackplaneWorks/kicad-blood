@@ -17,6 +17,10 @@ pub struct Resolve3DRequest {
     pub origin_y_mm: f64 = 0.0
     /// Include legacy modules and give UUID-less placements a board-local footprint_key.
     pub anonymous_keys: bool = false
+    /// The folders of footprint libraries by nickname, for models named from there.
+    pub libraries: Map<str, str> = Map.new()
+    /// Variables of `env` that KiCad's settings don't know, so they are no aliases (`NAME:path`).
+    pub outside: Vec<str> = []
 }
 
 @derive(std.Json, Eq)
@@ -195,6 +199,20 @@ pub fn normalize_path(path: str) -> str {
     path.replace("\\", "/")
 }
 
+/// A full path without its `.` and `..` steps, as KiCad tells it.
+priv fn without_dots(path: str) -> str {
+    if !path.contains("/.") || !is_abs_path(path) || path.starts_with("kicad-embed:") { return path.clone() }
+    let kept: Vec<str> = []
+    for step in path.split("/") {
+        if step == "." { continue }
+        if step == ".." { if kept.len() > 1 { kept.truncate(kept.len() - 1) }; continue }
+        kept.push(step.clone())
+    }
+    let out = kept[0].clone()
+    for i in 1..kept.len() { out = "$out/${kept[i]}" }
+    out
+}
+
 priv fn is_abs_path(p: str) -> bool {
     if p.starts_with("/") || p.starts_with("kicad-embed://") { return true }
     if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') { return true }
@@ -238,17 +256,29 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The file a board means by the path of a model, and whether it is there (`FILENAME_RESOLVER::ResolvePath`). A path that starts
-/// nowhere is one from the working directory, the project or KiCad's own models, whichever has it first.
-priv fn model_place(raw: str, dir: str, env: Map<str, str>) -> (str, bool) needs { std.sys.Fs } {
-    let (exp, unresolved) = pcbnew.pcb_sync.expand_model_path(normalize_path(raw), dir, env)
-    let path = normalize_path(exp)
+/// nowhere is one from the working directory, the project, the footprint's library or KiCad's own models, whichever has it first.
+priv fn model_place(raw: str, dir: str, library: str, env: Map<str, str>, outside: Vec<str>) -> (str, bool) needs { std.sys.Fs } {
+    let name = normalize_path(raw)
+    let (exp, unresolved) = pcbnew.pcb_sync.expand_model_path(name, dir, env)
+    let path = without_dots(normalize_path(exp))
     if unresolved { return (path, false) }
+    let loose = !name.is_empty() && !is_abs_path(name) && name.byte(0) != '$' && name.byte(0) != ':' && !name.starts_with("kicad-embed:")
+    if loose && file_exists(name) { return ((try std.sys.Fs.resolve(name)).ok() ?? name.clone(), true) }
     if file_exists(path) { return (path, true) }
-    if raw.is_empty() || is_abs_path(path) || raw.byte(0) == 36 || raw.byte(0) == ':' { return (path, false) }
-    for root in [dir.clone(), env.lookup("KICAD10_3DMODEL_DIR") ?? ""] {
+    if !loose { return (path, false) }
+    for root in [library.clone(), env.lookup("KICAD10_3DMODEL_DIR") ?? ""] {
         if root.is_empty() { continue }
-        let there = "${normalize_path(root)}/$path"
+        let there = without_dots("${normalize_path(root)}/$name")
         if file_exists(there) { return (there, true) }
+    }
+    // An old way to write a variable: `KICAD10_3DMODEL_DIR:Folder.3dshapes/part.step`.
+    let at = name.find(":") ?? 0
+    if at > 0 && at + 1 < name.len() {
+        let alias = name[0..at].clone()
+        if !outside.contains(alias) && env.lookup(alias) is .Some(root) {
+            let there = without_dots("${normalize_path(root)}/${name[at + 1..name.len()]}")
+            if file_exists(there) { return (there, true) }
+        }
     }
     (path, false)
 }
@@ -536,7 +566,7 @@ pub fn resolve_board_3d(req: Resolve3DRequest) -> Board3DAssembly needs { std.sy
                     exists = embedded.contains(ename)
                     if exists && req.substitute_step { others = companions(resolved, embedded) }
                 } else {
-                    let (place, there) = model_place(raw_path, norm_dir, req.env)
+                    let (place, there) = model_place(raw_path, norm_dir, req.libraries.lookup(fpid[0..fpid.find(":") ?? 0].clone()) ?? "", req.env, req.outside)
                     resolved = place
                     exists = there
                     if req.substitute_step && (there || is_abs_path(resolved)) {
