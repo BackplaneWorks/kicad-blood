@@ -73,6 +73,7 @@ fn layers_text(layers: Layers, all: i64, each: bool) -> str {
 
 /// A drawn thing; `part` for one in a pad's own shape.
 fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str], id: str = "") {
+    if d.form == Form.Poly && !part && !d.rings.is_empty() && d.rings[0].nodes.len() < 3 && !d.rings[0].nodes.any({ n => n.round }) { return }
     let (a, m, e) = (d.a, d.m, d.b)
     // Only the corners of a polygon go by the board.
     if f is .Some(o) { if !o.own_frame { a = o.inside(d.a); m = o.inside(d.m); e = o.inside(d.b) } }
@@ -86,7 +87,7 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
     }
     let filled = if d.form == Form.Line || d.form == Form.Arc { "" } else { "(fill ${yes_no(d.filled)})" }
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
-    s.put("(stroke (width ${mm(d.width)}) (type ${match d.pen { 0 => "solid", 1 => "default", _ => "dash" }}))$filled(layer ${quoted(layer_text(d.layer))})")
+    s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", _ => "dash" }}))$filled(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }
     if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
     s.put(")")
@@ -113,7 +114,7 @@ fn Sheet.groups(mut s: Sheet, groups: [Group], place: str) {
     }
 }
 
-/// The ids of all that is in a bundle: `kind` 0 a part, 1 a track, 2 a via.
+/// The ids of all that is in a bundle or cluster: `kind` 0 a part, 1 a track, 2 a via, 3 a drawing, 4 a text, 5 a zone, 6 a cluster.
 fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
     let out: Map<(u64, u64), str> = Map.new()
     for g in b.bundles {
@@ -121,6 +122,7 @@ fn Board.bundled(b: Board) -> Map<(u64, u64), str> {
         for i in g.tracks { out.insert((1, i), track_id(b, i)) }
         for i in g.vias { out.insert((2, i), id_of("via $i ${mm2(b.vias[i].at)} ${b.nets[b.vias[i].net]}")) }
     }
+    for c in b.clusters { for m in c.members { out.insert(m, id_of("${match m.0 { 0 => "part", 3 => "drawing", 4 => "text", 5 => "zone", _ => "cluster" }} ${m.1}")) } }
     out
 }
 
@@ -133,6 +135,20 @@ fn Sheet.bundles(mut s: Sheet, b: Board, held: Map<(u64, u64), str>) {
         if ids.is_empty() { continue }
         ids.sort()
         s.put("(group ${quoted(g.name)} (members")
+        for id in ids { s.put(" ${quoted(id)}") }
+        s.put("))")
+    }
+}
+
+fn Sheet.clusters(mut s: Sheet, all: [Cluster], held: Map<(u64, u64), str>) {
+    for i in 0..all.len() {
+        if all[i].members.is_empty() { continue }
+        s.put("(group \"\"")
+        if held.lookup((6, i)) is .Some(id) { s.put("(uuid ${quoted(id)})") }
+        s.put("(members")
+        let ids: Vec<str> = []
+        for m in all[i].members { ids.push(held.lookup(m) ?? "") }
+        ids.sort()
         for id in ids { s.put(" ${quoted(id)}") }
         s.put("))")
     }
@@ -158,16 +174,17 @@ fn effects(w: Words) -> str {
 }
 
 /// Where a text stands and how it looks. `field` for those that can be hidden.
-fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool) {
+fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "") {
     let at = if f is .Some(o) { o.inside(w.at) } else { w.at }
     s.put("(at ${mm2(at)} ${angle_text(turned(w.angle) + 0.0)})")
     if f.is_some() && w.free { s.put("(unlocked yes)") }
     s.put("(layer ${quoted(layer_text(w.layer))}${if w.knock { " knockout" } else { "" }})")
     if field && w.hidden { s.put("(hide yes)") }
+    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
     s.put(effects(w))
 }
 
-fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>) {
+fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
     let kind = if f is .Some(_) { "fp" } else { "gr" }
     if w.boxed {
         let from = w.at
@@ -181,7 +198,7 @@ fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>) {
         return
     }
     s.put("(${kind}_text ${if f.is_some() { "user " } else { "" }}${quoted(w.text)}")
-    s.words(w, f, false)
+    s.words(w, f, false, id)
     s.put(")")
 }
 
@@ -264,15 +281,23 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64) 
 
 fn allowed(no: bool) -> str { if no { "not_allowed" } else { "allowed" } }
 
-fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str]) {
+fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], id: str = "") {
     let layers = z.layers.both(on)
     let copper = z.layers.both(ALL_COPPER).count() > 0
     s.put("(zone")
     if copper && !z.rule && z.net > 0 { s.put("(net ${quoted(nets[z.net])})") }
     if z.locked { s.put("(locked yes)") }
     let list = layers.list()
-    // A zone on one layer has it also where the board does not.
-    if list.len() > 1 { s.put(layers_text(layers, 2, copper)) } else { for k in (if list.is_empty() { z.layers.list() } else { list.clone() }) { s.put("(layer ${quoted(layer_text(k))})"); break } }
+    // A zone the board has at most one layer of says its first, the back after the inner ones, also where the board does not have it.
+    if list.len() > 1 { s.put(layers_text(layers, 2, copper)) } else {
+        let all = z.layers.list()
+        if !all.is_empty() {
+            let k = all[0]
+            if k == B_CU { for i in all { if i > B_CU && i & 1 == 0 { k = i; break } } }
+            s.put("(layer ${quoted(layer_text(k))})")
+        }
+    }
+    if !id.is_empty() { s.put("(uuid ${quoted(id)})") }
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.edge { "edge" } else { "none" }} 0.5)")
     if z.priority > 0 { s.put("(priority ${z.priority})") }
@@ -452,15 +477,16 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     s.put(")")
     let held = b.bundled()
     for i in 0..b.foots.len() { s.foot(b.foots[i], b, kept, false, held.lookup((0, i)) ?? "") }
-    s.drawings(b.drawn, b.groups, .None, b.nets, "")
-    for t in b.words { s.text(t, .None) }
+    if b.clusters.is_empty() { s.drawings(b.drawn, b.groups, .None, b.nets, "") } else { for i in 0..b.drawn.len() { s.drawing(b.drawn[i], .None, false, b.nets, held.lookup((3, i)) ?? "") } }
+    for i in 0..b.words.len() { s.text(b.words[i], .None, held.lookup((4, i)) ?? "") }
     for d in b.dimensions { s.dimension(d) }
     for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { held.lookup((1, i)) ?? "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
     for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "") }
-    for z in b.zones { s.zone(z, .None, b.enabled, b.nets) }
+    for i in 0..b.zones.len() { s.zone(b.zones[i], .None, b.enabled, b.nets, held.lookup((5, i)) ?? "") }
     s.groups(b.groups, "")
     s.bundles(b, held)
+    s.clusters(b.clusters, held)
     s.put("(embedded_fonts no)")
     if !kept.is_empty() { s.put(files_text(kept)) }
     s.put(")")
