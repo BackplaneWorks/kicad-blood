@@ -88,9 +88,12 @@ pub fn add_alternate(cell: &mut Sexpr, legacy: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn unit_count(cell: &Sexpr) -> u32 {
+    cell.all("symbol").filter_map(unit_of).map(|u| u.number).max().unwrap_or(1).max(1)
+}
+
 pub fn units(doc: &LibDoc, cell: &Sexpr) -> u32 {
-    let count = |c: &Sexpr| c.all("symbol").filter_map(unit_of).map(|u| u.number).max().unwrap_or(1).max(1);
-    if cell.get("extends").is_some() { doc.base(cell).map_or(1, |b| count(&b)) } else { count(cell) }
+    if cell.get("extends").is_some() { doc.base(cell).map_or(1, |b| unit_count(&b)) } else { unit_count(cell) }
 }
 
 fn property(name: &str, value: &str, at: XY, hide: bool) -> Sexpr {
@@ -264,7 +267,7 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
 }
 
 /// The child symbol new items of this unit go in, made if the symbol has none.
-fn holder(cell: &mut Sexpr, unit: Unit) -> usize {
+pub fn holder(cell: &mut Sexpr, unit: Unit) -> usize {
     let name = format!("{}_{}_{}", cell.arg(0), unit.number, unit.style);
     let found = cell.items().iter().position(|c| c.key() == "symbol" && unit_of(c) == Some(unit));
     found.unwrap_or_else(|| {
@@ -290,6 +293,33 @@ fn xy(key: &str, p: XY) -> Sexpr {
 pub fn next_number<'a>(used: impl Iterator<Item = &'a Sexpr>) -> String {
     let top = used.filter_map(|n| n.arg(0).parse::<u32>().ok()).max().unwrap_or(0);
     (top + 1).to_string()
+}
+
+/// A passive pin that points right, with the usual sizes.
+pub fn new_pin(number: &str, at: XY) -> Sexpr {
+    let label = |k: &str, t: &str| list(k, [quote(t), font(1.27)]);
+    list("pin", [
+        atom("passive"), atom("line"), list("at", [num(at[0]), num(at[1]), num(0.)]), list("length", [num(2.54)]),
+        label("name", ""), label("number", number),
+    ])
+}
+
+pub fn pin_fields(n: &Sexpr) -> Vec<Field> {
+    use FieldKind::*;
+    let f = |l: &str, p: &[&'static str], i, k| field(n, l, p, i, k);
+    [
+        f("Number", &["number"], 0, Text),
+        f("Name", &["name"], 0, Text),
+        f("Type", &[], 0, Choice(PIN_TYPES)),
+        f("Shape", &[], 1, Choice(PIN_SHAPES)),
+        f("X", &["at"], 0, Number),
+        f("Y", &["at"], 1, Number),
+        f("Angle", &["at"], 2, Choice(&["0", "90", "180", "270"])),
+        f("Length", &["length"], 0, Number),
+        f("Number size", &["number", "effects", "font", "size"], 0, Number),
+        f("Name size", &["name", "effects", "font", "size"], 0, Number),
+        f("Hidden", &["hide"], 0, Flag),
+    ].into_iter().flatten().collect()
 }
 
 impl Kind for SymbolKind {
@@ -424,7 +454,7 @@ impl Kind for SymbolKind {
     }
 
     fn columns(&self) -> &'static [(&'static str, f32)] {
-        &[("Number", 70.), ("Name", 150.), ("Type", 110.), ("Shape", 110.), ("X", 70.), ("Y", 70.), ("Angle", 60.), ("Length", 60.), ("Hidden", 60.)]
+        &[("Number", 70.), ("Name", 150.), ("Type", 110.), ("Shape", 110.), ("X", 70.), ("Y", 70.), ("Angle", 60.), ("Length", 60.), ("Hidden", 60.), ("Number size", 80.), ("Name size", 70.)]
     }
 
     fn check(&self, cell: &Sexpr) -> Vec<Problem> {
@@ -505,20 +535,7 @@ impl Kind for SymbolKind {
         let xy = [f("X", &["at"], 0, Number), f("Y", &["at"], 1, Number)];
         let mut out: Vec<Option<Field>> = Vec::new();
         match n.key() {
-            "pin" => {
-                out.extend([
-                    f("Number", &["number"], 0, Text),
-                    f("Name", &["name"], 0, Text),
-                    f("Type", &[], 0, Choice(PIN_TYPES)),
-                    f("Shape", &[], 1, Choice(PIN_SHAPES)),
-                ]);
-                out.extend(xy);
-                out.extend([
-                    f("Angle", &["at"], 2, Choice(&["0", "90", "180", "270"])),
-                    f("Length", &["length"], 0, Number),
-                    f("Hidden", &["hide"], 0, Flag),
-                ]);
-            }
+            "pin" => return pin_fields(n),
             "property" => {
                 if !OWN_FIELDS.contains(&n.arg(0).as_str()) {
                     out.push(f("Name", &[], 0, Text));
