@@ -310,3 +310,43 @@ fn a_pair_goes_through_micro_vias() {
     assert!(after.all("via").count() == 2 && after.all("via").all(|v| v.flag("blind") && v.get("layers").unwrap().arg(1) == "In2.Cu"));
     doc.save().unwrap();
 }
+
+/// Whichever way a pair leaves its new vias, each trace keeps off the via of the other, before they are on the board.
+#[test]
+#[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
+fn a_pair_turns_away_from_its_vias() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("pair-turns.kicad_pcb");
+    std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+(gr_rect (start 0 0) (end 60 60) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "40000000-0000-4000-8000-000000000099"))
+(segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
+(segment (start 5 30.45) (end 8 30.45) (width 0.2) (layer "F.Cu") (net "D-") (uuid "40000000-0000-4000-8000-000000000002")))"#).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let z = PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 };
+    let whole = Span { ends: ["F.Cu".into(), "B.Cu".into()], micro: false, size: 0.6, drill: 0.3, stack: None };
+    let s = doc.pair_start([8., 30.], "F.Cu", 0.05).unwrap();
+    let mut seen = 0;
+    // Onto the vias straight and askew, then on in sixteen directions.
+    for to in [[25., 30.2], [25., 36.], [25., 24.]] {
+        let first = doc.pair_lead(&s.nets, &PairLeg::new(s.layer.clone(), s.at), z, to, to, true, Way::Walk, 0.05, Some(&whole)).unwrap();
+        assert!(first.clear, "{to:?}");
+        let at = first.end.unwrap();
+        for way in [Way::Walk, Way::Shove] {
+            for i in 0..16 {
+                let angle = f64::from(i) * std::f64::consts::PI / 8.;
+                let on = [to[0] + 6. * angle.cos(), to[1] + 6. * angle.sin()];
+                let leg = PairLeg { vias: Some((at, 0.6, 0.3)), ..PairLeg::new("B.Cu".into(), at) };
+                let lead = doc.pair_lead(&s.nets, &leg, z, on, on, true, way, 0.05, None).unwrap();
+                if !lead.clear {
+                    continue;
+                }
+                seen += 1;
+                for k in 0..2 {
+                    let off = apart(&[at[k], at[k]], &lead.traces[1 - k]);
+                    assert!(off >= 0.5 - 1e-5, "{to:?} {angle}: {off} from the other via");
+                }
+            }
+        }
+    }
+    println!("result: {seen} of 96 ways on");
+    assert!(seen > 80, "{seen}");
+}

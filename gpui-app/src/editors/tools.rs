@@ -1567,7 +1567,8 @@ impl Tools {
             }
         }
         if let Phase::Pairing { legs, drawn, vias, spans, .. } = &mut self.phase {
-            legs.push(PairLeg::new(next.clone(), at));
+            let v = span.as_ref().unwrap_or(&whole);
+            legs.push(PairLeg { vias: Some((at, v.size, v.drill)), ..PairLeg::new(next.clone(), at) });
             drawn.push(lead.traces);
             vias.push(at);
             spans.push(span);

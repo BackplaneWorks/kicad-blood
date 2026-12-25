@@ -32,6 +32,8 @@ struct Ask<'a> {
     sizes: PairSizes,
     /// The vias that it ends on.
     span: Option<&'a Span>,
+    /// Those that it began with.
+    began: Option<(Two, f64, f64)>,
 }
 
 fn sizes_of(s: PairSizes) -> Sizes {
@@ -111,7 +113,21 @@ impl Doc {
         Ok(out)
     }
 
+    /// Whether each trace keeps off the via of the other, of this size and hole: the board does not have them yet.
+    fn keeps_off(&self, sizes: &PairSizes, vias: Option<(Two, f64, f64)>, traces: &Two<Vec<XY>>) -> bool {
+        let Some((at, size, drill)) = vias else { return true };
+        let least = (size / 2. + sizes.gap).max(drill / 2. + self.least_rule("min_hole_clearance")) + sizes.width / 2. - 3e-6;
+        (0..2).all(|i| apart(&[at[i], at[i]], &traces[1 - i]) >= least)
+    }
+    fn least_rule(&self, key: &str) -> f64 {
+        let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
+        project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.)
+    }
+
     fn pair_clear(&mut self, ask: &Ask, traces: &Two<Vec<XY>>) -> R<bool> {
+        if !self.keeps_off(&ask.sizes, ask.began, traces) {
+            return Ok(false);
+        }
         let mask = self.mask(ask.layer)?;
         for (net, run) in ask.nets.iter().zip(traces) {
             let legs = self.legs(run, ask.sizes.width, mask)?;
@@ -124,6 +140,10 @@ impl Doc {
 
     /// What gives way to both traces, and the vias they end on.
     fn pair_push(&mut self, ask: &Ask, traces: &Two<Vec<XY>>, vias: Option<Two>) -> R<Option<Vec<Pushed>>> {
+        let ends = vias.map(|at| (at, ask.sizes.via, ask.sizes.drill));
+        if !self.keeps_off(&ask.sizes, ask.began, traces) || !self.keeps_off(&ask.sizes, ends, traces) {
+            return Ok(None);
+        }
         let mask = self.mask(ask.layer)?;
         let mut paths = [vec![], vec![]];
         for i in 0..2 {
@@ -140,7 +160,7 @@ impl Doc {
 
     /// The nearest clear way off two pads in each of the eight directions.
     fn fans(&mut self, ask: &Ask, ends: Two, way: Way) -> R<Vec<Fan>> {
-        let key = format!("{} {way:?} {ends:?} {} {:?}", self.rev, ask.layer, ask.sizes);
+        let key = format!("{} {way:?} {ends:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.began);
         if let Some(known) = self.fans.0.iter().find(|f| f.0 == key) {
             return Ok(known.1.clone());
         }
@@ -191,7 +211,7 @@ impl Doc {
         if lead.clear || way == Way::Free {
             return Ok(lead);
         }
-        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias };
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
         if let Some(end) = lead.end.filter(|_| vias.is_none()) {
             return Ok(self.finish_alone(&ask, leg, end)?.unwrap_or(lead));
         }
@@ -305,7 +325,10 @@ impl Doc {
             for n in &ways[1] {
                 let cost = span(p) + span(n);
                 if best.as_ref().is_none_or(|b| cost < b.0) && apart(p, n) >= least {
-                    best = Some((cost, [p.clone(), n.clone()]));
+                    let both = [p.clone(), n.clone()];
+                    if self.keeps_off(&ask.sizes, ask.began, &both) {
+                        best = Some((cost, both));
+                    }
                 }
             }
         }
@@ -507,7 +530,7 @@ impl Doc {
     fn pair_lead_to(
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: Option<&Span>,
     ) -> R<PairLead> {
-        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias };
+        let ask = Ask { nets, layer: &leg.layer, sizes, span: vias, began: leg.vias };
         let pitch = sizes.pitch();
         let mut end = None;
         for (i, net) in nets.iter().enumerate().filter(|_| vias.is_none()) {
@@ -608,7 +631,7 @@ impl Doc {
             return Ok(lead(found.remove(0), true));
         }
         for i in 0..found.len().min(TRIES) {
-            if self.pair_clear(&ask, &found[i].2)? && self.vias_fit(&ask, found[i].3.filter(|_| vias.is_some()))? {
+            if self.pair_clear(&ask, &found[i].2)? && self.vias_fit(&ask, found[i].3.filter(|_| vias.is_some()), &found[i].2)? {
                 return Ok(lead(found.swap_remove(i), true));
             }
         }
@@ -662,7 +685,7 @@ impl Doc {
             line.extend(way);
             line.extend(&b[1..]);
             let Some((runs, there)) = shape(&line) else { continue };
-            if self.pair_clear(&ask, &runs)? && self.vias_fit(&ask, there.filter(|_| vias.is_some()))? {
+            if self.pair_clear(&ask, &runs)? && self.vias_fit(&ask, there.filter(|_| vias.is_some()), &runs)? {
                 return Ok(lead((0., line, runs, there), true));
             }
         }
@@ -696,8 +719,7 @@ impl Doc {
     /// have to be farther from each other or from copper, as KiCad's router reckons it. Each hole also keeps
     /// off the other trace, which comes in beside it and turns off at 45 degrees just before its own via.
     fn between_vias(&self, sizes: &PairSizes) -> f64 {
-        let project: Value = serde_json::from_str(self.rules.texts().0).unwrap_or(Value::Null);
-        let least = |key: &str| project.pointer(&format!("/board/design_settings/rules/{key}")).and_then(Value::as_f64).unwrap_or(0.);
+        let least = |key: &str| self.least_rule(key);
         let ring = (sizes.via - sizes.drill) / 2.;
         let off = least("min_hole_clearance");
         let (reach, beside) = (sizes.drill / 2. + off + sizes.width / 2., sizes.pitch() / 2.);
@@ -705,7 +727,10 @@ impl Doc {
         let turned = if off > 0. { 2. * (reach * reach / 2. - beside * beside).max(0.).sqrt() - sizes.via + 4e-6 } else { 0. };
         sizes.gap.max(least("min_hole_to_hole") - 2. * ring).max(off - ring).max(turned)
     }
-    fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>) -> R<bool> {
+    fn vias_fit(&mut self, ask: &Ask, vias: Option<Two>, traces: &Two<Vec<XY>>) -> R<bool> {
+        if !self.keeps_off(&ask.sizes, vias.map(|at| (at, ask.sizes.via, ask.sizes.drill)), traces) {
+            return Ok(false);
+        }
         for (net, at) in ask.nets.iter().zip(vias.into_iter().flatten()) {
             let fits = match ask.span {
                 Some(span) if self.sort(span)?.is_some() => self.span_fits(net, at, span)?,
