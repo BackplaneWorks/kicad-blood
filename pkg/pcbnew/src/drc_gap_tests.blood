@@ -432,3 +432,56 @@ test "a line within a round cutout touches it once it comes nearer than the clea
         assert silk_and_outline(text.replace("11.8504", "11.8510")) == ["silk_edge_clearance 10000000 10000000"]
     }
 }
+
+// Counts are KiCad 10.99's for these boards; mixed_oracle.py MASKS=1 FIELDS=1 compares crowded ones.
+priv fn expansion_board() -> str {
+    r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user))
+ (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "A") (net 2 "B")
+ (gr_rect (start -5 -5) (end 15 15) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-0000000000e0"))
+ (footprint "l:p" (layer "F.Cu") (uuid "00000000-0000-4000-8000-0000000000a0") (at 0 0) (attr smd) (property "Reference" "R1" (at 0 0) (layer "F.Mask") (hide yes) (uuid "00000000-0000-4000-8000-0000000000f0"))
+  (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask") (net "A") (uuid "00000000-0000-4000-8000-0000000000a1"))
+  (pad "2" thru_hole circle (at 1.5 0) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask") (net "B") (uuid "00000000-0000-4000-8000-0000000000a2")))
+ (segment (start 0 5) (end 9 5) (width 0.2) (layer "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-0000000000b1")))"#
+}
+
+test "rules set the mask expansion of each side, and a hidden field opens the mask" {
+    for x in [
+        ("", 0u64, 0u64, 0u64)
+        ("(rule a (constraint solder_mask_expansion (opt 0.3mm)))", 1, 1, 1)
+        ("(rule a (layer \"B.Mask\") (constraint solder_mask_expansion (opt 0.3mm)))", 0, 1, 0)
+        ("(rule a (condition \"A.Type == 'Footprint'\") (constraint solder_mask_expansion (opt 0.3mm)))", 1, 1, 1)
+        ("(rule a (constraint solder_mask_expansion (opt 0.3mm))) (rule b (condition \"A.Pad_Number == '2'\") (constraint solder_mask_expansion (opt 0.1mm)))", 0, 0, 0)
+        ("(rule a (condition \"A.Pad_Number == '1'\") (constraint solder_mask_expansion (opt 0.6mm)))", 1, 1, 0)
+    ] {
+        let b = pcbnew.board.parse(expansion_board())?
+        let s = geometry_state(mut b, "", if x.0.is_empty() { "" } else { "(version 1)${x.0}" })
+        let on: Vec<u64> = []
+        for i in 0..b.items.len() { on.push(i) }
+        let log: Vec<Violation> = []
+        masks(mut log, affected(s, b, .None), s, b, on)
+        let front: u64 = 0
+        let back: u64 = 0
+        let field: u64 = 0
+        for v in log { if v.items.len() == 3 { field += 1 } else if v.layer == 1 { front += 1 } else { back += 1 } }
+        assert (front, back, field) == (x.1, x.2, x.3)
+    }
+}
+
+test "text at 90 degrees turns around in a footprint whose angle does not add up again" {
+    for x in [("0", 90.0f64), ("90", 90.0), ("30", 90.0), ("-121.8", -90.0)] {
+        let b = pcbnew.board.parse("(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (footprint \"l:p\" (layer \"F.Cu\") (transform (translate 0 0) (rotate ${x.0}) (scale 1 1)) (fp_text user \"R\" (at 0 0 90) (layer \"F.Cu\") (effects (font (size 1 1) (thickness 0.15))))))")?
+        let deg = b.texts[b.texts.len() - 1].style.deg
+        assert deg > x.1 - 0.001 && deg < x.1 + 0.001
+    }
+}
+
+test "a skew limit may be negative" {
+    // The routed net is the longest, so at -0.25 mm KiCad finds fault with it too; at +0.25 mm only the bare pad is off.
+    for x in [("-0.25mm", 2u64), ("0.25mm", 1)] {
+        let b = pcbnew.board.parse(expansion_board())?
+        let n: u64 = 0
+        let r = provide { std.tasks.PoolTasks } { check(prepare(mut b, "", "(version 1)(rule a (constraint skew (max ${x.0})))"), b, .None) }
+        for v in r.found { if v.kind == "skew_out_of_range" { n += 1 } }
+        assert n == x.1
+    }
+}

@@ -2,6 +2,7 @@
 """Compare schematic DXF filenames, layers and geometry with a companion-free CLI.
 
 Usage: sch_dxf_diff.py BLOOD_CLI [FCC|FM1|QPP ...]
+       sch_dxf_diff.py BLOOD_CLI SCHEMATIC.kicad_sch ...
        sch_dxf_diff.py BLOOD_CLI --all [-b ...]     every root schematic of KiCad's demos and tests, one line for each that differs
 """
 from collections import Counter
@@ -137,6 +138,11 @@ def everything(cli, flags):
 if __name__ == "__main__":
     if sys.argv[2:3] == ["--all"]:
         sys.exit(0 if everything(sys.argv[1], sys.argv[3:]) else 1)
+    if sys.argv[2:] and all(a.endswith(".kicad_sch") for a in sys.argv[2:]):
+        said = {(a, *f): one(sys.argv[1], a, f) for a in sys.argv[2:] for f in ([], ["--black-and-white"])}
+        for path, why in said.items():
+            print("DIFF" if why else "PASS", *path, why)
+        sys.exit(1 if any(said.values()) else 0)
     results = [compare(sys.argv[1], board, flags)
                for board in sys.argv[2:] or BOARDS
                for flags in ([], ["-b", "-e", "--pages", "1"],

@@ -70,6 +70,11 @@ if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/sch_pages.py" "$bin" "${sch[@]}" "$ref/demos/vme-wren/vme-wren" \
         "$ref/demos/jetson-agx-thor-baseboard/jetson-agx-thor-baseboard" "$ref/demos/openair-max/One-Air-Max"
 fi
+# Hatches, round corners, ellipses and line endings on a sheet and in symbols, and KiCad's own sheet of everything.
+shapes=("$ROOT"/test/parity/sch_shapes/*/*.kicad_sch)
+[ -e "$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch" ] && shapes+=("$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch")
+python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${shapes[@]}"
+python3 "$ROOT/test/parity/sch_dxf_diff.py" "$bin" "${shapes[@]}"
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

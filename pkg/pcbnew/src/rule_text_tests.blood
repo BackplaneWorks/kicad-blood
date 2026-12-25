@@ -1,0 +1,59 @@
+namespace pcbnew.rules
+
+// Expected answers are KiCad 10.99's; rule_text_oracle.py compares random files.
+
+const BOARD: str = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal "Mid") (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user))
+    (title_block (title "0.3mm") (rev "7")) (net 0 "") (net 1 "A")
+    (footprint "l:p" (layer "F.Cu") (uuid "a0") (at 0 0) (property "Reference" "R1") (property "Value" "0.35mm")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (uuid "a1"))
+        (pad "2" thru_hole circle (at 5 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask") (uuid "a2")))
+    (segment (start 0 9) (end 9 9) (width 0.2) (layer "F.Cu") (net 1) (uuid "b1")))"#
+
+test "a rule file is refused where KiCad refuses it, in its words" {
+    let b = pcbnew.board.parse(BOARD)?
+    for x in [
+        ("(rule a)\n", "ERROR: Missing version statement. in 'x', line 1, offset 2.")
+        ("(version 1)\n(rule a (condition \"A.foo == 1\"))\n", "Parse error in 'a', line 0, offset 0.")
+        ("(version 1)\n(rule a (condition \"1 < 2 < 3\"))\n", "ERROR: Could not parse expression '1 < 2 < 3'. in 'x', line 3, offset 21.")
+        ("(version 1)\n(rule a (condition \"1mm, 2mm\"))\n", "Parse error in 'a', line 0, offset 0.")
+        ("(version 1)\n(rule a (condition \"A.Type\t== 'Track'\"))\n", "ERROR: Could not parse expression 'A.Type\t== 'Track''. in 'x', line 3, offset 21.")
+        ("(version 1)\n(rule a (constraint clearance (min 0.2)))\n", "ERROR: Missing units for '0.2' (must be mm, in, mil, deg, fs, or ps) in 'x', line 3, offset 76.")
+        ("(version 1)\n(rule a (constraint clearance (min 0.2 mm)\n", "ERROR: Missing ')'. in 'x', line 5, offset 43.")
+        ("(version 1)\n(rule a\n  (constraint clearance (min 0.2\n    mm)))\n", "ERROR: Unrecognized character '\n' in 'x', line 7, offset 38.")
+        ("(version 1)\n(rule a (constraint clearance (min \"A.foo\")))\n", "ERROR: Unrecognized property 'foo' in 'x', line 3, offset 80.")
+        ("(version 1)\n(rule a (layer \"f.cu\"))\n", "ERROR: Unrecognized layer 'f.cu'. in 'x', line 3, offset 17.")
+        (r#"(version 1)
+(rule "a${TITLE}b${NOPE}")"#, "ERROR: Unresolved text variable in 'x', line 3, offset 15.")
+        ("(version 1)\n(rule a (constraint via_count (min 2mm)))\n", "ERROR: Syntax error in 'x', line 3, offset 76.")
+        ("(version 1)\n(rule a (constraint length (min 2mm) (max 3ps)))\n", "ERROR: Mixed units for constraint values. in 'x', line 3, offset 46.")
+        ("(version 1)\n# (rule b\n(rule a (condition \"A.Type == B.Type\") (constraint assertion \"A.Type == 'x'\"))\n", "ERROR: Item 'B' is not available for a single-item constraint in rule 'a'. in 'x', line 5, offset 21.")
+        ("(version 1)\n(rule \"abc\n", "Unterminated delimited string in 'x', line 3, offset 11.")
+        ("(version 1)\n(rule a (constraint assertion \"A.Type == B.Type\"))\n", "ERROR: Item 'B' is not available in assertion expressions. in 'x', line 3, offset 32.")
+        ("(version||1)\n", "ERROR: Unrecognized item ''.| Expected version number. in 'x', line 1, offset 9.")
+        // KiCad never comes back from this one.
+        ("(version 1)\n(rule a (constraint return_path (foo\n", "ERROR: Missing ')'. in 'x', line 5, offset 1.")
+        ("(version 1)\n(rule a (constraint clearance (min 1é)))\n", "ERROR: Unrecognized character '?' in 'x', line 3, offset 76.")
+    ] {
+        let r = prepare(mut b, "", x.0)
+        assert r.rules.is_empty()
+        let .Some(f) = r.fault else {
+            assert x.0 == "refused"
+            return
+        }
+        assert told(f, "x") == x.1
+    }
+}
+
+test "variables in a rule file are filled in line by line" {
+    let b = pcbnew.board.parse(BOARD)?
+    let dru = r#"(version 1) # no comment here is one
+(rule "r${REVISION}" (constraint clearance (min ${TITLE}) (opt ${R1:VALUE}) (max 4k7mm + 1in / 2)))
+(rule "\${X}" (condition "A.memberOfFootprint('${Class:C}') || A.NetName == 'ÄÖ' || 'é' == 'Ä'") (constraint assertion "1.5 < 2"))"#
+    let r = prepare(mut b, "", std.text.replace(dru, " # no comment here is one", ""))
+    assert r.fault.is_none() && r.rules.len() == 2
+    assert r.rules[0].name == "r7" && r.rules[1].name == "<<<ESC_DOLLAR:X}"
+    let l = r.rules[0].limits[0]
+    assert l.min == .Some(300000) && l.opt == .Some(350000) && l.max == .Some(16700000)
+    // Behind other words `#` starts no comment.
+    assert told(prepare(mut b, "", dru).fault ?? Fault { why: "" }, "x") == "ERROR: Missing '('. in 'x', line 1, offset 13."
+}

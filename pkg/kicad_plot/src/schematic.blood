@@ -45,6 +45,8 @@ pub struct SchematicOptions {
     pub popups: bool = false
     /// Draw things without a width of their own with a zero pen, as DXF does.
     pub zero_pen: bool = false
+    /// For a PDF, whose round corners are cut finer.
+    pub pdf: bool = false
     /// Where outline fonts are; without it texts in them are refused.
     pub places: Option<FontPlaces> = .None
     /// What names in the path of a drawing sheet stand for.
@@ -313,14 +315,15 @@ fn Plotter.net(mut p: Plotter, id: str, model: eeschema.erc.Model) -> (NetLook, 
     (p.d.found[i].clone(), bundle)
 }
 
-fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color) -> Option<DrawnField> fails { Unsupported } {
+// The field for a net class of a label has another name than its file gives it.
+fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color, of_label: bool = false) -> Option<DrawnField> fails { Unsupported } {
     let shift: u64 = if x.arg(0) == "private" { 1 } else { 0 }
     let name = x.arg(shift)
     let fx = effects_of(x, p.version, p.font)?
     if fx.hide || has_word(x, "hide") { return .None }
     check_text(x.arg(shift + 1))?
     let text = p.world.work(shown)?
-    if has_word(x, "show_name") && !shown.is_empty() { text = "$name: $text" }
+    if has_word(x, "show_name") && !shown.is_empty() { text = "${if of_label && name == "Netclass" { "Net Class" } else { name }}: $text" }
     .Some(DrawnField { text, at: point(x, "at"), angle: number(x.value("at", 2)), fx, color: fx.color ?? color })
 }
 
@@ -951,7 +954,9 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
         if is_refs(f) { continue }
         let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
         if says.is_empty() { continue }
-        let .Some(d) = p.read_field(f, says, p.t.field)? else { continue }
+        // On a net label these two have the color of a flag.
+        let layer = if x.head() == "label" && (f.arg(0) == "Netclass" || f.arg(0) == "Component Class") { p.t.class_flag } else { p.t.field }
+        let .Some(d) = p.read_field(f, says, layer, true)? else { continue }
         let color = if flagged { look.color ?? d.color } else { d.color }
         p.c.text(d.fx.label(d.text.clone(), plus(d.at, by), d.angle), color, field_pen(d, p.look.line))
     }
@@ -1113,8 +1118,18 @@ fn Plotter.wire(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: eeschema.
     if pts.len() < 2 { return }
     if kind == "polyline" {
         p.c.pen.color = s.color ?? p.t.notes
-        p.c.pen.width = if s.width > 0 { high(s.width, THIN) } else { p.look.line }
+        p.c.pen.width = high(if s.width > 0 { s.width } else { p.look.own_line }, THIN)
         p.c.pen.dash = s.dash ?? p.free_dash(x)
+        let (first, last) = (read_ending(x, "start_shape")?, read_ending(x, "end_shape")?)
+        if first.kind != 'n' || last.kind != 'n' {
+            let pen = p.c.pen.width
+            if shorter_segment(pts[0], pts[1], first.depth(pen), last.depth(pen)) is .Some(q) { p.c.line(q.0, q.1) }
+            p.c.solid()
+            let along = bearing_of(pts[0], pts[1])
+            first.draw(mut p.c, pts[0], along + 180.0, pen)
+            last.draw(mut p.c, pts[1], along, pen)
+            return
+        }
     } else {
         let (look, _) = p.net(eeschema.erc.lower(x.value("uuid", 0)), model)?
         p.c.pen.color = s.color ?? (look.color ?? (if kind == "bus" { p.t.bus } else { p.t.wire }))
@@ -1382,7 +1397,10 @@ fn Plotter.rule(mut p: Plotter, a: P, b: P, s: Stroke) {
     p.c.pen.color = s.color ?? p.t.notes
     // KiCad leaves the pen as wide as the last cell's text had it, whatever the table says.
     p.c.pen.dash = s.dash ?? SOLID
+    // Its dashes are those of its own width.
+    p.c.pen.dash_width = high(if s.width == 0 { p.look.own_line } else { s.width }, THIN)
     p.c.line(a, b)
+    p.c.pen.dash_width = 0
     p.c.pen.dash = SOLID
 }
 
@@ -1392,6 +1410,10 @@ fn Plotter.rule_area(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Un
     let .Some(line) = x.find("polyline") else { return }
     let .Some(f) = read_figure(line, false, p.version)? else { return }
     if f.pts.is_empty() { return }
+    // KiCad draws neither the hatch nor the line endings of one.
+    f.hatch = .None
+    f.first = Ending {}
+    f.last = Ending {}
     f.pts.push(f.pts[0])
     draw_figure(mut p.c, f, back, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, P { x: 0, y: 0 }, p.t.rule_area, p.look, false, p.look.line)
 }
@@ -1424,7 +1446,7 @@ fn rank(kind: str) -> u64 {
 // An item's kind, with every closed or curved outline a shape.
 fn sort_of(x: kicad_sexpr.Tree) -> str fails { Unsupported } {
     let kind = x.head()
-    if kind == "rectangle" || kind == "circle" || kind == "arc" || kind == "bezier" { return "shape" }
+    if kind == "rectangle" || kind == "circle" || kind == "arc" || kind == "bezier" || kind == "ellipse" || kind == "ellipse_arc" { return "shape" }
     if kind == "polyline" && read_points(x, false)?.len() > 2 { return "shape" }
     kind
 }
@@ -1940,6 +1962,7 @@ fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.S
         settings = eeschema.erc.Settings.parse(pro) catch { _ => eeschema.erc.Settings.parse(mended(pro)) catch { _ => fail Unsupported { what: "project file" } } }
     }
     let drawing = read_drawing(pro, options.default_hop) catch { _ => fail Unsupported { what: "project file" } }
+    drawing.own_line = drawing.line
     if options.zero_pen { drawing.line = 0 }
     for k in options.defined.keys() { settings.text_vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
     if !options.sheet.is_empty() { settings.drawing_sheet = options.sheet.clone() }
@@ -2011,7 +2034,7 @@ fn plot_model(
 ) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
     let theme_now = options.theme ?? theme()
     let look = Look {
-        plain_circles: options.zero_pen, page: theme_now.page, device: theme_now.device, body: theme_now.body, pin: theme_now.pin, pin_name: theme_now.pin_name
+        plain_circles: options.zero_pen, pdf: options.pdf, own_line: drawing.own_line, page: theme_now.page, device: theme_now.device, body: theme_now.body, pin: theme_now.pin, pin_name: theme_now.pin_name
         pin_number: theme_now.pin_number, mono: options.mono, line: if options.zero_pen { 0 } else { high(drawing.line, THIN) }, pin_symbol: drawing.pin_symbol
         text_gap: near(24.0 * drawing.text_offset) * 254
     }

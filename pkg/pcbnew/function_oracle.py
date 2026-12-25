@@ -115,11 +115,11 @@ def one(k):
     json.dump(pro,open(d+'/x.kicad_pro','w'),ensure_ascii=False)
     open(d+'/x.kicad_dru','w').write('(version 1)\n'+''.join(f'(rule r{q} (condition "{e}") (constraint assertion "A.Type == \'none\'"))\n' if c else f'(rule r{q} (constraint assertion "!({e})"))\n' for q,(f,e,c) in enumerate(rules)))
     p=subprocess.run([K,'pcb','drc','--severity-all','--format','json','-o',d+'/d.json',d+'/x.kicad_pcb'],capture_output=True,text=True)
-    o=subprocess.run([P,d+'/x.kicad_pcb','rules'],capture_output=True,text=True).stdout
-    if not os.path.exists(d+'/d.json') or '#note rule' in o:
-        # KiCad stops at a rule it cannot compile; ours leaves it out and says so.
-        both='#note rule' in o and 'could not compile' in p.stdout+p.stderr
-        return k,'refused by both' if both else 'refused by one','' if both else [l for l in o.split('\n') if '#note' in l] or p.stdout+p.stderr,[],rules,g
+    o=subprocess.run([P,d+'/x.kicad_pcb','rules'],capture_output=True,text=True,check=True).stdout
+    if not os.path.exists(d+'/d.json') or '#fault' in o:
+        # KiCad stops at a rule it cannot compile, and so does ours.
+        both='#fault' in o and 'could not compile' in p.stdout+p.stderr
+        return k,'refused by both' if both else 'refused by one','' if both else [l for l in o.split('\n') if '#fault' in l] or p.stdout+p.stderr,[],rules,g
     v=[x for x in json.load(open(d+'/d.json'))['violations'] if x['type']=='assertion_failure']
     if len(v)>=199: return k,'full','',[],rules,g
     a=collections.Counter((x['items'][0]['uuid'],int(re.search(r"r(\d+)",x['description'])[1])) for x in v if x['items'][0]['uuid'] in g.ids)

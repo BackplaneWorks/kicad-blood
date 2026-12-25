@@ -384,6 +384,14 @@ impl Drills {
     }
 }
 impl Doc {
+    /// The text of an item that is a chart or a map, which the engine takes for something else.
+    pub(super) fn charted(&self, t: &Raw) -> R<Option<String>> {
+        if t.parent != KB_NONE || !matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_TEXT) || t.prim_count != 0 && t.kind != KB_ITEM_TEXT {
+            return Ok(None);
+        }
+        let source = self.source(*t)?;
+        Ok(["(drill_map", "(drill_chart", "(stackup_table"].iter().any(|k| source.starts_with(k)).then_some(source))
+    }
     /// What the maps and charts on a board show. `edges` are the shapes of the board's outline,
     /// which every map repeats.
     pub(super) fn read_drills(&mut self, edges: &[Shape]) -> R<Vec<(Item, u32)>> {
@@ -394,11 +402,8 @@ impl Doc {
         // A map draws nothing in the engine, and a chart is one of few texts.
         let mut found = vec![];
         for (i, t) in self.items.iter().enumerate() {
-            if t.parent == KB_NONE && matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_TEXT) && (t.prim_count == 0 || t.kind == KB_ITEM_TEXT) {
-                let source = self.source(*t)?;
-                if source.starts_with("(drill_map") || source.starts_with("(drill_chart") || source.starts_with("(stackup_table") {
-                    found.push((i as u32, sexpr::parse(&source).map_err(|e| format!("Item parse: {e:?}"))?));
-                }
+            if let Some(source) = self.charted(t)? {
+                found.push((i as u32, sexpr::parse(&source).map_err(|e| format!("Item parse: {e:?}"))?));
             }
         }
         if found.is_empty() {
