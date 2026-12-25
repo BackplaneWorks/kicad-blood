@@ -497,7 +497,10 @@ impl DirectXRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
-        let sprites = if paths.last().unwrap().order == first_path.order {
+        // A shared clip run can overlap even at a single order (`Path::shared_order`).
+        let sprites = if paths.last().unwrap().order == first_path.order
+            && !paths.iter().any(|path| path.shared_order)
+        {
             paths
                 .iter()
                 .map(|path| PathSprite {
