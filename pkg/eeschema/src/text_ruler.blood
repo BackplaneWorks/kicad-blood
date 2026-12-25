@@ -1,0 +1,207 @@
+/// How much room a text takes in KiCad's stroke font. Outline fonts are measured as if they were the stroke font.
+namespace eeschema.text_ruler
+
+/// The size and place of a text, in KiCad's 100 nm units.
+@derive(Copy)
+pub struct Look {
+    pub w: i64 = 12700
+    pub h: i64 = 12700
+    /// 0 when the file gives none.
+    pub thick: i64 = 0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub hide: bool = false
+    /// -1 left or top, 0 middle, 1 right or bottom.
+    pub across: i64 = 0
+    pub down: i64 = 0
+    pub angle: i64 = 0
+    /// The name of the field stands before its text.
+    pub named: bool = false
+    pub spacing: f64 = 1.0
+    /// The file says how the text is drawn.
+    pub told: bool = false
+}
+
+/// A box from its left upper corner.
+@derive(Copy)
+pub struct Box { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+/// Widths of letters, kept between texts, in 1/21 of the letter size.
+pub struct Ruler { widths: Map<u32, i64> = Map.new() }
+
+priv fn near(v: f64) -> i64 { std.f64.round(v).to_i64() }
+priv fn low(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn high(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn size_of(a: i64) -> i64 { if a < 0 { -a } else { a } }
+
+// Letters KiCad's font has without a shape and without a width.
+priv fn no_shape(c: u32) -> bool {
+    c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202F || c >= 0x2060 && c <= 0x2064 || c >= 0x206A && c <= 0x206F || c == 0x208F || c >= 0x9FF0 && c <= 0xFF00
+}
+
+priv fn Ruler.width(mut r: Ruler, c: u32) -> f64 {
+    let n: i64 = 0
+    if r.widths.lookup(c) is .Some(w) { n = w } else {
+        if !no_shape(c) {
+            let raw = kicad_scene.newstroke_glyph(if c >= 32 && c < 0xFFEF { c } else { 63 })
+            if raw.len() >= 2 { n = high(0, raw.byte(1).to_i64() - raw.byte(0).to_i64()) }
+        }
+        r.widths.insert(c, n)
+    }
+    n.to_f64() * (1.0 / 21.0)
+}
+
+@derive(Copy)
+priv struct Reach { set: bool, x0: i64, y0: i64, x1: i64, y1: i64 }
+
+priv fn Reach.add(mut b: Reach, x: i64, y: i64) {
+    if !b.set { b = Reach { set: true, x0: x, y0: y, x1: x, y1: y }; return }
+    b.x0 = low(b.x0, x)
+    b.y0 = low(b.y0, y)
+    b.x1 = high(b.x1, x)
+    b.y1 = high(b.y1, y)
+}
+
+// A piece of text without markup. `small` is 1 below the line, 2 above it, and 0 on it.
+priv fn Ruler.run(mut r: Ruler, text: str, x: i64, w: i64, h: i64, small: u8, mut out: Reach) -> i64 {
+    let gw = w.to_f64()
+    let gh = h.to_f64()
+    let cx = x
+    let cy: i64 = 0
+    if small != 0 {
+        gw *= 0.8
+        gh *= 0.8
+        cy = (gh * (if small == 1 { 0.15 } else { -0.35 })).to_i64()
+    }
+    let space = r.width(32)
+    let count: i64 = 0
+    for c in text.chars() {
+        if c == 9 {
+            count = (count / 4 + 1) * 4 - 1
+            let next = ((x + w * count).to_f64() + w.to_f64() * space).to_i64()
+            while w > 0 && next <= cx {
+                count += 4
+                next += w * 4
+            }
+            cx = next
+        } else if c == 32 { cx += near(gw * space) } else { cx += near(r.width(c) * gw) }
+        count += 1
+    }
+    out.add(x, 0)
+    out.add(cx - near(gw * 0.2), (cy.to_f64() - gh).to_i64())
+    cx
+}
+
+priv fn is_word(c: u8) -> bool {
+    c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// The end of `{identifier}` at `i`, or 0.
+priv fn escape_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i + 2 >= n || s.byte(i) != '{' { return 0 }
+    let c = s.byte(i + 1)
+    if !is_word(c) || c >= '0' && c <= '9' { return 0 }
+    let j = i + 1
+    while j < n && is_word(s.byte(j)) { j += 1 }
+    if j < n && s.byte(j) == '}' { j + 1 } else { 0 }
+}
+
+// The end of `~{...}`, `_{...}` or `^{...}` at `i`, or 0.
+priv fn braces_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i + 1 >= n || s.byte(i + 1) != '{' { return 0 }
+    let kind = s.byte(i)
+    if kind != '~' && kind != '_' && kind != '^' { return 0 }
+    let j = i + 2
+    while j < n {
+        let inner = braces_end(s, j)
+        if inner > 0 { j = inner; continue }
+        let e = escape_end(s, j)
+        if e > 0 { j = e; continue }
+        if s.byte(j) == '}' { return j + 1 }
+        j += 1
+    }
+    0
+}
+
+priv fn link_at(s: str, i: u64) -> bool {
+    if s.byte(i) != 'h' { return false }
+    let rest: view str = s[i..s.len()]
+    let skip: u64 = if rest.starts_with("http://") { 7 } else if rest.starts_with("https://") { 8 } else { return false }
+    rest.len() > skip && rest.byte(skip) != ' '
+}
+
+// Text with its markup; links are pieces of their own only outside of any. Returns where the next letter goes.
+priv fn Ruler.marked(mut r: Ruler, s: str, x: i64, w: i64, h: i64, sub: bool, sup: bool, inside: bool, mut out: Reach) -> i64 {
+    let small: u8 = if sub { 1 } else if sup { 2 } else { 0 }
+    let at = x
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let end: u64 = if c == '~' || c == '_' || c == '^' { braces_end(s, i) } else { 0 }
+        if end > 0 {
+            if i > from { at = r.run(s[from..i].clone(), at, w, h, small, mut out) }
+            at = r.marked(s[(i + 2)..(end - 1)].clone(), at, w, h, sub || c == '_', sup || c == '^', true, mut out)
+            i = end
+            from = i
+        } else if inside && escape_end(s, i) > 0 { i = escape_end(s, i) }
+        else if !inside && link_at(s, i) {
+            if i > from { at = r.run(s[from..i].clone(), at, w, h, small, mut out) }
+            let j = i
+            while j < s.len() && s.byte(j) != ' ' { j += 1 }
+            at = r.run(s[i..j].clone(), at, w, h, small, mut out)
+            i = j
+            from = i
+        } else { i += 1 }
+    }
+    if i > from { at = r.run(s[from..i].clone(), at, w, h, small, mut out) }
+    at
+}
+
+/// EDA_TEXT::GetEffectiveTextPenWidth without a default to fall back on.
+pub fn Look.pen(k: Look) -> i64 {
+    let pen = k.thick
+    if pen <= 1 { pen = near(k.w.to_f64() / (if k.bold { 5.0 } else { 8.0 })) } else if k.bold { pen = near(pen.to_f64() * 1.6) }
+    low(pen, near(low(size_of(k.w), size_of(k.h)).to_f64() * 0.25))
+}
+
+// StringBoundaryLimits: the size of one line, with room for the pen.
+priv fn Ruler.limits(mut r: Ruler, line: str, k: Look) -> (i64, i64) {
+    let reach = Reach { set: false, x0: 0, y0: 0, x1: 0, y1: 0 }
+    r.marked(line, 0, k.w, k.h, false, false, false, mut reach)
+    let grow = near(k.pen().to_f64() * 1.5) * 2
+    (high(0, reach.x1 - reach.x0 + grow), high(0, reach.y1 - reach.y0 + grow))
+}
+
+/// EDA_TEXT::GetTextBox at `x`, `y`, before the text is turned.
+pub fn Ruler.box(mut r: Ruler, text: str, k: Look, x: i64, y: i64) -> Box {
+    let lines = text.split("\n")
+    // A last newline starts no line.
+    if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines = lines.slice(0, lines.len() - 1) }
+    let (w, tall) = r.limits(lines[0], k)
+    let fudge = near(tall.to_f64() * 0.17)
+    let h = tall + fudge + (lines.len().to_i64() - 1) * near(k.h.to_f64() * 1.68 * 0.9583 * k.spacing)
+    for i in 1..lines.len() { w = high(w, r.limits(lines[i], k).0) }
+    if lines[0].contains("~{") { h += tall / 6 }
+    let lean = if k.italic { near(k.h.to_f64() * 0.125) } else { 0 }
+    let out = Box { x, y, w, h }
+    if k.across == 0 { out.x -= (w - lean) / 2 }
+    if k.across > 0 { out.x -= w - lean }
+    if k.down < 0 { out.y -= fudge }
+    if k.down == 0 { out.y -= h / 2 }
+    if k.down > 0 { out.y = y - h + fudge }
+    out
+}
+
+test "a wider text takes a wider box" {
+    let r = Ruler {}
+    let a = r.box("R1", Look {}, 0, 0)
+    let b = r.box("R1R1", Look {}, 0, 0)
+    assert b.w > a.w && b.h == a.h
+    let c = r.box("R_{1}", Look { across: -1 }, 0, 0)
+    assert c.x == 0 && c.w < a.w
+    let d = r.box("R1\nR1R1", Look {}, 0, 0)
+    assert d.w == b.w && d.h > 2 * a.h - a.h / 2
+}

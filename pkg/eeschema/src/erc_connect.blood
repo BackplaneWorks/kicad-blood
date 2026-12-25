@@ -486,6 +486,134 @@ fn World.placed(w: World, y: RawSymbol, n: u64, part: Option<view LibPart>, shee
     out
 }
 
+/// What each sheet leaves out, by its own symbol and those above it.
+fn World.sheet_flags(mut w: World) {
+    for i in 0..w.sheets.len() {
+        let here = i
+        while w.sheets[here].parent != NONE {
+            let up = w.sheets[here].parent
+            for c in w.screens[w.sheets[up].screen].sheets {
+                if c.id != w.sheets[here].id { continue }
+                if c.no_sim { w.sheets[i].no_sim = true }
+                if !c.in_bom { w.sheets[i].in_bom = false }
+                if !c.on_board { w.sheets[i].on_board = false }
+                if c.dnp { w.sheets[i].dnp = true }
+                if here == i { w.sheets[i].by_area = c.by_area }
+            }
+            here = up
+        }
+    }
+}
+
+/// Marks what the rule areas take in: every symbol and sheet of which the body or a visible field reaches into one.
+/// KiCad measures the texts once, as they are when a file has been read, and does it all on the last sheet of the file.
+fn World.apply_areas(mut w: World, children: Map<str, u64>, old: Map<str, u64>) {
+    let last: Map<u64, u64> = Map.new()
+    for n in 0..w.sheets.len() { if !w.screens[w.sheets[n].screen].rule_area_items.is_empty() { last.insert(w.sheets[n].screen, n) } }
+    let ruler = eeschema.text_ruler.Ruler {}
+    for n in 0..w.sheets.len() {
+        let k = w.sheets[n].screen
+        if last.lookup(k) != .Some(n) { continue }
+        let polys = area_outlines(w.screens[k])
+        for i in 0..w.screens[k].symbols.len() {
+            let y = w.screens[k].symbols[i]
+            let who = w.placed(y, i, w.screens[k].parts.get_view(y.part), n, old)
+            let (a, b) = around(w.screens[k].body_corners(i, who.unit), w.text_boxes(y, i, n, who, mut ruler))
+            w.screens[k].areas_take(polys, i, a, b)
+        }
+        for i in 0..w.screens[k].sheets.len() {
+            let c = w.screens[k].sheets[i]
+            let half = (if c.edge > 0 { c.edge } else { w.settings.line }) / 200 * 100
+            let body = (Point { x: c.at.x - half, y: c.at.y - half }, Point { x: c.at.x + c.size.x + half, y: c.at.y + c.size.y + half })
+            let (a, b) = around(body, w.sheet_boxes(c, children.lookup("${w.sheets[n].uuid_path}/${c.id}") ?? n, mut ruler))
+            w.screens[k].areas_take_sheet(polys, i, a, b)
+        }
+    }
+    if last.len() > 0 { w.sheet_flags() }
+}
+
+priv fn around(body: (Point, Point), more: [(Point, Point)]) -> (Point, Point) {
+    let (a, b) = body
+    for t in more {
+        a = Point { x: std.num.min(a.x, std.num.min(t.0.x, t.1.x)), y: std.num.min(a.y, std.num.min(t.0.y, t.1.y)) }
+        b = Point { x: std.num.max(b.x, std.num.max(t.0.x, t.1.x)), y: std.num.max(b.y, std.num.max(t.0.y, t.1.y)) }
+    }
+    (a, b)
+}
+
+// Two opposite corners of the box of a field that shows, from the place of its owner and without the owner's turn.
+priv fn field_corners(f: Field, text: str, look: eeschema.text_ruler.Look, px: i64, py: i64, mut ruler: eeschema.text_ruler.Ruler) -> [Point; 2] {
+    let box = ruler.box(if look.named { "${f.name}: $text" } else { text.clone() }, look, px, py)
+    let out = [Point { x: 0, y: 0 }, Point { x: 0, y: 0 }]
+    for i in 0..2 {
+        let dx = box.x - px + (if i == 1 { box.w } else { 0 })
+        let dy = box.y - py + (if i == 1 { box.h } else { 0 })
+        let q = if look.angle == 90 { (dy, -dx) } else if look.angle == 180 { (-dx, -dy) } else if look.angle == 270 { (-dy, dx) } else { (dx, dy) }
+        out[i] = Point { x: (px + q.0) * 100, y: (py + q.1) * 100 }
+    }
+    out
+}
+
+/// The corners of the texts of a symbol that show, SCH_FIELD::GetBoundingBox.
+priv fn World.text_boxes(w: World, y: RawSymbol, symbol: u64, sheet: u64, who: Placed, mut ruler: eeschema.text_ruler.Ruler) -> Vec<(Point, Point)> {
+    let out: Vec<(Point, Point)> = []
+    // Below the root sheet, the one KiCad opens, a reference has no unit and no suffix.
+    let first: u64 = 0
+    while first < sheet && w.sheets[first].parent != NONE { first += 1 }
+    let reference = if sheet == first { who.with_unit.clone() } else { who.base.clone() }
+    let zero = y.place(Point { x: 0, y: 0 })
+    let right = y.place(Point { x: 1, y: 0 })
+    let down = y.place(Point { x: 0, y: -1 })
+    let ex = Point { x: right.x - zero.x, y: right.y - zero.y }
+    let ey = Point { x: down.x - zero.x, y: down.y - zero.y }
+    let described = false
+    let fields = w.shown_fields(y.fields, w.opening_scope(y, symbol, sheet))
+    for f in fields { if f.name == "Description" { described = true } }
+    // A symbol saved without a description gets an empty one that shows, in its middle.
+    if !described { fields.push(Field { name: "", text: "", shown: "", at: y.at, look: .Some(eeschema.text_ruler.Look {}) }) }
+    for f in fields {
+        let .Some(look) = f.look else { continue }
+        if look.hide { continue }
+        let from = Point { x: (f.at.x - y.at.x) / 100, y: (f.at.y - y.at.y) / 100 }
+        let c = field_corners(f, if f.name == "Reference" { reference.clone() } else { f.shown.clone() }, look, from.x * ex.x + from.y * ex.y, from.x * ey.x + from.y * ey.y, mut ruler)
+        let a = Point { x: y.at.x + c[0].x * ex.x + c[0].y * ey.x, y: y.at.y + c[0].x * ex.y + c[0].y * ey.y }
+        let b = Point { x: y.at.x + c[1].x * ex.x + c[1].y * ey.x, y: y.at.y + c[1].x * ex.y + c[1].y * ey.y }
+        out.push((a, b))
+    }
+    out
+}
+
+/// The corners of the texts of a sheet symbol that show, and of its pins.
+priv fn World.sheet_boxes(w: World, c: RawSheet, sheet: u64, mut ruler: eeschema.text_ruler.Ruler) -> Vec<(Point, Point)> {
+    let out: Vec<(Point, Point)> = []
+    let scope = sheet_scope(sheet)
+    scope.opening = true
+    for f in w.shown_fields(c.fields, scope) {
+        let .Some(look) = f.look else { continue }
+        if look.hide { continue }
+        let q = field_corners(f, f.shown, look, f.at.x / 100, f.at.y / 100, mut ruler)
+        out.push((q[0], q[1]))
+    }
+    for p in c.pins {
+        let .Some(look) = p.look else { continue }
+        let long = ruler.box(w.shown(unescape(p.text), scope), look, 0, 0).w
+        let h = look.h + look.pen() + std.f64.round(w.settings.text_offset * look.h.to_f64()).to_i64()
+        let l = long + h
+        let upright = look.angle == 90 || look.angle == 270
+        // The pin's text reads into the sheet, whose edge it is on.
+        let back = if look.told { look.across > 0 } else { look.angle == 0 || look.angle == 90 }
+        let x = p.at.x / 100
+        let y = p.at.y / 100
+        let from = if back { 3048 - l } else { -3048 }
+        // KiCad's upright texts read to the top.
+        if upright { from = if back { -3048 } else { 3048 - l } }
+        let a = if upright { Point { x: x - h / 2, y: y + from } } else { Point { x: x + from, y: y - h / 2 } }
+        let b = if upright { Point { x: a.x + h, y: a.y + l } } else { Point { x: a.x + l, y: a.y + h } }
+        out.push((Point { x: a.x * 100, y: a.y * 100 }, Point { x: b.x * 100, y: b.y * 100 }))
+    }
+    out
+}
+
 /// A unit's own name, or its letter.
 pub fn unit_label(s: Settings, part: LibPart, unit: u64, separator: bool) -> str {
     let out = ""
@@ -598,10 +726,11 @@ fn World.symbol_drafts(
     w: World, y: RawSymbol, n: u64, part: LibPart, who: Placed, sheet: u64, mut out: Vec<Draft>,
 ) {
     let scope = w.symbol_scope(y, n, who, sheet)
-    let fitted = y.on_board
+    // What a rule area or the sheet leaves out names its nets all the same.
+    let fitted = !y.own[2]
     if w.settings.nets_before {
         scope.without_variant(y)
-        if y.before is .Some(own) { fitted = !own[2] && !y.by_area[2] }
+        if y.before is .Some(own) { fitted = !own[2] }
     }
     let value = escape_net(w.shown(field_text(scope.fields, "Value"), scope))
     let pairs = pair_pins(y, part)
@@ -645,8 +774,7 @@ fn World.symbol_drafts(
             let key = if part.jumpers { p.number.clone() } else { "${p.number}\n${at.x} ${at.y}" }
             group = groups.lookup(key) ?? group
         }
-        let on_board = fitted && w.sheets[sheet].on_board
-        let drive = gp || lp || (on_board && !who.reference.starts_with("#"))
+        let drive = gp || lp || (fitted && !who.reference.starts_with("#"))
         let name = ""
         let nc_name = ""
         if gp || lp {
@@ -1464,8 +1592,49 @@ fn World.add_field_checks(w: World, scope: Scope, mut m: Model, sheet: u64, owne
     }
 }
 
+/// The component classes of each rule area of a screen, from the directives on its border.
+priv fn World.classes_of_areas(w: World, s: Screen, sheet: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for ra in s.rule_area_items {
+        let names: Vec<str> = []
+        for l in s.labels {
+            if l.kind != Kind.Directive || !on_edge(ra.points, l.at) { continue }
+            for f in w.shown_fields(l.fields, label_scope(l, sheet, sheet)) {
+                if f.name == "Component Class" && !f.shown.is_empty() { names.push(f.shown.clone()) }
+            }
+        }
+        out.push(names)
+    }
+    out
+}
+
+/// Whether a point is on the outline or within 5 units of it.
+priv fn on_edge(ring: [Point], p: Point) -> bool {
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        let dx = (b.x - a.x).to_f64()
+        let dy = (b.y - a.y).to_f64()
+        let px = (p.x - a.x).to_f64()
+        let py = (p.y - a.y).to_f64()
+        let long = dx * dx + dy * dy
+        let t = if long > 0.0 { ((px * dx + py * dy) / long).clamp(0.0, 1.0) } else { 0.0 }
+        let ex = px - t * dx
+        let ey = py - t * dy
+        if ex * ex + ey * ey <= 250000.0 { return true }
+    }
+    false
+}
+
+priv fn gathered(classes: [Vec<str>], areas: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in areas { for n in classes[a] { out.push(n.clone()) } }
+    out
+}
+
 fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>, old: Map<str, u64>) {
     let s = w.screens[w.sheets[sheet].screen]
+    let classes = w.classes_of_areas(s, sheet)
     for n in 0..s.symbols.len() {
         let y = s.symbols[n]
         let part = s.parts.get_view(y.part)
@@ -1482,7 +1651,7 @@ fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>
             in_bom: y.in_bom && sh_flags.in_bom,
             on_board: y.on_board && sh_flags.on_board,
             dnp: y.dnp || sh_flags.dnp,
-            off_board: !y.on_board,
+            area_classes: gathered(classes, y.areas),
             own: [y.own[0] || sh_flags.dnp, y.own[1] || !sh_flags.in_bom, y.own[2] || !sh_flags.on_board, y.own[3] || sh_flags.no_sim],
             by_area: y.by_area, base: who.base.clone(), suffix: who.suffix.clone(), lacks_suffix: who.lacks, split: w.suffixes.split.contains(y.id),
             stored: if who.stored.is_empty() { field_text(y.fields, "Reference") } else { who.stored.clone() },
@@ -1554,7 +1723,7 @@ fn World.add_details(w: World, mut m: Model, sheet: u64, children: Map<str, u64>
             if !p.text.contains(r"${") { continue }
             m.texts.push(TextCheck { sheet, item: p.id.clone(), assertion_item: "", text: "", shown: w.kept(p.text, scope), at: p.at, assertion_at: p.at })
         }
-        let info = SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name).trim().clone(), fields }
+        let info = SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name).trim().clone(), fields, area_classes: gathered(classes, c.areas) }
         if w.settings.opening {
             scope.opening = true
             for f in w.shown_fields(c.fields, scope) { info.opening.push(f.shown.clone()) }
@@ -1655,20 +1824,6 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     let place: Vec<u64> = Vec.filled(sheets.len(), 0)
     for i in 0..order.len() { place[order[i]] = i }
     let w = World { screens: move screens, settings: settings.clone(), project: project.clone(), sheets: [], sheet_names: [], sheet_fields: [], spots: [], by_reference: Map.new(), by_unit: Map.new(), by_id: Map.new(), nets: Map.new(), suffixes: Suffixes {} }
-    // Propagate sheet flags top-down in topological order (`add_sheets` always emits parent before child).
-    for i in 0..sheets.len() {
-        let p = sheets[i].parent
-        if p == NONE { continue }
-        for c in w.screens[sheets[p].screen].sheets {
-            if c.id == sheets[i].id {
-                sheets[i].no_sim = c.no_sim || sheets[p].no_sim
-                sheets[i].in_bom = c.in_bom && sheets[p].in_bom
-                sheets[i].on_board = c.on_board && sheets[p].on_board
-                sheets[i].dnp = c.dnp || sheets[p].dnp
-                sheets[i].by_area = c.by_area
-            }
-        }
-    }
     for i in order {
         let s = sheets[i].clone()
         if s.parent != NONE { s.parent = place[s.parent] }
@@ -1684,11 +1839,13 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     }
     let children: Map<str, u64> = Map.new()
     for i in 0..w.sheets.len() { children.insert(w.sheets[i].uuid_path.clone(), i) }
+    w.sheet_flags()
     let old: Map<str, u64> = Map.new()
     for i in 0..w.screens[0].old_symbols.len() { old.insert(w.screens[0].old_symbols[i].path.clone(), i) }
     w.find_suffixes(old)
     w.find_symbols(old)
     w.show_paths()
+    w.apply_areas(children, old)
     let aliases: Map<str, Vec<str>> = Map.new()
     for n in settings.bus_aliases.keys() { aliases.insert(n.clone(), settings.bus_aliases.lookup(n) ?? []) }
     for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } }
