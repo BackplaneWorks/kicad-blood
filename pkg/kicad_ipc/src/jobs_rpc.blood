@@ -610,3 +610,156 @@ test "jobs_rpc builds board and schematic plot CLI arguments from proto" {
     assert joined.contains("--black-and-white")
     assert joined.contains("--drill-shape-opt 1")
 }
+
+priv struct TaskRecord {
+    token: str
+    kind: str
+    state: u64
+    error: str = ""
+    result_kind: str = ""
+    result_body: std.bytes.Bytes
+}
+
+priv const JOBS_TASK_COMMANDS: [(str, str, bool); 7] = [
+    ("kiapi.board.tasks.StartRefillZonesTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.board.tasks.StartDrcTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.board.tasks.GetDrcTaskResult", "kiapi.board.tasks.DrcTaskResult", false),
+    ("kiapi.schematic.tasks.StartErcTask", "kiapi.common.tasks.StartTaskResponse", true),
+    ("kiapi.schematic.tasks.GetErcTaskResult", "kiapi.schematic.tasks.ErcTaskResult", false),
+    ("kiapi.common.tasks.GetTaskStatus", "kiapi.common.tasks.TaskStatusResponse", false),
+    ("kiapi.backplane.RunChecks", "kiapi.backplane.RunChecksResponse", true),
+]
+
+priv fn encode_start_task_response(token: str) -> Reply {
+    let tok = std.bytes.Bytes.new()
+    put_text(mut tok, 1, token)
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, tok)
+    good("kiapi.common.tasks.StartTaskResponse", move o)
+}
+
+priv fn encode_task_status_response(state: u64, err: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, state)
+    if !err.is_empty() { put_text(mut o, 2, err) }
+    good("kiapi.common.tasks.TaskStatusResponse", move o)
+}
+
+priv fn encode_run_checks_response(progress_id: u64) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, progress_id)
+    good("kiapi.backplane.RunChecksResponse", move o)
+}
+
+priv fn sev_proto(sev: str) -> u64 {
+    if sev == "error" { 1 }
+    else if sev == "warning" { 2 }
+    else if sev == "ignore" { 3 }
+    else if sev == "exclusion" { 4 }
+    else { 0 }
+}
+
+priv fn encode_drc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    let excluded_count: i64 = 0
+    let lists: [str; 3] = ["violations", "unconnected_items", "schematic_parity"]
+    for lname in lists {
+        if v.get_view(lname) is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(item) = arr.at_view(i) else { continue }
+                let m = std.bytes.Bytes.new()
+                let pos_v = item.get_view("pos")
+                if pos_v is .Some(pv) {
+                    let pmsg = std.bytes.Bytes.new()
+                    let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
+                    let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
+                    put_int(mut pmsg, 1, x)
+                    put_int(mut pmsg, 2, y)
+                    put_message(mut m, 2, pmsg)
+                }
+                if item.get_view("items") is .Some(its) && its.is_array() {
+                    for j in 0..its.len() {
+                        let .Some(it) = its.at_view(j) else { continue }
+                        let uid = js(it, "uuid")
+                        if !uid.is_empty() {
+                            let km = std.bytes.Bytes.new()
+                            put_text(mut km, 1, uid)
+                            put_message(mut m, 3, km)
+                        }
+                    }
+                }
+                let rule = js(item, "type")
+                if !rule.is_empty() { put_text(mut m, 5, rule) }
+                let desc = js(item, "description")
+                if !desc.is_empty() { put_text(mut m, 6, desc) }
+                let sev = sev_proto(js(item, "severity"))
+                if sev != 0 { put_uint(mut m, 7, sev) }
+                let is_excl = jb(item, "excluded") || sev == 4
+                if is_excl {
+                    put_bool(mut m, 8, true)
+                    excluded_count += 1
+                }
+                put_message(mut out, 1, m)
+            }
+        }
+    }
+    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    out
+}
+
+priv fn encode_erc_task_result_from_json(raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    let excluded_count: i64 = 0
+    if v.get_view("sheets") is .Some(sheets) && sheets.is_array() {
+        for si in 0..sheets.len() {
+            let .Some(sh) = sheets.at_view(si) else { continue }
+            if sh.get_view("violations") is .Some(arr) && arr.is_array() {
+                for i in 0..arr.len() {
+                    let .Some(item) = arr.at_view(i) else { continue }
+                    let m = std.bytes.Bytes.new()
+                    if item.get_view("pos") is .Some(pv) {
+                        let pmsg = std.bytes.Bytes.new()
+                        let x = std.f64.round(jf(pv, "x", 0.0) * 1_000_000.0).to_i64()
+                        let y = std.f64.round(jf(pv, "y", 0.0) * 1_000_000.0).to_i64()
+                        put_int(mut pmsg, 1, x)
+                        put_int(mut pmsg, 2, y)
+                        put_message(mut m, 2, pmsg)
+                    }
+                    let desc = js(item, "description")
+                    if !desc.is_empty() { put_text(mut m, 8, desc) }
+                    let sev = sev_proto(js(item, "severity"))
+                    if sev != 0 { put_uint(mut m, 9, sev) }
+                    let is_excl = jb(item, "excluded") || sev == 4
+                    if is_excl {
+                        put_bool(mut m, 10, true)
+                        excluded_count += 1
+                    }
+                    put_message(mut out, 1, m)
+                }
+            }
+        }
+    }
+    if excluded_count > 0 { put_int(mut out, 3, excluded_count) }
+    out
+}
+
+test "jobs_rpc encodes DrcTaskResult, ErcTaskResult, and TaskStatusResponse" {
+    let drc_json = r#"{"violations":[{"type":"clearance","description":"Clearance violation","severity":"error","pos":{"x":1.5,"y":2.0},"items":[{"uuid":"u-1"}]},{"type":"silk","description":"Ignored","severity":"exclusion","excluded":true}]}"#
+    let dres = encode_drc_task_result_from_json(drc_json)
+    assert every(dres.view_of(), 1).len() == 2
+    assert int(dres.view_of(), 3) == 1
+
+    let erc_json = r#"{"sheets":[{"violations":[{"description":"Pin not connected","severity":"error","pos":{"x":10.0,"y":20.0}}]}]}"#
+    let eres = encode_erc_task_result_from_json(erc_json)
+    assert every(eres.view_of(), 1).len() == 1
+    assert int(eres.view_of(), 3) == 0
+
+    let st = encode_start_task_response("drc-1")
+    assert st.code == OK && text(part(st.body.view_of(), 1), 1) == "drc-1"
+    let ts = encode_task_status_response(TS_COMPLETED, "")
+    assert ts.code == OK && uint(ts.body.view_of(), 1) == TS_COMPLETED
+    let rc = encode_run_checks_response(7)
+    assert rc.code == OK && uint(rc.body.view_of(), 1) == 7
+}
