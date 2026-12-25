@@ -1,0 +1,746 @@
+namespace kicad_import
+
+// OrCAD Capture v3 symbol library, font, color, orientation, and placement helpers.
+
+const ORA_IU_PER_DBU: i64 = 2540
+
+fn ora_dbu_mm(v: i64) -> str { mm(v * 254000) }
+fn ora_iu_mm(v: i64) -> str { mm(v * 100) }
+
+fn ora_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn ora_ieq(a: str, b: str) -> bool { ora_lower(a) == ora_lower(b) }
+
+fn ora_color_rgb(idx: i64) -> (bool, str) {
+    if idx < 1 || idx >= 48 { return (false, "") }
+    let s = match idx {
+        1 => "255 255 128 1", 2 => "128 255 128 1", 3 => "0 255 128 1", 4 => "128 255 255 1",
+        5 => "0 128 255 1", 6 => "255 128 192 1", 7 => "255 128 255 1", 8 => "255 0 0 1",
+        9 => "255 255 0 1", 10 => "128 255 0 1", 11 => "0 255 64 1", 12 => "0 255 255 1",
+        13 => "0 128 192 1", 14 => "128 128 192 1", 15 => "255 0 255 1", 16 => "128 64 64 1",
+        17 => "255 128 64 1", 18 => "0 255 0 1", 19 => "0 128 128 1", 20 => "0 64 128 1",
+        21 => "128 128 255 1", 22 => "128 0 64 1", 23 => "255 0 128 1", 24 => "128 0 0 1",
+        25 => "255 128 0 1", 26 => "0 128 0 1", 27 => "0 128 64 1", 28 => "0 0 255 1",
+        29 => "0 0 160 1", 30 => "128 0 128 1", 31 => "128 0 255 1", 32 => "64 0 0 1",
+        33 => "128 64 0 1", 34 => "0 64 0 1", 35 => "0 64 64 1", 36 => "0 0 128 1",
+        37 => "0 0 64 1", 38 => "64 0 64 1", 39 => "64 0 128 1", 40 => "0 0 0 1",
+        41 => "128 128 0 1", 42 => "128 128 64 1", 43 => "128 128 128 1", 44 => "64 128 128 1",
+        45 => "192 192 192 1", 46 => "64 0 64 1", _ => "255 255 255 1",
+    }
+    (true, s)
+}
+
+fn ora_line_width_str(w: u64) -> str {
+    match w {
+        0 | 3 => "0.254",
+        1 => "0.762",
+        2 => "1.27",
+        _ => "0",
+    }
+}
+
+fn ora_page_line_width_str(w: u64) -> str {
+    if w == 0 { "0.127" } else { ora_line_width_str(w) }
+}
+
+fn ora_line_style_str(s: u64) -> str {
+    match s {
+        0 => "solid",
+        1 => "dash",
+        2 => "dot",
+        3 => "dash_dot",
+        4 => "dash_dot_dot",
+        _ => "default",
+    }
+}
+
+fn ora_fill_str(fill_style: u64, hatch_style: u64) -> str {
+    if fill_style == 0 { return "outline" }
+    if fill_style == 2 {
+        return match hatch_style {
+            3 => "reverse_hatch",
+            4 | 5 => "cross_hatch",
+            _ => "hatch",
+        }
+    }
+    "none"
+}
+
+fn ora_stroke_sexpr(lw: u64, ls: u64, color: i64, is_page: bool = false) -> str {
+    let w = if is_page { ora_page_line_width_str(lw) } else { ora_line_width_str(lw) }
+    let s = ora_line_style_str(ls)
+    let (has_c, c) = ora_color_rgb(color)
+    if has_c { "(stroke (width $w) (type $s) (color $c))" }
+    else { "(stroke (width $w) (type $s))" }
+}
+
+fn ora_symbol_id(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_run = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let sep = c == ':' || c == '"' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 || c == 11 || c == 0xA0
+        if sep {
+            if !in_run { out.push_byte('_') }
+            in_run = true
+        } else {
+            out.push_byte(c)
+            in_run = false
+        }
+    }
+    let s = out.into_str_lossy()
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '_' { start += 1 }
+    if start >= s.len() { return "SYM" }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == '_' { end -= 1 }
+    let res = s[start..end].clone()
+    if res.is_empty() { "SYM" } else { res }
+}
+
+fn ora_fix_lib_id(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == ':' || c == '/' || c == '\\' || c == '"' || c == '<' || c == '>' || c == '\t' || c == '\n' || c == '\r' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn ora_pin_name_markup(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let over = std.bytes.Bytes.new()
+    let marked = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '\\' { marked = true; continue }
+        if marked && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            over.push_byte(c)
+        } else {
+            if over.len() > 0 {
+                out.push_bytes("~{")
+                out.push_bytes(over.view_of())
+                out.push_bytes("}")
+                over = std.bytes.Bytes.new()
+            }
+            out.push_byte(c)
+        }
+        marked = false
+    }
+    if over.len() > 0 {
+        out.push_bytes("~{")
+        out.push_bytes(over.view_of())
+        out.push_bytes("}")
+    }
+    out.into_str_lossy()
+}
+
+fn ora_display_type(dp: OraDisplayProp) -> u64 { (dp.disp_mode >> 8) & 0xFF }
+
+fn ora_display_visible(dp: OraDisplayProp) -> bool {
+    if ora_ieq(dp.name, "BiasValue Power") || ora_ieq(dp.name, "BiasValue Current") || ora_ieq(dp.name, "BiasValue Voltage") {
+        return false
+    }
+    let t = ora_display_type(dp)
+    t >= 1 && t <= 4
+}
+
+fn ora_display_shows_name(dp: OraDisplayProp) -> bool {
+    let t = ora_display_type(dp)
+    t == 2 || t == 3
+}
+
+fn ora_display_shows_value(dp: OraDisplayProp) -> bool {
+    let t = ora_display_type(dp)
+    t == 1 || t == 2 || t == 4
+}
+
+fn ora_display_font_id(dp: OraDisplayProp, has_templates: bool, lib: OraLib) -> i64 {
+    if !has_templates { return ora_resolve_font_idx(lib, dp.font_idx.to_i64()) }
+    if dp.font_idx > 0 { return dp.font_idx.to_i64() }
+    if dp.name == "Part Reference" || dp.name == "Reference" { return 2 }
+    if dp.name == "Value" { return 9 }
+    10
+}
+
+fn ora_resolve_font_idx(lib: OraLib, idx: i64) -> i64 {
+    if !lib.template_fonts.is_empty() && idx >= 0 && idx.to_u64() < lib.template_fonts.len() {
+        let mapped = lib.template_fonts[idx.to_u64()].to_i64()
+        if mapped > 0 { return mapped }
+        if lib.template_fonts[0] > 0 { return lib.template_fonts[0].to_i64() }
+    }
+    if idx == 0 && !lib.fonts.is_empty() { return 1 }
+    idx
+}
+
+fn ora_font_height_dbu(lib: OraLib, idx: i64, use_template: bool) -> i64 {
+    let r = if use_template { ora_resolve_font_idx(lib, idx) } else { idx }
+    if r > 0 && r.to_u64() <= lib.fonts.len() {
+        let h = lib.fonts[r.to_u64() - 1].height
+        if h < 0 { -h } else { h }
+    } else { 0 }
+}
+
+fn ora_text_size_iu(lib: OraLib, idx: i64, use_template: bool) -> i64 {
+    let h = ora_font_height_dbu(lib, idx, use_template)
+    if h == 0 { return 12700 }
+    let comp: f64 = 1.4
+    let r = if use_template { ora_resolve_font_idx(lib, idx) } else { idx }
+    if r > 0 && r.to_u64() <= lib.fonts.len() {
+        let f = lib.fonts[r.to_u64() - 1]
+        let face = ora_lower(f.face)
+        if face == "arial narrow" { comp = if f.bold { 1.6 } else { 1.46 } }
+        else if face == "verdana" { comp = 1.46 }
+    }
+    let m = nearest(h.to_f64() * 25.4 / (96.0 * comp) * 100.0)
+    m * 100
+}
+
+fn ora_text_size_xy(lib: OraLib, idx: i64, use_template: bool) -> (i64, i64) {
+    let height = ora_text_size_iu(lib, idx, use_template)
+    let r = if use_template { ora_resolve_font_idx(lib, idx) } else { idx }
+    if r <= 0 || r.to_u64() > lib.fonts.len() { return (height, height) }
+    let f = lib.fonts[r.to_u64() - 1]
+    if f.width == 0 { return (height, height) }
+    let fw = if f.width < 0 { -f.width } else { f.width }
+    let fh = if f.height < 0 { -f.height } else { f.height }
+    if (f.pitch_and_family & 3) != 1 {
+        let face = ora_lower(f.face)
+        let avg: f64 = 0.5
+        if face == "arial narrow" { avg = if f.bold { 803.0 / 2048.0 } else { 0.358 } }
+        let aspect = fw.to_f64() / (fh.to_f64() * avg)
+        let wmm = nearest((height.to_f64() / 10000.0) * aspect * 100.0)
+        return (wmm * 100, height)
+    }
+    let wmm = nearest(fw.to_f64() * 25.4 * 0.9 / 96.0 * 100.0)
+    (wmm * 100, height)
+}
+
+fn ora_text_baseline_offset(lib: OraLib, text_size_y: i64, idx: i64, use_template: bool) -> i64 {
+    let r = if use_template { ora_resolve_font_idx(lib, idx) } else { idx }
+    if r > 0 && r.to_u64() <= lib.fonts.len() {
+        let f = lib.fonts[r.to_u64() - 1]
+        let face = ora_lower(f.face)
+        if face == "arial narrow" {
+            return nearest(text_size_y.to_f64() * (if f.bold { 0.62 } else { 0.47 }))
+        }
+        if face == "verdana" { return nearest(text_size_y.to_f64() * 0.675) }
+    }
+    nearest(text_size_y.to_f64() * 8.0 / 21.0)
+}
+
+fn ora_font_sexpr(lib: OraLib, idx: i64, use_template: bool, color: i64 = 0) -> str {
+    let (sx, sy) = ora_text_size_xy(lib, idx, use_template)
+    let r = if use_template { ora_resolve_font_idx(lib, idx) } else { idx }
+    let face = ""
+    let bold = false
+    let italic = false
+    if r > 0 && r.to_u64() <= lib.fonts.len() {
+        let f = lib.fonts[r.to_u64() - 1]
+        face = f.face.clone()
+        bold = f.bold
+        italic = f.italic
+    }
+    let out = "(font"
+    if !face.is_empty() { out.push(" (face ${quoted(face)})") }
+    out.push(" (size ${ora_iu_mm(sy)} ${ora_iu_mm(sx)})")
+    if bold { out.push(" (bold yes)") }
+    if italic { out.push(" (italic yes)") }
+    let (has_c, c) = ora_color_rgb(color)
+    if has_c { out.push(" (color $c)") }
+    out.push(")")
+    move out
+}
+
+fn ora_orient_offset(orient: i64, w: i64, h: i64) -> kicad_plot.P {
+    match orient & 7 {
+        0 => pt(0, 0),
+        1 => pt(0, w),
+        2 => pt(w, h),
+        3 => pt(h, 0),
+        4 => pt(w, 0),
+        5 => pt(0, 0),
+        6 => pt(0, h),
+        _ => pt(h, w),
+    }
+}
+
+fn ora_orient_angle_mirror(orient: i64) -> (i64, str) {
+    match orient & 7 {
+        0 => (0, ""),
+        1 => (90, ""),
+        2 => (180, ""),
+        3 => (270, ""),
+        4 => (0, "y"),
+        5 => (90, "x"),
+        6 => (0, "x"),
+        _ => (270, "x"),
+    }
+}
+
+fn ora_orient_flips_xy(orient: i64) -> bool {
+    let m = orient & 7
+    m == 1 || m == 3 || m == 5 || m == 7
+}
+
+// Compute KiCad field angle & justify for SetEffectiveHorizJustify(LEFT) / SetEffectiveVertJustify(TOP)
+// given symbol orientation and field rotation.
+fn ora_effective_justify(orient: i64, field_vertical: bool) -> (str, str) {
+    // Symbol transform matrix (2x2 on canvas):
+    // orient 0: (1,0; 0,1)
+    // orient 1 (90 CCW): (0,1; -1,0)
+    // orient 2 (180): (-1,0; 0,-1)
+    // orient 3 (270): (0,-1; 1,0)
+    // orient 4 (mirror y): (-1,0; 0,1)
+    // orient 5 (90 + mirror x): (0,1; 1,0)
+    // orient 6 (mirror x): (1,0; 0,-1)
+    // orient 7 (270 + mirror x): (0,-1; -1,0)
+    let (a, b, c, d): (i64, i64, i64, i64) = match orient & 7 {
+        0 => (1, 0, 0, 1),
+        1 => (0, 1, -1, 0),
+        2 => (-1, 0, 0, -1),
+        3 => (0, -1, 1, 0),
+        4 => (-1, 0, 0, 1),
+        5 => (0, 1, 1, 0),
+        6 => (1, 0, 0, -1),
+        _ => (0, -1, -1, 0),
+    }
+    // For KiCad SetEffectiveHorizJustify(LEFT) & SetEffectiveVertJustify(TOP):
+    // When symbol is rotated 180 or mirrored, KiCad flips justify so rendered text stays left-top aligned.
+    // Let's compute how KiCad's Transform::MapAngles / GetEffectiveTextJustify maps (LEFT, TOP):
+    if !field_vertical {
+        let flip_h = match orient & 7 {
+            1 | 2 | 4 | 5 | 7 => true,
+            _ => false,
+        }
+        let flip_v = match orient & 7 {
+            1 | 2 | 6 | 7 => true,
+            _ => false,
+        }
+        let hj = if flip_h { "right" } else { "left" }
+        let vj = if flip_v { "bottom" } else { "top" }
+        return (hj, vj)
+    }
+    let flip_h = match orient & 7 {
+        1 | 2 | 3 | 5 | 6 => true,
+        _ => false,
+    }
+    let flip_v = match orient & 7 {
+        2 | 3 | 4 | 7 => true,
+        _ => false,
+    }
+    let hj = if flip_h { "right" } else { "left" }
+    let vj = if flip_v { "bottom" } else { "top" }
+    (hj, vj)
+}
+
+fn ora_pin_type_str(pt_code: u64) -> str {
+    match pt_code {
+        0 => "input",
+        1 => "bidirectional",
+        2 => "output",
+        3 => "open_collector",
+        4 => "passive",
+        5 => "tri_state",
+        6 => "open_emitter",
+        7 => "power_in",
+        _ => "passive",
+    }
+}
+
+fn ora_is_bookkeeping_prop(name: str) -> bool {
+    ora_ieq(name, "Part Reference") || ora_ieq(name, "Reference") || ora_ieq(name, "Name")
+        || ora_ieq(name, "Graphic") || ora_ieq(name, "Implementation")
+        || ora_ieq(name, "Implementation Type") || ora_ieq(name, "Source Library")
+        || ora_ieq(name, "Source Package") || ora_ieq(name, "Source Part")
+        || ora_ieq(name, "Power Pins Visible")
+}
+
+struct OraUnitInfo {
+    letter: str
+    sym_name: str
+    sym_variant: i64 // -1 = base, >= 0 = variant index
+    pin_numbers: Vec<str>
+    pin_num_visible: Vec<bool>
+    pin_ignore: Vec<bool>
+}
+
+struct OraLibEntry {
+    name: str
+    units: Vec<OraUnitInfo>
+    is_power: bool = false
+    power_net: str = ""
+    ref_prefix: str = "U"
+    footprint: str = ""
+    emitted: bool = false
+}
+
+fn ora_get_sym_def(syms: Map<str, OraSymDef>, name: str, variant: i64) -> (bool, OraSymDef) {
+    let empty = OraSymDef { type_id: 0, name: "", source_lib: "", color: 0, primitives: [], bbox: OraBBox {}, pins: [], props: Map.new() }
+    let opt = syms.lookup(name)
+    if opt is .Some(base) {
+        if variant < 0 { return (true, base) }
+        let vi = variant.to_u64()
+        if vi < base.variants.len() { return (true, base.variants[vi].clone()) }
+        return (true, base)
+    }
+    (false, move empty)
+}
+
+fn ora_sym_pin_index(sym: OraSymDef, pin: OraPinInst, fallback: u64) -> u64 {
+    if pin.pin_index == 0 { return fallback }
+    let pos = (if pin.pin_index < 0 { -pin.pin_index } else { pin.pin_index } - 1).to_u64()
+    for i in 0..sym.pins.len() {
+        if sym.pins[i].position == pos { return i }
+    }
+    pos
+}
+
+fn ora_pin_displacement(sym: OraSymDef, inst: OraPlacedInst, sequential: bool) -> (bool, i64) {
+    if sequential {
+        if inst.pins.len() != sym.pins.len() { return (false, 0) }
+    } else {
+        if inst.pins.len() > sym.pins.len() { return (false, 0) }
+    }
+    let bb = sym.bbox
+    let orient = (inst.rotation & 3) | (if inst.mirror { 4 } else { 0 })
+    let disp: i64 = 0
+    for i in 0..inst.pins.len() {
+        let spi = if sequential { i } else { ora_sym_pin_index(sym, inst.pins[i], i) }
+        if spi >= sym.pins.len() { return (false, 0) }
+        let p = ora_orient_transform(orient, bb.x2 - bb.x1, bb.y2 - bb.y1, inst.x, inst.y, sym.pins[spi].hotpt_x, sym.pins[spi].hotpt_y)
+        let dx = p.x - inst.pins[i].x
+        let dy = p.y - inst.pins[i].y
+        disp += (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy })
+    }
+    (true, disp)
+}
+
+fn ora_norm_path(p: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == '\\' { out.push_byte('/') }
+        else if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn ora_sym_pins_match(sym: OraSymDef, inst: OraPlacedInst) -> bool {
+    let (ok, d) = ora_pin_displacement(sym, inst, false)
+    if ok && d == 0 { return true }
+    let (oks, ds) = ora_pin_displacement(sym, inst, true)
+    oks && ds == 0
+}
+
+fn ora_pick_variant(syms: Map<str, OraSymDef>, inst: OraPlacedInst) -> (bool, str, i64) {
+    let opt = syms.lookup(inst.pkg_name)
+    if opt is .Some(base) {
+        if inst.pins.is_empty() || base.variants.is_empty() { return (true, inst.pkg_name.clone(), -1) }
+        let src_lib = inst.props.lookup("Source Library") ?? ""
+        if src_lib.is_empty() { src_lib = inst.source_library.clone() }
+        if !src_lib.is_empty() {
+            let skey = ora_norm_path(src_lib)
+            if ora_norm_path(base.source_lib) == skey && ora_sym_pins_match(base, inst) {
+                return (true, inst.pkg_name.clone(), -1)
+            }
+            for vi in 0..base.variants.len() {
+                if ora_norm_path(base.variants[vi].source_lib) == skey && ora_sym_pins_match(base.variants[vi], inst) {
+                    return (true, inst.pkg_name.clone(), vi.to_i64())
+                }
+            }
+        }
+        if ora_sym_pins_match(base, inst) { return (true, inst.pkg_name.clone(), -1) }
+        for vi in 0..base.variants.len() {
+            if ora_sym_pins_match(base.variants[vi], inst) {
+                return (true, inst.pkg_name.clone(), vi.to_i64())
+            }
+        }
+        return (true, inst.pkg_name.clone(), -1)
+    }
+    (false, "", -1)
+}
+
+fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut out: Vec<str>) {
+    let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, color, false)
+    if prim.kind == 0 {
+        for ch in prim.children {
+            ora_build_sym_prim_sexprs(lib, ch, color, ox + prim.x1, oy + prim.y1, mut out)
+        }
+        return
+    }
+    if prim.kind == 1 {
+        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        out.push("(rectangle (start ${ora_dbu_mm(prim.x1 + ox)} ${ora_dbu_mm(-(prim.y1 + oy))}) (end ${ora_dbu_mm(prim.x2 + ox)} ${ora_dbu_mm(-(prim.y2 + oy))}) $stroke (fill (type $fill)))")
+        return
+    }
+    if prim.kind == 2 {
+        out.push("(polyline (pts (xy ${ora_dbu_mm(prim.x1 + ox)} ${ora_dbu_mm(-(prim.y1 + oy))}) (xy ${ora_dbu_mm(prim.x2 + ox)} ${ora_dbu_mm(-(prim.y2 + oy))})) $stroke (fill (type none)))")
+        return
+    }
+    if prim.kind == 5 || prim.kind == 6 {
+        if prim.points.len() < 2 { return }
+        let pts = ""
+        for p in prim.points {
+            if !pts.is_empty() { pts.push(" ") }
+            pts.push("(xy ${ora_dbu_mm(p.x + ox)} ${ora_dbu_mm(-(p.y + oy))})")
+        }
+        let is_poly = prim.kind == 5
+        if is_poly {
+            let f = prim.points[0]
+            let l = prim.points[prim.points.len() - 1]
+            if f.x != l.x || f.y != l.y {
+                pts.push(" (xy ${ora_dbu_mm(f.x + ox)} ${ora_dbu_mm(-(f.y + oy))})")
+            }
+        }
+        let fill = if is_poly && prim.fill_style != 2 { ora_fill_str(prim.fill_style, prim.hatch_style) } else { "none" }
+        out.push("(polyline (pts $pts) $stroke (fill (type $fill)))")
+        return
+    }
+    if prim.kind == 4 {
+        let cx = (prim.x1 + prim.x2).to_f64() / 2.0 + ox.to_f64()
+        let cy = (prim.y1 + prim.y2).to_f64() / 2.0 + oy.to_f64()
+        let rx = std.f64.abs((prim.x2 - prim.x1).to_f64()) / 2.0
+        let ry = std.f64.abs((prim.y2 - prim.y1).to_f64()) / 2.0
+        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        if std.f64.abs(rx - ry) < 0.5 {
+            let cxiu = nearest(cx * 2540.0)
+            let cyiu = nearest(cy * 2540.0)
+            let riu = nearest(rx * 2540.0)
+            out.push("(circle (center ${ora_iu_mm(cxiu)} ${ora_iu_mm(-cyiu)}) (radius ${ora_iu_mm(riu)}) $stroke (fill (type $fill)))")
+        } else {
+            let pts = ""
+            for k in 0..33u64 {
+                let a = 2.0 * 3.14159265358979323846 * k.to_f64() / 32.0
+                let px = nearest((cx + rx * std.f64.cos(a)) * 2540.0)
+                let py = nearest((cy + ry * std.f64.sin(a)) * 2540.0)
+                if !pts.is_empty() { pts.push(" ") }
+                pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(-py)})")
+            }
+            out.push("(polyline (pts $pts) $stroke (fill (type $fill)))")
+        }
+        return
+    }
+    if prim.kind == 3 {
+        if prim.sx == prim.ex && prim.sy == prim.ey { return }
+        let cx = (prim.x1 + prim.x2).to_f64() / 2.0
+        let cy = (prim.y1 + prim.y2).to_f64() / 2.0
+        let rx = std.f64.abs((prim.x2 - prim.x1).to_f64()) / 2.0
+        let ry = std.f64.abs((prim.y2 - prim.y1).to_f64()) / 2.0
+        if rx == 0.0 { rx = 0.01 }
+        if ry == 0.0 { ry = 0.01 }
+        let a0 = std.f64.atan2((prim.sy.to_f64() - cy) / ry, (prim.sx.to_f64() - cx) / rx)
+        let a1 = std.f64.atan2((prim.ey.to_f64() - cy) / ry, (prim.ex.to_f64() - cx) / rx)
+        if a1 >= a0 { a1 -= 2.0 * 3.14159265358979323846 }
+        let steps_i = (std.f64.abs(a1 - a0) / (3.14159265358979323846 / 16.0)).to_i64()
+        let steps: u64 = if steps_i < 4 { 4 } else { steps_i.to_u64() }
+        let pts = ""
+        for k in 0..(steps + 1) {
+            let a = a0 + (a1 - a0) * k.to_f64() / steps.to_f64()
+            let px = nearest((cx + rx * std.f64.cos(a) + ox.to_f64()) * 2540.0)
+            let py = nearest((cy + ry * std.f64.sin(a) + oy.to_f64()) * 2540.0)
+            if !pts.is_empty() { pts.push(" ") }
+            pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(-py)})")
+        }
+        out.push("(polyline (pts $pts) $stroke (fill (type none)))")
+        return
+    }
+    if prim.kind == 7 {
+        if prim.points.len() >= 4 && (prim.points.len() - 1) % 3 == 0 {
+            let i: u64 = 0
+            while i + 3 < prim.points.len() {
+                let p0 = prim.points[i]; let p1 = prim.points[i + 1]; let p2 = prim.points[i + 2]; let p3 = prim.points[i + 3]
+                out.push("(bezier (pts (xy ${ora_dbu_mm(p0.x + ox)} ${ora_dbu_mm(-(p0.y + oy))}) (xy ${ora_dbu_mm(p1.x + ox)} ${ora_dbu_mm(-(p1.y + oy))}) (xy ${ora_dbu_mm(p2.x + ox)} ${ora_dbu_mm(-(p2.y + oy))}) (xy ${ora_dbu_mm(p3.x + ox)} ${ora_dbu_mm(-(p3.y + oy))})) $stroke (fill (type none)))")
+                i += 3
+            }
+        } else if prim.points.len() >= 2 {
+            let pts = ""
+            for p in prim.points {
+                if !pts.is_empty() { pts.push(" ") }
+                pts.push("(xy ${ora_dbu_mm(p.x + ox)} ${ora_dbu_mm(-(p.y + oy))})")
+            }
+            out.push("(polyline (pts $pts) $stroke (fill (type none)))")
+        }
+        return
+    }
+    if prim.kind == 8 {
+        let multiline = prim.text.contains("\n")
+        let has_box = prim.x1 != prim.x2 || prim.y1 != prim.y2
+        let tx = if has_box && !multiline { (prim.x1 + prim.x2) / 2 } else { prim.x1 }
+        let ty = if has_box { (prim.y1 + prim.y2) / 2 } else { prim.y1 }
+        let angle: i64 = 0
+        if prim.font_idx > 0 && prim.font_idx <= lib.fonts.len() {
+            let qt = nearest(lib.fonts[prim.font_idx - 1].escapement.to_f64() / 900.0)
+            let aqt = if qt < 0 { -qt } else { qt }
+            if aqt % 2 == 1 { angle = 900 }
+        }
+        let font = ora_font_sexpr(lib, prim.font_idx.to_i64(), false, color)
+        let just = if has_box && !multiline { "" }
+            else if has_box { " (justify left)" }
+            else { " (justify left top)" }
+        out.push("(text ${quoted(prim.text)} (at ${ora_dbu_mm(tx + ox)} ${ora_dbu_mm(-(ty + oy))} $angle) (effects $font$just))")
+    }
+}
+
+fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraLibEntry) -> kicad_sexpr.Tree fails { Broken } {
+    let sym_name = ora_fix_lib_id(entry.name)
+    let def_show_names = true
+    let def_show_nums = true
+    for u in entry.units {
+        let (ok, sdef) = ora_get_sym_def(syms, u.sym_name, u.sym_variant)
+        if ok && sdef.general_flags >= 0 {
+            def_show_nums = (sdef.general_flags & 4) == 0
+            def_show_names = (sdef.general_flags & 1) != 0
+            break
+        }
+    }
+    let show_names = def_show_names
+    let show_nums = def_show_nums
+    for u in entry.units {
+        let (ok, sdef) = ora_get_sym_def(syms, u.sym_name, u.sym_variant)
+        if !ok { continue }
+        for pi in 0..sdef.pins.len() {
+            let sp = sdef.pins[pi]
+            let pos = sp.position
+            for dp in sp.display_props {
+                if !ora_display_visible(dp) { continue }
+                if ora_ieq(dp.name, "Name") || ora_ieq(dp.name, "Pin Name") { show_names = true }
+                if pos >= u.pin_num_visible.len() || u.pin_num_visible[pos] {
+                    if ora_ieq(dp.name, "Number") || ora_ieq(dp.name, "Pin Number") { show_nums = true }
+                }
+            }
+        }
+    }
+
+    let out = "(symbol ${quoted(sym_name)}"
+    if entry.is_power { out.push(" (power)") }
+    if !show_nums { out.push(" (pin_numbers (hide yes))") }
+    if !show_names { out.push(" (pin_names (offset 0.254) (hide yes))") }
+    else { out.push(" (pin_names (offset 0.254))") }
+    out.push(" (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no)")
+
+    // Default field positions from first unit bbox
+    let bb = OraBBox {}
+    if !entry.units.is_empty() {
+        let (ok0, s0) = ora_get_sym_def(syms, entry.units[0].sym_name, entry.units[0].sym_variant)
+        if ok0 && s0.bbox.valid { bb = s0.bbox }
+    }
+    let top_y_iu = bb.y1 * ORA_IU_PER_DBU - 25400
+    if entry.is_power {
+        out.push(" (property \"Reference\" \"#PWR\" (at 0 ${ora_iu_mm(-top_y_iu)} 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
+        out.push(" (property \"Value\" ${quoted(entry.power_net)} (at 0 ${ora_iu_mm(-top_y_iu)} 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
+    } else {
+        out.push(" (property \"Reference\" ${quoted(entry.ref_prefix)} (at 0 ${ora_iu_mm(-top_y_iu)} 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
+        out.push(" (property \"Value\" ${quoted(sym_name)} (at 0 ${ora_iu_mm(-(top_y_iu - 25400))} 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
+    }
+    out.push(" (property \"Footprint\" \"\" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
+    out.push(" (property \"Datasheet\" \"\" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
+    out.push(" (property \"Description\" \"\" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
+
+    for ui in 0..entry.units.len() {
+        let u = entry.units[ui]
+        let unit_no = ui + 1
+        let (ok, sdef) = ora_get_sym_def(syms, u.sym_name, u.sym_variant)
+        if !ok { continue }
+        let items: Vec<str> = []
+        for p in sdef.primitives {
+            ora_build_sym_prim_sexprs(lib, p, sdef.color, 0, 0, mut items)
+        }
+        // Pins
+        let ubb = sdef.bbox
+        for pi in 0..sdef.pins.len() {
+            let sp = sdef.pins[pi]
+            let pos = sp.position
+            if pos < u.pin_ignore.len() && u.pin_ignore[pos] { continue }
+            let num = if pos < u.pin_numbers.len() { u.pin_numbers[pos].clone() } else { "${pi + 1}" }
+            let dx = sp.start_x - sp.hotpt_x
+            let dy = sp.start_y - sp.hotpt_y
+            let plen = nearest(std.f64.sqrt((dx * dx + dy * dy).to_f64())) * ORA_IU_PER_DBU
+            let hidden_pwr = plen == 0 && (sp.shape_bits & 0x80) != 0
+            if dx == 0 && dy == 0 {
+                let d_l = if sp.hotpt_x < ubb.x1 { ubb.x1 - sp.hotpt_x } else { sp.hotpt_x - ubb.x1 }
+                let d_r = if sp.hotpt_x < ubb.x2 { ubb.x2 - sp.hotpt_x } else { sp.hotpt_x - ubb.x2 }
+                let d_t = if sp.hotpt_y < ubb.y1 { ubb.y1 - sp.hotpt_y } else { sp.hotpt_y - ubb.y1 }
+                let d_b = if sp.hotpt_y < ubb.y2 { ubb.y2 - sp.hotpt_y } else { sp.hotpt_y - ubb.y2 }
+                if d_l <= d_r && d_l <= d_t && d_l <= d_b { dx = 1 }
+                else if d_r <= d_t && d_r <= d_b { dx = -1 }
+                else if d_t <= d_b { dy = 1 }
+                else { dy = -1 }
+            }
+            let pangle: i64 = if dx > 0 { 0 } else if dx < 0 { 180 } else if dy > 0 { 270 } else { 90 }
+            let is_clk = (sp.shape_bits & 2) != 0
+            let is_dot = (sp.shape_bits & 4) != 0
+            let pshape = if is_clk && is_dot { "inverted_clock" } else if is_clk { "clock" } else if is_dot { "inverted" } else { "line" }
+            let ptype = if entry.is_power { "power_in" } else { ora_pin_type_str(sp.port_type) }
+            let phide = entry.is_power || hidden_pwr
+
+            let pname = if entry.is_power { entry.power_net.clone() }
+                else if !sp.name.is_empty() && !sp.name.starts_with("$$PIN") { sp.name.clone() }
+                else if def_show_names && !def_show_nums { num.clone() }
+                else { "" }
+            let name_vis = def_show_names
+            let num_vis = pos >= u.pin_num_visible.len() || u.pin_num_visible[pos]
+            let name_font = lib.pin_name_font
+            let num_font = lib.pin_number_font
+            let has_num_dp = false
+            for dp in sp.display_props {
+                if ora_ieq(dp.name, "Name") || ora_ieq(dp.name, "Pin Name") {
+                    name_vis = ora_display_visible(dp)
+                    if dp.font_idx > 0 { name_font = dp.font_idx.to_i64() }
+                } else if ora_ieq(dp.name, "Number") || ora_ieq(dp.name, "Pin Number") {
+                    has_num_dp = true
+                    num_vis = num_vis && ora_display_visible(dp)
+                    if dp.font_idx > 0 { num_font = dp.font_idx.to_i64() }
+                }
+            }
+            if !has_num_dp { num_vis = num_vis && def_show_nums }
+
+            let name_sz: i64 = if name_vis && !pname.is_empty() {
+                let rf = ora_resolve_font_idx(lib, name_font)
+                if rf > 0 && rf.to_u64() <= lib.fonts.len() { ora_text_size_iu(lib, name_font, true) } else { 17800 }
+            } else { 0 }
+            let num_sz: i64 = if num_vis && !num.is_empty() {
+                let rf = ora_resolve_font_idx(lib, num_font)
+                if rf > 0 && rf.to_u64() <= lib.fonts.len() { ora_text_size_iu(lib, num_font, true) } else { 17800 }
+            } else { 0 }
+
+            let hide_s = if phide { " (hide yes)" } else { "" }
+            let pstr = "(pin $ptype $pshape (at ${ora_dbu_mm(sp.hotpt_x)} ${ora_dbu_mm(-sp.hotpt_y)} $pangle) (length ${ora_iu_mm(plen)})$hide_s (name ${quoted(ora_pin_name_markup(pname))} (effects (font (size ${ora_iu_mm(name_sz)} ${ora_iu_mm(name_sz)})))) (number ${quoted(num)} (effects (font (size ${ora_iu_mm(num_sz)} ${ora_iu_mm(num_sz)})))))"
+            items.push(move pstr)
+
+            // Input wedge triangle
+            if !entry.is_power && plen > 0 && sp.port_type == 0 {
+                let ux: i64 = if dx > 0 { 1 } else if dx < 0 { -1 } else { 0 }
+                let uy: i64 = if dy > 0 { 1 } else if dy < 0 { -1 } else { 0 }
+                let nx = -uy
+                let ny = ux
+                let ax = sp.start_x * ORA_IU_PER_DBU
+                let ay = sp.start_y * ORA_IU_PER_DBU
+                let bx = ax - ux * 4 * ORA_IU_PER_DBU
+                let by = ay - uy * 4 * ORA_IU_PER_DBU
+                let hw_x = nx * 3 * ORA_IU_PER_DBU
+                let hw_y = ny * 3 * ORA_IU_PER_DBU
+                items.push("(polyline (pts (xy ${ora_iu_mm(ax)} ${ora_iu_mm(-ay)}) (xy ${ora_iu_mm(bx + hw_x)} ${ora_iu_mm(-(by + hw_y))}) (xy ${ora_iu_mm(bx - hw_x)} ${ora_iu_mm(-(by - hw_y))}) (xy ${ora_iu_mm(ax)} ${ora_iu_mm(-ay)})) (stroke (width 0) (type solid)) (fill (type outline)))")
+            }
+        }
+        if !items.is_empty() {
+            out.push(" (symbol ${quoted("${sym_name}_${unit_no}_0")}")
+            for it in items { out.push(" $it") }
+            out.push(")")
+        }
+    }
+    out.push(")")
+    kicad_sexpr.tree(out) catch { _ => fail broken("") }
+}
