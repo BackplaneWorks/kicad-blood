@@ -88,11 +88,29 @@ fn verdict(found: &HashMap<String, Found>) -> String {
     }
 }
 
+// VerifyPlan compares nanometres. The plan or the raw board polygon can
+// repeat the starting vertex, whereas the engine stores an open point list.
+fn same_ring(plan: &[[f64; 2]], zone: &[[f64; 2]]) -> bool {
+    fn nm(p: &[f64; 2]) -> [f64; 2] {
+        p.map(|x| (x * 1_000_000.).round())
+    }
+    fn vertices(ring: &[[f64; 2]]) -> &[[f64; 2]] {
+        if ring.len() > 1 && nm(&ring[0]) == nm(&ring[ring.len() - 1]) {
+            &ring[..ring.len() - 1]
+        } else {
+            ring
+        }
+    }
+    vertices(plan).iter().map(nm).eq(vertices(zone).iter().map(nm))
+}
+
 // Names survive net and layer changes. A renamed zone can still be
 // recognized by its outline, including any holes.
 fn matches_plane(p: &crate::plan::Plane, net: &str, name: &str, zone: &crate::engine::ZoneLine) -> bool {
     p.net == net && zone.layers.contains(&p.layer)
-        && (name.strip_prefix("plan:") == Some(p.id.as_str()) || zone.outline == p.outline)
+        && ((!p.id.is_empty() && name.strip_prefix("plan:") == Some(p.id.as_str()))
+            || (!p.outline.is_empty() && p.outline.len() == zone.outline.len()
+                && p.outline.iter().zip(&zone.outline).all(|(a, b)| same_ring(a, b))))
 }
 
 /// RoutePlan names each new zone "plan:<plane id>". A zone remains present
@@ -313,6 +331,27 @@ mod tests {
     }
 
     #[test]
+    fn renamed_plane_matches_closed_rings_at_board_precision() {
+        let mut plan = crate::plan::Plan::parse(crate::plan::tests::SAMPLE).unwrap();
+        let p = &mut plan.planes[0];
+        p.outline.push(vec![[2., 2.], [4., 2.], [4., 4.]]);
+        let mut zone = crate::engine::ZoneLine {
+            id: 1, priority: 0, layers: vec![p.layer.clone()], outline: p.outline.clone(),
+            rule: false, filled: false,
+        };
+        for ring in &mut p.outline {
+            ring.push(ring[0]);
+        }
+        p.outline[0][0][0] -= 0.0000004;
+        zone.outline[1][1][0] += 0.0000004;
+        assert!(super::matches_plane(p, &p.net, "renamed", &zone));
+        zone.outline[1][1][0] += 0.0000002;
+        assert!(!super::matches_plane(p, &p.net, "renamed", &zone));
+        zone.outline.pop();
+        assert!(!super::matches_plane(p, &p.net, "renamed", &zone));
+    }
+
+    #[test]
     #[ignore = "requires Blood and a board with a RoutePlan zone"]
     fn live_plan_zone_prevents_duplicate_pour() {
         let board = std::path::PathBuf::from(std::env::var_os("PLAN_BOARD").unwrap());
@@ -326,6 +365,12 @@ mod tests {
         assert!(plan.to_route_on(&picked, |p| present.contains(&p.id)).unwrap_err().contains("already"));
         renamed.id = "other-name".into();
         plan.planes = vec![renamed];
+        assert!(super::poured_planes(&mut doc, &plan).unwrap().contains("other-name"));
+        for ring in &mut plan.planes[0].outline {
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+        }
         assert!(super::poured_planes(&mut doc, &plan).unwrap().contains("other-name"));
         plan.planes[0].outline[0][0][0] += 1.;
         assert!(!super::poured_planes(&mut doc, &plan).unwrap().contains("other-name"));
