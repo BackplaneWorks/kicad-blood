@@ -771,12 +771,18 @@ pub fn scan_library_str(nickname: &str, path: &Path, text: &str) -> Vec<SymbolSu
         let mut from = i;
         for _ in 0..8 {
             let Some(&base) = names.get(&out[from].extends).filter(|_| !out[from].extends.is_empty()) else { break };
+            if base == i {
+                break;
+            }
             from = base;
-        }
-        if from != i {
             let base = out[from].clone();
             let s = &mut out[i];
             (s.pin_count, s.unit_count, s.is_power) = (base.pin_count, base.unit_count, s.is_power || base.is_power);
+            for (own, its) in [(&mut s.footprint, base.footprint), (&mut s.datasheet, base.datasheet), (&mut s.description, base.description), (&mut s.keywords, base.keywords)] {
+                if own.is_empty() {
+                    *own = its;
+                }
+            }
             if s.filters.is_empty() {
                 s.filters = base.filters;
             }
@@ -1834,8 +1840,8 @@ mod tests {
         let lib = root.join("symbols/Port.kicad_symdir");
         std::fs::create_dir_all(&lib).unwrap();
         let file = |name: &str, body: &str| std::fs::write(lib.join(name), format!("(kicad_symbol_lib (version 20251024) {body})\n")).unwrap();
-        file("Base.kicad_sym", r#"(symbol "Base" (property "Reference" "U") (property "Description" "±12 V, 120 Ω") (symbol "Base_1_1" (pin input line (at 0 0 0) (length 2.54) (name "A") (number "1"))))"#);
-        file("Mid.kicad_sym", r#"(symbol "Mid" (extends "Base") (property "Value" "Mid"))"#);
+        file("Base.kicad_sym", r#"(symbol "Base" (property "Reference" "U") (property "Footprint" "P:SO-8") (property "Description" "±12 V, 120 Ω") (symbol "Base_1_1" (pin input line (at 0 0 0) (length 2.54) (name "A") (number "1"))))"#);
+        file("Mid.kicad_sym", r#"(symbol "Mid" (extends "Base") (property "Value" "Mid") (property "Footprint" "") (property "Description" "Middle"))"#);
         // Named otherwise than its symbol, as one of KiCad's is.
         file("top.kicad_sym", r#"(symbol "TOP" (extends "Mid") (property "Value" "TOP"))"#);
         file("Loop.kicad_sym", r#"(symbol "Loop" (extends "Loop"))"#);
@@ -1846,6 +1852,7 @@ mod tests {
         assert_eq!(all.len(), 4);
         let top = all.iter().find(|s| s.lib_id == "Port:TOP").unwrap();
         assert_eq!((top.pin_count, &top.source_file), (1, &lib));
+        assert_eq!((top.footprint.as_str(), top.description.as_str()), ("P:SO-8", "Middle"), "what is left empty is as in the base");
         assert_eq!(all.iter().find(|s| s.name == "Base").unwrap().description, "±12 V, 120 Ω");
         assert_eq!(extract_preview_geometry(&lib, "TOP", 1).unwrap().pins.len(), 1);
         assert_eq!(read_library(&lib, "TOP").unwrap().all("symbol").map(|s| s.arg(0)).collect::<Vec<_>>(), ["TOP", "Mid", "Base"]);
