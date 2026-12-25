@@ -728,7 +728,61 @@ priv fn jf(v: std.json.Value, k: str, fallback: f64) -> f64 {
     if v.get_view(k) is .Some(x) { x.as_f64() ?? fallback } else { fallback }
 }
 
-priv struct AsmBox { id: str, min_x: f64, min_y: f64, max_x: f64, max_y: f64 }
+priv struct AsmBox { id: str, min_x: f64, min_y: f64, max_x: f64, max_y: f64, has_z: bool = false, min_z: f64 = 0.0, max_z: f64 = 0.0 }
+
+priv fn asm_box_clearance(a: AsmBox, b: AsmBox) -> f64 {
+    let gx = std.f64.max(a.min_x - b.max_x, b.min_x - a.max_x)
+    let gy = std.f64.max(a.min_y - b.max_y, b.min_y - a.max_y)
+    if a.has_z && b.has_z {
+        let gz = std.f64.max(a.min_z - b.max_z, b.min_z - a.max_z)
+        if gx <= 0.0 && gy <= 0.0 && gz <= 0.0 {
+            return std.f64.max(std.f64.max(gx, gy), gz)
+        }
+        let dx = if gx > 0.0 { gx } else { 0.0 }
+        let dy = if gy > 0.0 { gy } else { 0.0 }
+        let dz = if gz > 0.0 { gz } else { 0.0 }
+        return std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+    if gx <= 0.0 && gy <= 0.0 { return std.f64.max(gx, gy) }
+    let dx = if gx > 0.0 { gx } else { 0.0 }
+    let dy = if gy > 0.0 { gy } else { 0.0 }
+    std.f64.hypot(dx, dy)
+}
+
+priv fn asm_mate_clearances(parsed: std.json.Value, boxes: [AsmBox]) -> Map<(u64, u64), f64> {
+    let limits: Map<(u64, u64), f64> = Map.new()
+    if !parsed.is_object() { return limits }
+    let .Some(mates) = parsed.get_view("mates") else { return limits }
+    if !mates.is_array() { return limits }
+    for m_idx in 0..mates.len() {
+        let .Some(mt) = mates.at_view(m_idx) else { continue }
+        let clr = jf(mt, "clearance_mm", 0.0)
+        if clr <= 0.0 || !std.f64.is_finite(clr) { continue }
+        let a_id = js(mt, "first_instance")
+        if a_id.is_empty() { a_id = js(mt, "fixed_instance") }
+        let b_id = js(mt, "second_instance")
+        if b_id.is_empty() { b_id = js(mt, "moving_instance") }
+        if a_id.is_empty() || b_id.is_empty() { continue }
+        let a_pre = "$a_id/"
+        let b_pre = "$b_id/"
+        let first: Vec<u64> = []
+        let second: Vec<u64> = []
+        for i in 0..boxes.len() {
+            let id = boxes[i].id
+            if id == a_id || id.starts_with(a_pre) { first.push(i) }
+            if id == b_id || id.starts_with(b_pre) { second.push(i) }
+        }
+        for i in first {
+            for j in second {
+                if i == j { continue }
+                let key = (std.num.min(i, j), std.num.max(i, j))
+                let prior = limits.lookup(key) ?? 0.0
+                if clr > prior { limits.insert(key, clr) }
+            }
+        }
+    }
+    limits
+}
 
 priv fn board_edge_box_mm(bpath: str) -> Option<(f64, f64, f64, f64)> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(bpath) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
@@ -970,13 +1024,18 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                             if id.is_empty() { id = "inst-$i" }
                             let ox = jf(el, "x_mm", 0.0)
                             let oy = jf(el, "y_mm", 0.0)
+                            let oz = jf(el, "z_mm", 0.0)
                             if el.get_view("bbox") is .Some(bb) {
+                                let has_z = bb.get_view("min_z").is_some() || bb.get_view("max_z").is_some()
                                 boxes.push(AsmBox {
                                     id,
                                     min_x: ox + jf(bb, "min_x", 0.0),
                                     min_y: oy + jf(bb, "min_y", 0.0),
                                     max_x: ox + jf(bb, "max_x", 0.0),
-                                    max_y: oy + jf(bb, "max_y", 0.0)
+                                    max_y: oy + jf(bb, "max_y", 0.0),
+                                    has_z,
+                                    min_z: oz + jf(bb, "min_z", 0.0),
+                                    max_z: oz + jf(bb, "max_z", 0.0),
                                 })
                             } else {
                                 let bp = js(el, "board_path")
@@ -991,6 +1050,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                     }
                 }
             }
+            let limits = asm_mate_clearances(parsed, boxes.view_of())
             let cols: Vec<AsmCollision> = []
             let jout = "["
             let first = true
@@ -998,10 +1058,9 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                 for j in i + 1..boxes.len() {
                     let a = boxes[i]
                     let b = boxes[j]
-                    let gap_x = std.f64.max(a.min_x - b.max_x, b.min_x - a.max_x)
-                    let gap_y = std.f64.max(a.min_y - b.max_y, b.min_y - a.max_y)
-                    let clr = std.f64.max(gap_x, gap_y)
-                    if clr < 0.0 {
+                    let clr = asm_box_clearance(a, b)
+                    let required = limits.lookup((i, j)) ?? 0.0
+                    if clr < 0.0 || (required > 0.0 && clr <= required + 1e-6) {
                         cols.push(AsmCollision { first: a.id.clone(), second: b.id.clone(), clearance_mm: clr })
                         if !first { jout.push(",") }
                         first = false
@@ -1476,4 +1535,25 @@ priv fn apply_mates(m: std.json.Value) -> std.json.Value fails { Failed } {
         rows.push(asm_with(el, "transform", move tr))
     }
     asm_with(m, "instances", .List { items: move rows.items })
+}
+
+test "CheckAssemblyCollisions mate.clearance_mm across nested descendant IDs and 3D Z" {
+    let manifest = r#"{"version":1,"mates":[
+        {"id":"m1","first_instance":"rig","second_instance":"deck","clearance_mm":3.0},
+        {"id":"m2","first_instance":"rig","second_instance":"far","clearance_mm":10.0}
+    ]}"#
+    let parsed = std.json.Value.parse(manifest)?
+    let boxes: Vec<AsmBox> = [
+        AsmBox { id: "rig/base", min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0, has_z: true, min_z: 0.0, max_z: 2.0 },
+        AsmBox { id: "deck/top", min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0, has_z: true, min_z: 5.0, max_z: 7.0 },
+        AsmBox { id: "far", min_x: 30.0, min_y: 0.0, max_x: 40.0, max_y: 10.0, has_z: true, min_z: 0.0, max_z: 2.0 },
+    ]
+    let limits = asm_mate_clearances(parsed, boxes.view_of())
+    assert (limits.lookup((0, 1)) ?? 0.0) == 3.0
+    assert (limits.lookup((0, 2)) ?? 0.0) == 10.0
+    assert (limits.lookup((1, 2)) ?? 0.0) == 0.0
+    let c01 = asm_box_clearance(boxes[0], boxes[1])
+    let c02 = asm_box_clearance(boxes[0], boxes[2])
+    assert c01 == 3.0 && c01 <= (limits.lookup((0, 1)) ?? 0.0) + 1e-6
+    assert c02 == 20.0 && c02 > (limits.lookup((0, 2)) ?? 0.0) + 1e-6
 }
