@@ -138,7 +138,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("tool.tune_pair", "Tune Differential Pair Length", "Tool", "8"),
         CommandEntry::new("tool.tune_skew", "Tune Differential Pair Skew", "Tool", "9"),
         CommandEntry::new("tool.via", "Place Via", "Tool", "Ctrl+Shift+X"),
-        CommandEntry::new("tool.zone", "Add Filled Copper Zone", "Tool", "Shift+Z"),
+        CommandEntry::new("tool.zone", "Add Filled Zone", "Tool", "Shift+Z"),
         CommandEntry::new("tool.rule_area", "Add Rule Area (Keepout)", "Tool", "Ctrl+Shift+K"),
         CommandEntry::new("tool.fill_zones", "Fill All Zones", "Tool", "B"),
         CommandEntry::new("tool.graphic", "Draw Line / Rectangle / Circle / Arc / Polygon", "Tool", "Ctrl+Shift+L"),

@@ -1,6 +1,7 @@
 //! Edits that rewrite whole items: flip, duplicate, drag, zones, graphics, text and properties.
 //! Each becomes one Blood transaction, so one undo. The rules follow KiCad's `Flip` methods.
 use super::*;
+use crate::editors::text_style;
 use crate::editors::{
     library::uuid,
     sexpr::{Sexpr, atom, list, num, quote},
@@ -92,7 +93,7 @@ fn update_render_cache_angle(rc: &mut Sexpr, f: impl Fn(f64) -> f64) {
 
 /// Whether KiCad would auto-flip a footprint text by 180° to keep it upright at `angle`.
 fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
-    if n.flag("unlocked") {
+    if text_style::is_free(n) {
         return false;
     }
     let mut a = angle.rem_euclid(360.);
@@ -107,7 +108,7 @@ fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
 pub(super) fn settle_texts(fp: &mut Sexpr) {
     for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
         let angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
-        if c.flag("unlocked") || angle < 180. {
+        if text_style::is_free(c) || angle < 180. {
             continue;
         }
         map_angle(c, |_| angle - 180.);
@@ -678,12 +679,26 @@ fn text(layer: &str, at: XY, text: &str, height: f64, pen: Option<f64>) -> R<Sex
         [quote(text), list("at", [num(x), num(y), num(0.)]), list("layer", [quote(layer)]), fresh(), effects],
     ))
 }
+/// Whether a zone is one of copper, and not of silkscreen or the like, or a rule area.
+pub(super) fn is_poured(zone: &Sexpr) -> bool {
+    zone.get("keepout").is_none() && zone.get("layer").or(zone.get("layers")).is_some_and(|l| l.items()[1..].iter().any(|l| l.text().ends_with(".Cu")))
+}
+/// What only copper has goes when a zone is on other layers.
+pub(super) fn without_net(zone: &mut Sexpr) {
+    if zone.get("keepout").is_none() && !is_poured(zone) {
+        zone.items_mut().retain(|c| !matches!(c.key(), "net" | "net_name"));
+    }
+}
 pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
     if outline.len() < 3 {
         return Err("A zone needs three corners".into());
     }
+    let copper = layer.ends_with(".Cu");
+    if spec.keepout.is_none() && spec.layers.iter().any(|l| l.ends_with(".Cu") != copper) {
+        return Err("A zone is on copper layers or on others, not on both".into());
+    }
     let mut n = vec![];
-    if !spec.net.is_empty() && spec.keepout.is_none() {
+    if !spec.net.is_empty() && spec.keepout.is_none() && copper {
         n.push(list("net", [quote(&spec.net)]));
     }
     let mut layers = vec![layer.to_string()];
@@ -863,9 +878,6 @@ impl Doc {
             Edit::Zone { layer, points, spec } if board => {
                 self.known_layer(layer)?;
                 spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
-                if spec.keepout.is_none() && !layer.ends_with(".Cu") {
-                    return Err("Choose a copper layer for the zone".into());
-                }
                 batch.put.push(zone(layer, points, spec)?);
             }
             Edit::Graphic { layer, width, shape } if board => {
@@ -1231,7 +1243,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
+        if plates::words::set(n, key, value, self.file_version().unwrap_or(0))? || plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? || teardrops::set(n, key, value)? || kind == "via" && padstack::set(n, key, value, &self.copper_names(), self.file_version()? >= via_spans::BURIED_SINCE)? {
             return Ok(());
         }
         match key {
@@ -1263,7 +1275,7 @@ impl Doc {
             "Layer" if part => return Err("Flip the footprint to change its side".into()),
             "Layer" => {
                 self.known_layer(value)?;
-                if matches!(kind.as_str(), "segment" | "arc" | "zone") && !value.ends_with(".Cu") && n.get("keepout").is_none() {
+                if matches!(kind.as_str(), "segment" | "arc") && !value.ends_with(".Cu") {
                     return Err(format!("{value} is not copper"));
                 }
                 if exposed::is_open(n) && value.ends_with(".Cu") {
@@ -1272,7 +1284,12 @@ impl Doc {
                     return Ok(());
                 }
                 n.items_mut().retain(|c| c.key() != "layers");
-                n.set(list("layer", [quote(value)]));
+                // Whether it is cut out of a block stands behind the layer's name.
+                let cut = n.get("layer").filter(|l| l.flag("knockout")).map(|_| atom("knockout"));
+                n.set(list("layer", std::iter::once(quote(value)).chain(cut)));
+                if kind == "zone" {
+                    without_net(n);
+                }
                 if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
                     t.set(list("layer", [quote(value)]));
                 }
@@ -1286,6 +1303,7 @@ impl Doc {
                 };
                 exposed::lay(n, &copper, open, margin);
             }
+            "Net" if kind == "zone" && !is_poured(n) => return Err("Only a zone on copper has a net".into()),
             "Net" => {
                 if kind != "zone" {
                     self.named_nets()?;
@@ -1326,13 +1344,9 @@ impl Doc {
                 n.items_mut()[1] = quote(value);
                 n.items_mut().retain(|c| c.key() != "render_cache");
             }
-            "Text height" => {
-                let v = positive(value)?;
-                n.get_mut("effects").and_then(|e| e.get_mut("font")).ok_or("This text has no font")?.set(list("size", [num(v), num(v)]));
-                n.items_mut().retain(|c| c.key() != "render_cache");
-            }
             "Locked" => {
-                n.items_mut().retain(|c| c.key() != "locked" && c.text() != "locked");
+                // Its words may read the same.
+                n.items_mut().retain(|c| c.key() != "locked" && !matches!(c, Sexpr::Atom(a) if a == "locked"));
                 let on = yes(value)?;
                 if on && kind == "via" {
                     pads::put(n, &padstack::VIA, "locked", Some(list("locked", [atom("yes")])));
@@ -1436,7 +1450,7 @@ impl Doc {
                 }
             }
         }
-        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && n.get("keepout").is_none() {
+        if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && is_poured(n) {
             add("Net", of(n, "net").unwrap_or_default());
         }
         if let Some(d) = dimensions::Dimension::read(n) {
@@ -1457,16 +1471,15 @@ impl Doc {
                     add(&key, value);
                 }
             }
-            "gr_text" => {
-                add("Text", n.arg(0));
-                if let Some(h) = n.at(&["effects", "font", "size"]) {
-                    add("Text height", h.arg(0));
-                }
-            }
+            "gr_text" => add("Text", n.arg(0)),
             "zone" => {
                 add("Zone name", of(n, "name").unwrap_or_default());
-                add("Priority", of(n, "priority").unwrap_or("0".into()));
-                if n.get("keepout").is_none() {
+                if n.get("keepout").is_none() && !is_poured(n) {
+                    add("Minimum width", of(n, "min_thickness").unwrap_or_default());
+                } else {
+                    add("Priority", of(n, "priority").unwrap_or("0".into()));
+                }
+                if is_poured(n) {
                     let pads = n.get("connect_pads");
                     add("Clearance", pads.and_then(|c| of(c, "clearance")).unwrap_or("0".into()));
                     add("Minimum width", of(n, "min_thickness").unwrap_or_default());
@@ -1489,6 +1502,9 @@ impl Doc {
                 }
             }
             _ => {}
+        }
+        for (key, value) in plates::words::properties(n, self.file_version().unwrap_or(0)) {
+            add(&key, value);
         }
         add("Locked", if n.flag("locked") { "yes" } else { "no" }.into());
         out

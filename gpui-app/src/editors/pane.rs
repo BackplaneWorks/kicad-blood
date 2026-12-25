@@ -3153,7 +3153,6 @@ impl KicadBloodPane {
         if command == Command::Cancel {
             sheet.children.clear();
         }
-        let sheet_copper: Vec<String> = sheet.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
         let net = match sheet.tools.selection.first().copied().filter(|_| command == Zone) {
             Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()),
             None => None,
@@ -3216,10 +3215,7 @@ impl KicadBloodPane {
                 tools.set_mode(Mode::Zone);
             }
             Zone | RuleArea => {
-                // A zone is copper, on the net of what is selected unless told otherwise.
-                if !sheet_copper.contains(&tools.layer) {
-                    tools.layer = sheet_copper.first().cloned().unwrap_or_else(|| FRONT.into());
-                }
+                // On the active layer, whatever it is. On copper it takes the net of what is selected.
                 tools.zone.layers.retain(|l| *l != tools.layer);
                 if command == Zone {
                     tools.zone.net = net.unwrap_or_else(|| std::mem::take(&mut tools.zone.net));

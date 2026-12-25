@@ -329,6 +329,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if !board => vec![],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
+        Mode::Zone if !tools.layer.ends_with(".Cu") => vec![MinWidth, Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
         _ => vec![],
     };
@@ -462,7 +463,7 @@ pub fn render(
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [
-            (false, Icon::Zone, "Copper zone: joins a net"),
+            (false, Icon::Zone, "Zone: filled, and on copper joined to a net"),
             (true, Icon::Keepout, "Rule area: keeps things out"),
         ];
         let kinds = kinds.map(|(area, image, tip)| {
@@ -505,11 +506,15 @@ pub fn render(
         );
     }
     if *tools.mode() == Mode::Zone {
-        if tools.zone.keepout.is_none() {
+        if tools.zone.keepout.is_none() && tools.layer.ends_with(".Cu") {
             bar = bar.child(check(Solid, Solid.label().into(), "Join pads without thermal spokes".into(), None));
         }
         bar = bar.child(rule()).child(div().text_color(t.dim()).child("Layers"));
-        bar = bar.children(layers.iter().filter(|l| l.copper).map(|l| {
+        // All of copper; of the many others only this one, its like on the other side and what is ticked.
+        let copper = tools.layer.ends_with(".Cu");
+        let side = |l: &str| l.split_once('.').filter(|p| matches!(p.0, "F" | "B")).map(|p| p.1.to_owned());
+        let like = |l: &str| l == tools.layer || side(l).is_some_and(|s| side(&tools.layer) == Some(s)) || tools.zone.layers.iter().any(|t| t == l);
+        bar = bar.children(layers.iter().filter(|l| l.copper == copper && (copper || like(&l.name))).map(|l| {
             let tip = format!("Cover {}", l.name);
             check(Also(l.name.clone()), l.name.clone().into(), tip, Some(swatch(&l.name)))
         }));

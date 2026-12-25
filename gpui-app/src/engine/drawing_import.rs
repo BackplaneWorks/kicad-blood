@@ -11,7 +11,7 @@ use std::path::Path;
 #[path = "drawing_dxf.rs"]
 mod dxf;
 #[path = "drawing_svg.rs"]
-mod svg;
+pub(super) mod svg;
 
 type R<T> = Result<T, String>;
 

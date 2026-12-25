@@ -1,5 +1,5 @@
 //! Zones made one, cut in pieces and copied, by KiCad's rules.
-use super::board_edits::{Batch, shift};
+use super::board_edits::{Batch, shift, without_net};
 use super::figures::{ZoneLine, pts};
 use super::*;
 use crate::editors::sexpr::{Sexpr, list, quote};
@@ -323,14 +323,12 @@ impl Doc {
         }
         if let Some(layer) = layer {
             self.known_layer(layer)?;
-            if n.get("keepout").is_none() && !layer.ends_with(".Cu") {
-                return Err("Choose a copper layer for the zone".into());
-            }
             let items = n.items_mut();
             let at = items.iter().position(|c| matches!(c.key(), "layer" | "layers")).ok_or("The zone has no layer")?;
             items[at] = list("layer", [quote(layer)]);
             // These say how it is hatched on the layers it had.
             items.retain(|c| c.key() != "property");
+            without_net(&mut n);
         }
         if let Some(name) = n.get("name").map(|c| c.arg(0)) {
             let mut taken = vec![];
