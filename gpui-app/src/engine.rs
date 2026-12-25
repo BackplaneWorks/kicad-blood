@@ -242,6 +242,7 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub use blood::preview;
 pub(crate) use blood::pictures::LibraryPictures;
@@ -254,6 +255,10 @@ type Properties = Vec<(String, String, bool)>;
 /// Mutations require a unique borrow. Each actor has its own undo stack.
 pub struct Document {
     path: PathBuf,
+    /// Where it is now, for all of its views.
+    place: Arc<Mutex<PathBuf>>,
+    /// Had other views, whose last changes it may not have read yet, though they are gone.
+    shared: bool,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
     /// The file as it was before it was read, or as it was written here.
@@ -268,6 +273,7 @@ pub struct Document {
 // A group's revision changes every time it crosses stacks. Toggling its
 // identity tracks differences from disk even when a dependent edit is
 // taken back out of order and a newer edit by the same actor survives.
+#[derive(Clone)]
 struct SavePoint {
     observed: u64,
     changed: std::collections::HashSet<u64>,
@@ -433,6 +439,10 @@ trait Session {
     fn take_redrawn(&mut self) -> bool {
         false
     }
+    /// Another view of the same document, read as it is now.
+    fn beside(&self) -> Result<Box<dyn Session + Send>, String>;
+    /// How many views there are of it.
+    fn views(&self) -> usize;
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
@@ -524,12 +534,43 @@ impl Document {
         Ok(Self {
             stamp,
             path: path.to_owned(),
+            place: Arc::new(Mutex::new(path.to_owned())),
+            shared: false,
             saved: SavePoint::at(engine.revision()),
             engine,
             news: vec![],
             displaced: vec![],
             steps: Default::default(),
         })
+    }
+    /// Another view of the same document: with a drawing, and a copy of the sheet, of its own. What is
+    /// changed, undone or saved in one is so in all of them, once they have caught up.
+    pub fn beside(&mut self) -> Result<Self, String> {
+        let _turn = self.turn()?;
+        let engine = self.engine.beside()?;
+        self.shared = true;
+        Ok(Self {
+            stamp: self.stamp,
+            path: self.path.clone(),
+            place: self.place.clone(),
+            shared: true,
+            saved: self.saved.clone(),
+            engine,
+            news: vec![],
+            displaced: vec![],
+            steps: self.steps.clone(),
+        })
+    }
+    /// Whether it is a view of the same open document.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.engine.handle() == other.engine.handle()
+    }
+    /// It may have been saved under another name in another view.
+    fn follow_name(&mut self) {
+        let place = self.place.lock().unwrap_or_else(|e| e.into_inner());
+        if *place != self.path {
+            self.path = place.clone();
+        }
     }
     /// Whether the person has something to undo, and to redo.
     pub fn steps(&self) -> (bool, bool) {
@@ -634,6 +675,7 @@ impl Document {
     /// the answer to one call matters to the next.
     pub fn turn(&mut self) -> Result<agents::Turn, String> {
         let turn = agents::person();
+        self.follow_name();
         if self.behind()? {
             let from = self.engine.revision();
             self.engine.refresh()?;
@@ -671,6 +713,7 @@ impl Document {
         self.engine.reader()
     }
     pub fn install(&mut self, reader: Reader) {
+        self.follow_name();
         if let Some((changes, unsaved)) = self.engine.install(reader) {
             self.took(changes, unsaved);
         }
@@ -715,9 +758,9 @@ impl Document {
         }
         self.news.extend(changes);
     }
-    /// Whether agents can be editing this document through the KiCad API.
+    /// Whether it can change other than here: agents may be editing it through the KiCad API, or it has more views.
     pub fn served(&self) -> bool {
-        agents::attached(self.engine.handle())
+        self.shared || agents::attached(self.engine.handle())
     }
     /// Whether the file is no longer the one read or written here.
     pub fn written_elsewhere(&self) -> bool {
@@ -730,9 +773,11 @@ impl Document {
     pub fn changed_on_disk(&self) -> bool {
         agents::changed_on_disk(self.engine.handle())
     }
-    /// Stop agents from editing it, before it is closed.
+    /// Stop agents from editing it, before it is closed. Not while another view shows it.
     pub fn withdraw(&mut self) {
-        agents::withdraw(self.engine.handle());
+        if self.engine.views() < 2 {
+            agents::withdraw(self.engine.handle());
+        }
     }
     /// Claims made through the KiCad API, and the copies of those made here.
     pub fn claims(&self) -> Vec<agents::Claim> {
@@ -872,6 +917,7 @@ impl Document {
         agents::saved(self.engine.handle(), path, stamp);
         self.stamp = stamp;
         self.path = path.to_owned();
+        *self.place.lock().unwrap_or_else(|e| e.into_inner()) = path.to_owned();
         self.saved = SavePoint::at(self.engine.revision());
         Ok(())
     }
@@ -1376,3 +1422,7 @@ fn live_snapshot_preserves_utf8_and_line_endings() {
     assert!(decode_snapshot(vec![]).is_err());
     assert!(decode_snapshot(vec![0xff]).is_err());
 }
+
+#[cfg(test)]
+#[path = "engine/views_tests.rs"]
+mod views_tests;
