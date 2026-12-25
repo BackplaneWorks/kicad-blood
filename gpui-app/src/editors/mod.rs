@@ -31,3 +31,4 @@ pub mod text_style;
 pub mod tools;
 pub mod tune;
 pub mod via_stacks;
+pub mod wks_editor;
