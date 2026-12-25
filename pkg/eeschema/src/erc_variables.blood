@@ -15,6 +15,8 @@ struct Scope {
     /// The label, and the sheet it is drawn on: for a pin of a sheet symbol that is the one above.
     label: Option<RawLabel> = .None
     drawn_on: u64 = NONE
+    /// The symbol's file is being read: it has no library copy yet, and all there is of the schematic is an empty sheet.
+    opening: bool = false
 }
 
 @derive(Copy, Eq)
@@ -62,6 +64,19 @@ priv fn standard_first(fields: Vec<Field>) -> Vec<Field> {
 fn World.symbol_scope(w: World, y: RawSymbol, n: u64, who: Placed, sheet: u64) -> Scope {
     let _ = w
     Scope { kind: .Symbol, fields: standard_first(y.fields), sheet, symbol: n, who: who.clone(), id: y.id.clone() }
+}
+
+/// A symbol while KiCad reads its file, with what the first place saved with it says.
+fn World.opening_scope(w: World, y: RawSymbol, n: u64, sheet: u64) -> Scope {
+    let who = Placed { reference: field_text(y.fields, "Reference"), with_unit: "", unit: y.unit, found: true }
+    if !y.instances.is_empty() {
+        who.reference = y.instances[0].reference.clone()
+        who.unit = y.instances[0].unit
+    }
+    who.with_unit = who.reference.clone()
+    let out = w.symbol_scope(y, n, who, sheet)
+    out.opening = true
+    out
 }
 
 /// The texts of the library copy of a symbol, which know nothing of where it is placed.
@@ -157,7 +172,7 @@ fn World.of_library(w: World, scope: Scope, token: str, level: u64) -> Option<st
 /// SCH_SYMBOL::ResolveTextVar.
 fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str> {
     let y = w.screens[w.sheets[scope.sheet].screen].symbols[scope.symbol]
-    let part = w.screens[w.sheets[scope.sheet].screen].parts.get_view(y.part)
+    let part: Option<view LibPart> = if scope.opening { .None } else { w.screens[w.sheets[scope.sheet].screen].parts.get_view(y.part) }
     if operating_point(token, true) is .Some(pin) {
         if !w.named { return .Some("") }
         if pin.is_empty() || lower(pin) == "power" { return .Some("--") }
@@ -165,7 +180,7 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
         return .Some("?")
     }
     if !w.named && (token.starts_with("NET_NAME(") || token.starts_with("SHORT_NET_NAME(") || token.starts_with("NET_CLASS(")) { return .Some("") }
-    if token.contains(":") { return .Some(w.reference(token, level + 1)) }
+    if token.contains(":") { return .Some(if scope.opening { "<Unresolved: ${token[0..std.text.find(token, ":") ?? 0]}>" } else { w.reference(token, level + 1) }) }
     let key = upper(token)
     for f in scope.fields {
         // A field that only names itself ends the search, and the bare name is what KiCad shows.
@@ -193,6 +208,14 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
     if token == "SYMBOL_DESCRIPTION" { return .Some(if part is .Some(p) { w.kept(unescape(p.description), scope.library(), level + 1) } else { "" }) }
     if token == "SYMBOL_KEYWORDS" { return .Some(if part is .Some(p) { w.kept(p.keywords, scope.library(), level + 1) } else { "" }) }
     let sh = w.sheets[scope.sheet]
+    if scope.opening && token is "EXCLUDE_FROM_BOM" | "EXCLUDE_FROM_BOARD" | "EXCLUDE_FROM_SIM" | "DNP" {
+        return .Some(match token {
+            "EXCLUDE_FROM_BOM" => if y.in_bom { "" } else { "Excluded from BOM" }
+            "EXCLUDE_FROM_BOARD" => if y.on_board { "" } else { "Excluded from board" }
+            "EXCLUDE_FROM_SIM" => if y.no_sim { "Excluded from simulation" } else { "" }
+            _ => if y.dnp { "DNP" } else { "" }
+        })
+    }
     if token == "EXCLUDE_FROM_BOM" { return .Some(if !y.in_bom || !sh.in_bom { "Excluded from BOM" } else { "" }) }
     if token == "EXCLUDE_FROM_BOARD" { return .Some(if !y.on_board || !sh.on_board { "Excluded from board" } else { "" }) }
     if token == "EXCLUDE_FROM_SIM" { return .Some(if y.no_sim || sh.no_sim { "Excluded from simulation" } else { "" }) }
@@ -209,7 +232,21 @@ fn World.of_symbol(w: World, scope: Scope, token: str, level: u64) -> Option<str
         let said = property_of(scope, y, part, name)
         if said is .Some(v) { return .Some(v.clone()) }
     }
+    if scope.opening { return w.of_empty_sheet(token) }
     w.of_sheet(scope.sheet, token, level + 1)
+}
+
+/// The names of a sheet on the one KiCad starts with, before it has read any.
+fn World.of_empty_sheet(w: World, token: str) -> Option<str> {
+    if w.settings.world.now != 0 && w.settings.world.clock_named(token) is .Some(v) { return .Some(v) }
+    if token.len() == 8 && token.starts_with("COMMENT") && token.byte(7) >= '1' && token.byte(7) <= '9' { return .Some("") }
+    match token {
+        "SHEETNAME" | "SHEETFILE" | "TITLE" | "ISSUE_DATE" | "REVISION" | "COMPANY" => .Some("")
+        "#" | "##" => .Some("1")
+        "SHEETPATH" => .Some("/")
+        "FILENAME" => .Some("untitled.kicad_sch")
+        _ => w.of_schematic(token)
+    }
 }
 
 /// `PROPERTY.NAME`: what the properties panel says about the symbol. The case of a name does not count.
@@ -265,6 +302,12 @@ fn World.unit_said(w: World, part: Option<view LibPart>, unit: u64, separator: b
 /// `NET_NAME(3)` and the other names that ask about a pin.
 fn World.of_pin(w: World, scope: Scope, y: RawSymbol, part: Option<view LibPart>, what: str, number: str) -> str {
     let missing = "<Unresolved: pin $number>"
+    if scope.opening {
+        // The pins are those the file lists with the symbol, on no net and without a name of their own.
+        if what is "REFERENCE" | "SHORT_REFERENCE" | "UNIT" { return missing }
+        for r in y.pins { if r.number == number { return if what == "PIN_NAME" { r.alt.clone() } else { "" } } }
+        return missing
+    }
     let .Some(p) = part else { return missing }
     let whole = what is "REFERENCE" | "SHORT_REFERENCE" | "UNIT"
     let found = NONE
@@ -406,6 +449,11 @@ fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
     }
     if token == "FILENAME" { return .Some(leaf(w.screens[0].file)) }
     if token == "FILEPATH" { return .Some(w.screens[0].file.clone()) }
+    w.of_schematic(token)
+}
+
+/// What the project and the clock say, on every sheet.
+fn World.of_schematic(w: World, token: str) -> Option<str> {
     if w.of_project(token) is .Some(v) { return .Some(v) }
     // Paths KiCad always has a value for; only whether they resolve matters here.
     if token == "KIPRJMOD" || (token.starts_with("KICAD") && (token.ends_with("_DIR") || token.ends_with("_3RD_PARTY"))) {
@@ -463,14 +511,17 @@ fn World.reference(w: World, token: str, level: u64) -> str {
     "<Unresolved: ${spot.who.reference}:$name>"
 }
 
-/// The files with parts of several units that a text asks by their plain reference.
+/// The files with several symbols of one name, such as the units of a part, that a text asks by that name.
 fn World.unit_questions(w: World) -> Set<str> {
     let units: Map<str, u64> = Map.new()
     let many: Map<str, str> = Map.new()
     for s in w.spots {
         if s.who.reference.is_empty() || s.who.reference.starts_with("#") { continue }
-        if units.lookup(s.who.reference) is .Some(at) { if at == s.sheet { many.insert(s.who.reference.clone(), w.sheets[at].file.clone()) } }
-        else { units.insert(s.who.reference.clone(), s.sheet) }
+        let names: Vec<str> = [s.who.reference.clone()]
+        if s.who.with_unit != s.who.reference { names.push(s.who.with_unit.clone()) }
+        for name in names {
+            if units.lookup(name) is .Some(at) { if at == s.sheet { many.insert(name.clone(), w.sheets[at].file.clone()) } } else { units.insert(name.clone(), s.sheet) }
+        }
     }
     let out: Set<str> = Set.new()
     if many.is_empty() { return out }

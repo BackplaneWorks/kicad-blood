@@ -114,7 +114,8 @@ def sheet(r, ident, places, count, texts, hier=False):
     return out
 
 
-def make(k):
+def write(k):
+    """Schematic number k of the seed, in a folder of its own."""
     r = random.Random(SEED * 100003 + k)
     d = os.path.join(ROOT, "%d_%d" % (SEED, k)); os.makedirs(d, exist_ok=True)
     root = str(uuid.UUID(int=r.getrandbits(128), version=4))
@@ -138,6 +139,11 @@ def make(k):
                "schematic": {"drawing": {"field_names": [{"name": "Tolerance", "url": False, "visible": False}, {"name": "Rating", "url": False, "visible": True}]}},
                "net_settings": {"classes": [cls("Default", 2147483647), cls("Fast", 0), cls("HV", 1)], "netclass_assignments": {"/N1": ["Other"], "GL": ["HV"]}, "netclass_patterns": [{"netclass": "HV", "pattern": "*HV_*"}, {"netclass": "Fast", "pattern": "/N?"}], "meta": {"version": 4}}},
               open(d + "/a.kicad_pro", "w"))
+    return d
+
+
+def make(k):
+    d = write(k)
     said = []
     for tool, out in ((K, "k"), (O, "o")):
         why = ""
@@ -176,17 +182,18 @@ def whole(k, count, example):
         example.setdefault(kind, (k, " ".join(a[i:j])[:160], " ".join(b[m:n])[:160]))
 
 
-same, lines, mute = 0, [], 0
-kinds, example = collections.Counter(), {}
-with ThreadPoolExecutor(2) as pool:
-    for k, both, src in pool.map(make, range(N)):
-        if both is None: mute += 1; continue
-        a, b = both[0], both[1] or {}
-        if os.environ.get("WHOLE") and both[1] is not None: whole(k, kinds, example)
-        for key in sorted(set(a) | set(b)):
-            if a.get(key) == b.get(key) or os.environ.get("SLASH") and a.get(key) == (b.get(key) or "").replace("{slash}", "/"): same += 1; continue
-            t = src.get(key, "?")
-            lines.append("%d %s %s | %s | kicad %r ours %r" % (k, *key, t, a.get(key), b.get(key)))
-for kind, n in kinds.most_common(): print("%d x %s\n    schematic %d, KiCad: %s\n    ours: %s" % (n, kind, *example[kind]))
-for l in lines[:int(os.environ.get("SHOW", 40))]: print(l)
-print("%d schematics (%d that KiCad does not finish): %d texts the same, %d differ" % (N, mute, same, len(lines)))
+if __name__ == "__main__":
+    same, lines, mute = 0, [], 0
+    kinds, example = collections.Counter(), {}
+    with ThreadPoolExecutor(2) as pool:
+        for k, both, src in pool.map(make, range(N)):
+            if both is None: mute += 1; continue
+            a, b = both[0], both[1] or {}
+            if os.environ.get("WHOLE") and both[1] is not None: whole(k, kinds, example)
+            for key in sorted(set(a) | set(b)):
+                if a.get(key) == b.get(key) or os.environ.get("SLASH") and a.get(key) == (b.get(key) or "").replace("{slash}", "/"): same += 1; continue
+                t = src.get(key, "?")
+                lines.append("%d %s %s | %s | kicad %r ours %r" % (k, *key, t, a.get(key), b.get(key)))
+    for kind, n in kinds.most_common(): print("%d x %s\n    schematic %d, KiCad: %s\n    ours: %s" % (n, kind, *example[kind]))
+    for l in lines[:int(os.environ.get("SHOW", 40))]: print(l)
+    print("%d schematics (%d that KiCad does not finish): %d texts the same, %d differ" % (N, mute, same, len(lines)))
