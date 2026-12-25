@@ -174,6 +174,12 @@ fn step_mesher(cli: &Path, renderer: &Path) -> Result<PathBuf> {
         .context("Install backplane-step2glb beside the editor or set BACKPLANE_STEP2GLB.")
 }
 
+/// The STEP mesher for a CLI that is started without the viewer, looked for in the same places.
+pub fn mesher_for(cli: &Path) -> Option<PathBuf> {
+    let renderer = SexcrandrBridge::discover().binary;
+    step_mesher(cli, renderer.as_deref().unwrap_or(cli)).ok()
+}
+
 /// Resolve relative `(schematic ...)` and `(board_instance ... (pcb ...))` paths against
 /// `base_dir` so an unsaved `.kicad_mbasm` written to a temp directory finds its child boards.
 fn materialize_assembly_text(text: &str, base_dir: &Path) -> String {

@@ -2168,9 +2168,26 @@ pub fn find_blood_cli() -> Option<PathBuf> {
     None
 }
 
+/// Why a command that needs the shapes of parts failed. The CLI says only that it cannot do it when its mesher
+/// is missing.
+fn step_failure(stderr: &[u8], mesher: bool) -> String {
+    let said = String::from_utf8_lossy(stderr).trim().to_owned();
+    if !mesher && said.contains("unsupported command or options") {
+        return "backplane-step2glb is not beside the editor (or set BACKPLANE_STEP2GLB)".into();
+    }
+    said
+}
+
 fn spawn_cli(cli: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    spawn_with(cli, args, None)
+}
+
+fn spawn_with(cli: &Path, args: &[&str], mesher: Option<&Path>) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(cli);
     cmd.args(args);
+    if let Some(mesher) = mesher {
+        cmd.env("BACKPLANE_STEP2GLB", mesher);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2246,12 +2263,13 @@ pub fn run_mb_collisions_for_mates(
     mates: &[MbMate],
 ) -> Result<MbCollisionReport, String> {
     let input = mbasm.to_string_lossy();
-    let out = spawn_cli(cli, &["multiboard", "export-step", "--check-collisions", &input])?;
+    let mesher = crate::viewer3d::bridge::mesher_for(cli);
+    let out = spawn_with(cli, &["multiboard", "export-step", "--check-collisions", &input], mesher.as_deref())?;
     let code = out.status.code().unwrap_or(-1);
     if code != 0 && code != 5 {
         return Err(format!(
             "Multi-board collision check failed (exit {code}): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            step_failure(&out.stderr, mesher.is_some())
         ));
     }
     Ok(parse_collision_output_for_mates(
@@ -2275,12 +2293,13 @@ pub fn export_mb_step(
         args.push("--check-collisions");
     }
     args.push(&input);
-    let out = spawn_cli(cli, &args)?;
+    let mesher = crate::viewer3d::bridge::mesher_for(cli);
+    let out = spawn_with(cli, &args, mesher.as_deref())?;
     let code = out.status.code().unwrap_or(-1);
     if code != 0 && code != 5 {
         return Err(format!(
             "Multi-board STEP export failed (exit {code}): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            step_failure(&out.stderr, mesher.is_some())
         ));
     }
     Ok(parse_collision_output(
@@ -2715,6 +2734,15 @@ mod tests {
         );
         assert!(mixed.has_violations);
         assert_eq!(mixed.solid_interferences.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_mesher_is_named() {
+        let said = b"error: multiboard: unsupported command or options\n";
+        assert!(step_failure(said, false).contains("backplane-step2glb"));
+        // With it, and for other failures, the CLI's own words stay.
+        assert_eq!(step_failure(said, true), "error: multiboard: unsupported command or options");
+        assert_eq!(step_failure(b"error: no such file", false), "error: no such file");
     }
 
     #[test]
