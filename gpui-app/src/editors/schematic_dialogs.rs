@@ -766,9 +766,21 @@ pub struct TunableComponent {
     pub unit: &'static str,
 }
 
+/// The place on the whole X range of a place on the part that is zoomed to.
+fn from_view(frac: f64, x0: f64, x1: f64) -> f64 {
+    (x0 + frac * (x1 - x0)).clamp(0.0, 1.0)
+}
+/// The other way around. `None` if it is outside of that part.
+fn to_view(frac: f64, x0: f64, x1: f64) -> Option<f64> {
+    let at = (frac - x0) / (x1 - x0).max(1e-12);
+    (-1e-9..=1.0 + 1e-9).contains(&at).then(|| at.clamp(0.0, 1.0))
+}
+
 #[derive(Debug, Clone)]
 struct SpicePlotUi {
     cursors_enabled: bool,
+    /// Where the cursors are on the whole X range, not on the part that is zoomed to, so that they stay at
+    /// their time or frequency.
     c1_frac: f64,
     c2_frac: f64,
     active_cursor: u8,
@@ -1983,22 +1995,20 @@ pub fn apply_tuner_and_probes(
 
 /// Format an engineering value compactly for waveform axis readouts.
 fn fmt_eng(v: f64) -> String {
+    fmt_eng_to(v, f64::INFINITY)
+}
+/// The same with as many digits as it takes to tell values apart that are `step` from one another.
+fn fmt_eng_to(v: f64, step: f64) -> String {
     let a = v.abs();
     if a == 0.0 {
-        "0".into()
-    } else if a >= 1e6 {
-        format!("{:.2}M", v / 1e6)
-    } else if a >= 1e3 {
-        format!("{:.2}k", v / 1e3)
-    } else if a >= 1.0 {
-        format!("{:.3}", v)
-    } else if a >= 1e-3 {
-        format!("{:.2}m", v * 1e3)
-    } else if a >= 1e-6 {
-        format!("{:.2}u", v * 1e6)
-    } else {
-        format!("{:.2e}", v)
+        return "0".into();
     }
+    let scales = [(1e6, "M", 2), (1e3, "k", 2), (1.0, "", 3), (1e-3, "m", 2), (1e-6, "u", 2), (1e-9, "n", 2), (1e-12, "p", 2)];
+    let Some((scale, unit, least)) = scales.into_iter().find(|s| a >= s.0) else {
+        return format!("{v:.2e}");
+    };
+    let most = if step > 0.0 && step.is_finite() { (scale / step).log10().ceil().clamp(0.0, 9.0) as usize } else { 0 };
+    format!("{:.*}{unit}", most.max(least), v / scale)
 }
 
 /// Returns true when visible waveforms represent a complex AC frequency sweep suitable for a
@@ -2331,24 +2341,13 @@ pub fn write_spice_csv(
 }
 
 /// Compute `C1`/`C2` cursor coordinates, `ΔX`, `1/|ΔX|`, and interpolated per-signal `Y1`/`Y2`/`ΔY`
-/// (with dB magnitude and phase degrees for AC Bode plots) across the full X range.
+/// (with dB magnitude and phase degrees for AC Bode plots). The cursors are fractions of the full X range.
 pub fn compute_cursor_readout(
     waveforms: &[SpiceWaveform],
     c1_frac: f64,
     c2_frac: f64,
 ) -> Option<CursorReadout> {
-    compute_cursor_readout_in_view(waveforms, c1_frac, c2_frac, 0.0, 1.0)
-}
-
-/// Compute `C1`/`C2` cursor coordinates and interpolated values over the active zoomed X window.
-pub fn compute_cursor_readout_in_view(
-    waveforms: &[SpiceWaveform],
-    c1_frac: f64,
-    c2_frac: f64,
-    view_x0: f64,
-    view_x1: f64,
-) -> Option<CursorReadout> {
-    let (min_x, max_x, bode) = visible_x_bounds(waveforms, view_x0, view_x1)?;
+    let (min_x, max_x, bode) = visible_x_bounds(waveforms, 0.0, 1.0)?;
     let x_label = waveforms
         .iter()
         .filter(|w| w.visible && !w.x.is_empty() && !w.x_label.is_empty())
@@ -2489,8 +2488,8 @@ fn waveform_range_summary(
     if bode {
         let mut s = format!(
             "{x_label} (log){ztag}: [{} Hz .. {} Hz]   Mag: [{:.1} .. {:.1} dB]",
-            fmt_eng(min_x),
-            fmt_eng(max_x),
+            fmt_eng_to(min_x, (max_x - min_x) / 100.0),
+            fmt_eng_to(max_x, (max_x - min_x) / 100.0),
             min_y,
             max_y,
         );
@@ -2501,10 +2500,10 @@ fn waveform_range_summary(
     }
     Some(format!(
         "{x_label}{ztag}: [{} .. {}]   Y: [{} .. {}]",
-        fmt_eng(min_x),
-        fmt_eng(max_x),
-        fmt_eng(min_y),
-        fmt_eng(max_y),
+        fmt_eng_to(min_x, (max_x - min_x) / 100.0),
+        fmt_eng_to(max_x, (max_x - min_x) / 100.0),
+        fmt_eng_to(min_y, (max_y - min_y) / 100.0),
+        fmt_eng_to(max_y, (max_y - min_y) / 100.0),
     ))
 }
 
@@ -2730,7 +2729,9 @@ fn render_waveform_plot(
         .w_full()
         .h(px(240.0))
         .cursor_crosshair()
-        .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, _| {
+        .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, cx| {
+            // The dialog around it is not to scroll as well.
+            cx.stop_propagation();
             let mut st = ui_wheel.borrow_mut();
             let dy = match ev.delta {
                 ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
@@ -2753,7 +2754,7 @@ fn render_waveform_plot(
             let mut st = ui_left.borrow_mut();
             if let Some((x0, pw)) = st.plot_x_range {
                 let mx = f32::from(ev.position.x) as f64;
-                let frac = ((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0);
+                let frac = from_view(((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0), st.view_x0, st.view_x1);
                 st.cursors_enabled = true;
                 if ev.modifiers.shift || st.active_cursor == 1 {
                     st.c2_frac = frac;
@@ -2767,7 +2768,7 @@ fn render_waveform_plot(
             let mut st = ui_right.borrow_mut();
             if let Some((x0, pw)) = st.plot_x_range {
                 let mx = f32::from(ev.position.x) as f64;
-                let frac = ((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0);
+                let frac = from_view(((mx - x0) / pw.max(1.0)).clamp(0.0, 1.0), st.view_x0, st.view_x1);
                 st.cursors_enabled = true;
                 st.c2_frac = frac;
                 window.refresh();
@@ -2915,7 +2916,8 @@ fn render_waveform_plot(
                         // Interactive C1 / C2 measurement cursors
                         if cursors_enabled {
                             for (frac, col) in [(c1_frac, c1_color), (c2_frac, c2_color)] {
-                                let cx_px = bx + pad_l + frac.clamp(0.0, 1.0) * pw;
+                                let Some(at) = to_view(frac, view_x0, view_x1) else { continue };
+                                let cx_px = bx + pad_l + at * pw;
                                 let mut cpath = PathBuilder::stroke(px(1.3));
                                 cpath.move_to(point(px(cx_px as f32), px((by + pad_t) as f32)));
                                 cpath.line_to(point(px(cx_px as f32), px((by + pad_t + ph) as f32)));
@@ -3006,7 +3008,7 @@ pub fn render_spice_sim_dialog(
     let (all_nodes, _) = extract_spice_signals_and_sources(&state.deck);
     let bode = is_bode_plot(&waveforms);
     let cursor_readout = if cursors_enabled {
-        compute_cursor_readout_in_view(&waveforms, c1_frac, c2_frac, view_x0, view_x1)
+        compute_cursor_readout(&waveforms, c1_frac, c2_frac)
     } else {
         None
     };
@@ -3107,9 +3109,9 @@ pub fn render_spice_sim_dialog(
                             .on_mouse_down(MouseButton::Left, move |_, window, _| {
                                 let mut st = ui_step_l.borrow_mut();
                                 if st.active_cursor == 1 {
-                                    st.c2_frac = (st.c2_frac - 0.02).clamp(0.0, 1.0);
+                                    st.c2_frac = (st.c2_frac - 0.02 * (st.view_x1 - st.view_x0)).clamp(0.0, 1.0);
                                 } else {
-                                    st.c1_frac = (st.c1_frac - 0.02).clamp(0.0, 1.0);
+                                    st.c1_frac = (st.c1_frac - 0.02 * (st.view_x1 - st.view_x0)).clamp(0.0, 1.0);
                                 }
                                 window.refresh();
                             })
@@ -3128,9 +3130,9 @@ pub fn render_spice_sim_dialog(
                             .on_mouse_down(MouseButton::Left, move |_, window, _| {
                                 let mut st = ui_step_r.borrow_mut();
                                 if st.active_cursor == 1 {
-                                    st.c2_frac = (st.c2_frac + 0.02).clamp(0.0, 1.0);
+                                    st.c2_frac = (st.c2_frac + 0.02 * (st.view_x1 - st.view_x0)).clamp(0.0, 1.0);
                                 } else {
-                                    st.c1_frac = (st.c1_frac + 0.02).clamp(0.0, 1.0);
+                                    st.c1_frac = (st.c1_frac + 0.02 * (st.view_x1 - st.view_x0)).clamp(0.0, 1.0);
                                 }
                                 window.refresh();
                             })
@@ -3317,6 +3319,8 @@ pub fn render_spice_sim_dialog(
     let tuner_panel = if show_tuner && !tunables.is_empty() {
         let mut box_el = div()
             .id("spice-tuner-list")
+            // It scrolls, so the column would squeeze it to nothing where room is short.
+            .flex_none()
             .max_h(px(120.0))
             .overflow_y_scroll()
             .flex()
@@ -3436,6 +3440,8 @@ pub fn render_spice_sim_dialog(
         };
         let mut strip = div()
             .id("spice-probes-list")
+            // It scrolls, so the column would squeeze it to nothing where room is short.
+            .flex_none()
             .max_h(px(76.0))
             .overflow_y_scroll()
             .flex()
@@ -3577,6 +3583,7 @@ pub fn render_spice_sim_dialog(
         );
     }
 
+    let step = visible_x_bounds(&waveforms, view_x0, view_x1).map_or(f64::INFINITY, |(a, b, _)| (b - a) / 500.0);
     let axis_summary = waveform_range_summary(&waveforms, show_phase, view_x0, view_x1);
     let op_values = state
         .result
@@ -3694,9 +3701,9 @@ pub fn render_spice_sim_dialog(
                             let x_unit = if cr.is_bode { " Hz" } else { "" };
                             let header = format!(
                                 "C1: {}{x_unit}   C2: {}{x_unit}   ΔX: {}{x_unit}{inv_str}",
-                                fmt_eng(cr.x1),
-                                fmt_eng(cr.x2),
-                                fmt_eng(cr.dx),
+                                fmt_eng_to(cr.x1, step),
+                                fmt_eng_to(cr.x2, step),
+                                fmt_eng_to(cr.dx, step),
                             );
                             let mut box_el = div()
                                 .flex()
@@ -3713,7 +3720,7 @@ pub fn render_spice_sim_dialog(
                                         .text_color(theme.text())
                                         .child(SharedString::from(header)),
                                 );
-                            for sig in cr.signals.iter().take(3) {
+                            for sig in &cr.signals {
                                 let line = if cr.is_bode {
                                     if let (Some(p1), Some(p2), Some(dp)) = (sig.phase1_deg, sig.phase2_deg, sig.dphase_deg) {
                                         format!(
@@ -4549,11 +4556,31 @@ C1 out 0 159.15494n
         assert!((vmin - 1000.0).abs() < 1e-6);
         assert!((vmax - 10000.0).abs() < 1e-6);
 
-        let cr = compute_cursor_readout_in_view(&[wf], 0.0, 0.5, 0.5, 1.0).unwrap();
+        let cr = compute_cursor_readout(&[wf], from_view(0.0, 0.5, 1.0), from_view(0.5, 0.5, 1.0)).unwrap();
         assert!((cr.x1 - 1000.0).abs() < 1e-6);
         assert!((cr.x2 - 3162.27766).abs() < 1e-2);
         assert!((cr.signals[0].y1 - (-3.0)).abs() < 1e-4);
         assert!((cr.signals[0].y2 - (-11.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spice_cursors_stay_where_they_are_while_the_plot_is_zoomed() {
+        let (x0, x1) = zoom_x_window(0.0, 1.0, 0.25, 0.5);
+        // The cursor under the pointer stays there, another moves along with the curve, or out of sight.
+        assert!((to_view(0.25, x0, x1).unwrap() - 0.25).abs() < 1e-12);
+        assert!((to_view(0.5, x0, x1).unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(to_view(0.75, x0, x1), None);
+        for frac in [0.0, 0.3, 1.0] {
+            assert!((to_view(from_view(frac, x0, x1), x0, x1).unwrap() - frac).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn spice_values_have_the_digits_to_tell_them_apart() {
+        assert_eq!([fmt_eng(0.0025), fmt_eng(1.5), fmt_eng(150e-9), fmt_eng(-2.2e-12), fmt_eng(0.0)], ["2.50m", "1.500", "150.00n", "-2.20p", "0"]);
+        assert_eq!([fmt_eng_to(0.0024860, 1e-8), fmt_eng_to(0.0024870, 1e-8)], ["2.48600m", "2.48700m"]);
+        assert_eq!(fmt_eng_to(0.01, 1e-4), "10.00m");
+        assert_eq!(fmt_eng_to(12_614.0, 1_300.0), "12.61k");
     }
 
     #[test]
@@ -4583,7 +4610,7 @@ C1 out 0 159.15494n
             color: 0x58a6ff,
             visible: true,
         };
-        let cr = compute_cursor_readout_in_view(&[seg.clone()], 0.25, 0.75, 0.0, 1.0).unwrap();
+        let cr = compute_cursor_readout(&[seg.clone()], 0.25, 0.75).unwrap();
         assert!((cr.x1 - 0.5).abs() < 1e-12);
         assert!((cr.signals[0].y1 - 0.5).abs() < 1e-12);
         assert!((cr.signals[0].y2 - 1.5).abs() < 1e-12);
