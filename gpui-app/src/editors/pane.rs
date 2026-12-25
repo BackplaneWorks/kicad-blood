@@ -985,6 +985,8 @@ pub struct KicadBloodPane {
     told: Vec<(PathBuf, (u64, u64))>,
     seen_tree: u64,
     hover: Option<u64>,
+    /// Where the pointer went since the last picture, to be looked up once for the next.
+    hover_at: Option<XY>,
     /// What the other panes light up.
     probed: (tabs::Shown, Option<u64>),
     probe_from: Option<EntityId>,
@@ -1293,6 +1295,7 @@ impl KicadBloodPane {
             told: vec![],
             seen_tree: 0,
             hover: None,
+            hover_at: None,
             probed: Default::default(),
             probe_from: None,
             probe_clear: None,
@@ -5179,7 +5182,7 @@ impl KicadBloodPane {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let [x, y] = [e.position.x, e.position.y].map(|p| f32::from(p) as f64);
                 let inside = this.canvas_frame.get().is_some_and(|[l, t, w, h]| x >= l && y >= t && x < l + w && y < t + h);
-                if !inside && this.hover.take().is_some() {
+                if !inside && (this.hover_at.take().is_some() | this.hover.take().is_some()) {
                     cx.notify();
                 }
             }))
