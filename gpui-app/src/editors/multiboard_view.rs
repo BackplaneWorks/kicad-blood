@@ -242,6 +242,17 @@ pub struct MultiBoardView {
     unsaved: Option<Unsaved>,
 }
 
+/// All views of the program. One may stand for a file that is not written yet, which no look at the disk finds.
+#[derive(Default)]
+struct Views(Vec<gpui::WeakEntity<MultiBoardView>>);
+impl gpui::Global for Views {}
+
+/// Whether both name one file, also when it is not there yet.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let dir = |p: &Path| p.parent().map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
+    a == b || (a.file_name() == b.file_name() && dir(a) == dir(b))
+}
+
 impl EventEmitter<MultiBoardEvent> for MultiBoardView {}
 impl Focusable for MultiBoardView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -335,7 +346,11 @@ impl MultiBoardView {
                 ..MbSchematic::default()
             },
         };
-        Ok(cx.new(|cx| Self::new(path, disk, s, cx)))
+        let view = cx.new(|cx| Self::new(path, disk, s, cx));
+        let all = &mut cx.default_global::<Views>().0;
+        all.retain(|v| v.upgrade().is_some());
+        all.push(view.downgrade());
+        Ok(view)
     }
 
     fn new(path: PathBuf, disk: Option<String>, s: MbSchematic, cx: &mut Context<Self>) -> Self {
@@ -559,6 +574,11 @@ impl MultiBoardView {
     pub fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
         if self.busy {
             return Err("Something is still being read. Try again after that".into());
+        }
+        let me = cx.entity_id();
+        let others: Vec<_> = cx.try_global::<Views>().map(|v| v.0.iter().filter(|v| v.entity_id() != me).filter_map(|v| v.upgrade()).collect()).unwrap_or_default();
+        if others.iter().any(|v| same_place(&v.read(cx).path, &path)) {
+            return Err(format!("{} is open in another view and not saved yet. Choose another name", path.display()));
         }
         self.stop_drag();
         let old = self.path.clone();

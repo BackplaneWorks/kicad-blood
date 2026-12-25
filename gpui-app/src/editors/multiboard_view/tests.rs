@@ -226,6 +226,9 @@ fn a_copy_elsewhere_names_the_same_files() {
 
     assert_eq!(new_file("new", &d.join("two")).unwrap(), d.join("two/new.kicad_mbsch"));
     assert_eq!(new_file("v1.2", &d).unwrap(), d.join("v1.2.kicad_mbsch"));
+    // Two names of one file that is not there yet.
+    assert!(same_place(&d.join("one/new.kicad_mbsch"), &d.join("two/../one/new.kicad_mbsch")));
+    assert!(!same_place(&d.join("one/new.kicad_mbsch"), &d.join("two/new.kicad_mbsch")));
     std::fs::write(&new, "").unwrap();
     for no in ["", "two/", "nowhere/new", "two/deep/new.kicad_mbsch", "two/deep/new"] {
         assert!(new_file(no, &d).is_err(), "{no}");
