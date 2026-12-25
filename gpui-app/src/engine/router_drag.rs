@@ -77,6 +77,11 @@ impl Doc {
             Err(e) => return Err(e),
         };
         let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))?;
+        // It writes by itself and cannot tell a group about new pieces, so it leaves the group's tracks alone.
+        let grouped = |u: &Value| u.as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).is_some_and(|id| self.groups.contains_member(*id));
+        if reply["removed"].as_array().is_some_and(|all| all.iter().any(grouped)) {
+            return Ok(out);
+        }
         let list = |k: &str| reply[k].as_array().ok_or(format!("Invalid Blood reply: no {k}"));
         for s in list("segments")? {
             let n = |k: &str| s[k].as_i64().ok_or("Invalid Blood reply: a track without a place");

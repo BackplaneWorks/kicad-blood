@@ -56,6 +56,8 @@ struct Drawn {
     named: std::rc::Rc<HashMap<(u64, u64), u32>>,
     /// The same shapes with the bores of plated holes.
     bored: RefCell<HashMap<u32, std::rc::Rc<Vec<Stroke>>>>,
+    /// How far pairs that are too close were apart from the start: copper and holes, each with each.
+    apart: RefCell<HashMap<(String, String), [Option<f64>; 4]>>,
 }
 impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
@@ -127,7 +129,7 @@ impl Held {
     }
     #[cfg(test)]
     pub fn block_of(moved: Vec<u64>) -> Self {
-        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default() };
+        let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default(), apart: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
         Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
     }
@@ -416,7 +418,7 @@ impl Doc {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
         let points = read(1 << 16, |p, n, want| unsafe { api().kb_scene_points(self.h, p, n, want) })?;
         let named = self.items.iter().enumerate().filter(|(_, t)| (t.uuid_hi, t.uuid_lo) != (0, 0)).map(|(i, t)| ((t.uuid_hi, t.uuid_lo), i as u32)).collect();
-        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default(), named: std::rc::Rc::new(named), bored: RefCell::default() })
+        Ok(Drawn { revision: self.rev, all: std::rc::Rc::new((prims, points)), near: RefCell::default(), named: std::rc::Rc::new(named), bored: RefCell::default(), apart: RefCell::default() })
     }
     /// The copper of these items, taken apart, by its net.
     fn taken_apart(&self, drawn: &Drawn, ids: &HashSet<u64>, kinds: &[u32]) -> R<Vec<(String, Vec<Stroke>)>> {
@@ -525,10 +527,11 @@ impl Doc {
         let name = |h: &Value, k: &str| h[k].as_str().map(str::to_owned);
         Ok(found.as_array().and_then(|a| a.iter().map(|h| name(h, "item").zip(name(h, "uuid"))).collect()))
     }
-    /// Whether pairs that were too close from the start come no closer, whatever rule it is that they
-    /// break. One that cannot be measured, as a keepout, does not pass.
-    fn no_closer(&self, block: &Block, by: XY, pairs: &HashSet<(String, String)>) -> R<bool> {
-        for (ours, theirs) in pairs {
+    /// What of the block comes closer to something that it was too close to from the start, whatever
+    /// rule it is that they break. One that cannot be measured, as a keepout, counts as closer.
+    fn closer(&self, block: &Block, by: XY, pairs: &HashSet<(String, String)>) -> R<Option<String>> {
+        for pair in pairs {
+            let (ours, theirs) = pair;
             let of = |uuid: &str| -> R<std::rc::Rc<Vec<Stroke>>> {
                 let Some(i) = uuid_words(uuid).and_then(|k| block.drawn.named.get(&k)) else { return Ok(Default::default()) };
                 if let Some(known) = block.drawn.bored.borrow().get(i) {
@@ -545,17 +548,20 @@ impl Doc {
                 let mut gap: Option<f64> = None;
                 for a in ours.iter().filter(|a| a.hole == holes[0]).map(|a| a.by(by)) {
                     for b in theirs.iter().filter(|b| b.hole == holes[1] && a.layers & b.layers != 0) {
-                        gap = Some(gap.map_or(a.gap(b), |g| g.min(a.gap(b))));
+                        let one = a.gap(b);
+                        gap = Some(gap.map_or(one, |g| g.min(one)));
                     }
                 }
                 gap
             };
-            let all = [[false, false], [false, true], [true, false], [true, true]].map(|h| least([0.; 2], h).zip(least(by, h)));
-            if all.iter().all(Option::is_none) || all.iter().flatten().any(|(was, now)| *now < was - 2e-6) {
-                return Ok(false);
+            let each = |by: XY| [[false, false], [false, true], [true, false], [true, true]].map(|h| least(by, h));
+            let was = *block.drawn.apart.borrow_mut().entry(pair.clone()).or_insert_with(|| each([0.; 2]));
+            let now = each(by);
+            if was.iter().all(Option::is_none) || was.iter().zip(now).any(|(was, now)| was.zip(now).is_some_and(|(was, now)| now < was - 2e-6)) {
+                return Ok(Some(pair.0.clone()));
             }
         }
-        Ok(true)
+        Ok(None)
     }
     /// Whether pads and vias that move keep away from what stays, by the net classes and the board's limits.
     fn solid_fits(&mut self, block: &Block, by: XY, near: &dyn Fn(&Stroke) -> Vec<u32>) -> R<bool> {
@@ -650,9 +656,9 @@ impl Doc {
                 let mut fits = true;
                 for some in [&r.moved[first..end], &rest[..]].into_iter().filter(|s| !s.is_empty()) {
                     let hits = self.rigid_hits(r, some, by)?.ok_or("What is dragged has changed meanwhile")?;
-                    let new = hits.difference(&r.before).next();
-                    if new.is_some() || !self.no_closer(block, by, &hits)? {
-                        if let Some(k) = new.and_then(|h| r.moved.iter().position(|m| *m == h.0)) {
+                    let new = hits.difference(&r.before).next().map(|h| h.0.clone());
+                    if let Some(one) = new.map_or_else(|| self.closer(block, by, &hits), |n| Ok(Some(n)))? {
+                        if let Some(k) = r.moved.iter().position(|m| *m == one) {
                             r.stuck.set(k / PORTION);
                         }
                         fits = false;

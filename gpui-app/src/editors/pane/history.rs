@@ -14,11 +14,22 @@ impl KicadBloodPane {
         if mode == EditorMode::Schematic {
             return self.sheet_history(redo);
         }
-        let done = if redo { sheet.doc.redo() } else { sheet.doc.undo() };
-        done.map_err(|e| match e.ends_with("history entry not found") {
+        let turn = |doc: &mut Document, redo| if redo { doc.redo() } else { doc.undo() };
+        let step = sheet.doc.history().at(redo);
+        turn(&mut sheet.doc, redo).map_err(|e| match e.ends_with("history entry not found") {
             true => nothing(redo),
             false => e,
         })?;
+        // One step can be several edits.
+        let mut done = 1;
+        while step.is_some() && sheet.doc.history().at(redo) == step {
+            if let Err(e) = turn(&mut sheet.doc, redo) {
+                (0..done).try_for_each(|_| turn(&mut sheet.doc, !redo))?;
+                self.refresh(mode)?;
+                return Err(e);
+            }
+            done += 1;
+        }
         sheet.shared.record(HUMAN_ACTOR_ID, word(redo), vec![]);
         self.refresh(mode)
     }

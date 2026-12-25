@@ -335,6 +335,13 @@ fn copied(copies: &[(PathBuf, Option<String>)], path: &Path, dir: &Path) -> Resu
     }
     place(path)
 }
+/// All names that sheets have for this file, as `a.kicad_sch` and `sub/../a.kicad_sch`.
+fn spelled(files: &[PathBuf], own: &Path) -> Vec<PathBuf> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let own = real(own);
+    let all: Vec<PathBuf> = files.iter().filter(|f| real(f) == own).cloned().collect();
+    if all.is_empty() { vec![own] } else { all }
+}
 /// Without `..` on the way, which a sheet beside the project's folder has.
 fn settled(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -495,15 +502,13 @@ impl KicadBloodPane {
             }
             if doc.dirty() { vec![(path.clone(), doc.text()?)] } else { vec![] }
         } else {
-            let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
             let mut all = vec![];
             for s in self.sheets.get_mut(&mode).into_iter().chain(self.parked_schematics.values_mut()) {
                 if !s.doc.dirty() {
                     continue;
                 }
-                let own = real(s.doc.path());
-                let name = files.iter().find(|f| real(f) == own).cloned().unwrap_or(own);
-                all.push((name, s.doc.text()?));
+                let text = s.doc.text()?;
+                all.extend(spelled(&files, s.doc.path()).into_iter().map(|n| (n, text.clone())));
             }
             all
         };

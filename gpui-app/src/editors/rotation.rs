@@ -1,6 +1,6 @@
 //! Turning a selection to any angle with the pointer or by typing it, and the steps that `R` makes.
 //! After KiCad 17.4's `INTERACTIVE_ROTATION`: only the angle changes until it is done, all about one point.
-use super::library::spin;
+use super::{library::spin, tools::Mirror};
 use crate::canvas::{Shape, XY};
 
 /// From above -180 up to 180.
@@ -192,6 +192,50 @@ impl Rotation {
     }
 }
 
+/// How something in the hand is held: turned over from left to right or not, then turned, both about `about`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Twist {
+    pub about: XY,
+    pub over: bool,
+    pub turn: f64,
+}
+impl Twist {
+    pub fn new(about: XY) -> Self {
+        Self { about, over: false, turn: 0. }
+    }
+    pub fn turn(&mut self, by: f64) {
+        self.turn = half(self.turn + by);
+    }
+    /// Turning over from top to bottom is the same from left to right and half a turn.
+    pub fn flip(&mut self, how: Mirror) {
+        self.over = !self.over;
+        self.turn = half(if how == Mirror::Vertical { 180. } else { 0. } - self.turn);
+    }
+    /// What stood at `angle` before.
+    pub fn stands(&self, angle: f64) -> f64 {
+        half(self.turn + if self.over { 180. - angle } else { angle })
+    }
+    pub fn point(&self, p: XY) -> XY {
+        spin(if self.over { [2. * self.about[0] - p[0], p[1]] } else { p }, self.about, self.turn)
+    }
+    pub fn shape(&self, shape: &Shape) -> Shape {
+        if self.over { turned(&mirrored(shape, self.about[0]), self.about, self.turn) } else { turned(shape, self.about, self.turn) }
+    }
+}
+
+fn mirrored(shape: &Shape, x: f64) -> Shape {
+    let m = |p: &XY| [2. * x - p[0], p[1]];
+    match shape {
+        Shape::Line(a, b, w) => Shape::Line(m(a), m(b), *w),
+        Shape::Circle(p, r, w) => Shape::Circle(m(p), *r, *w),
+        Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(m).collect(), *w),
+        Shape::Text(p, s, h, a) => Shape::Text(m(p), s.clone(), *h, -a),
+        Shape::Strokes(lines, w, h, s) => Shape::Strokes(lines.iter().map(|l| l.iter().map(m).collect()).collect(), *w, *h, s.clone()),
+        Shape::Rect(p, s, a, r) => Shape::Rect(m(p), *s, -a, *r),
+        Shape::Arc(p, r, a, s, w) => Shape::Arc(m(p), *r, 180. - a, -s, *w),
+    }
+}
+
 pub fn turned(shape: &Shape, pivot: XY, by: f64) -> Shape {
     let m = |p: &XY| spin(*p, pivot, by);
     match shape {
@@ -222,6 +266,37 @@ mod tests {
             let c = c.to_string();
             assert_eq!(r.key(&c, false, false, Some(&c)), Pressed::Edit);
         }
+    }
+
+    #[test]
+    fn what_is_in_the_hand_turns_and_flips() {
+        let near2 = |a: XY, b: XY| assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9, "{a:?} is not {b:?}");
+        let p = [23., 34.];
+        // One after the other on the point itself, and all at once.
+        let steps: [(f64, Option<Mirror>); 6] = [(30., None), (0., Some(Mirror::Horizontal)), (45., None), (0., Some(Mirror::Vertical)), (-100., None), (0., Some(Mirror::Vertical))];
+        let (mut t, mut q) = (Twist::new(PIVOT), p);
+        for (by, flip) in steps {
+            match flip {
+                Some(Mirror::Horizontal) => q[0] = 2. * PIVOT[0] - q[0],
+                Some(Mirror::Vertical) => q[1] = 2. * PIVOT[1] - q[1],
+                None => q = spin(q, PIVOT, by),
+            }
+            match flip {
+                Some(how) => t.flip(how),
+                None => t.turn(by),
+            }
+            near2(t.point(p), q);
+            // A line that stood at 20 degrees.
+            let end = spin([p[0] + 5., p[1]], p, 20.);
+            near(t.stands(20.), direction(t.point(p), t.point(end)));
+            // An arc goes through the same points.
+            let Shape::Arc(c, r, start, sweep, _) = t.shape(&Shape::Arc(p, 2., 10., 60., 0.1)) else { panic!() };
+            for part in [0., 0.5, 1.] {
+                near2(spin([c[0] + r, c[1]], c, start + sweep * part), t.point(spin([p[0] + 2., p[1]], p, 10. + 60. * part)));
+            }
+        }
+        t.flip(Mirror::Vertical);
+        assert!(!t.over);
     }
 
     // The cases of KiCad's test_interactive_rotation.cpp.
