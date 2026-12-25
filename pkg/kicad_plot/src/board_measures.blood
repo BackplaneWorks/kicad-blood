@@ -87,6 +87,9 @@ pub fn BoardPlot.item_box(mut b: BoardPlot, s: ItemSpot, words: bool, all: Map<s
             b.image_box(s.node)?
         }
         "drill_map" => b.map_box(s.node)? ?? nothing,
+        // Rules between items take no room.
+        "constraint" => nothing,
+        "grid_item" => box_around(b.grid_outline(s.node)),
         "table_cell" => box_around(b.frame_of(s.node, s.part)?.corners),
         "generated" if b.d.string(s.node, "type") == "via_stitch" => {
             let line = b.d.outline(b.d.kid(s.node, "outline"))
@@ -325,28 +328,117 @@ pub fn BoardPlot.hit(mut b: BoardPlot, s: ItemSpot, p: P, slack: i64, all: Map<s
             if art.ring is .Some(r) { return std.f64.abs(distance(p, spot_of(r.0)) - r.1.to_f64()) <= most }
             return false
         }
-        "barcode" | "drill_map" => fail Unsupported { what: "a hit on a $kind" },
+        "constraint" => return false,
+        "grid_item" => return b.grid_holds(i, p, slack.to_f64()),
+        "barcode" => return b.barcode_box(i, s.part)?.holds(p) && b.barcode_holds(i, s.part, p, slack)?,
+        "drill_map" => {
+            // Its marks count, and the outline of the board.
+            if b.d.word(b.d.kid(i, "span"), 0) != "all" { fail Unsupported { what: "a hit on a drill map of some holes" } }
+            let q = minus(p, b.d.at(b.d.kid(i, "offset")))
+            let reach = b.mark_reach(i)? / 2 + slack
+            for h in b.holes()? { if (h.at.x - q.x).abs() <= reach && (h.at.y - q.y).abs() <= reach { return true } }
+            for t in b.drawings { if t.on.has(EDGE_CUTS) { fail Unsupported { what: "a hit on a drill map's outline" } } }
+            return false
+        }
         _ => {}
     }
     if is_text_box(kind) { return b.shape_box(i, s.part)?.grown(slack).holds(p) }
     b.shape_hit(i, s.part, p, slack)?
 }
 
+/// PCB_GRID_ITEM::buildOutlineWorld: a box, or a part of a circle about its middle.
+priv fn BoardPlot.grid_outline(b: BoardPlot, i: u64) -> Vec<P> {
+    let at = b.d.spot(i, "at")
+    let angle = b.d.real(b.d.kid(i, "angle"), 0)
+    let size = b.d.kid(i, "extent")
+    let x = b.d.size(size, 0)
+    let out: Vec<P> = []
+    if b.d.word(i, 0) == "polar" {
+        let whole = b.d.real(size, 1) * 0.017453292519943295
+        if whole + 0.000000001 < 6.283185307179586 { out.push(P { x: 0, y: 0 }) }
+        for k in 0..33i64 { let phi = whole * k.to_f64() / 32.0; out.push(P { x: near(x.to_f64() * phi.cos()), y: near(x.to_f64() * phi.sin()) }) }
+    } else {
+        let y = b.d.size(size, 1)
+        out = [P { x: -x, y: -y }, P { x, y: -y }, P { x, y }, P { x: -x, y }]
+    }
+    for k in 0..out.len() { out[k] = plus(at, spin_about(out[k], P { x: 0, y: 0 }, angle)) }
+    out
+}
+
+/// GRID_GEOMETRY::Contains.
+priv fn BoardPlot.grid_holds(b: BoardPlot, i: u64, p: P, slack: f64) -> bool {
+    let at = b.d.spot(i, "at")
+    let q = spin(PF { x: (p.x - at.x).to_f64(), y: (p.y - at.y).to_f64() }, -b.d.real(b.d.kid(i, "angle"), 0))
+    let size = b.d.kid(i, "extent")
+    let x = b.d.size(size, 0).to_f64() + slack
+    if b.d.word(i, 0) == "polar" { return std.f64.hypot(q.x, q.y) <= x && turn(bearing(q.x, q.y)) <= std.f64.abs(b.d.real(size, 1)) }
+    std.f64.abs(q.x) <= x && std.f64.abs(q.y) <= b.d.size(size, 1).to_f64() + slack
+}
+
+/// Whether the box round a barcode, or that round its text, has `p` or comes as near as `slack`.
+priv fn BoardPlot.barcode_holds(mut b: BoardPlot, i: u64, part: u64, p: P, slack: i64) -> bool fails { Unsupported } {
+    let (geo, _, hulls) = b.barcode_geo(i, part, layer_number(b.d.string(i, "layer")))?
+    for k in hulls.first..hulls.first + hulls.len {
+        let ring: Vec<P> = []
+        for e in geo.prims[k].first..geo.prims[k].first + geo.prims[k].len { ring.push(P { x: geo.pts[e].x, y: geo.pts[e].y }) }
+        if ring.len() > 2 && strikes_ring(p, ring, slack.to_f64(), true) { return true }
+    }
+    false
+}
+
+/// SEG::Collide: on the line, or nearer than `far`.
+fn is_near_line(p: P, a: P, e: P, far: f64) -> bool {
+    let gap = line_gap(p, a, e)
+    gap == 0.0 || gap < far * far
+}
+
+/// A hit on a line with arrows, dots or squares at its ends: on what is left of the line, or on one of those.
+priv fn BoardPlot.tipped_hit(b: BoardPlot, i: u64, part: u64, form: str, p: P, slack: i64, width: i64) -> bool fails { Unsupported } {
+    let (first, last) = b.endings(i, form)?
+    let most = (slack + width / 2).to_f64()
+    if form == "line" {
+        if shorter_segment(b.placed(part, b.d.spot(i, "start")), b.placed(part, b.d.spot(i, "end")), first.depth(width), last.depth(width)) is .Some(q) { if is_near_line(p, q.0, q.1, most) { return true } }
+    } else if form == "arc" {
+        if b.bow(i, part).shorter(first.depth(width), last.depth(width)) is .Some(w) {
+            if distance(p, w.start) < most || distance(p, w.end) < most { return true }
+            if std.f64.abs(distance(p, w.center) - w.radius.to_f64()) < most && within_sweep(p, w.start, w.m, w.end, w.center) { return true }
+        }
+    } else if form == "curve" {
+        let .Some(q) = b.curve_of(i, part) else { return false }
+        if cubic_of([q.0, q.1, q.2, q.3]).shorter(first.depth(width), last.depth(width)) is .Some(left) {
+            let pts = cut_curve(left, high(1, b.error).to_f64())
+            for k in 1..pts.len() { if is_near_line(p, cut_short(pts[k - 1]), cut_short(pts[k]), most) { return true } }
+        }
+    } else { fail Unsupported { what: "a hit on a $form with endings" } }
+    for t in b.tips(i, form, part, width)? {
+        let far = slack.to_f64() + t.pen.to_f64() / 2.0
+        if !t.open && strikes_ring(p, t.pts, 0.0, true) { return true }
+        let n = t.pts.len()
+        for k in 0..(if t.open { n - 1 } else { n }) { if is_near_line(p, t.pts[k], t.pts[(k + 1) % n], far) { return true } }
+    }
+    false
+}
+
 /// EDA_SHAPE::hitTest.
 priv fn BoardPlot.shape_hit(mut b: BoardPlot, i: u64, part: u64, p: P, slack: i64) -> bool fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     if kind.len() <= 3 || !(kind.starts_with("fp_") || kind.starts_with("gr_")) { fail Unsupported { what: "a hit on a $kind" } }
-    if b.has_endings(i) { fail Unsupported { what: "a hit on a line with endings" } }
     let form: str = kind[3..kind.len()].clone()
     let stroke = b.d.kid(i, "stroke")
     let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
     let filled = b.is_filled(i, form, width, b.d.layers(i, b.copper).has(EDGE_CUTS))
     let fill = b.d.kid(i, "fill")
     let word = if b.d.kid(fill, "type") != NOWHERE_AT_ALL { b.d.string(fill, "type") } else { b.d.word(fill, 0) }
-    if word.contains("hatch") { fail Unsupported { what: "a hit on a hatched drawing" } }
+    let hatched = word.contains("hatch")
+    // Of a hatched shape its line counts, and what the hatch covers.
+    if hatched { filled = false }
     if width <= 0 && !filled { width = 100000 }
+    if b.has_endings(i) { return b.tipped_hit(i, part, form, p, slack, width)? }
     let most = slack.to_f64() + (if width > 0 { width.to_f64() / 2.0 } else { 0.0 })
     let whole = std.f64.trunc(most).to_i64()
+    if hatched {
+        for poly in b.hatch_ink(i, b.d.layers(i, b.copper), part)?.polys { if strikes_area(p, poly[0], whole) { return true } }
+    }
     let a = b.placed(part, b.d.spot(i, "start"))
     let e = b.placed(part, b.d.spot(i, "end"))
     if form == "line" { return strikes_line(p, a, e, whole) }
@@ -370,7 +462,11 @@ priv fn BoardPlot.shape_hit(mut b: BoardPlot, i: u64, part: u64, p: P, slack: i6
         return false
     }
     if form == "rect" {
-        if b.d.length(i, "radius") > 0 && !filled { fail Unsupported { what: "a hit on a rounded rectangle" } }
+        if b.d.length(i, "radius") > 0 && !filled {
+            let (l, t, r, u) = (low(a.x, e.x), low(a.y, e.y), high(a.x, e.x), high(a.y, e.y))
+            let radius = low(b.d.length(i, "radius"), low(r - l, u - t) / 2)
+            if radius > 0 { return strikes_ring(p, if 2 * radius == r - l || 2 * radius == u - t { oval_box(l, t, r, u, radius, false) } else { round_box(l, t, r, u, radius, false) }, whole.to_f64(), false) }
+        }
         let s = b.d.spot(i, "start")
         let t = b.d.spot(i, "end")
         let ring = [a, b.placed(part, P { x: t.x, y: s.y }), e, b.placed(part, P { x: s.x, y: t.y })]
@@ -411,4 +507,32 @@ test "a ring is hit on its edge, and within when it is filled" {
     let r = [P { x: 0, y: 0 }, P { x: 100, y: 0 }, P { x: 100, y: 100 }, P { x: 0, y: 100 }]
     assert strikes_ring(P { x: 50, y: 50 }, r, 10.0, true) && !strikes_ring(P { x: 50, y: 50 }, r, 10.0, false)
     assert strikes_ring(P { x: 105, y: 50 }, r, 10.0, false) && !strikes_ring(P { x: 115, y: 50 }, r, 10.0, true)
+}
+
+test "grids, constraints, round corners, hatches and arrows are hit where they are" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20260623) (generator "pcbnew") (layers (0 "F.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user))
+            (grid_item xy (at 50 50) (extent 5 2) (spacing 1 1) (angle 90) (uuid "a"))
+            (constraint (type coincident) (uuid "b"))
+            (gr_rect (start 0 0) (end 20 20) (radius 5) (stroke (width 0.2) (type solid)) (fill no) (layer "F.SilkS") (uuid "c"))
+            (gr_line (start 0 40) (end 20 40) (stroke (width 0.2) (type solid)) (start_shape square (length 2) (width 2)) (layer "F.SilkS") (uuid "d"))
+            (gr_rect (start 100 0) (end 120 20) (stroke (width 0.2) (type solid)) (fill hatch) (layer "F.SilkS") (uuid "e")))"#
+        let b = board_from(src, "/x.kicad_pcb", BoardOptions { frame: false })?
+        let all = b.spots(|x: str| x.clone())
+        let mm: i64 = 1000000
+        let g = b.item_box((all.lookup("a") ?? ItemSpot { node: 0, part: 0 }), false, all, |x: str| x.clone())?
+        assert g.x == 48 * mm && g.y == 45 * mm && g.w == 4 * mm && g.h == 10 * mm
+        assert b.hit((all.lookup("a") ?? ItemSpot { node: 0, part: 0 }), P { x: 50 * mm, y: 54 * mm }, 0, all, |x: str| x.clone())?
+        assert !b.hit((all.lookup("a") ?? ItemSpot { node: 0, part: 0 }), P { x: 54 * mm, y: 50 * mm }, 0, all, |x: str| x.clone())?
+        assert b.item_box((all.lookup("b") ?? ItemSpot { node: 0, part: 0 }), false, all, |x: str| x.clone())?.w == 0
+        assert !b.hit((all.lookup("b") ?? ItemSpot { node: 0, part: 0 }), P { x: 0, y: 0 }, 0, all, |x: str| x.clone())?
+        // The corner itself is cut off.
+        assert !b.hit((all.lookup("c") ?? ItemSpot { node: 0, part: 0 }), P { x: 0, y: 0 }, 0, all, |x: str| x.clone())?
+        assert b.hit((all.lookup("c") ?? ItemSpot { node: 0, part: 0 }), P { x: 10 * mm, y: 0 }, 0, all, |x: str| x.clone())?
+        assert b.hit((all.lookup("d") ?? ItemSpot { node: 0, part: 0 }), P { x: 0, y: 40 * mm + 800000 }, 0, all, |x: str| x.clone())?
+        assert !b.hit((all.lookup("d") ?? ItemSpot { node: 0, part: 0 }), P { x: 10 * mm, y: 40 * mm + 800000 }, 0, all, |x: str| x.clone())?
+        let e: u64 = 0
+        for k in 0..40i64 { if b.hit((all.lookup("e") ?? ItemSpot { node: 0, part: 0 }), P { x: 105 * mm + k * 100000, y: 10 * mm }, 0, all, |x: str| x.clone())? { e += 1 } }
+        assert e > 0 && e < 40
+    }
 }
