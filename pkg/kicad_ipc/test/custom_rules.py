@@ -26,9 +26,17 @@ def run(server, board):
                 return a[3]
 
             for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings",
-                         "ListAssemblyComponents", "assembly.GetMultiBoard"):
+                         "ListAssemblyComponents"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])
+            # A PCB path is not a multi-board document. Match the headless refusal.
+            mb = "kiapi.backplane.assembly."
+            invalid = doc + ld(2, local.path)
+            expected = ref.ask(mb + "GetMultiBoard", invalid)
+            assert expected[0] == "AS_BAD_REQUEST" and local.ask(mb + "GetMultiBoard", invalid) == expected
+            source = ld(2, str(Path(root) / "test.kicad_mbsch")) + ld(3, "(kicad_mbsch (version 20261208))")
+            check(mb + "EditMultiBoard", source)
+            check(mb + "ValidateMultiBoard", source)
             status, msg, kind, result = local.ask("kiapi.backplane.plan.RoutePlan", doc)
             assert status == "AS_OK" and kind == "kiapi.backplane.plan.RoutePlanResponse", msg
             assert one(result, 1) == 1 and not one(result, 7)  # Empty plan is complete.

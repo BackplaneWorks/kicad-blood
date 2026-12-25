@@ -4760,11 +4760,8 @@ impl KicadBloodPane {
         let names = tree.nodes.iter().map(|n| n.file.clone()).filter(|f| {
             is_file(f, &own)
         });
-        let root = tree.nodes.first().ok_or("The schematic has no root sheet")?;
-        let here = match self.hierarchy.active_path.as_str() {
-            "/" => format!("/{}", root.sheet_uuid),
-            path => format!("/{}{path}", root.sheet_uuid),
-        };
+        let current = self.hierarchy.active_node().ok_or("The active sheet is missing")?;
+        let here = tree.kicad_instance_path(current);
         Ok((tree.root_file.clone(), names.collect(), self.annotate_dialog.numbering(Some(here))))
     }
 

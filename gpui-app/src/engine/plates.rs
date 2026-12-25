@@ -188,6 +188,15 @@ pub(super) fn layout(table: &mut Sexpr) -> R<()> {
     layout_table(table, None)
 }
 
+fn first_cell_span(cell: &Sexpr, widths: &[f64], heights: &[f64]) -> Option<[f64; 2]> {
+    let sc = cell.get("span").and_then(|s| s.num(0)).unwrap_or(1.).max(1.) as usize;
+    let sr = cell.get("span").and_then(|s| s.num(1)).unwrap_or(1.).max(1.) as usize;
+    if sc > widths.len() || sr > heights.len() {
+        return None;
+    }
+    Some([widths[..sc].iter().sum(), heights[..sr].iter().sum()])
+}
+
 pub(super) fn table_box(table: &Sexpr) -> Option<crate::editors::corners::TableBox> {
     if table.key() != "table" {
         return None;
@@ -211,7 +220,8 @@ pub(super) fn table_box(table: &Sexpr) -> Option<crate::editors::corners::TableB
         let angle = all[0].get("angle").and_then(|v| v.num(0)).unwrap_or(0.);
         let (sin, cos) = angle.to_radians().sin_cos();
         let center = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
-        let (hw, hh) = (widths[0] / 2., heights[0] / 2.);
+        let [w0, h0] = first_cell_span(all[0], &widths, &heights)?;
+        let (hw, hh) = (w0 / 2., h0 / 2.);
         ([center[0] - cos * hw - sin * hh, center[1] - cos * hh + sin * hw], angle)
     };
     Some(crate::editors::corners::TableBox { origin, angle, widths, heights })
@@ -220,6 +230,20 @@ pub(super) fn table_box(table: &Sexpr) -> Option<crate::editors::corners::TableB
 pub(super) fn write_table_box(table: &mut Sexpr, box_: &crate::editors::corners::TableBox) -> R<()> {
     table.set(list("column_widths", box_.widths.iter().map(|&v| num(v))));
     table.set(list("row_heights", box_.heights.iter().map(|&v| num(v))));
+    // Pin visual top-left `box_.origin` for rotated and/or spanned board tables before layout.
+    if let Some(first) = cells_mut(table).into_iter().next()
+        && first.get("at").is_none()
+        && let Some([w0, h0]) = first_cell_span(first, &box_.widths, &box_.heights)
+    {
+        let (sin, cos) = box_.angle.to_radians().sin_cos();
+        let (hw, hh) = (w0 / 2., h0 / 2.);
+        let center = [
+            box_.origin[0] + cos * hw + sin * hh,
+            box_.origin[1] + cos * hh - sin * hw,
+        ];
+        first.set(list("start", [num(center[0] - hw), num(center[1] - hh)]));
+        first.set(list("end", [num(center[0] + hw), num(center[1] + hh)]));
+    }
     layout_table(table, None)
 }
 fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
@@ -762,3 +786,53 @@ pub(super) fn flip(n: &mut Sexpr) {
 #[cfg(test)]
 #[path = "plates_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod table_box_tests {
+    use super::*;
+    use crate::editors::corners::{Figure, Grip};
+
+    #[test]
+    fn rotated_and_spanned_board_tables_pin_visual_origin_on_resize() {
+        // 90-degree rotated board table: local +X goes along global -Y, local +Y goes along global +X.
+        // Origin at [10, 20], w0=4, h0=2 => cell 0 center = [10 + 1, 20 - 2] = [11, 18].
+        let mut rot = sexpr::parse(
+            r#"(table (column_count 2) (layer "F.SilkS") (column_widths 4 6) (row_heights 2)
+                (cells
+                    (table_cell "A1" (start 9 17) (end 13 19) (angle 90))
+                    (table_cell "B1" (start 8 12) (end 14 14) (angle 90))))"#,
+        )
+        .unwrap();
+        let b0 = table_box(&rot).unwrap();
+        assert!((b0.origin[0] - 10.).abs() < 1e-6 && (b0.origin[1] - 20.).abs() < 1e-6);
+        let Figure::Table(b1) = Figure::Table(Box::new(b0.clone())).moved(Grip::Point(0), [10., 14.]) else { panic!() };
+        assert!((b1.widths[0] - 6.).abs() < 1e-6);
+        write_table_box(&mut rot, &b1).unwrap();
+        let after = table_box(&rot).unwrap();
+        assert!((after.origin[0] - 10.).abs() < 1e-5 && (after.origin[1] - 20.).abs() < 1e-5, "{after:?}");
+        // Cell 0 center shifted by -1 along global Y (column axis), 0 along global X.
+        let c0 = cells(&rot)[0];
+        let (s, e) = (c0.xy("start").unwrap(), c0.xy("end").unwrap());
+        let ctr = [(s[0] + e[0]) / 2., (s[1] + e[1]) / 2.];
+        assert!((ctr[0] - 11.).abs() < 1e-5 && (ctr[1] - 17.).abs() < 1e-5, "{ctr:?}");
+
+        // First cell spanning columns 1-2: origin stays pinned when column 0 grows.
+        let mut spanned = sexpr::parse(
+            r#"(table (column_count 2) (layer "F.SilkS") (column_widths 4 6) (row_heights 2 3)
+                (cells
+                    (table_cell "A1" (start 0 0) (end 10 2) (span 2 1))
+                    (table_cell "" (start 4 0) (end 10 2))
+                    (table_cell "A2" (start 0 2) (end 4 5))
+                    (table_cell "B2" (start 4 2) (end 10 5))))"#,
+        )
+        .unwrap();
+        let sb0 = table_box(&spanned).unwrap();
+        assert!((sb0.origin[0]).abs() < 1e-6 && (sb0.origin[1]).abs() < 1e-6);
+        let Figure::Table(sb1) = Figure::Table(Box::new(sb0)).moved(Grip::Point(0), [6., 0.]) else { panic!() };
+        write_table_box(&mut spanned, &sb1).unwrap();
+        let sb_after = table_box(&spanned).unwrap();
+        assert!((sb_after.origin[0]).abs() < 1e-5 && (sb_after.origin[1]).abs() < 1e-5);
+        assert_eq!(cells(&spanned)[0].xy("end"), Some([12., 2.]));
+        assert_eq!(cells(&spanned)[3].xy("start"), Some([6., 2.]));
+    }
+}

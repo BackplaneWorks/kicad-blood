@@ -2698,6 +2698,30 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_equal_table_exposes_distinct_column_and_row_grips_in_tools() {
+        let mut t = Tools::default();
+        let tb = crate::editors::corners::TableBox {
+            origin: [10., 20.],
+            angle: 0.,
+            widths: vec![5., 5.],
+            heights: vec![5., 5.],
+        };
+        t.set_figure(Some((7, Drawn { figure: Figure::Table(Box::new(tb)), layer: "F.SilkS".into(), width: 0.1 })));
+        t.selection = [7].into();
+        let grips = t.grips(0.5);
+        assert_eq!(grips.len(), 4);
+        assert_eq!(t.grip_at([15., 20.], 0.5), Some(Grip::Point(0)));
+        assert_eq!(t.grip_at([10., 25.], 0.5), Some(Grip::Point(2)));
+        t.down([15., 20.], [15., 20.], 1, NONE, &mut Fake);
+        t.moved([18., 20.], 0.1);
+        let edits = t.up([18., 20.], &mut Fake);
+        assert_eq!(edits.len(), 1);
+        let Edit::Redraw { id: 7, figure: Figure::Table(updated), also: None } = &edits[0] else { panic!() };
+        assert_eq!(updated.widths, vec![8., 5.]);
+        assert_eq!(updated.heights, vec![5., 5.]);
+    }
+
+    #[test]
     fn a_wire_goes_on_bending_until_a_double_click() {
         let part = |slice| {
             let mut t = Tools::default();
