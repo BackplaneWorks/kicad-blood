@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
-    Window, div, prelude::*, px,
+    Window, canvas, div, prelude::*, px, relative,
 };
 use std::path::{Path, PathBuf};
 
@@ -50,7 +50,14 @@ pub struct AssemblyView {
     seen: Option<std::time::SystemTime>,
     /// Where the mates put the boards, once that is known.
     poses: Option<MbAssembly>,
+    /// Counts the searches for `poses`: a slow old one must not replace a newer answer.
+    pose_seq: u64,
+    /// Too narrow for the board list beside the 3D picture, so it goes below.
+    narrow: bool,
 }
+
+/// Below this width the list would leave the 3D picture less room than it takes itself.
+const NARROW: f32 = 600.;
 
 impl EventEmitter<AssemblyEvent> for AssemblyView {}
 
@@ -121,6 +128,14 @@ fn invalidate_check_state(
     *check_seq = check_seq.wrapping_add(1);
     *checking = false;
     *collisions = None;
+}
+
+/// Takes the answer of search `seq` when no newer one was started. False when it came too late.
+fn take_poses(newest: u64, seq: u64, poses: &mut Option<MbAssembly>, found: Option<MbAssembly>) -> bool {
+    if seq == newest {
+        *poses = found;
+    }
+    seq == newest
 }
 
 fn finish_check_state(
@@ -196,24 +211,25 @@ impl AssemblyView {
             message: None,
             seen,
             poses: None,
+            pose_seq: 0,
+            narrow: false,
         };
         this.find_poses(cx);
         this
     }
 
     /// Finds where the mates put the boards, as a mated board does not stand where its own position says.
-    /// It reads the boards, so it does not hold up the window. An answer for an older state is dropped.
+    /// It reads the boards, so it does not hold up the window. Only the newest search counts: the boards'
+    /// own files can change while the assembly stays the same.
     fn find_poses(&mut self, cx: &mut Context<Self>) {
+        self.pose_seq += 1;
+        let seq = self.pose_seq;
         let asked = self.editor.assembly.clone();
-        let work = cx.background_executor().spawn({
-            let asked = asked.clone();
-            async move { crate::editors::multiboard::resolve_assembly_poses(&asked).ok() }
-        });
+        let work = cx.background_executor().spawn(async move { crate::editors::multiboard::resolve_assembly_poses(&asked).ok() });
         cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.editor.assembly == asked {
-                    this.poses = found;
+                if take_poses(this.pose_seq, seq, &mut this.poses, found) {
                     cx.notify();
                 }
             });
@@ -288,6 +304,8 @@ impl AssemblyView {
         self.editor.reload()?;
         self.seen = written(&self.editor.path);
         self.sync_viewer(cx);
+        // A board may have changed while the assembly's own text did not.
+        self.viewer3d.update(cx, |v, cx| v.refresh(cx));
         self.message = Some(if unsaved { "Reloaded from disk. Undo brings back the changes that were not saved" } else { "Reloaded from disk" }.into());
         cx.notify();
         Ok(())
@@ -1307,13 +1325,32 @@ impl Render for AssemblyView {
             }
         };
 
+        let narrow = self.narrow;
+        let me = cx.weak_entity();
+        let measure = canvas(
+            move |b, _, cx| {
+                let now = f32::from(b.size.width) < NARROW;
+                if now != narrow {
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |this, cx| {
+                            this.narrow = now;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(t.bg())
             .text_color(t.text())
             .text_size(px(12.))
+            .child(measure.absolute().size_full())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(
@@ -1321,6 +1358,7 @@ impl Render for AssemblyView {
                     .px_2()
                     .py_1()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .bg(t.panel())
@@ -1402,16 +1440,15 @@ impl Render for AssemblyView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_row()
-                    .child(div().flex_1().min_w_0().child(self.viewer3d.clone()))
+                    .map(|d| if narrow { d.flex_col() } else { d.flex_row() })
+                    .child(div().flex_1().min_w_0().min_h_0().child(self.viewer3d.clone()))
                     .child(
                         div()
-                            .w(px(300.))
+                            .map(|d| if narrow { d.w_full().h(relative(0.45)).border_t_1() } else { d.w(px(300.)).border_l_1() })
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .bg(t.bg())
-                            .border_l_1()
                             .border_color(t.line())
                             .child(
                                 div()
@@ -1436,7 +1473,7 @@ impl Render for AssemblyView {
                                         InspectorTab::Checks,
                                     )),
                             )
-                            .child(inspector_body),
+                            .child(div().id("asm-inspector").flex_1().min_h_0().overflow_y_scroll().child(inspector_body)),
                     ),
             )
             .when_some(self.message.clone(), |d, msg| {
@@ -1511,6 +1548,20 @@ mod tests {
         assert_eq!(next_step(DEG_STEPS.len() - 1, DEG_STEPS), 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_old_search_does_not_replace_newer_poses() {
+        // The same assembly asked twice, as its board's file changed in between.
+        let at = |x: f64| {
+            let mut asm = MbAssembly::default();
+            asm.instances.push(MbInstance { at: [x, 0., 0.], ..MbInstance::default() });
+            Some(asm)
+        };
+        let mut poses = None;
+        assert!(take_poses(2, 2, &mut poses, at(20.)));
+        assert!(!take_poses(2, 1, &mut poses, at(10.)));
+        assert_eq!(poses.unwrap().instances[0].at[0], 20.);
     }
 
     #[test]

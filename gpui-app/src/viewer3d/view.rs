@@ -63,6 +63,12 @@ impl Viewer3dView {
         }
         cx.notify();
     }
+    /// Builds the picture anew from the files, also when the board's own text is the same: an assembly's
+    /// boards are files of their own.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.retry();
+        cx.notify();
+    }
     pub fn hide(&mut self) {
         self.focus = None;
         self.stream.cancel_drag();
