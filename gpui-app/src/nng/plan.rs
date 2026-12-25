@@ -34,7 +34,27 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
     if kind(request) == Some("kiapi.backplane.GetCapabilities")
         && let Some(body) = payload(&reply, NAME)
     {
-        return response(&reply, NAME, &[body, &field(5, b"plan-select")].concat());
+        // Capabilities describe the GUI, while commands depend on open documents.
+        let (mut advertised, mut get, mut select) = (false, false, false);
+        if fields(body, |key, _, data| {
+            advertised |= key == (5 << 3 | 2) && data == b"plan-select";
+            get |= key == (6 << 3 | 2) && data == GET.as_bytes();
+            select |= key == (6 << 3 | 2) && data == SELECT.as_bytes();
+        })
+        .is_none()
+        {
+            return reply;
+        }
+        let mut data = body.to_vec();
+        if !advertised {
+            data.extend(field(5, b"plan-select"));
+        }
+        if get && !select {
+            data.extend(field(6, SELECT.as_bytes()));
+        }
+        if data.len() != body.len() {
+            return response(&reply, NAME, &data);
+        }
     }
     reply
 }
@@ -220,6 +240,28 @@ mod tests {
             payload(&answer, name).unwrap(),
             [existing, field(5, b"plan-select")].concat()
         );
+        let board = field(6, GET.as_bytes());
+        let command = field(6, SELECT.as_bytes());
+        for caps in [vec![], field(5, b"plan-select")] {
+            for prior in [vec![], command.clone()] {
+                let raw = [board.clone(), prior, caps.clone()].concat();
+                let input = response(&initial, name, &raw);
+                let once = capabilities(&req, input);
+                assert_eq!(capabilities(&req, once.clone()), once);
+                let mut flags = 0;
+                let mut commands = 0;
+                fields(payload(&once, name).unwrap(), |key, _, data| {
+                    if key == 42 && data == b"plan-select" {
+                        flags += 1;
+                    }
+                    if key == 50 && data == SELECT.as_bytes() {
+                        commands += 1;
+                    }
+                })
+                .unwrap();
+                assert_eq!((flags, commands), (1, 1));
+            }
+        }
         assert_eq!(capabilities(&request(GET, &[]), initial.clone()), initial);
         let denied = field(2, &[8, 3]);
         assert_eq!(capabilities(&req, denied.clone()), denied);
