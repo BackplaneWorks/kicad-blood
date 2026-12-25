@@ -5,6 +5,9 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, num, quote};
 use std::collections::HashSet;
 
+#[path = "pad_rows.rs"]
+pub mod rows;
+
 impl Doc {
     /// Whether these ids mean this item: itself, what it belongs to, or it alone among the pieces of that.
     pub(super) fn means(&self, ids: &HashSet<u64>, i: usize) -> bool {
@@ -40,36 +43,14 @@ impl Doc {
         let place = named.unwrap_or_else(|| self.items[..i].iter().filter(|r| r.kind == KB_ITEM_PAD && r.parent == raw.parent).count());
         Ok((owner, place, fp))
     }
-    /// What the panel shows. It is changed in Pad Properties, where what depends on what is seen.
+    /// What the panel shows.
     pub(super) fn pad_properties(&self, id: u64) -> R<Properties> {
-        let i = self.piece_at(id)?;
-        let t = self.items[i];
-        let (_, place, fp) = self.pad_in_file(i)?;
-        let pad = fp.all("pad").nth(place).ok_or("The pad is not in its footprint")?;
-        let look = pads::Look::read(pad, &Place::of(&fp)?, &self.copper_names());
-        let plain = |v: f64| ((v * 1e6).round() / 1e6).to_string();
-        let mut out: Properties = vec![];
-        let mut add = |key: &str, value: String| out.push((key.into(), value, false));
-        add("Kind", "pad".into());
-        add("Footprint", arrange::reference(&fp).unwrap_or_default());
-        add("Number", look.number.clone());
-        add("Net", self.text_at(t.net_off, t.net_len)?.into());
-        for (key, word) in [("Pin name", "pinfunction"), ("Pin type", "pintype")] {
-            if let Some(n) = pad.get(word) {
-                add(key, text_vars::plain(&n.arg(0)));
-            }
-        }
-        add("X", plain(look.at[0]));
-        add("Y", plain(look.at[1]));
-        add("Angle", plain(mm(t.angle.into()).into()));
-        add("Pad type", pads::KINDS.get(look.kind).map_or("", |k| k.1).into());
-        add("Pad shape", pads::SHAPES.get(look.shape).copied().unwrap_or_default().into());
-        add("Size X", plain(look.size[0]));
-        add("Size Y", plain(look.size[1]));
-        if pads::KINDS.get(look.kind).is_some_and(|k| k.2) {
-            add("Hole", if look.slot { format!("{} x {}", plain(look.hole[0]), plain(look.hole[1])) } else { plain(look.hole[0]) });
-        }
-        add("Layers", pad.get("layers").map(|l| l.items()[1..].iter().map(Sexpr::text).collect::<Vec<_>>().join(", ")).unwrap_or_default());
+        let (_, at, fp) = self.pad_in_file(self.piece_at(id)?)?;
+        let pad = fp.all("pad").nth(at).ok_or("The pad is not in its footprint")?;
+        let place = Place::of(&fp)?;
+        let look = pads::Look::read(pad, &place, &self.copper_names());
+        let mut out: Properties = vec![("Kind".into(), "pad".into(), false), ("Footprint".into(), arrange::reference(&fp).unwrap_or_default(), false)];
+        out.extend(rows::rows(pad, &look, place.turn));
         Ok(out)
     }
     /// In a footprint of its own, which has its place at the pad. This one is turned as its old one was and lies on the
