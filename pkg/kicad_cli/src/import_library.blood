@@ -6,7 +6,7 @@ const TABLE: str = "fp-lib-table"
 
 /// Makes the project's library of the board's footprints beside the board and links them to it, as KiCad does.
 /// Returns what KiCad says of it.
-fn library(mut b: kicad_import.Board, board: str, source: str, kept: [kicad_import.Kept]) -> Vec<kicad_import.Note> needs { std.sys.Fs, std.sys.Env } {
+fn library(mut b: kicad_import.Board, board: str, source: str, kept: [kicad_import.Kept], mut pens: kicad_import.Pens) -> Vec<kicad_import.Note> needs { std.sys.Fs, std.sys.Env } {
     let nick = "${stem_of(source)}-import-fps"
     let was: Vec<(str, str)> = []
     for f in b.foots { was.push((if f.name.is_empty() { "" } else { f.lib.clone() }, f.name.clone())) }
@@ -30,7 +30,7 @@ fn library(mut b: kicad_import.Board, board: str, source: str, kept: [kicad_impo
     if wrong.is_empty() && !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) {
         wrong = "Error writing imported footprint cache '$nick': Cannot create footprint library '$home.tmp'."
     }
-    if wrong.is_empty() && !published(home, items, there) { wrong = "Could not publish imported footprint cache to '$home'." }
+    if wrong.is_empty() && !published(home, items, there, mut pens) { wrong = "Could not publish imported footprint cache to '$home'." }
     if wrong.is_empty() && !managed {
         let rows = if table.is_empty() { "(fp_lib_table\n\t(version 7)\n)\n" } else { table }
         let end = rows.len()
@@ -58,8 +58,15 @@ fn cleared(home: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+/// Writes a file of a library that is not in its place yet, without waiting for the disk: another import makes it again.
+fn written(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { _ => return false }
+    let whole = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
+    (try std.sys.Fs.close(move fd)).is_ok() && whole
+}
+
 /// Writes the library next to where it goes and puts it there when it is whole.
-fn published(home: str, items: [kicad_import.Item], replace: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn published(home: str, items: [kicad_import.Item], replace: bool, mut pens: kicad_import.Pens) -> bool needs { std.sys.Fs, std.sys.Env } {
     let side = "$home.tmp"
     if (std.sys.Fs.exists(side) ?? false) && !cleared(side) { return false }
     std.sys.Fs.make_dir_all(side) catch { _ => return false }
@@ -69,15 +76,28 @@ fn published(home: str, items: [kicad_import.Item], replace: bool) -> bool needs
         if text.contains("(face ") {
             // Letters are worked out on a board, with the footprint where it was found but unturned.
             let head = "(kicad_pcb (version 20261031) (generator \"pcbnew\") (generator_version \"10.99\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)) "
-            if kicad_cli.plot.lettered(home, "$head$text)") is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
+            if kicad_plot.letters_by(mut pens.font, "$head$text)", "", "", pens.places) is .Some(whole) { text = whole[head.len()..whole.len() - 1].clone() }
         }
         let t = (kicad_sexpr.tree(text) catch { _ => return false }).without(["transform"])
         let parts = top.items().clone()
         parts.push(kicad_cli.upgrade.saved_footprint(t, "footprint ${i.name}"))
         let whole: kicad_sexpr.Tree = .List(move parts)
-        std.sys.Fs.write(kicad_cli.paths.join(side, "${i.name}.kicad_mod"), std.bytes.of_str(whole.pretty())) catch { _ => return false }
+        if !written(kicad_cli.paths.join(side, "${i.name}.kicad_mod"), whole.pretty()) { return false }
     }
     if replace && !cleared(home) { return false }
     std.sys.Fs.rename(side, home) catch { _ => return false }
     true
+}
+
+test "a library left half made by an import that was cut short is made again" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_plot.FontPlaces {} }
+        std.sys.Fs.make_dir_all("/p/a.pretty.tmp")?
+        assert written("/p/a.pretty.tmp/old.kicad_mod", "(half")
+        let items: [kicad_import.Item] = [kicad_import.Item { name: "R1", text: "(footprint \"R1\" (layer \"F.Cu\") (attr smd))" }]
+        assert published("/p/a.pretty", items, false, mut pens)
+        assert published("/p/a.pretty", items, true, mut pens)
+        assert std.sys.Fs.list("/p/a.pretty")?.len() == 1
+        assert !(std.sys.Fs.exists("/p/a.pretty.tmp")?)
+    }
 }

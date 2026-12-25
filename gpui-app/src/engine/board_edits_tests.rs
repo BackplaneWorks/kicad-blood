@@ -408,21 +408,74 @@ fn dimensions_in_a_footprint_turn_as_in_kicad() {
     }
 }
 
-/// A footprint file with dimensions is placed, turned over and saved. KiCad reads the board afterwards.
+/// A footprint file with dimensions is put in eight places, turned over in half of them, and saved. With
+/// KICAD_TEST_BY_HAND it is placed elsewhere, then moved, dragged and turned there. KiCad reads the board afterwards.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_PART (a .kicad_mod with dimensions) and the real Blood library"]
 fn a_part_with_dimensions_on_a_real_board() {
     let env = |k: &str| std::path::PathBuf::from(std::env::var_os(k).unwrap());
     let mut doc = Document::open(&env("KICAD_TEST_BOARD")).unwrap();
-    let lib = env("KICAD_TEST_PART").to_str().unwrap().to_owned();
+    let lib_id = env("KICAD_TEST_PART").to_str().unwrap().to_owned();
+    let by_hand = std::env::var_os("KICAD_TEST_BY_HAND").is_some();
     for (i, angle) in [0., 30., 90., 200.].into_iter().enumerate() {
         for back in [false, true] {
             let at = [50. + 40. * i as f64, if back { 120. } else { 60. }];
-            let ids = doc.apply(&Edit::PlaceFootprint { lib_id: lib.clone(), at, angle }).unwrap();
+            let ids = if by_hand {
+                let pivot = [100., 90.];
+                let ids = doc.apply(&Edit::PlaceFootprint { lib_id: lib_id.clone(), at: [20., 30.], angle: 0. }).unwrap();
+                let from = rotate_ccw(pivot, -angle)(at);
+                let before = doc.text().unwrap();
+                doc.apply(&Edit::Move { ids: ids.clone(), delta: [from[0] - 21., from[1] - 32.] }).unwrap();
+                doc.apply(&Edit::Drag { ids: ids.clone(), delta: [1., 2.] }).unwrap();
+                let steps = if angle == 0. { 2 } else { 3 };
+                if angle != 0. {
+                    doc.apply(&Edit::Rotate { ids: ids.clone(), center: pivot, degrees: angle }).unwrap();
+                }
+                let after = doc.text().unwrap();
+                (0..steps).for_each(|_| _ = doc.undo().unwrap());
+                assert!(doc.text().unwrap() == before);
+                (0..steps).for_each(|_| _ = doc.redo().unwrap());
+                assert!(doc.text().unwrap() == after);
+                ids
+            } else {
+                doc.apply(&Edit::PlaceFootprint { lib_id: lib_id.clone(), at, angle }).unwrap()
+            };
             if back {
                 doc.apply(&Edit::Flip { ids, center: at, mirror: Mirror::Horizontal }).unwrap();
             }
         }
+    }
+    doc.save().unwrap();
+}
+
+/// Everything on a board is turned about the points and by the angles of KICAD_TEST_TURNS, `x,y,degrees;...`, and
+/// saved. With KICAD_TEST_EXACTLY that goes through Move exactly.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_TURNS and the real Blood library"]
+fn all_items_of_a_real_board_turn() {
+    let mut doc = Document::open(&std::path::PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    for turn in std::env::var("KICAD_TEST_TURNS").unwrap().split(';') {
+        let [x, y, degrees] = turn.split(',').map(|v| v.parse().unwrap()).collect::<Vec<f64>>()[..] else { panic!() };
+        let mut ids: Vec<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| doc.uuid(id).is_ok());
+        let before = doc.text().unwrap();
+        let edit = if std::env::var_os("KICAD_TEST_EXACTLY").is_some() {
+            let place = crate::editors::tools::Place { about: Some([x, y]), degrees, ..Default::default() };
+            let copies = ids.iter().map(|&id| (id, place)).collect();
+            assert_eq!(doc.apply(&Edit::Arrange { moves: vec![], copies, renumber: false }).unwrap().len(), 2 * ids.len());
+            doc.undo().unwrap();
+            Edit::Arrange { moves: ids.iter().map(|&id| (id, place)).collect(), copies: vec![], renumber: false }
+        } else {
+            Edit::Rotate { ids, center: [x, y], degrees }
+        };
+        doc.apply(&edit).unwrap();
+        let after = doc.text().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        doc.redo().unwrap();
+        assert!(doc.text().unwrap() == after);
     }
     doc.save().unwrap();
 }
