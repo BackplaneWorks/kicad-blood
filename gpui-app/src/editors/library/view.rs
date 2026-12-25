@@ -860,7 +860,9 @@ impl LibraryEditor {
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
-        self.commit_field(cx);
+        if self.enter_typed(cx).is_err() && e.button == MouseButton::Left {
+            return;
+        }
         let raw = self.view.pointer(e.position);
         let at = self.view.snap(raw);
         if e.button != MouseButton::Left {

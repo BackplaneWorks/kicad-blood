@@ -102,3 +102,5 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
   through one 16 MB buffer, each path behind the last, in parts of whole triangles. The path fragment shader had the test for a straight edge the wrong way round
   (`length(..)` without `< 0.001`, which the other two have), so curves were filled to their corners. After a change of `shaders.hlsl` a
   release build needs new bytes from `scripts/windows-shaders.sh`.
+- `src/window/prompts.rs`: the drawn prompt (Linux, where the desktop has none) covers what is under it. A click on one of its buttons
+  also reached the window below.
