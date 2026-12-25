@@ -248,20 +248,32 @@ fn choices_go_between_the_system_and_its_boards() {
     let from = |project: &str| ProbeEvent { project: Some(project.into()), ..ProbeEvent::default() };
 
     // A connection is a connector on each board, and a row of it a pin. The board and its schematic share a project.
-    let events = lit::of_link(&s, 0, None);
+    let events = lit::of_choice(&s, &lit::Aim::Link("L1".into()), []);
     let said = |e: &ProbeEvent| (e.project.clone().unwrap(), e.references.clone(), e.pins.clone());
     let j1 = || vec!["J1".to_owned()];
     assert_eq!(events.iter().map(said).collect::<Vec<_>>(), [("/sys/a/a.kicad_pro".into(), j1(), vec![]), ("/sys/b/b.kicad_pro".into(), j1(), vec![])]);
-    let pin = lit::of_link(&s, 0, Some(0));
+    let pin = lit::of_choice(&s, &lit::Aim::None, [(0, 0)]);
     assert_eq!(pin.len(), 2);
     assert_eq!(said(&pin[0]), ("/sys/a/a.kicad_pro".into(), vec![], vec![("J1".into(), "1".into())]));
     // A pin that meets none points at one board only.
-    assert_eq!(lit::of_link(&s, 0, Some(1)).len(), 1);
+    assert_eq!(lit::of_choice(&s, &lit::Aim::None, [(0, 1)]).len(), 1);
+
+    // All chosen rows together come before the connection. Other pins after an edit are other events, and what is
+    // gone points at nothing.
+    let rows = lit::of_choice(&s, &lit::Aim::Link("L1".into()), [(0, 0), (0, 1)]);
+    assert_eq!(rows[0].pins, [("J1".to_owned(), "1".to_owned()), ("J1".into(), "2".into())]);
+    assert!(rows.iter().all(|e| e.references.is_empty()));
+    let mut turned = s.clone();
+    turned.connections[0].pins[0].from_pin = "2".into();
+    assert_ne!(lit::of_choice(&turned, &lit::Aim::None, [(0, 0)]), pin);
+    for gone in [lit::Aim::Link("L9".into()), lit::Aim::Entry("a".into(), "J9".into())] {
+        assert!(lit::of_choice(&s, &gone, []).is_empty());
+    }
 
     // Coming back, both connectors are the connection, one is not.
     let on = lit::lit(&s, &events);
     assert_eq!((on.entries, on.links, on.pins), ([(0, 0), (1, 0)].into(), [0].into(), [].into()));
-    let on = lit::lit(&s, &lit::of_entry(&s, 1, 0));
+    let on = lit::lit(&s, &lit::of_choice(&s, &lit::Aim::Entry("b".into(), "J1".into()), []));
     assert_eq!((on.entries, on.links), ([(1, 0)].into(), [].into()));
 
     // A net of one board lights its connectors there, and the connections and rows that carry it on.
@@ -275,6 +287,6 @@ fn choices_go_between_the_system_and_its_boards() {
     // One board in two places is asked once.
     s.modules[1].pcb = s.modules[0].pcb.clone();
     s.modules[1].schematic = s.modules[0].schematic.clone();
-    let events = lit::of_link(&s, 0, None);
+    let events = lit::of_choice(&s, &lit::Aim::Link("L1".into()), []);
     assert_eq!(events.iter().map(said).collect::<Vec<_>>(), [("/sys/a/a.kicad_pro".into(), j1(), vec![])]);
 }

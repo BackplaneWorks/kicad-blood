@@ -67,6 +67,8 @@ pub struct AssemblyView {
     exporting: bool,
     /// What is chosen here and what another view points at, on the boards.
     own: Vec<ProbeEvent>,
+    /// The mate that `own` is about.
+    own_mate: Option<String>,
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: Lit,
 }
@@ -90,6 +92,12 @@ fn lit_by<'a>(a: &MbAssembly, events: impl IntoIterator<Item = &'a ProbeEvent>) 
         }
     }
     out
+}
+
+/// Both connectors of a mate, unless it is gone.
+fn of_mate(a: &MbAssembly, id: Option<&str>) -> Vec<ProbeEvent> {
+    let mate = id.and_then(|m| a.mate_index(m)).map(|i| &a.mates[i]);
+    mate.map_or(vec![], |m| point_out(a, &[(&m.from_instance, &m.from_connector), (&m.to_instance, &m.to_connector)]))
 }
 
 /// The event for each board of these parts, given as the board and the reference.
@@ -379,6 +387,7 @@ impl AssemblyView {
             mating: None,
             exporting: false,
             own: vec![],
+            own_mate: None,
             heard: None,
             lit: Lit::default(),
         };
@@ -483,7 +492,7 @@ impl AssemblyView {
 
     fn sync_viewer(&mut self, cx: &mut Context<Self>) {
         self.editor.select_what_is_there();
-        self.relight();
+        self.point_again(cx);
         invalidate_check_state(
             &mut self.check_seq,
             &mut self.checking,
@@ -515,6 +524,7 @@ impl AssemblyView {
 
     /// Points at these parts and pins in the views of their boards.
     fn point_at(&mut self, events: Vec<ProbeEvent>, cx: &mut Context<Self>) {
+        self.own_mate = None;
         if events.is_empty() && self.own.is_empty() {
             return;
         }
@@ -547,10 +557,20 @@ impl AssemblyView {
     }
 
     fn point_at_mate(&mut self, cx: &mut Context<Self>) {
-        let a = &self.editor.assembly;
-        let mate = self.editor.selected_mate.as_deref().and_then(|m| a.mate_index(m)).map(|i| &a.mates[i]);
-        let events = mate.map_or(vec![], |m| point_out(a, &[(&m.from_instance, &m.from_connector), (&m.to_instance, &m.to_connector)]));
-        self.point_at(events, cx);
+        let mate = self.editor.selected_mate.clone();
+        self.point_at(of_mate(&self.editor.assembly, mate.as_deref()), cx);
+        self.own_mate = mate;
+    }
+
+    /// After an edit a mate that is gone is no longer pointed at, nor what a check found before it.
+    fn point_again(&mut self, cx: &mut Context<Self>) {
+        let mate = self.own_mate.take();
+        let events = of_mate(&self.editor.assembly, mate.as_deref());
+        if events != self.own {
+            self.point_at(events, cx);
+        }
+        self.own_mate = mate;
+        self.relight();
     }
 
     /// Shows what an edit did, or why it was refused.
@@ -2042,6 +2062,8 @@ mod tests {
         let events = point_out(&a, &[("a", "J1"), ("b", "J1"), ("gone", "J1")]);
         assert_eq!(events.len(), 2);
         assert_eq!(lit_by(&a, &events), Lit { boards: [0, 1].into(), mates: [0].into() });
+        assert_eq!(of_mate(&a, Some("J1J1")), events);
+        assert!(of_mate(&a, Some("gone")).is_empty() && of_mate(&a, None).is_empty());
         // Another part of a board lights the board alone.
         assert_eq!(lit_by(&a, &point_out(&a, &[("c", "R7")])), Lit { boards: [2].into(), mates: [].into() });
         assert_eq!(lit_by(&a, &[]), Lit::default());

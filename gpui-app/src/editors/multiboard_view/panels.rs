@@ -137,9 +137,10 @@ impl MultiBoardView {
             .flex_col()
             .child(
                 div().h(px(38.)).flex_none().px_2().gap_2().flex().items_center()
-                    .child(div().w(px(260.)).flex().child(self.choice("mb-filter", filters, Some(p.filter), "", |this, i, _| if let Some(p) = this.pins() {
+                    .child(div().w(px(260.)).flex().child(self.choice("mb-filter", filters, Some(p.filter), "", |this, i, cx| if let Some(p) = this.pins() {
                         p.filter = i;
                         p.chosen.clear();
+                        this.point(cx);
                     }, cx)))
                     .child(self.button("mb-swap", Icon::Redraw, "Swap pins", false, true).on_click(cx.listener(|this, _, _, cx| this.swap_pins(cx))))
                     .child(self.button("mb-reverse", Icon::MirrorVertical, "Reverse pinout", false, true).on_click(cx.listener(|this, _, _, cx| this.reverse_pins(cx))))
@@ -178,8 +179,7 @@ impl MultiBoardView {
                 } else if !p.chosen.remove(&(i, k)) {
                     p.chosen.insert((i, k));
                 }
-                let events = lit::of_link(&this.s, i, Some(k));
-                this.point_at(events, cx);
+                this.point(cx);
             }))
             .child(share(0).child(c.id.clone()))
             .child(share(1).child(c.kind.clone()))

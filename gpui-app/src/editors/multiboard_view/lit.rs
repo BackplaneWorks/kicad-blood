@@ -85,27 +85,52 @@ pub fn lit<'a>(s: &MbSchematic, events: impl IntoIterator<Item = &'a ProbeEvent>
     out
 }
 
-/// The connectors of a connection, or the pins of one of its rows.
-pub fn of_link(s: &MbSchematic, link: usize, row: Option<usize>) -> Vec<ProbeEvent> {
+/// Something of the system that was chosen, by names that outlive an edit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Aim {
+    #[default]
+    None,
+    /// A connector of a board.
+    Entry(String, String),
+    Link(String),
+}
+
+/// What a choice is on the boards now. Rows chosen in the table of pins come before what is chosen beside it.
+pub fn of_choice(s: &MbSchematic, aim: &Aim, rows: impl IntoIterator<Item = (usize, usize)>) -> Vec<ProbeEvent> {
     let mut events = vec![];
-    let Some(c) = s.connections.get(link) else { return events };
+    let mut any = false;
+    for (link, row) in rows {
+        any = true;
+        add_link(&mut events, s, link, Some(row));
+    }
+    match aim {
+        _ if any => {}
+        Aim::None => {}
+        Aim::Entry(module, entry) => {
+            if let Some(m) = s.modules.iter().find(|m| m.id == *module && m.entries.iter().any(|e| e.reference == *entry)) {
+                add(&mut events, &s.base, &[&m.pcb, &m.schematic], &[entry], &[]);
+            }
+        }
+        Aim::Link(id) => {
+            if let Some(i) = s.connection_index(id) {
+                add_link(&mut events, s, i, None);
+            }
+        }
+    }
+    events
+}
+
+/// The connectors of a connection, or the pins of one of its rows.
+fn add_link(events: &mut Vec<ProbeEvent>, s: &MbSchematic, link: usize, row: Option<usize>) {
+    let Some(c) = s.connections.get(link) else { return };
     let pin = row.and_then(|r| c.pins.get(r));
     for (module, entry, pin) in [(&c.from_module, &c.from_entry, pin.map(|p| &p.from_pin)), (&c.to_module, &c.to_entry, pin.map(|p| &p.to_pin))] {
         let Some(m) = s.modules.iter().find(|m| m.id == *module) else { continue };
         let files = [m.pcb.as_str(), m.schematic.as_str()];
         match pin {
             Some(pin) if pin.is_empty() => {}
-            Some(pin) => add(&mut events, &s.base, &files, &[], &[(entry, pin)]),
-            None => add(&mut events, &s.base, &files, &[entry], &[]),
+            Some(pin) => add(events, &s.base, &files, &[], &[(entry, pin)]),
+            None => add(events, &s.base, &files, &[entry], &[]),
         }
     }
-    events
-}
-
-pub fn of_entry(s: &MbSchematic, module: usize, entry: usize) -> Vec<ProbeEvent> {
-    let mut events = vec![];
-    if let Some((m, e)) = s.modules.get(module).and_then(|m| Some((m, m.entries.get(entry)?))) {
-        add(&mut events, &s.base, &[&m.pcb, &m.schematic], &[&e.reference], &[]);
-    }
-    events
 }

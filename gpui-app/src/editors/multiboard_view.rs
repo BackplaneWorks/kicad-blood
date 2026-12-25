@@ -246,6 +246,7 @@ pub struct MultiBoardView {
     files: Vec<Option<SystemTime>>,
     unsaved: Option<Unsaved>,
     /// What is chosen here and what another view points at, on the boards, and what of the system that is.
+    aim: lit::Aim,
     own: Vec<ProbeEvent>,
     heard: Option<(EntityId, Vec<ProbeEvent>)>,
     lit: lit::Lit,
@@ -391,6 +392,7 @@ impl MultiBoardView {
             conflict: false,
             files: vec![],
             unsaved: None,
+            aim: Default::default(),
             own: vec![],
             heard: None,
             lit: Default::default(),
@@ -430,9 +432,28 @@ impl MultiBoardView {
 
     // ---- what the views show each other
 
-    /// Points at these parts and pins in the views of their boards.
-    fn point_at(&mut self, events: Vec<ProbeEvent>, cx: &mut Context<Self>) {
-        if events.is_empty() && self.own.is_empty() {
+    fn point_at(&mut self, aim: lit::Aim, cx: &mut Context<Self>) {
+        let was = std::mem::take(&mut self.own);
+        self.aim = aim;
+        self.own = self.on_boards();
+        self.relight();
+        // Once more for the same: another view may point elsewhere by now.
+        if !self.own.is_empty() || !was.is_empty() {
+            cx.emit(MultiBoardEvent::Probe { events: self.own.clone() });
+            cx.notify();
+        }
+    }
+
+    fn on_boards(&self) -> Vec<ProbeEvent> {
+        let rows = self.panels.iter().rev().find_map(|p| if let Panel::Pins(p) = p { Some(p.chosen.clone()) } else { None });
+        lit::of_choice(&self.s, &self.aim, rows.unwrap_or_default())
+    }
+
+    /// Points at what is chosen now in the views of the boards, unless they know. For after anything that may have
+    /// changed the choice, or what it is on the boards.
+    fn point(&mut self, cx: &mut Context<Self>) {
+        let events = self.on_boards();
+        if events == self.own {
             return;
         }
         self.own = events;
@@ -461,11 +482,6 @@ impl MultiBoardView {
     fn relight(&mut self) -> bool {
         let new = lit::lit(&self.s, self.own.iter().chain(self.heard.iter().flat_map(|h| &h.1)));
         std::mem::replace(&mut self.lit, new) != self.lit
-    }
-
-    fn point_at_link(&mut self, id: &str, row: Option<usize>, cx: &mut Context<Self>) {
-        let events = self.s.connection_index(id).map_or(vec![], |i| lit::of_link(&self.s, i, row));
-        self.point_at(events, cx);
     }
 
     // ---- the document
@@ -511,9 +527,8 @@ impl MultiBoardView {
         };
         if !there {
             self.picked = Picked::None;
-            self.point_at(vec![], cx);
+            self.aim = lit::Aim::None;
         }
-        self.relight();
         let links = &self.s.connections;
         for p in &mut self.panels {
             if let Panel::Pins(p) = p {
@@ -521,6 +536,8 @@ impl MultiBoardView {
                 p.filter = if p.filter < links.len() + 2 { p.filter } else { 0 };
             }
         }
+        self.point(cx);
+        self.relight();
         cx.emit(MultiBoardEvent::Changed);
         cx.notify();
     }
@@ -955,7 +972,7 @@ impl MultiBoardView {
         let Some(v) = self.checks.as_ref().and_then(|c| c.erc.violations.get(index)).cloned() else { return };
         if v.connection.is_empty() {
             self.picked = Picked::Module(v.from_module);
-            return self.point_at(vec![], cx);
+            return self.point_at(lit::Aim::None, cx);
         }
         self.picked = Picked::Link(v.connection.clone());
         let pin = self.s.connection_index(&v.connection).and_then(|i| {
@@ -963,11 +980,11 @@ impl MultiBoardView {
             let k = self.s.connections[i].pins.iter().position(|p| same(&v.from_pin, &p.from_pin) && same(&v.to_pin, &p.to_pin))?;
             Some((i, k))
         });
-        self.point_at_link(&v.connection, pin.map(|p| p.1), cx);
         if let (Some(p), Some(pin)) = (self.pins(), pin) {
             p.filter = 0;
             p.chosen = [pin].into();
         }
+        self.point_at(lit::Aim::Link(v.connection), cx);
         cx.notify();
     }
 
@@ -1169,12 +1186,12 @@ impl MultiBoardView {
             Some(Under::Link(i)) => Picked::Link(self.s.connections[i].id.clone()),
             None => Picked::None,
         };
-        let events = match on {
-            Some(Under::Entry(i, k) | Under::Port(i, k)) => lit::of_entry(&self.s, i, k),
-            Some(Under::Link(i)) => lit::of_link(&self.s, i, None),
-            _ => vec![],
+        let aim = match on {
+            Some(Under::Entry(i, k) | Under::Port(i, k)) => lit::Aim::Entry(self.s.modules[i].id.clone(), self.s.modules[i].entries[k].reference.clone()),
+            Some(Under::Link(i)) => lit::Aim::Link(self.s.connections[i].id.clone()),
+            _ => lit::Aim::None,
         };
-        self.point_at(events, cx);
+        self.point_at(aim, cx);
         self.drag = match on {
             Some(Under::Port(i, k)) => Some(Drag::Link { from: (i, k), to: p }),
             Some(Under::Module(i) | Under::Entry(i, _)) => {
@@ -1258,6 +1275,7 @@ impl MultiBoardView {
         if matches!(self.panels.pop(), Some(Panel::SaveAs(_))) && self.message.as_ref().is_some_and(|m| m.0) {
             self.message = None;
         }
+        self.point(cx);
         cx.notify();
     }
 
@@ -1329,7 +1347,7 @@ impl MultiBoardView {
                 self.stop_drag();
                 self.picked = Picked::None;
                 self.message = None;
-                self.point_at(vec![], cx);
+                self.point_at(lit::Aim::None, cx);
             }
             _ if panel => return,
             (false, "delete" | "backspace") => self.delete(cx),

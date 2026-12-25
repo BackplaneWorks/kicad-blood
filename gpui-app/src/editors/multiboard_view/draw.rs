@@ -274,7 +274,7 @@ impl MultiBoardView {
                         this.focus.focus(window);
                         this.commit(cx);
                         this.picked = Picked::Link(id.clone());
-                        this.point_at_link(&id, None, cx);
+                        this.point_at(lit::Aim::Link(id.clone()), cx);
                         if e.click_count == 2 {
                             this.open_pins(Some(&id), cx);
                         }
