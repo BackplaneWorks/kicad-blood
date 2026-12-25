@@ -44,8 +44,20 @@ pub fn warm_zone_markers(mut s: State, b: pcbnew.board.Board, layers: u64) -> u6
     pending.len()
 }
 
-/// Saves the next check on this state from cutting the same fills up again. Gives how many are new.
+// A pair's first witness depends on contour order and the requested
+// clearance. Keep only one threshold per ordered pair of fill spans.
+struct PairHit {
+    left: u64
+    right: u64
+    limit: i64
+    at: pcbnew.geom.P
+    distance: i64
+}
+
+/// Retain cuts and pair measurements for the next check. Returns the number of new cuts.
 pub fn keep_cuts(mut s: State, mut r: Report) -> u64 {
+    for hit in r.pair_hits { s.marker_pairs.insert((hit.left, hit.right), hit.clone()) }
+    r.pair_hits.clear()
     let n = s.marker_fills.len()
     let taken: Vec<(u64, pcbnew.parts.Fill)> = []
     std.mem.swap(mut taken, mut r.cuts)
@@ -61,13 +73,20 @@ pub fn keep_cuts(mut s: State, mut r: Report) -> u64 {
 /// Takes over what was cut up for the board as it was before an edit. Any edit can renumber the contours, so a fill
 /// counts as the same only if the zone, the layers and every point agree.
 priv fn carry_cuts(mut s: State, b: pcbnew.board.Board, prior: State, before: pcbnew.board.Board) {
-    if prior.marker_fills.is_empty() { return }
+    if prior.marker_fills.is_empty() && prior.marker_pairs.is_empty() { return }
+    let paired: Set<u64> = Set.new()
+    let keys = prior.marker_pairs.keys()
+    for key in keys {
+        paired.insert(key.0)
+        paired.insert(key.1)
+    }
+    let remap: Map<u64,u64> = Map.new()
     // The fills cut up before, by zone and layers.
     let known: Map<str, pcbnew.geom.Span> = Map.new()
     for it in before.items {
         if it.kind != .Zone { continue }
         for part in it.shapes {
-            if prior.marker_index.contains(part.span.first) { known.insert("${it.uuid} ${part.mask}", part.span) }
+            if paired.contains(part.span.first) || prior.marker_index.contains(part.span.first) { known.insert("${it.uuid} ${part.mask}", part.span) }
         }
     }
     for it in b.items {
@@ -75,10 +94,19 @@ priv fn carry_cuts(mut s: State, b: pcbnew.board.Board, prior: State, before: pc
         for part in it.shapes {
             let .Some(old) = known.lookup("${it.uuid} ${part.mask}") else { continue }
             if s.marker_index.contains(part.span.first) || !same_contours(b.geo, part.span, before.geo, old) { continue }
+            if paired.contains(old.first) { remap.insert(old.first, part.span.first) }
             let k = prior.marker_index.get(old.first) ?? continue
             s.marker_index.insert(part.span.first, s.marker_fills.len())
             s.marker_fills.push(prior.marker_fills[k].clone())
         }
+    }
+    for key in keys {
+        let left = remap.get(key.0) ?? continue
+        let right = remap.get(key.1) ?? continue
+        let hit = prior.marker_pairs.get(key) ?? continue
+        hit.left = left
+        hit.right = right
+        s.marker_pairs.insert((left,right), hit)
     }
 }
 
@@ -95,8 +123,8 @@ priv fn same_contours(g: pcbnew.geom.Geo, x: pcbnew.geom.Span, h: pcbnew.geom.Ge
 
 /// KiCad goes by the triangles of a filled zone, which leave out spikes of its outline. What was found against the
 /// outline is measured again against them here, and dropped if they are not that near. Cutting up a fill takes time, so
-/// it waits until it is known which ones matter. Gives the fills cut up here, by their first contour.
-priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Vec<(u64, pcbnew.parts.Fill)> needs { std.tasks.Tasks } {
+/// it waits until it is known which ones matter. Returns new cuts and measurements for reuse.
+priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> (Vec<(u64, pcbnew.parts.Fill)>, Vec<PairHit>) needs { std.tasks.Tasks } {
     settle_silk(mut found, s, b)
     settle_bridges(mut found, s, b)
     settle_whole_mask(mut found, s, b)
@@ -107,8 +135,16 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Ve
         let v = found[i]
         if !(v.kind == "clearance" || v.kind == "hole_clearance" || v.kind == "shorting_items") || v.items.len() != 2 || v.limit < 0 || v.layer >= 64 { continue }
         if b.items[v.items[1]].kind != .Zone { continue }
+        if floods(b, v.items[0]) {
+            let bit = pcbnew.board.bit(v.layer)
+            let key = (copper(b,v.items[0],bit).first, copper(b,v.items[1],bit).first)
+            if s.marker_pairs.lookup(key) is .Some(hit) && hit.limit == v.limit {
+                move_marker(mut found, b, i, hit.at)
+                found[i].actual = hit.distance
+            } else { on.push(i) }
+            continue
+        }
         on.push(i)
-        if floods(b, v.items[0]) { continue }
         let key = v.items[1] * 64 + v.layer
         if s.marker_index.contains(copper(b,v.items[1],pcbnew.board.bit(v.layer)).first) { continue }
         if !index.contains(key) {
@@ -116,7 +152,8 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Ve
             fills.push((v.items[1], v.layer))
         }
     }
-    if on.is_empty() { return [] }
+    let pair_hits: Vec<PairHit> = []
+    if on.is_empty() { return ([], []) }
     let cut = std.tasks.par_map_dynamic(fills, 1, |f: (u64, u64)| -> pcbnew.parts.Fill {
         pcbnew.parts.poured(b.geo, copper(b, f.0, pcbnew.board.bit(f.1)))
     })
@@ -126,7 +163,7 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Ve
         let a = v.items[0]
         let z = v.items[1]
         let bit = pcbnew.board.bit(v.layer)
-        if floods(b, a) { return .Some(pcbnew.parts.fills_marker(b, copper(b, a, bit), copper(b, z, bit), v.limit) ?? (v.at, v.actual)) }
+        if floods(b, a) { return pcbnew.parts.fills_marker(b, copper(b, a, bit), copper(b, z, bit), v.limit) }
         let bore = v.kind == "hole_clearance"
         let own = if bore { physical_bore(b, a, v.layer) } else { shape(s, b, a, v.layer) }
         let reach = std.num.max(0i64, v.limit - EPS)
@@ -144,19 +181,27 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) -> Ve
     }
     let missed: Vec<u64> = []
     for k in 0..on.len() {
+        if floods(b, found[on[k]].items[0]) {
+            let v = found[on[k]]
+            // No side within reach: retain the original provider measurement.
+            let .Some(hit) = spots[k] else { continue }
+            let bit = pcbnew.board.bit(v.layer)
+            pair_hits.push(PairHit { left:copper(b,v.items[0],bit).first, right:copper(b,v.items[1],bit).first,
+                                     limit:v.limit, at:hit.0, distance:hit.1 })
+        }
         if spots[k] is .Some(p) {
             move_marker(mut found, b, on[k], p.0)
             found[on[k]].actual = p.1
         } else { missed.push(on[k]) }
     }
-    if missed.is_empty() { return cuts }
+    if missed.is_empty() { return (move cuts, move pair_hits) }
     let kept: Vec<Violation> = []
     let at: u64 = 0
     for i in 0..found.len() {
         if at < missed.len() && missed[at] == i { at += 1 } else { kept.push(found[i].clone()) }
     }
     found = move kept
-    cuts
+    (move cuts, move pair_hits)
 }
 
 /// Is it a zone tested side by side, not as copper laid along tracks?
