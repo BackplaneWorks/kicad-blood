@@ -467,6 +467,12 @@ impl LibDoc {
         self.cells.get(i)
     }
 
+    /// How much wider than written a bold text's lines are: files from 20260826 on have the width of plain ones.
+    pub fn heavy(&self) -> f64 {
+        let version = if self.wrapped { self.cells.iter().find(|c| c.key() == "version") } else { self.cells[0].get("version") };
+        if version.and_then(|v| v.num(0)).is_some_and(|v| v >= 20260826.) { 1.6 } else { 1. }
+    }
+
     pub fn dirty(&self) -> bool {
         self.state != self.saved
     }
@@ -791,6 +797,43 @@ impl Pen {
         }
     }
 
+    /// Text as the font of its item `n` has it: bold, italic, lines of another width, wide or narrow, mirrored.
+    /// `heavy` is the file's `LibDoc::heavy`.
+    pub fn words(&mut self, (id, color): (u64, u32), at: XY, n: &Sexpr, text: &str, angle: f64, heavy: f64) {
+        let (h, just, _) = effects(n);
+        let just: Vec<_> = just.iter().map(String::as_str).collect();
+        let font = n.at(&["effects", "font"]);
+        let on = |k: &str| font.is_some_and(|f| f.flag(k));
+        let wide = font.and_then(|f| f.get("size")).and_then(|s| s.num(1)).unwrap_or(h);
+        let thick = font.and_then(|f| f.get("thickness")).and_then(|t| t.num(0)).filter(|t| *t > 0.);
+        let mirror = just.contains(&"mirror");
+        // As KiCad: a fifth of a letter's width when bold, else an eighth, and never more than a quarter.
+        let times = if on("bold") && font.is_none_or(|f| f.get("face").is_none()) { heavy } else { 1. };
+        let thick = thick.map_or(wide / if on("bold") { 5. } else { 8. }, |t| t * times).min(wide.min(h) / 4.);
+        // Letters lean by their height, however wide they are.
+        let tilt = if on("italic") { h / wide / 8. } else { 0. };
+        let (s, c) = angle.to_radians().sin_cos();
+        let rows: Vec<&str> = text.split('\n').collect();
+        // The numbers are those of KiCad's `FONT::getLinePositions`.
+        let step = h * 1.68 * 0.9583;
+        let block = h * 1.17 + step * (rows.len() - 1) as f64;
+        let foot = h - thick * 0.052 - if just.contains(&"top") { 0. } else if just.contains(&"bottom") { block } else { block / 2. };
+        let aside = thick / 1.52;
+        for (i, row) in rows.iter().enumerate() {
+            let w = canvas::text_width(row) * wide;
+            let left = if just.contains(&"left") { aside } else if just.contains(&"right") { -w - aside } else { -w / 2. };
+            let place = |[x, y]: XY| {
+                let (x, y) = (left + x * wide, foot + i as f64 * step + (y - 0.5) * h);
+                let x = if mirror { -x } else { x };
+                [at[0] + x * c + y * s, at[1] - x * s + y * c]
+            };
+            let lines: Vec<Vec<XY>> = canvas::letter_lines(row, tilt).into_iter().map(|l| l.into_iter().map(place).collect()).collect();
+            if !lines.is_empty() {
+                self.push(id, color, Shape::Strokes(lines.into(), thick, h, row.to_string()));
+            }
+        }
+    }
+
     pub fn arc(&mut self, id: u64, color: u32, [a, m, b]: [XY; 3], w: f64) {
         self.push(id, color, arc_through(a, m, b, w));
     }
@@ -1108,4 +1151,41 @@ fn ellipses_turn_and_mirror_with_their_drawing() {
     }
     let curve = shape_nodes(Tool::Curve, &[[0., 0.], [1., 1.], [4., 0.], [5., -1.]], 1.).unwrap();
     assert_eq!(curve[0].compact(), "(pts (xy 0 0) (xy 1 1) (xy 3 1) (xy 4 0))");
+}
+
+#[test]
+fn letters_are_drawn_as_their_font_says() {
+    let drawn = |font: &str, just: &str, heavy: f64| {
+        let n = sexpr::parse(&format!("(text \"I\" (at 0 0 0) (effects (font {font}) {just}))")).unwrap();
+        let mut pen = Pen { items: vec![], y: 1. };
+        pen.words((1, 0), [0., 0.], &n, "I", 0., heavy);
+        pen.items.remove(0).shape
+    };
+    let of = |s: Shape| if let Shape::Strokes(l, w, h, t) = s { (l.concat(), (w * 1e4).round() / 1e4, h, t) } else { panic!("{s:?}") };
+    // Height comes first. The three widths are KiCad's: written in an older file, in a newer one, and of its own.
+    for (font, heavy, width) in [("(size 2 1) (thickness 0.1) bold", 1., 0.1), ("(size 2 1) (thickness 0.1) (bold yes)", 1.6, 0.16), ("(size 2 1) (bold yes)", 1.6, 0.2), ("(size 1 2) (bold yes)", 1.6, 0.25), ("(size 2 1) (thickness 0.1)", 1.6, 0.1), ("(size 1 1)", 1.6, 0.125)] {
+        let (_, w, h, words) = of(drawn(font, "", heavy));
+        assert_eq!((w, h, words.as_str()), (width, if font.starts_with("(size 1") { 1. } else { 2. }, "I"), "{font}");
+    }
+    // An italic leans by an eighth of its height, whatever its width; mirrored, the other way.
+    let lean = |font: &str, just: &str| {
+        let points = of(drawn(font, just, 1.)).0;
+        let end = |f: fn(f64, f64) -> bool| points.iter().copied().reduce(|a, b| if f(a[1], b[1]) { a } else { b }).unwrap();
+        let (top, foot) = (end(|a, b| a < b), end(|a, b| a > b));
+        ((top[0] - foot[0]) / (foot[1] - top[1]) * 1e3).round() / 1e3
+    };
+    assert_eq!([lean("(size 2 1) (italic yes)", ""), lean("(size 1 3) italic", ""), lean("(size 2 1) italic", "(justify mirror)")], [0.125, 0.125, -0.125]);
+}
+
+/// The letters of the footprint KICAD_TEST_FOOTPRINT, for comparing with KiCad's plot: `NAME.letters` has their
+/// width and points, a line each.
+#[test]
+#[ignore = "requires KICAD_TEST_FOOTPRINT"]
+fn letters_of_a_footprint() {
+    let path = PathBuf::from(std::env::var("KICAD_TEST_FOOTPRINT").unwrap());
+    let doc = LibDoc::open(&path).unwrap();
+    let items = super::footprint_editor::FootprintKind.draw(&doc, doc.cell(doc.parts()[0].0).unwrap(), Unit { number: 1, style: 1 });
+    let lines = items.iter().filter_map(|i| if let Shape::Strokes(l, w, ..) = &i.shape { Some((l, w)) } else { None });
+    let text: Vec<String> = lines.flat_map(|(l, w)| l.iter().map(move |l| format!("{w} {}", l.iter().map(|p| format!("{} {}", p[0], p[1])).collect::<Vec<_>>().join(" ")))).collect();
+    std::fs::write(path.with_extension("letters"), text.join("\n")).unwrap();
 }

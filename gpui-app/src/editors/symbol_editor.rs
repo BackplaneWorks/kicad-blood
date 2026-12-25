@@ -190,7 +190,7 @@ fn draw_pin(pen: &mut Pen, key: u64, n: &Sexpr, offset: f64, hide_names: bool, h
     }
 }
 
-fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
+fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool, heavy: f64) {
     let names = cell.get("pin_names");
     let offset = names.and_then(|n| n.get("offset")).and_then(|o| o.num(0)).unwrap_or(0.508);
     let hide_names = names.is_some_and(|n| n.flag("hide"));
@@ -214,12 +214,11 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                     "" | "unit_name" => {}
                     "pin" if pass == 2 => draw_pin(pen, key, n, offset, hide_names, hide_numbers),
                     "text" if pass == 2 => {
-                        let (h, just, hide) = effects(n);
+                        let hide = effects(n).2;
                         let Some(at) = n.xy("at").map(|p| pen.flip(p)) else { continue };
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) / 10.;
-                        let just: Vec<_> = just.iter().map(String::as_str).collect();
                         let own = n.at(&["effects", "font"]).and_then(crate::engine::picked);
-                        pen.text(key, if hide { HIDDEN } else { own.unwrap_or(BODY) }, at, &n.arg(0), h, angle, &just);
+                        pen.words((key, if hide { HIDDEN } else { own.unwrap_or(BODY) }), at, n, &n.arg(0), angle, heavy);
                     }
                     "pin" | "text" => {}
                     _ if pass == usize::from(!filled) => {
@@ -359,19 +358,17 @@ impl Kind for SymbolKind {
         if cell.get("extends").is_some() {
             // The body belongs to the symbol this is derived from, so it shows but cannot be picked.
             if let Some(base) = doc.base(cell) {
-                draw_units(&mut pen, &base, unit, false);
+                draw_units(&mut pen, &base, unit, false, doc.heavy());
             }
         } else {
-            draw_units(&mut pen, cell, unit, true);
+            draw_units(&mut pen, cell, unit, true, doc.heavy());
         }
         for (i, p) in cell.items().iter().enumerate().filter(|(_, n)| n.key() == "property") {
-            let (h, just, hide) = effects(p);
             let Some(at) = p.xy("at").map(|p| pen.flip(p)) else { continue };
-            if !hide {
+            if !effects(p).2 {
                 let angle = p.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
-                let just: Vec<_> = just.iter().map(String::as_str).collect();
                 let own = p.at(&["effects", "font"]).and_then(crate::engine::picked);
-                pen.text(id(0, i), own.unwrap_or(FIELD), at, &p.arg(1), h, angle, &just);
+                pen.words((id(0, i), own.unwrap_or(FIELD)), at, p, &p.arg(1), angle, doc.heavy());
             }
         }
         pen.items
