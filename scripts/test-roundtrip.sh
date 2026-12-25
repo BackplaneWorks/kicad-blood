@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 if (($# == 0)); then
-    base="$HOME/Documents/i2cjak"
+    base="$HOME/Documents/kicad-boards"
     quad="$base/Quad_Power_Profiler/boards/quad_power_profiler"
     ref="${KICAD_REF:-.ref/Backplane_KiCad}"
     set -- "$ref"/qa/data/cli/basic_test/custom_ds.kicad_wks "$quad"/*.{kicad_sch,kicad_pcb,kicad_pro,kicad_dru} "$quad"/*-lib-table \

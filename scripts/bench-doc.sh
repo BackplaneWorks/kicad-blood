@@ -7,7 +7,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p .blood
 blood build kicad_doc_probe.main -o .blood/doc-probe
 if (($# == 0)); then
-    base="$HOME/Documents/i2cjak"
+    base="$HOME/Documents/kicad-boards"
     set -- "$base"/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb \
         "$base"/usb-test-board/usb-test-board.kicad_pcb \
         "$base"/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb

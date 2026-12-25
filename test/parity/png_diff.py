@@ -15,7 +15,7 @@ from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
 ORACLE = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
-J = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/i2cjak")
+J = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 BOARDS = [J / "Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler", J / "usb-test-board/usb-test-board",
           J / "MVAVE_FM1/boards/fm1_main/fm1_main"]
 LAYERS = "F.Cu,B.Cu,F.Silkscreen,F.Mask,F.Fab,Edge.Cuts"

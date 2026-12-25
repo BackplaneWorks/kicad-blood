@@ -39,6 +39,13 @@ impl Board3dSummary {
         Self::from_text_named("", &fs::read_to_string(path)?, Some(path.to_owned()))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
+    pub fn from_kicad_mbasm(path: &Path) -> std::io::Result<Self> {
+        Self::from_text_named("", &fs::read_to_string(path)?, Some(path.to_owned()))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+    pub fn is_multiboard_assembly(&self) -> bool {
+        self.text.contains("(kicad_mbasm")
+    }
     pub fn from_text(text: &str) -> Result<Self, String> {
         Self::from_text_named("", text, None)
     }
@@ -47,8 +54,8 @@ impl Board3dSummary {
         text: &str,
         source_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        if !text.contains("(kicad_pcb") {
-            return Err("Expected a KiCad PCB".into());
+        if !text.contains("(kicad_pcb") && !text.contains("(kicad_mbasm") {
+            return Err("Expected a KiCad PCB or Multi-Board Assembly".into());
         }
         Ok(Self {
             source_path,
@@ -140,6 +147,238 @@ fn find_exporter(dirs: Vec<PathBuf>) -> Option<PathBuf> {
     dirs.into_iter()
         .map(|d| d.join(&name))
         .find(|p| p.is_file())
+}
+
+fn step_mesher(cli: &Path, renderer: &Path) -> Result<PathBuf> {
+    if let Some(path) = env::var_os("BACKPLANE_STEP2GLB") {
+        let path = std::path::absolute(path)?;
+        ensure!(path.is_file(), "Missing STEP mesher {}", path.display());
+        return Ok(path);
+    }
+    let name = format!("backplane-step2glb{}", env::consts::EXE_SUFFIX);
+    let mut dirs = Vec::new();
+    for base in [Some(cli), Some(renderer), env::current_exe().ok().as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(dir) = base.parent() {
+            dirs.push(dir.to_owned());
+        }
+    }
+    if let Some(path) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
+    }
+    dirs.into_iter()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
+        .context("Install backplane-step2glb beside the editor or set BACKPLANE_STEP2GLB.")
+}
+
+/// Resolve relative `(schematic ...)` and `(board_instance ... (pcb ...))` paths against
+/// `base_dir` so an unsaved `.kicad_mbasm` written to a temp directory finds its child boards.
+fn materialize_assembly_text(text: &str, base_dir: &Path) -> String {
+    let Ok(mut root) = crate::editors::sexpr::parse(text) else {
+        return text.to_owned();
+    };
+    let resolve_field = |node: &mut crate::editors::sexpr::Sexpr, key: &str| {
+        for item in node.items_mut() {
+            if item.key() == key {
+                let raw = item.arg(0);
+                if !raw.is_empty() && !Path::new(&raw).is_absolute() {
+                    let abs = project_source(base_dir.join(&raw));
+                    let formatted = if cfg!(windows) {
+                        abs.to_string_lossy().replace('\\', "/")
+                    } else {
+                        abs.to_string_lossy().into_owned()
+                    };
+                    if let Some(slot) = item.items_mut().get_mut(1) {
+                        *slot = crate::editors::sexpr::quote(&formatted);
+                    }
+                }
+            }
+        }
+    };
+    resolve_field(&mut root, "schematic");
+    for item in root.items_mut() {
+        if item.key() == "board_instance" {
+            resolve_field(item, "pcb");
+        }
+    }
+    root.to_file()
+}
+
+/// Extract `[size_x, size_z]`, `[center_x, center_z]`, and `[y_bot, y_top]` in mm from a binary
+/// glTF 2.0 (`.glb`, metres, Y-up) file's `POSITION` accessors.
+fn glb_bounds_mm(glb_path: &Path) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+    let bytes = fs::read(glb_path).ok()?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return None;
+    }
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if &bytes[16..20] != b"JSON" || 20 + json_len > bytes.len() {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&bytes[20..20 + json_len]).ok()?;
+    let accessors = doc["accessors"].as_array()?;
+    let mut indices = Vec::new();
+    if let Some(meshes) = doc["meshes"].as_array() {
+        for mesh in meshes {
+            for prim in mesh["primitives"].as_array().into_iter().flatten() {
+                if let Some(idx) = prim["attributes"]["POSITION"].as_u64() {
+                    indices.push(idx as usize);
+                }
+            }
+        }
+    }
+    if indices.is_empty() {
+        for (i, acc) in accessors.iter().enumerate() {
+            if acc["type"].as_str() == Some("VEC3") {
+                indices.push(i);
+            }
+        }
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for idx in indices {
+        let Some(acc) = accessors.get(idx) else {
+            continue;
+        };
+        let (Some(min), Some(max)) = (acc["min"].as_array(), acc["max"].as_array()) else {
+            continue;
+        };
+        if min.len() < 3 || max.len() < 3 {
+            continue;
+        }
+        for axis in 0..3 {
+            let (Some(a), Some(b)) = (min[axis].as_f64(), max[axis].as_f64()) else {
+                continue;
+            };
+            lo[axis] = lo[axis].min(a * 1000.0);
+            hi[axis] = hi[axis].max(b * 1000.0);
+            any = true;
+        }
+    }
+    if !any || lo.iter().chain(hi.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+    let size = [(hi[0] - lo[0]).max(1.0), (hi[2] - lo[2]).max(1.0)];
+    let center = [(lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let y = [lo[1], hi[1]];
+    Some((size, center, y))
+}
+
+fn write_neutral_textures(dir: &Path) -> Result<()> {
+    use image::ImageEncoder;
+    let encode = |path: PathBuf, rgba: [u8; 4]| -> Result<()> {
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf).write_image(
+            &rgba,
+            1,
+            1,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        fs::write(path, buf)?;
+        Ok(())
+    };
+    for name in ["top_basecolor.png", "bot_basecolor.png"] {
+        encode(dir.join(name), [128, 128, 128, 255])?;
+    }
+    for name in ["top_surface.png", "bot_surface.png"] {
+        encode(dir.join(name), [0, 128, 0, 255])?;
+    }
+    for name in ["top_normal.png", "bot_normal.png"] {
+        encode(dir.join(name), [128, 128, 255, 255])?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssemblyCollisionReport {
+    pub clean: bool,
+    pub summary: String,
+    pub collisions: Vec<String>,
+    pub pin_alignment: Option<String>,
+    pub solid_notes: Vec<String>,
+}
+
+/// Run `blood-kicad-cli multiboard export-step --check-collisions` on a `.kicad_mbasm` assembly
+/// (supporting unsaved editor buffers via a resolved temp copy).
+pub fn check_assembly_collisions(
+    board: &Board3dSummary,
+    bridge: &SexcrandrBridge,
+) -> Result<AssemblyCollisionReport> {
+    ensure!(
+        board.is_multiboard_assembly(),
+        "Expected a .kicad_mbasm multi-board assembly"
+    );
+    let bin = bridge.command()?.get_program().to_owned();
+    let exporter = blood_exporter(Path::new(&bin))?;
+    check_assembly_collisions_with(board, &exporter)
+}
+
+fn check_assembly_collisions_with(
+    board: &Board3dSummary,
+    exporter: &Path,
+) -> Result<AssemblyCollisionReport> {
+    let dir = tempfile::Builder::new().prefix("kicad-mb-chk-").tempdir()?;
+    let source = board
+        .source_path
+        .as_deref()
+        .unwrap_or(Path::new("assembly.kicad_mbasm"));
+    let source = project_source(std::path::absolute(source)?);
+    let saved =
+        board.source_path.is_some() && matches_source(&source, &board.text).unwrap_or(false);
+    let input = if saved {
+        source.clone()
+    } else {
+        let base = source.parent().unwrap_or(Path::new("."));
+        let tmp = dir.path().join("assembly.kicad_mbasm");
+        fs::write(&tmp, materialize_assembly_text(&board.text, base))?;
+        tmp
+    };
+    let mut cmd = Command::new(exporter);
+    no_console(&mut cmd);
+    cmd.env_remove("BLOOD_KICAD_BRIDGE")
+        .env("BLOOD_KICAD_NO_BRIDGE", "1")
+        .args(["multiboard", "export-step", "--check-collisions"])
+        .arg(&input);
+    let out = cmd.output().context("Starting multi-board collision check")?;
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        code == 0 || code == 5,
+        "Multi-board collision check failed: {}",
+        stderr.trim()
+    );
+    let mut report = AssemblyCollisionReport {
+        clean: code == 0,
+        ..Default::default()
+    };
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("3D Interference Check") && report.summary.is_empty() {
+            report.summary = trimmed.to_owned();
+        } else if trimmed.starts_with("COLLISION:") {
+            report.collisions.push(trimmed.to_owned());
+        } else if trimmed.starts_with("3D Mated Pin Alignment:") {
+            report.pin_alignment = Some(trimmed.to_owned());
+        } else if trimmed.starts_with("OCCT Solid Check:") || trimmed.starts_with("Assembly collision:") {
+            report.solid_notes.push(trimmed.to_owned());
+        }
+    }
+    if report.summary.is_empty() {
+        report.summary = if report.clean {
+            "No collisions detected".into()
+        } else {
+            format!("{} collision(s) detected", report.collisions.len().max(report.solid_notes.len()))
+        };
+    }
+    Ok(report)
 }
 
 fn configure_exporter(cmd: &mut Command, cli: &Path, renderer: &Path) {
@@ -339,6 +578,14 @@ impl Scene {
         previous: Option<Arc<PrivateScene>>,
         progress: impl Fn(&'static str) + Send,
     ) -> Result<Self> {
+        if board.is_multiboard_assembly() {
+            let bin = bridge.command()?.get_program().to_owned();
+            let exporter = blood_exporter(Path::new(&bin))?;
+            let mesher = step_mesher(&exporter, Path::new(&bin))?;
+            return Self::prepare_multiboard_assembly_with(
+                board, bridge, &exporter, &mesher, progress,
+            );
+        }
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-studio-").tempdir()?);
         let bin = bridge.command()?.get_program().to_owned();
         let helper = env::var_os("BACKPLANE_SEXCRANDR_PREP")
@@ -527,6 +774,97 @@ impl Scene {
             dir,
         });
         Self::from_snapshot(snapshot, bridge, board.highlight.as_deref())
+    }
+
+    fn prepare_multiboard_assembly_with(
+        board: &Board3dSummary,
+        bridge: SexcrandrBridge,
+        exporter: &Path,
+        mesher: &Path,
+        progress: impl Fn(&'static str) + Send,
+    ) -> Result<Self> {
+        let dir = Arc::new(tempfile::Builder::new().prefix("kicad-mb3d-").tempdir()?);
+        let source = board
+            .source_path
+            .as_deref()
+            .unwrap_or(Path::new("assembly.kicad_mbasm"));
+        let source = project_source(std::path::absolute(source)?);
+        let saved =
+            board.source_path.is_some() && matches_source(&source, &board.text).unwrap_or(false);
+        let input = if saved {
+            source.clone()
+        } else {
+            let base = source.parent().unwrap_or(Path::new("."));
+            let tmp = dir.path().join("assembly.kicad_mbasm");
+            fs::write(&tmp, materialize_assembly_text(&board.text, base))?;
+            tmp
+        };
+
+        progress("1 of 3 · Exporting multi-board STEP assembly…");
+        let step_path = dir.path().join("assembly.step");
+        let mut export = Command::new(exporter);
+        no_console(&mut export);
+        export
+            .env_remove("BLOOD_KICAD_BRIDGE")
+            .env("BLOOD_KICAD_NO_BRIDGE", "1")
+            .args(["multiboard", "export-step", "-o"])
+            .arg(&step_path)
+            .arg(&input);
+        let export_out = export
+            .output()
+            .context("Starting multi-board STEP export")?;
+        ensure!(
+            export_out.status.success() && step_path.is_file(),
+            "Multi-board STEP export failed: {}",
+            String::from_utf8_lossy(&export_out.stderr).trim()
+        );
+
+        progress("2 of 3 · Meshing 3D assembly geometry…");
+        let glb_path = dir.path().join("components.glb");
+        let mut mesh = Command::new(mesher);
+        no_console(&mut mesh);
+        mesh.arg(&step_path)
+            .arg(&glb_path)
+            .args(["--linear", "0.002", "--relative", "--angular", "0.2"]);
+        let mesh_out = mesh.output().context("Starting STEP-to-GLB mesher")?;
+        ensure!(
+            mesh_out.status.success() && glb_path.is_file(),
+            "Multi-board STEP meshing failed: {}",
+            String::from_utf8_lossy(&mesh_out.stderr).trim()
+        );
+
+        progress("3 of 3 · Building 3D scene manifest…");
+        write_neutral_textures(dir.path())?;
+        let (size, center, y) =
+            glb_bounds_mm(&glb_path).unwrap_or(([100.0, 80.0], [0.0, 0.0], [0.0, 10.0]));
+        let manifest = dir.path().join("scene.json");
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "pcb_file": source.to_string_lossy(),
+            "board_size_mm": size,
+            "board_center_mm": center,
+            "board_y_mm": y,
+            "layer_count": 0,
+            "components": [],
+            "assets": {
+                "board_glb": "board.glb",
+                "components_glb": "components.glb",
+                "solder_glb": "solder.glb",
+                "top_basecolor": "top_basecolor.png",
+                "bot_basecolor": "bot_basecolor.png",
+                "top_surface": "top_surface.png",
+                "bot_surface": "bot_surface.png",
+                "top_normal": "top_normal.png",
+                "bot_normal": "bot_normal.png",
+            }
+        });
+        fs::write(&manifest, serde_json::to_vec_pretty(&doc)?)?;
+        Ok(Self {
+            manifest,
+            bridge,
+            dir,
+            snapshot: None,
+        })
     }
 
     fn from_snapshot(
@@ -737,6 +1075,136 @@ pub fn capture_3d_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiboard_summary_accepts_kicad_mbasm_and_resolves_relative_paths() {
+        let raw = r#"(kicad_mbasm
+  (version 20261208)
+  (name "stack")
+  (schematic "system.kicad_mbsch")
+  (board_instance "main"
+    (pcb "motherboard/main.kicad_pcb")
+    (translation 0 0 0)
+    (rotation 0 0 0))
+)"#;
+        let summary =
+            Board3dSummary::from_text_named("stack", raw, Some(PathBuf::from("/proj/stack.kicad_mbasm")))
+                .unwrap();
+        assert!(summary.is_multiboard_assembly());
+        let materialized = materialize_assembly_text(raw, Path::new("/proj"));
+        assert!(materialized.contains("/proj/system.kicad_mbsch"));
+        assert!(materialized.contains("/proj/motherboard/main.kicad_pcb"));
+    }
+
+    #[test]
+    fn glb_bounds_mm_extracts_position_accessor_extents_in_mm() {
+        let dir = tempfile::tempdir().unwrap();
+        let glb = dir.path().join("test.glb");
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{
+                "type": "VEC3",
+                "min": [-0.04, 0.0, -0.025],
+                "max": [0.06, 0.012, 0.025]
+            }]
+        })
+        .to_string();
+        let mut json_bytes = json.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = (20 + json_bytes.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json_bytes);
+        fs::write(&glb, out).unwrap();
+
+        let (size, center, y) = glb_bounds_mm(&glb).unwrap();
+        assert!((size[0] - 100.0).abs() < 1e-6);
+        assert!((size[1] - 50.0).abs() < 1e-6);
+        assert!((center[0] - 10.0).abs() < 1e-6);
+        assert!((center[1] - 0.0).abs() < 1e-6);
+        assert!((y[0] - 0.0).abs() < 1e-6);
+        assert!((y[1] - 12.0).abs() < 1e-6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiboard_scene_prepare_and_collision_check_with_standin_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exporter = dir.path().join("blood-kicad-cli");
+        let mesher = dir.path().join("backplane-step2glb");
+        let renderer = dir.path().join("backplane-sexcrandr");
+        fs::write(&renderer, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            &exporter,
+            r#"#!/bin/sh
+if [ "$1" = "multiboard" ] && [ "$2" = "export-step" ]; then
+  if [ "$3" = "--check-collisions" ]; then
+    printf '3D Interference Check (stack): 1 component collision(s)\n'
+    printf '  COLLISION: main:U1 <-> mez:J1 (clearance=-0.4 mm)\n'
+    printf '3D Mated Pin Alignment: 8/8 pins aligned (max lateral error=0.05 mm)\n'
+    exit 5
+  fi
+  if [ "$3" = "-o" ]; then
+    printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$4"
+    exit 0
+  fi
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &mesher,
+            r#"#!/bin/sh
+python3 - "$2" <<'PY'
+import json, struct, sys
+j = json.dumps({"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"type":"VEC3","min":[-0.02,0.0,-0.01],"max":[0.03,0.008,0.015]}]}).encode()
+j += b' ' * ((4 - len(j) % 4) % 4)
+open(sys.argv[1], "wb").write(b"glTF" + struct.pack("<III", 2, 20 + len(j), len(j)) + b"JSON" + j)
+PY
+"#,
+        )
+        .unwrap();
+        for p in [&exporter, &mesher, &renderer] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mbasm = dir.path().join("stack.kicad_mbasm");
+        let text = r#"(kicad_mbasm (version 20261208) (name "stack") (board_instance "main" (pcb "sub/main.kicad_pcb")))"#;
+        let summary = Board3dSummary::from_text_named("stack", text, Some(mbasm)).unwrap();
+        let bridge = SexcrandrBridge { binary: Some(renderer) };
+
+        let scene = Scene::prepare_multiboard_assembly_with(
+            &summary,
+            bridge,
+            &exporter,
+            &mesher,
+            |_| {},
+        )
+        .unwrap();
+        let manifest: Value = serde_json::from_slice(&fs::read(&scene.manifest).unwrap()).unwrap();
+        assert_eq!(manifest["assets"]["components_glb"], "components.glb");
+        assert!(scene.manifest.with_file_name("components.glb").is_file());
+        assert!(scene.manifest.with_file_name("top_basecolor.png").is_file());
+        assert!((manifest["board_size_mm"][0].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert!((manifest["board_y_mm"][1].as_f64().unwrap() - 8.0).abs() < 1e-6);
+
+        let report = check_assembly_collisions_with(&summary, &exporter).unwrap();
+        assert!(!report.clean);
+        assert_eq!(report.collisions.len(), 1);
+        assert!(report.collisions[0].contains("main:U1 <-> mez:J1"));
+        assert_eq!(
+            report.pin_alignment.as_deref(),
+            Some("3D Mated Pin Alignment: 8/8 pins aligned (max lateral error=0.05 mm)")
+        );
+    }
+
     #[test]
     fn model_paths_keep_local_and_network_roots() {
         for (raw, expected) in [

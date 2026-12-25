@@ -65,22 +65,32 @@ def case(rng, index):
                               first_instance=str(rng.randrange(i)), second_instance=str(i),
                               first=triple(10), second=triple(10), first_axis=triple(10),
                               second_axis=triple(10), opposing=bool(rng.randrange(2))))
-    if index % 12 == 1:
+    mode = index % 20
+    if mode == 1:
         mates[0].update(type="axis", first_axis=[0, 0, 0])
-    elif index % 12 == 2:
+    elif mode == 2:
         mates[1]["second_instance"] = "1"
-    elif index % 12 == 3:
+    elif mode == 3:
         mates[0]["first_instance"] = "1"
-    elif index % 12 == 4:
+    elif mode == 4:
         mates[1]["id"] = mates[0]["id"]
-    elif index % 12 == 5:
+    elif mode == 5:
         rows.append(rows[0].copy())
-    elif index % 12 == 6:
+    elif mode == 6:
         mates[0]["id"] = ""
-    elif index % 12 == 7:
+    elif mode == 7:
         rows.append(dict(id="", source="extra.step", transform=rows[0]["transform"]))
+    anchor = {8: "2", 9: "missing", 10: "0"}.get(mode, "")
+    if mode == 11:
+        mates[1]["clearance_mm"] = -1
+    elif mode == 12:
+        mates[1]["first_instance"] = "absent"
+    elif mode == 13:
+        mates[1]["type"] = "unknown"
+    elif mode == 14:
+        rows[1]["kind"] = "unknown"
     rng.shuffle(mates)
-    return dict(manifest=dict(instances=rows, mates=mates), clearance_mm=rng.choice([0, 1, 4]))
+    return dict(manifest=dict(anchor=anchor, instances=rows, mates=mates), clearance_mm=rng.choice([0, 1, 4]))
 
 
 def vector(x):
@@ -88,15 +98,16 @@ def vector(x):
 
 
 def core(m):
-    rows = [dict(id=i["id"], pose=dict(pos=vector(i["transform"]["translation"]),
+    rows = [dict(id=i["id"], kind=i.get("kind", "board"), pose=dict(pos=vector(i["transform"]["translation"]),
                                       rot=vector(i["transform"]["rotation"])))
             for i in m["instances"]]
     mates = [dict(id=t["id"], kind=t["type"], fixed_instance=t["first_instance"],
                   moving_instance=t["second_instance"], fixed_anchor=vector(t["first"]),
                   moving_anchor=vector(t["second"]), first_axis=vector(t["first_axis"]),
-                  second_axis=vector(t["second_axis"]), opposing=t["opposing"])
+                  second_axis=vector(t["second_axis"]), opposing=t["opposing"],
+                  clearance_mm=t.get("clearance_mm", 0))
              for t in m["mates"]]
-    return dict(instances=rows, mates=mates)
+    return dict(anchor=m["anchor"], instances=rows, mates=mates)
 
 
 def main():
@@ -136,6 +147,10 @@ def main():
             total += len(hits)
             assert ok == (not result["error"]), (i, ok, result["error"])
             if not ok:
+                assert result["solved_count"] == 0, i
+                for before, after in zip(core(cases[i]["manifest"])["instances"],
+                                         result["manifest"]["instances"], strict=True):
+                    assert before["pose"] == after["pose"], (i, before, after)
                 rejected += 1
                 continue
             for (pos, rot), row in zip(transforms, result["manifest"]["instances"], strict=True):

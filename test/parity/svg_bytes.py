@@ -33,7 +33,7 @@ def default_boards():
             path = os.path.join(folder, f)
             if f.endswith('.kicad_pcb') and os.path.getsize(path) < MOST:
                 out.append(path)
-    mine = os.path.expanduser('~/Documents/i2cjak')
+    mine = os.path.expanduser('~/Documents/kicad-boards')
     for f in ('MVAVE_FM1/boards/fm1_main/fm1_main', 'usb-test-board/usb-test-board',
               'Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler'):
         out.append(f'{mine}/{f}.kicad_pcb')

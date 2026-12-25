@@ -4,13 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 
-if [ -f /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh ]; then
-    # shellcheck disable=SC1091
-    . /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh
-else
-    BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
-    mkdir -p "$BP_TMP"
-fi
+BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
+mkdir -p "$BP_TMP"
 
 DB="$BP_TMP/blood-db-parity-$$"
 ISO="$BP_TMP/iso-kicad-cli-$$"

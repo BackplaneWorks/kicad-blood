@@ -88,25 +88,25 @@ pub struct RefRename {
     pub uuid: str,
 }
 
-priv fn find_pcb_match(pcb: Vec<PcbFootprint>, sym: SchSymbol, used: Vec<bool>, relink_by_ref: bool) -> Option<u64> {
-    if !relink_by_ref {
-        // Primary: exact sheet_path match, then uuid match
-        if !sym.sheet_path.is_empty() {
-            for i in 0..pcb.len() {
-                if !used[i] && pcb[i].sheet_path == sym.sheet_path {
-                    return .Some(i)
-                }
-            }
-        }
-        if !sym.uuid.is_empty() {
-            for i in 0..pcb.len() {
-                if !used[i] && pcb[i].uuid == sym.uuid {
-                    return .Some(i)
-                }
+priv fn find_pcb_match_by_path_uuid(pcb: Vec<PcbFootprint>, sym: SchSymbol, used: Vec<bool>) -> Option<u64> {
+    if !sym.sheet_path.is_empty() {
+        for i in 0..pcb.len() {
+            if !used[i] && pcb[i].sheet_path == sym.sheet_path {
+                return .Some(i)
             }
         }
     }
-    // Fallback / explicit relink: match by reference designator
+    if !sym.uuid.is_empty() {
+        for i in 0..pcb.len() {
+            if !used[i] && pcb[i].uuid == sym.uuid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_pcb_match_by_ref(pcb: Vec<PcbFootprint>, sym: SchSymbol, used: Vec<bool>) -> Option<u64> {
     for i in 0..pcb.len() {
         if !used[i] && pcb[i].ref_des == sym.ref_des {
             return .Some(i)
@@ -151,15 +151,46 @@ pub fn apply_update_pcb(
     let used: Vec<bool> = Vec.with_capacity(orig_len)
     for _ in 0..orig_len { used.push(false) }
 
-    let to_add: Vec<PcbFootprint> = []
+    let matched: Vec<Option<u64>> = Vec.with_capacity(sch.symbols.len())
+    for _ in 0..sch.symbols.len() { matched.push(.None) }
 
-    for sym in sch.symbols {
+    // Pass 1: exact sheet_path / uuid match across all symbols before any ref_des fallback
+    // so a new or renamed symbol cannot steal a footprint whose path belongs to a later symbol.
+    if !opts.relink_by_ref {
+        for si in 0..sch.symbols.len() {
+            let sym = sch.symbols[si]
+            if sym.is_power || sym.exclude_from_board || sym.ref_des.starts_with("#") {
+                continue
+            }
+            if find_pcb_match_by_path_uuid(pcb, sym, used) is .Some(idx) {
+                used[idx] = true
+                matched[si] = .Some(idx)
+            }
+        }
+    }
+
+    // Pass 2: ref_des match for remaining unmatched symbols (or all symbols when relink_by_ref).
+    for si in 0..sch.symbols.len() {
+        if matched[si].is_some() { continue }
+        let sym = sch.symbols[si]
         if sym.is_power || sym.exclude_from_board || sym.ref_des.starts_with("#") {
             continue
         }
-        match find_pcb_match(pcb, sym, used, opts.relink_by_ref) {
+        if find_pcb_match_by_ref(pcb, sym, used) is .Some(idx) {
+            used[idx] = true
+            matched[si] = .Some(idx)
+        }
+    }
+
+    let to_add: Vec<PcbFootprint> = []
+
+    for si in 0..sch.symbols.len() {
+        let sym = sch.symbols[si]
+        if sym.is_power || sym.exclude_from_board || sym.ref_des.starts_with("#") {
+            continue
+        }
+        match matched[si] {
             .Some(idx) => {
-                used[idx] = true
                 if pcb[idx].ref_des != sym.ref_des {
                     let old = pcb[idx].ref_des.clone()
                     pcb[idx].ref_des = sym.ref_des.clone()
@@ -170,9 +201,9 @@ pub fn apply_update_pcb(
                         detail: "$old -> ${sym.ref_des}",
                     })
                 }
-                if opts.relink_by_ref && !sym.uuid.is_empty() {
-                    pcb[idx].uuid = sym.uuid.clone()
-                    pcb[idx].sheet_path = sym.sheet_path.clone()
+                if opts.relink_by_ref || pcb[idx].sheet_path.is_empty() {
+                    if !sym.uuid.is_empty() { pcb[idx].uuid = sym.uuid.clone() }
+                    if !sym.sheet_path.is_empty() { pcb[idx].sheet_path = sym.sheet_path.clone() }
                 }
                 if opts.replace_footprints && !sym.footprint.is_empty() && pcb[idx].footprint != sym.footprint {
                     let old_fp = pcb[idx].footprint.clone()
@@ -287,9 +318,12 @@ pub fn back_annotate_geographic(
     grid_band_nm: i64,
 ) -> Vec<RefRename> {
     let band = if grid_band_nm > 0 { grid_band_nm } else { 1 }
+    let reserved: Set<str> = Set.new()
     let order: Vec<u64> = []
     for i in 0..pcb.len() {
-        if !pcb[i].locked && !pcb[i].ref_des.starts_with("#") {
+        if pcb[i].locked || pcb[i].ref_des.starts_with("#") {
+            if !pcb[i].ref_des.is_empty() { reserved.insert(pcb[i].ref_des.clone()) }
+        } else {
             order.push(i)
         }
     }
@@ -310,6 +344,7 @@ pub fn back_annotate_geographic(
         let prefix = split_ref_prefix(pcb[idx].ref_des)
         if prefix.is_empty() { continue }
         let n = (next_num.lookup(prefix) ?? 0) + 1
+        while reserved.contains("$prefix$n") { n += 1 }
         next_num.insert(prefix.clone(), n)
         let new_ref = "$prefix$n"
         if new_ref != pcb[idx].ref_des {

@@ -86,6 +86,17 @@ impl Doc {
             let Some(at) = position(&n) else { continue };
             out.push(Spot { id, at, reference: reference(&n).filter(|_| n.key() == "footprint") });
         }
+        // Texts of footprints by themselves, and pads, on the board.
+        for id in wanted.into_iter().filter(|id| pieces::is_piece(*id)) {
+            let at = if pieces::is_pad(id) {
+                let (_, place, fp) = self.pad_in_file(self.piece_at(id)?)?;
+                let at = fp.all("pad").nth(place).and_then(|p| p.xy("at")).ok_or("The pad has no position")?;
+                Some(pads::Place::of(&fp)?.out(at))
+            } else {
+                position(&self.node_of(id)?)
+            };
+            out.extend(at.map(|at| Spot { id, at, reference: None }));
+        }
         Ok(out)
     }
 
@@ -98,6 +109,15 @@ impl Doc {
         if moves.is_empty() && copies.is_empty() {
             return Err("Nothing would move".into());
         }
+        if copies.iter().any(|c| pieces::is_piece(c.0)) {
+            return Err("A text of a footprint cannot be copied into an array".into());
+        }
+        // One whose footprint moves goes along with it.
+        let ids: Vec<u64> = moves.iter().map(|m| m.0).collect();
+        let (alone, _) = self.split_pieces(&ids)?;
+        let texts: HashMap<u64, Place> = moves.iter().filter(|m| alone.contains(&m.0)).copied().collect();
+        let whole: Vec<(u64, Place)> = moves.iter().filter(|m| !pieces::is_piece(m.0)).copied().collect();
+        let moves = &whole[..];
         let mut taken: HashSet<String> = HashSet::new();
         if renumber && !copies.is_empty() {
             taken = self.spots(&[], true)?.into_iter().filter_map(|s| s.reference).collect();
@@ -146,6 +166,16 @@ impl Doc {
                 }
             }
         }
+        batch.put.extend(self.each_owner(&alone, &mut |owner, ids| ids.iter().try_for_each(|id| {
+            let place = texts[id];
+            self.change_piece(owner, *id, &mut |n| {
+                if place.delta != [0.; 2] {
+                    super::board_edits::shift(n, place.delta);
+                }
+                let own = position(n).ok_or("The text has no position")?;
+                if place.degrees % 360. != 0. { super::board_edits::turn_text(n, place.about.unwrap_or(own), place.degrees) } else { Ok(()) }
+            })
+        }))?);
         // What holds a microvia stack together, for those whose vias all go the same way.
         let mut held = vec![];
         for (place, ids, new) in &together {
@@ -161,11 +191,7 @@ impl Doc {
         let mut tx = 0;
         status("begin", unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
         let staged = (|| {
-            for n in &batch.put {
-                let (hi, lo) = uuid_words(&super::board_edits::identity(&n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
-                let text = n.compact();
-                status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
-            }
+            batch.put.iter().try_for_each(|n| self.stage_node(tx, n))?;
             for &((hi, lo), at, place, turned) in &places {
                 let [dx, dy] = [units(place.delta[0])?, units(place.delta[1])?];
                 if (dx, dy) != (0, 0) {
@@ -189,6 +215,7 @@ impl Doc {
         held.iter().for_each(|n| self.stacks.wrote(n));
         self.refresh()?;
         let mut made: Vec<u64> = places.iter().filter_map(|p| self.stable.get(&p.0).copied()).collect();
+        made.extend(alone);
         // What was copied is part of the array, moved or not.
         for (id, _) in copies {
             if !made.contains(id) {
@@ -335,7 +362,9 @@ mod tests {
         let copies: Vec<(u64, Place)> = (1..4).flat_map(|k| ids.iter().map(move |id| (*id, ring(k)))).collect();
         doc.apply(&Edit::Arrange { moves: vec![], copies: copies.clone(), renumber: true }).unwrap();
         let after = doc.lines().unwrap();
-        assert_eq!(after.len(), lines.len() + copies.len());
+        // Copies of tracks and pads bring their own teardrops.
+        let own = |all: &[crate::engine::Line]| all.iter().filter(|l| l.class != Class::Teardrop).count();
+        assert_eq!(own(&after), own(&lines) + copies.len());
         let names = |doc: &mut Document| doc.spots(&[], true).unwrap().into_iter().filter_map(|s| s.reference).collect::<Vec<_>>();
         let (had, has) = (lines.iter().filter(|l| l.class == Class::Footprint).count(), names(&mut doc));
         assert_eq!(has.len(), had + 18);

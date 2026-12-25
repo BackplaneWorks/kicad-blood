@@ -9,7 +9,7 @@ blood lint pkg/kicad_doc
 mkdir -p .blood
 blood build kicad_doc_probe.main -o .blood/doc-probe
 if (($# == 0)); then
-    base="$HOME/Documents/i2cjak"
+    base="$HOME/Documents/kicad-boards"
     quad="$base/Quad_Power_Profiler/boards/quad_power_profiler"
     set -- "$quad"/*.{kicad_pcb,kicad_sch} \
         "$base/usb-test-board/usb-test-board.kicad_pcb" \

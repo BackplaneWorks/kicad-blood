@@ -8,8 +8,8 @@ BIN = os.path.abspath(sys.argv[1])
 HOME = Path.home()
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(HOME / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
 ROOT = Path(__file__).resolve().parents[2]
-QA = Path(os.environ.get("KICAD_QA", "/home/user/Documents/Backplane/kicad-blood/.ref/Backplane_KiCad/qa/data"))
-WORK = Path("/home/user/Documents/i2cjak")
+QA = Path(os.environ.get("KICAD_QA", ROOT / ".ref/Backplane_KiCad/qa/data"))
+WORK = Path(os.environ.get("KICAD_BOARDS") or Path.home() / "Documents/kicad-boards")
 REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
         "usb-test-board/usb-test-board", "MVAVE_FM1/boards/fm1_main/fm1_main"]
 

@@ -9,11 +9,11 @@ scripts/build-ffi.sh
 CC=${CC:-clang}
 $CC -std=c11 -Wall -Wextra -Werror ffi/tests/smoke.c -o build/smoke -Lbuild -lkicad_blood -Wl,-rpath,"$PWD/build"
 $CC -std=c11 -Wall -Wextra -Werror ffi/tests/smoke.c build/libkicad_blood.a -lm -lpthread -ldl -o build/smoke-static
-P=${KICAD_TEST_PROJECTS:-$HOME/Documents/i2cjak}
+P=${KICAD_TEST_PROJECTS:-$HOME/Documents/kicad-boards}
 [ $# -gt 0 ] || set -- "$P"/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb \
     "$P"/usb-test-board/usb-test-board.kicad_pcb "$P"/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb \
     "$P"/MVAVE_FM1/boards/fm1_main/*.kicad_sch \
-    "$P"/private_ring/boards/private_ring/private.pretty/*.kicad_mod
+    "$P"/*/boards/*/*.pretty/*.kicad_mod
 [ -d "$P/MVAVE_FM1" ] && python3 ffi/tests/definitions.py build/libkicad_blood.so \
     "${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}" "$P/MVAVE_FM1/boards/fm1_main" power.kicad_sch
 for b in usb-test-board/usb-test-board MVAVE_FM1/boards/fm1_main/fm1_main; do

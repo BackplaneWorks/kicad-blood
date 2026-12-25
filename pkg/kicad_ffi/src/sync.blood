@@ -7,7 +7,7 @@
 ///   SchAnnotate {root?, reset?, order?: "x"|"y", start_index?, sheet_multiplier?}
 ///   PcbUpdateFromSchematic {schematic, relink_by_ref?, replace_footprints?,
 ///       delete_extra_footprints?, override_locks?, tables?: [fp-lib-table], vars?: {name: folder}}
-///   CrossProbe {uuid, sheet_path?} -> {probe: {reference, pad, net, path}}
+///   CrossProbe {uuid, sheet_path?} -> {probe: {reference, pad, pads?, net, path}}
 ///   CrossProbe {probe}            -> {items: [{uuid, kind, file, sheet_path}]}
 ///       On a schematic give `root`; on a board only `path`.
 namespace kicad_ffi
@@ -179,15 +179,7 @@ priv fn settle_work(w: Work) -> str {
 
 // ---- annotation
 
-priv struct Rename { file: str, uuid: str, sheet: str, old: str, new: str }
-
-priv fn sheet_files(p: eeschema.schematic.SchematicProject, file: str, at: str, mut out: Map<str, str>) {
-    let .Some(sh) = p.sheets_by_file.get_view(file) else { return }
-    if out.contains(at) || out.len() > 100000 { return }
-    out.insert(at.clone(), file.clone())
-    let dir = std.path.parent(file) catch { _ => "." }
-    for s in sh.sheets { sheet_files(p, kicad_ipc.normalize_path(std.path.join(dir, s.file)), "$at/${s.uuid}", mut out) }
-}
+priv struct Rename { file: str, uuid: str, sheet: str, old: str, new: str, unit: i64 }
 
 priv fn annotate(v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
     let p = project(v, "root", path, texts)?
@@ -198,24 +190,24 @@ priv fn annotate(v: std.json.Value, path: str, texts: Map<str, str>) -> str need
         sheet_multiplier: std.num.max(0, jint(v, "sheet_multiplier", 0)).to_u64()
     })
     let files: Map<str, str> = Map.new()
-    sheet_files(p, p.root_path, "/${p.root_uuid}", mut files)
+    for inst in eeschema.connectivity.project_refs(p).sheets { files.insert(inst.uuid_path.clone(), inst.file_path.clone()) }
     let list: Vec<Rename> = []
     let w = Work { edits: [], changes: [], problems: [] }
     for a in r.assignments {
-        if a.old_ref == a.new_ref || a.full_path.len() < 37 { continue }
+        if a.full_path.len() < 37 { continue }
         let cut = a.full_path.len() - 37
         let sheet = a.full_path[0..cut].clone()
         let id = a.full_path[cut + 1..a.full_path.len()].clone()
         let .Some(file) = files.lookup(sheet) else { continue }
-        note(mut w, "annotate", a.new_ref, id, a.old_ref)
-        list.push(Rename { file: move file, uuid: move id, sheet: move sheet, old: a.old_ref.clone(), new: a.new_ref.clone() })
+        if a.old_ref != a.new_ref { note(mut w, "annotate", a.new_ref, id, a.old_ref) }
+        list.push(Rename { file: move file, uuid: move id, sheet: move sheet, old: a.old_ref.clone(), new: a.new_ref.clone(), unit: a.unit })
     }
-    rename(mut w, list, texts)?
+    if !w.changes.is_empty() { rename(mut w, list, texts, p.project_name)? }
     settle_work(w)
 }
 
 /// One edit per symbol, with every instance of it that changes.
-priv fn rename(mut w: Work, list: Vec<Rename>, texts: Map<str, str>) needs { std.sys.Fs } fails { Refusal } {
+priv fn rename(mut w: Work, list: Vec<Rename>, texts: Map<str, str>, project_name: str) needs { std.sys.Fs } fails { Refusal } {
     let sources: Map<str, str> = Map.new()
     for k in texts.keys() { sources.insert(kicad_ipc.normalize_path(k), texts.lookup(k) ?? "") }
     let order: Vec<u64> = []
@@ -236,6 +228,9 @@ priv fn rename(mut w: Work, list: Vec<Rename>, texts: Map<str, str>) needs { std
         }
         let end = k
         while end < order.len() && list[order[end]].file == one.file && list[order[end]].uuid == one.uuid { end += 1 }
+        let changed = false
+        for j in k..end { if list[order[j]].old != list[order[j]].new { changed = true } }
+        if !changed { k = end; continue }
         let .Some(item) = kicad_doc.item(doc.doc, one.uuid) else {
             trouble(mut w, one.new, "symbol ${one.uuid} is not an item of $now")
             k = end
@@ -247,23 +242,36 @@ priv fn rename(mut w: Work, list: Vec<Rename>, texts: Map<str, str>) needs { std
         let field: u64 = 0
         for q in children(t, 0, "property") { if word_at(t, q + 2) == "Reference" { field = q } }
         if field != 0 { shown = word_at(t, field + 3) }
+        // Preserve even the unchanged uses that rely on the shared field.
+        let missing = ""
+        let instances = child_of(t, 0, "instances")
+        let target: Option<u64> = .None
         for j in k..end {
             let r: view Rename = list[order[j]]
             let found = false
-            if child_of(t, 0, "instances") is .Some(q) {
+            if instances is .Some(q) {
                 for u in children(t, q, "project") {
+                    if u + 2 < t.n[u].after && word_at(t, u + 2) == project_name { target = .Some(u) }
                     for x in children(t, u, "path") {
-                        if word_at(t, x + 2) != r.sheet { continue }
+                        if x + 2 >= t.n[x].after || word_at(t, x + 2) != r.sheet { continue }
                         found = true
-                        if child_of(t, x, "reference") is .Some(e) { swap(mut f, t, e + 2, quoted(r.new)) }
+                        let _ = assign(mut f, t, x, "reference", r.new)
                     }
                 }
             }
-            // The field shows one instance's reference; follow that one.
-            if field != 0 && (shown == r.old || !found) {
+            if !found {
+                missing.push("(path ${quoted(r.sheet)} (reference ${quoted(r.new)}) (unit ${r.unit}))")
+            }
+            if field != 0 && shown == r.old && r.old != r.new {
                 swap(mut f, t, field + 3, quoted(r.new))
                 field = 0
             }
+        }
+        if !missing.is_empty() {
+            let group = "(project ${quoted(project_name)} $missing)"
+            if target is .Some(u) { append(mut f, t, u, missing) }
+            else if instances is .Some(q) { append(mut f, t, q, group) }
+            else { append(mut f, t, 0, "(instances $group)") }
         }
         if !f.is_empty() { w.edits.push(edit_row(now, one.uuid, .Some(mend(t, mut f)))) }
         k = end
@@ -570,12 +578,14 @@ priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: M
     let id = jtext(v, "uuid")
     let reference = ""
     let pad = ""
+    let pads: Vec<str> = []
     let net = ""
     let link = ""
     if id.is_empty() {
         let .Some(q) = v.get_view("probe") else { fail Refusal { why: "CrossProbe needs uuid or probe" } }
         reference = jtext(q, "reference")
         pad = jtext(q, "pad")
+        pads = jlist(q, "pads")
         net = jtext(q, "net")
         link = jtext(q, "path")
     }
@@ -603,8 +613,8 @@ priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: M
         let rows: Vec<str> = []
         for i in 0..b.items.len() {
             let it: view pcbnew.board.Item = b.items[i]
-            let mine = if part != pcbnew.board.NONE && pad.is_empty() { it.kind == .Footprint && b.fps[part].item == i }
-                else if part != pcbnew.board.NONE { it.kind == .Pad && it.fp == part && b.pads[it.sub].number == pad }
+            let mine = if part != pcbnew.board.NONE && pad.is_empty() && pads.is_empty() { it.kind == .Footprint && b.fps[part].item == i }
+                else if part != pcbnew.board.NONE { it.kind == .Pad && it.fp == part && (pads.contains(b.pads[it.sub].number) || !pad.is_empty() && b.pads[it.sub].number == pad) }
                 else { reference.is_empty() && link.is_empty() && it.net != 0 && b.nets[it.net].name == net }
             if mine { rows.push("{\"uuid\":${std.json.encode(it.uuid)},\"kind\":\"${std.text.show(it.kind).lower()}\",\"file\":${std.json.encode(path)},\"sheet_path\":\"\"}") }
         }
@@ -622,16 +632,33 @@ priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: M
         for i in 0..m.facts.len() {
             let f: view eeschema.erc.Fact = m.facts[i]
             if f.id != id || !on.is_empty() && m.sheets[f.sheet].uuid_path != on { continue }
-            if f.pin is .Some(p) { return probe_text(f.reference, p.number, net_name(m, i), "${below(m.sheets[f.sheet].uuid_path)}/${f.owner}") }
+            if f.pin is .Some(p) {
+                let mapped = d.pads_of(f, p.number)
+                if mapped.is_empty() { fail Refusal { why: "pin has no mapped board pad" } }
+                return probe_text(f.reference, mapped[0], net_name(m, i), "${below(m.sheets[f.sheet].uuid_path)}/${f.owner}", mapped)
+            }
             return probe_text("", "", net_name(m, i), "")
         }
         fail Refusal { why: "no such item in $here" }
     }
     let rows: Vec<str> = []
+    // Resolve the link first, even if the board has a stale reference.
+    // The resolved reference can then identify other units of the package.
+    let linked = ""
+    if !link.is_empty() {
+        for s in m.symbols {
+            if "${below(m.sheets[s.sheet].uuid_path)}/${s.id}" == link {
+                reference = s.reference.clone()
+                linked = s.id.clone()
+                break
+            }
+        }
+    }
     if pad.is_empty() && !(reference.is_empty() && link.is_empty()) {
         // The path names one unit; the reference finds the others too.
         for s in m.symbols {
             let own = "${below(m.sheets[s.sheet].uuid_path)}/${s.id}"
+            if !linked.is_empty() && s.id == linked && own != link { continue }
             if own == link || !reference.is_empty() && s.reference == reference { rows.push(found(d, s.id, "symbol", s.sheet)) }
         }
     } else {
@@ -639,6 +666,7 @@ priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: M
             let f: view eeschema.erc.Fact = m.facts[i]
             if !pad.is_empty() {
                 let .Some(p) = f.pin else { continue }
+                if !linked.is_empty() && f.owner == linked && "${below(m.sheets[f.sheet].uuid_path)}/${f.owner}" != link { continue }
                 if f.reference != reference || !d.pads_of(f, p.number).contains(pad) { continue }
                 rows.push(found(d, f.id, "pin", f.sheet))
             } else if !net.is_empty() && net_name(m, i) == net {
@@ -662,8 +690,9 @@ priv fn found(d: Design, id: str, kind: str, sheet: u64) -> str {
     "{\"uuid\":${std.json.encode(id)},\"kind\":\"$kind\",\"file\":${std.json.encode(file)},\"sheet_path\":${std.json.encode(s.uuid_path)}}"
 }
 
-priv fn probe_text(reference: str, pad: str, net: str, link: str) -> str {
-    "{\"ok\":true,\"probe\":{\"reference\":${std.json.encode(reference)},\"pad\":${std.json.encode(pad)},\"net\":${std.json.encode(net)},\"path\":${std.json.encode(link)}}}"
+priv fn probe_text(reference: str, pad: str, net: str, link: str, mapped: Vec<str> = []) -> str {
+    let extra = if mapped.is_empty() { "" } else { ",\"pads\":${std.json.encode(mapped)}" }
+    "{\"ok\":true,\"probe\":{\"reference\":${std.json.encode(reference)},\"pad\":${std.json.encode(pad)},\"net\":${std.json.encode(net)},\"path\":${std.json.encode(link)}${extra}}}"
 }
 
 test "the board gets the nets of a part's pins on the pads its pin map and its stacked pins say" {
@@ -681,6 +710,18 @@ test "the board gets the nets of a part's pins on the pads its pin map and its s
     let board = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n\t(footprint \"b:SOT\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000030\") (at 10 10) (property \"Reference\" \"U1\" (at 0 0 0) (layer \"F.SilkS\")) (property \"Value\" \"U\" (at 0 0 0) (layer \"F.Fab\")) (path \"/00000000-0000-4000-8000-000000000010\") $pads))"
     let said = provide { std.sys.MemFs(), std.sys.Random.Live } {
         std.sys.Fs.write("/a.kicad_sch", std.bytes.of_str(part))?
+        let root = "/a.kicad_sch"
+        let q = std.json.Value.parse(r#"{"probe":{"path":"/00000000-0000-4000-8000-000000000010","reference":"OLD","pad":"A5"}}"#)?
+        let hit = std.json.Value.parse(cross_probe(part, kicad_scene.SCHEMATIC, q, root, Map.new())?)?
+        let .Some(items) = hit.get_view("items") else { assert false; return }
+        assert items.len() == 1
+        let .Some(pin) = items.at_view(0) else { assert false; return }
+        let probe = std.json.Value.parse(cross_probe(part, kicad_scene.SCHEMATIC, pin, root, Map.new())?)?
+        let .Some(data) = probe.get_view("probe") else { assert false; return }
+        assert jtext(data, "pad") == "A4" && jlist(data, "pads") == ["A4","A5"]
+        let back = std.json.Value.parse(cross_probe(board, kicad_scene.BOARD, probe, "/a.kicad_pcb", Map.new())?)?
+        let .Some(rows) = back.get_view("items") else { assert false; return }
+        assert rows.len() == 2
         update_board(board, std.json.Value.parse("{\"schematic\":\"/a.kicad_sch\"}")?, "/a.kicad_pcb", Map.new())?
     }
     for (pad, net) in [("A4", "/TOP"), ("A5", "/TOP"), ("B1", "/LOW"), ("B2", "/LOW"), ("B3", "/LOW")] {
@@ -701,4 +742,25 @@ test "footprint library placement transforms absolute children only" {
     assert r.contains("(barcode (at 22 6 100))")
     assert r.contains("(xy 22 9) (xy 24 7)")
     assert r.contains("(at 26 5 110)")
+}
+
+test "annotation adds missing paths on reused sheets and project aliases reach live handles" {
+    let texts: Map<str,str> = Map.new()
+    let file = "/demo.kicad_sch"
+    let id = "00000000-0000-4000-8000-000000000010"
+    texts.insert(file.clone(), "(kicad_sch (version 20260306) (uuid 00000000-0000-4000-8000-000000000001) (symbol (lib_id \"a:U\") (uuid $id) (property \"Reference\" \"U?\")))")
+    texts.insert("/demo.kicad_pro", r#"{"schematic":{"bus_aliases":{"PAIR":["P","N"]}}}"#)
+    let w = Work { edits: [], changes: [], problems: [] }
+    provide { std.sys.MemFs() } {
+        let p = project(.Null, "root", file, texts)?
+        assert p.bus_aliases.len() == 1 && p.bus_aliases[0].name == "PAIR"
+        rename(mut w, [
+            Rename { file: file.clone(), uuid: id.clone(), sheet: "/root/a", old: "U?", new: "U1", unit: 1 },
+            Rename { file: file.clone(), uuid: id.clone(), sheet: "/root/b", old: "U?", new: "U2", unit: 2 },
+        ], texts, "demo")?
+    }
+    assert w.edits.len() == 1
+    let item = jtext(std.json.Value.parse(w.edits[0])?, "sexpr")
+    assert item.contains(r#"(path "/root/a" (reference "U1") (unit 1))"#)
+    assert item.contains(r#"(path "/root/b" (reference "U2") (unit 2))"#)
 }
