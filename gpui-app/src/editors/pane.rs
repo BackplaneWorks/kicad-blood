@@ -2536,33 +2536,83 @@ impl KicadBloodPane {
         let mode = match format {
             // The exporter reads one schematic file, so only the board has every sheet's parts.
             BomCsv if !self.sheets.contains_key(&EditorMode::Pcb) => EditorMode::Schematic,
-            Pdf | Svg if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
+            Pdf | Svg | Dxf if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
             _ => EditorMode::Pcb,
         };
         let started = (|| {
+            let root_sch = if mode == EditorMode::Schematic {
+                self.schematic_root_path()
+            } else {
+                None
+            };
             let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             if sheet.doc.dirty() {
                 return Err("Save before exporting".to_string());
             }
-            if mode == EditorMode::Schematic && sheet.doc.text()?.contains("\"Sheetfile\"") {
+            if mode == EditorMode::Schematic {
+                let check_root = root_sch.as_deref().unwrap_or_else(|| sheet.doc.path());
+                if let Some(root_dir) = check_root.parent() {
+                    let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+                    let has_dirty_child = crate::engine::unsaved_files().into_iter().any(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("kicad_sch"))
+                            && (p.starts_with(root_dir)
+                                || std::fs::canonicalize(&p)
+                                    .ok()
+                                    .is_some_and(|c| c.starts_with(&canon_root)))
+                    });
+                    if has_dirty_child {
+                        return Err("Save all open schematic sheets before exporting".to_string());
+                    }
+                }
+            }
+            if mode == EditorMode::Schematic
+                && format != Dxf
+                && sheet.doc.text()?.contains("\"Sheetfile\"")
+            {
                 return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
             }
             let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
-            let path = sheet.doc.path().to_owned();
+            let path = if mode == EditorMode::Schematic {
+                root_sch.unwrap_or_else(|| sheet.doc.path().to_owned())
+            } else {
+                sheet.doc.path().to_owned()
+            };
             let dir = path.parent().unwrap_or(Path::new(".")).join(dir);
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let domain = if mode == EditorMode::Pcb { "pcb" } else { "sch" };
-            let (verb, file) = match format {
-                Gerbers => ("gerbers", None),
-                ExcellonDrill => ("drill", None),
-                BomCsv => ("bom", Some("csv")),
-                PositionCpl => ("pos", Some("csv")),
-                Pdf => ("pdf", Some("pdf")),
-                Svg => ("svg", if domain == "pcb" { Some("svg") } else { None }),
-                Step3d => ("step", Some("step")),
-                Render3dPng => ("render", Some("png")),
+            let (verb, out) = match format {
+                Gerbers => ("gerbers", dir.clone()),
+                ExcellonDrill => ("drill", dir.clone()),
+                BomCsv => ("bom", dir.join(format!("{stem}.csv"))),
+                PositionCpl => ("pos", dir.join(format!("{stem}.csv"))),
+                Ipc2581 => ("ipc2581", dir.join(format!("{stem}.xml"))),
+                IpcD356 => ("ipcd356", dir.join(format!("{stem}.d356"))),
+                GenCad => ("gencad", dir.join(format!("{stem}.cad"))),
+                Pdf => ("pdf", dir.join(format!("{stem}.pdf"))),
+                Svg => (
+                    "svg",
+                    if domain == "pcb" {
+                        dir.join(format!("{stem}.svg"))
+                    } else {
+                        dir.clone()
+                    },
+                ),
+                Dxf => (
+                    "dxf",
+                    if domain == "pcb" {
+                        dir.join(format!("{stem}-pcb.dxf"))
+                    } else {
+                        dir.clone()
+                    },
+                ),
+                Step3d => ("step", dir.join(format!("{stem}.step"))),
+                Vrml => ("vrml", dir.join(format!("{stem}.wrl"))),
+                Glb => ("glb", dir.join(format!("{stem}.glb"))),
+                Brep => ("brep", dir.join(format!("{stem}.brep"))),
+                Render3dPng => ("render", dir.join(format!("{stem}.png"))),
             };
-            let out = file.map_or(dir.clone(), |e| dir.join(format!("{stem}.{e}")));
             Ok((path, dir, out, domain, verb, layers))
         })();
         let (path, dir, out, domain, verb, layers) = match started {
@@ -2593,12 +2643,20 @@ impl KicadBloodPane {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
+            let extra: Vec<&str> = if verb == "gerbers" {
+                // Left to itself it writes outer copper only.
+                vec!["--layers", &layers]
+            } else if domain == "pcb" && verb == "dxf" {
+                vec!["--mode-single", "--layers", &layers]
+            } else {
+                vec![]
+            };
             let run = cmd
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
-                // Left to itself it writes outer copper only.
-                .args(if verb == "gerbers" { vec!["--layers", &layers] } else { vec![] })
+                .args(extra)
                 .arg(&path)
+                .env("BLOOD_KICAD_NO_BRIDGE", "1")
                 .output()
                 .map_err(|e| format!("{}: {e}", cli.display()))?;
             // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
@@ -4498,7 +4556,14 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
         "file.export_bom" => return export(ui::ExportFormat::BomCsv),
         "file.export_pos" => return export(ui::ExportFormat::PositionCpl),
+        "file.export_ipc2581" => return export(ui::ExportFormat::Ipc2581),
+        "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
+        "file.export_gencad" => return export(ui::ExportFormat::GenCad),
+        "file.export_dxf" => return export(ui::ExportFormat::Dxf),
         "file.export_step" => return export(ui::ExportFormat::Step3d),
+        "file.export_vrml" => return export(ui::ExportFormat::Vrml),
+        "file.export_glb" => return export(ui::ExportFormat::Glb),
+        "file.export_brep" => return export(ui::ExportFormat::Brep),
         "edit.undo" => Command::Undo,
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
@@ -4709,9 +4774,16 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
         "drill" | "excellon" => ExcellonDrill,
         "bom" => BomCsv,
         "pos" => PositionCpl,
+        "ipc2581" | "ipc-2581" => Ipc2581,
+        "ipcd356" | "ipc-d-356" | "d356" => IpcD356,
+        "gencad" | "cad" => GenCad,
         "pdf" => Pdf,
         "svg" => Svg,
+        "dxf" => Dxf,
         "step" => Step3d,
+        "vrml" | "wrl" => Vrml,
+        "glb" | "gltf" => Glb,
+        "brep" => Brep,
         "render" | "png" => Render3dPng,
         _ => return None,
     })
