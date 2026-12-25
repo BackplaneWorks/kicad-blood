@@ -1,0 +1,169 @@
+/// Native execution for KiCad `special_copyfiles` jobset jobs.
+namespace kicad_cli.job_copyfiles
+
+priv fn is_lock_file(name: str) -> bool {
+    name.ends_with(".lck")
+}
+
+/// Match `name` against a `*` / `?` wildcard pattern (like `wxString::Matches`).
+pub fn glob_match(pattern: str, name: str) -> bool {
+    let pi: u64 = 0
+    let ni: u64 = 0
+    let star_p: u64 = 0
+    let star_n: u64 = 0
+    let has_star = false
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern.byte(pi) == 63 || pattern.byte(pi) == name.byte(ni)) {
+            pi += 1
+            ni += 1
+        } else if pi < pattern.len() && pattern.byte(pi) == 42 {
+            has_star = true
+            star_p = pi
+            star_n = ni
+            pi += 1
+        } else if has_star {
+            star_n += 1
+            ni = star_n
+            pi = star_p + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pattern.len() && pattern.byte(pi) == 42 { pi += 1 }
+    pi == pattern.len()
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv fn copy_dir_entries(src_dir: str, pattern: str, dest_dir: str, mut copied: u64) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(src_dir) catch { _ => return false }
+    let ok = true
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        if is_lock_file(entry.name) { continue }
+        if !pattern.is_empty() && !glob_match(pattern, entry.name) { continue }
+        let entry_src = kicad_cli.paths.join(src_dir, entry.name)
+        if entry.kind == .Dir {
+            if !copy_path(entry_src, dest_dir, mut copied) { ok = false }
+        } else {
+            let data = std.sys.Fs.read(entry_src) catch { _ => { ok = false; continue } }
+            let dst = kicad_cli.paths.join(dest_dir, entry.name)
+            kicad_cli.paths.put_bytes(dst, data) catch { _ => { ok = false; continue } }
+            copied += 1
+        }
+    }
+    ok
+}
+
+priv fn copy_path(src_in: str, dest_dir: str, mut copied: u64) -> bool needs { std.sys.Fs } {
+    let src = trim_trailing_slash(kicad_cli.paths.portable(src_in))
+    let is_dir = match (try std.sys.Fs.stat(src)) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+    if is_dir {
+        let base_dest = kicad_cli.paths.join(dest_dir, kicad_cli.paths.leaf(src))
+        std.sys.Fs.make_dir_all(base_dest) catch { _ => return false }
+        return copy_dir_entries(src, "", base_dest, mut copied)
+    }
+    let name = kicad_cli.paths.leaf(src)
+    if name.contains("*") || name.contains("?") {
+        let dir_path = kicad_cli.paths.parent(src)
+        if dir_path.is_empty() { dir_path = "." }
+        let dir_ok = match (try std.sys.Fs.stat(dir_path)) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        if !dir_ok { return false }
+        std.sys.Fs.make_dir_all(dest_dir) catch { _ => return false }
+        return copy_dir_entries(dir_path, name, dest_dir, mut copied)
+    }
+    std.sys.Fs.make_dir_all(dest_dir) catch { _ => return false }
+    let data = std.sys.Fs.read(src) catch { _ => return false }
+    let dst = kicad_cli.paths.join(dest_dir, name)
+    kicad_cli.paths.put_bytes(dst, data) catch { _ => return false }
+    copied += 1
+    true
+}
+
+/// Execute a planned `special_copyfiles` job (`--source <src> -o <dest_dir> [--zero-copies-error]`).
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs } {
+    let source = ""
+    let dest_dir = ""
+    let zero_copies_error = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--source" && i + 1 < args.len() {
+            source = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "-o" && i + 1 < args.len() {
+            dest_dir = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--zero-copies-error" {
+            zero_copies_error = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if source.is_empty() || dest_dir.is_empty() { return 1 }
+    let copied: u64 = 0
+    if !copy_path(source, dest_dir, mut copied) { return 1 }
+    if zero_copies_error && copied == 0 { return 1 }
+    0
+}
+
+test "special_copyfiles glob_match handles wildcards" {
+    assert glob_match("*.txt", "readme.txt")
+    assert !glob_match("*.txt", "readme.md")
+    assert glob_match("doc_?.pdf", "doc_1.pdf")
+    assert !glob_match("doc_?.pdf", "doc_12.pdf")
+    assert glob_match("a*b*c", "axxxbyyyc")
+    assert glob_match("*", "anything")
+}
+
+test "special_copyfiles plans natively and bridges overwrite=false" {
+    provide { std.sys.MemFs() } {
+        let j1 = r#"{
+            "jobs": [{"id": "c1", "type": "special_copyfiles", "settings": {
+                "source": "docs/${PROJECTNAME}_*.txt", "dest": "extra", "zero_copies_error": true, "overwrite": true
+            }}],
+            "outputs": [{"id": "o1", "type": "folder", "settings": {"output_path": "out"}}]
+        }"#
+        match kicad_cli.jobset.parse_and_plan(j1, "/proj/demo.kicad_pro", "") {
+            .Ready { jobs } => {
+                assert jobs.len() == 1
+                assert jobs[0].kind == "special_copyfiles"
+                assert jobs[0].argv.contains("--source")
+                assert jobs[0].argv.contains("/proj/docs/demo_*.txt")
+                assert jobs[0].argv.contains("-o")
+                assert jobs[0].argv.contains("extra")
+                assert jobs[0].argv.contains("--zero-copies-error")
+            },
+            _ => assert false,
+        }
+        let j2 = r#"{
+            "jobs": [{"id": "c2", "type": "special_copyfiles", "settings": {
+                "source": "README.md", "overwrite": false
+            }}],
+            "outputs": [{"id": "o1", "type": "folder", "settings": {"output_path": "out"}}]
+        }"#
+        match kicad_cli.jobset.parse_and_plan(j2, "/proj/demo.kicad_pro", "") {
+            .NeedBridge => (),
+            _ => assert false,
+        }
+        // Test execution on MemFs: wildcard + .lck skip + zero_copies_error
+        std.sys.Fs.make_dir_all("/proj/docs") ?? ()
+        std.sys.Fs.write("/proj/docs/a.txt", std.bytes.of_str("hello")) ?? ()
+        std.sys.Fs.write("/proj/docs/b.lck", std.bytes.of_str("lock")) ?? ()
+        assert run(["special_copyfiles", "--source", "/proj/docs/*", "-o", "/out/sub"]) == 0
+        assert (std.sys.Fs.read_text("/out/sub/a.txt") catch { _ => "" }) == "hello"
+        assert (try std.sys.Fs.stat("/out/sub/b.lck")).is_err()
+        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty", "--zero-copies-error"]) == 1
+        assert run(["special_copyfiles", "--source", "/proj/docs/*.pdf", "-o", "/out/empty"]) == 0
+    }
+}
