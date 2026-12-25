@@ -33,7 +33,9 @@ fn fields(n: &Sexpr) -> Vec<String> {
 /// KiCad's own start for an update: an empty text here is filled, an empty one there changes nothing.
 #[test]
 fn texts_come_where_the_library_has_some() {
-    let tree = sheet(LIB, &[placed("u", "R1", "")]);
+    // Its fields were placed by hand.
+    let mut tree = sheet(LIB, &[placed("u", "R1", "")]);
+    tree.items_mut().last_mut().unwrap().items_mut().retain(|n| n.key() != "fields_autoplaced");
     let how = Renewal { fields: all_fields(), text: true, ..Default::default() };
     let done = run(&tree, &how, &|_| true);
     let [new] = &done.items[..] else { panic!("{:?}", done.items) };
@@ -43,7 +45,6 @@ fn texts_come_where_the_library_has_some() {
     // A pin's other function goes when the library has none like it, the maps stay.
     let pins: Vec<_> = new.all("pin").map(|p| p.get("alternate").is_some()).collect();
     assert_eq!((pins, new.get("pin_map_override").is_some(), new.flag("in_bom")), (vec![true, false], true, true));
-    assert!(new.get("fields_autoplaced").is_some());
     assert_eq!(done.parts, [("R1, R9".to_owned(), ["fields", "pin functions"].into())]);
     // Once more there is nothing to do.
     let tree = sheet(LIB, &[new.compact()]);
@@ -51,6 +52,50 @@ fn texts_come_where_the_library_has_some() {
     // Fields that are not ticked stay.
     let none = run(&sheet(LIB, &[placed("u", "R1", "")]), &Renewal { text: true, ..Default::default() }, &|_| true);
     assert_eq!(fields(&none.items[0])[2], "Footprint=");
+}
+
+/// What a library leaves out of KiCad's own fields is empty, hidden and at the origin; a private field is not brought.
+#[test]
+fn fields_that_the_library_leaves_out() {
+    let mut library = library();
+    library.insert("A:R".into(), Ok(parse(&LIB.replace("(property \"Maker\" ", "(property private \"Maker\" ")).unwrap()));
+    let part = placed("u", "R1", "").replace("(property \"Note\"", r#"(property "Description" "d" (at 9 9 0) (effects (font (size 1 1)) (justify left))) (property "Note""#);
+    let how = Renewal { fields: all_fields(), text: true, empty: true, shown: true, looks: true, places: true, ..Default::default() };
+    let done = renew(&sheet(LIB, &[part]), &|_| true, None, &library, &how, &mut Numbers::default(), "p");
+    let field = field(&done.items[0], "Description").unwrap();
+    assert_eq!((text_of(field).as_str(), field.xy("at"), hidden(field), field.at(&["effects", "justify"]).is_none()), ("", Some([10., 20.]), true, true));
+    assert!(!fields(&done.items[0]).iter().any(|f| f.starts_with("Maker")));
+}
+
+/// Fields that KiCad placed are placed again, unless their places are taken from the library. A place counts
+/// as taken where it is the same already, a field that is new does not.
+#[test]
+fn fields_are_placed_again() {
+    let lib = LIB.replace("(circle (center 0 0))", "(rectangle (start -2 5) (end 2 -5) (stroke (width 0.2)) (fill (type none)))")
+        .replace("(pin a b (name \"P\")", "(pin a b (at 0 6 270) (length 1) (name \"P\")").replace("(pin a b (name \"N\")", "(pin a b (at 0 -6 90) (length 1) (name \"N\")");
+    let library: BTreeMap<_, _> = [("A:R".to_owned(), Ok(parse(&lib).unwrap()))].into();
+    let look = |from: &Sexpr, how: &Renewal| {
+        let done = renew(from, &|_| true, None, &library, how, &mut Numbers::default(), "p");
+        done.items.first().map(|n| (n.clone(), done.parts[0].1.clone()))
+    };
+    let tree = sheet(&lib, &[placed("u", "R1", "")]);
+    let at = |n: &Sexpr, name: &str| field(n, name).unwrap().get("at").unwrap().compact();
+    let text = Renewal { fields: all_fields(), text: true, ..Default::default() };
+    let (new, what) = look(&tree, &text).unwrap();
+    assert!(what.contains("places") && new.flag("fields_autoplaced"));
+    assert!(at(&new, "Reference") != "(at 11 20 0)" && at(&new, "Maker") != "(at 9 17 0)", "{}", new.compact());
+    assert!(look(&sheet(&lib, &[new.compact()]), &text).is_none(), "once is enough");
+    let mut own = tree.clone();
+    own.items_mut().last_mut().unwrap().items_mut().retain(|n| n.key() != "fields_autoplaced");
+    let (new, what) = look(&own, &text).unwrap();
+    assert!(!what.contains("places") && at(&new, "Reference") == "(at 11 20 0)", "placed by hand");
+    // The datasheet lies where the library has it. Taking its place changes who places it from now on.
+    let one = |name: &str| Renewal { fields: [name.to_owned()].into(), places: true, ..Default::default() };
+    let (new, what) = look(&tree, &one("Datasheet")).unwrap();
+    assert_eq!((at(&new, "Datasheet").as_str(), at(&new, "Reference").as_str(), what.contains("places")), ("(at 10 20 0)", "(at 11 20 0)", true));
+    assert!(new.get("fields_autoplaced").is_none());
+    let (new, _) = look(&tree, &one("Maker")).unwrap();
+    assert!(new.flag("fields_autoplaced") && at(&new, "Reference") != "(at 11 20 0)");
 }
 
 #[test]
@@ -109,7 +154,9 @@ fn real_sheets_are_renewed_and_put_back() {
         let mut doc = crate::engine::Document::open(path).unwrap();
         let was = doc.text().unwrap();
         let tree = parse(&was).unwrap();
-        let project = path.parent().unwrap().read_dir().unwrap().filter_map(|f| f.ok()?.path().file_name()?.to_str()?.strip_suffix(".kicad_pro").map(str::to_owned)).next().unwrap_or_default();
+        // The project may lie in a folder above.
+        let own = |dir: &Path| dir.read_dir().ok()?.find_map(|f| f.ok()?.path().file_name()?.to_str()?.strip_suffix(".kicad_pro").map(str::to_owned));
+        let project = path.ancestors().skip(1).take(2).find_map(own).unwrap_or_default();
         let ids: BTreeSet<String> = tree.all("symbol").map(|s| word(s, "lib_id")).collect();
         let library = placement::library_symbols(path.parent().unwrap(), ids.iter().map(String::as_str));
         let all: BTreeSet<String> = tree.all("symbol").flat_map(|s| s.all("property")).chain(library.values().flatten().flat_map(given)).map(name_of).collect();
