@@ -58,6 +58,7 @@ impl Tabs {
 /// How a pane is to show what it was made for, once that is open.
 #[derive(Clone)]
 pub(super) struct Wanted {
+    part: Option<(String, crate::editors::library::Unit)>,
     path: PathBuf,
     mode: EditorMode,
     instance: Option<String>,
@@ -484,14 +485,25 @@ impl KicadBloodPane {
     pub fn show_beside(&mut self, what: Beside, down: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let wanted = match what {
             Beside::Same => {
-                let (mode, path, instance) = self.now().ok_or("Open a schematic or a board first")?;
-                Wanted { path, mode, instance, left: self.left_here() }
+                if let Some((mode, path)) = self.library_here(cx) {
+                    let editor = self.libraries[&mode].read(cx);
+                    if editor.dirty() || !path.is_file() {
+                        return Err("Save the library or footprint before splitting it".into());
+                    }
+                    if editor.doc.written_elsewhere() {
+                        return Err("The file changed on disk. Reopen it before splitting".into());
+                    }
+                    Wanted { path, mode, part: editor.split_part(), instance: None, left: None }
+                } else {
+                    let (mode, path, instance) = self.now().ok_or("Open a schematic, board, library or footprint first")?;
+                    Wanted { path, mode, instance, left: self.left_here(), part: None }
+                }
             }
             Beside::Partner(mode) => {
                 let path = self.partner(mode)?;
                 let instance = (mode == EditorMode::Schematic).then(|| self.hierarchy.active_node()).flatten()
                     .filter(|n| is_file(&n.file, &path)).map(|n| n.instance_path.clone());
-                Wanted { path, mode, instance, left: None }
+                Wanted { path, mode, instance, left: None, part: None }
             }
             Beside::File(path, instance) => {
                 if let Some(guest) = crate::editors::split::guest(&path, self.theme, cx) {
@@ -502,7 +514,7 @@ impl KicadBloodPane {
                     return Ok(());
                 }
                 let mode = editor_for(&path)?;
-                Wanted { path, mode, instance, left: None }
+                Wanted { path, mode, instance, left: None, part: None }
             }
         };
         let options = Options { started: Instant::now(), path: None, socket: None, timings: false };
@@ -534,6 +546,14 @@ impl KicadBloodPane {
     }
     /// What was wanted of the file that has just been opened.
     pub(super) fn as_wanted(&mut self, cx: &mut Context<Self>) {
+        if let Some((mode, path)) = self.library_here(cx) {
+            if self.wanted.as_ref().is_some_and(|w| w.mode == mode && is_file(&w.path, &path)) {
+                if let Some((name, unit)) = self.wanted.take().and_then(|w| w.part) {
+                    self.libraries[&mode].update(cx, |editor, cx| editor.show_split_part(&name, unit, cx));
+                }
+            }
+            return;
+        }
         let Some(open) = self.sheet().ok().map(|s| s.doc.path().to_owned()) else { return };
         if !self.wanted.as_ref().is_some_and(|w| is_file(&w.path, &open)) {
             return;
@@ -830,13 +850,13 @@ impl KicadBloodPane {
                         .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close_tab(i, window, cx)))
                 })),
             )
-            .when(ready, |d| {
+            .when(shown, |d| {
                 let beside = |mode| cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
                     this.run(Command::Beside(mode), window, cx);
                 });
                 let other = if self.mode() == EditorMode::Schematic { EditorMode::Pcb } else { EditorMode::Schematic };
                 let (image, label) = if other == EditorMode::Pcb { (Icon::Pcb, "Board Beside") } else { (Icon::Schematic, "Schematic Beside") };
-                let room = width == 0. || width > 420.;
+                let room = ready && (width == 0. || width > 420.);
                 d.when(room, |d| {
                     d.child(button("beside", image, label, "").on_click(beside(other)))
                         .when(self.mode() != EditorMode::Viewer3D, |d| d.child(button("3d-beside", Icon::View3d, "3D View Beside", "").on_click(beside(EditorMode::Viewer3D))))

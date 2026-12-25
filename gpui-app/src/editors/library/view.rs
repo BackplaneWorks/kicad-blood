@@ -210,10 +210,24 @@ impl LibraryEditor {
         self.doc.cell(self.current)
     }
 
+    /// A peer loads its own document, so identify the part by name across the read.
+    pub(crate) fn split_part(&self) -> Option<(String, Unit)> {
+        Some((self.cell()?.arg(0), self.unit))
+    }
+
+    pub(crate) fn show_split_part(&mut self, name: &str, unit: Unit, cx: &mut Context<Self>) {
+        let Some((cell, _)) = self.doc.parts().into_iter().find(|(_, n)| n == name) else { return };
+        self.show_part(cell, unit, cx);
+    }
+
     /// Show one symbol of the library, by the index `LibDoc::parts` gives.
     pub fn show(&mut self, cell: usize, cx: &mut Context<Self>) {
+        self.show_part(cell, Unit { number: 1, style: 1 }, cx);
+    }
+
+    fn show_part(&mut self, cell: usize, unit: Unit, cx: &mut Context<Self>) {
         self.current = cell;
-        self.unit = Unit { number: 1, style: 1 };
+        self.unit = unit;
         self.selected.clear();
         self.cancel();
         self.refresh(cx);
