@@ -1,0 +1,547 @@
+/// Multi-board documents: `.kicad_mbsch`, the boards of a system with the connectors they meet
+/// at, and `.kicad_mbasm`, how those boards sit in space. Read and written as KiCad's
+/// `common/multiboard/mb_types.cpp` does, which is also what the api's `source` holds.
+namespace pcbnew.mb
+
+pub struct Bad { pub why: str }
+
+pub struct Pin {
+    pub number: str
+    pub name: str = ""
+    pub net: str = ""
+    /// passive, power_in, power_out, ground, input, output, bidirectional or unconnected
+    pub kind: str = "passive"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// A connector of a board, placed on it in millimetres and degrees.
+pub struct Entry {
+    pub reference: str
+    pub value: str = ""
+    pub footprint: str = ""
+    pub side: str = "top"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub deg: f64 = 0.0
+    pub height: f64 = 6.0
+    pub pins: Vec<Pin> = []
+}
+
+pub struct Module {
+    pub id: str
+    pub title: str = ""
+    pub project: str = ""
+    pub schematic: str = ""
+    pub pcb: str = ""
+    /// Of the board and schematic files when they were last read.
+    pub source_hash: str = ""
+    pub at: [f64; 2] = [20.0, 20.0]
+    pub size: [f64; 2] = [70.0, 50.0]
+    /// Width, height and thickness.
+    pub board: [f64; 3] = [80.0, 50.0, 1.6]
+    pub entries: Vec<Entry> = []
+}
+
+pub struct Mapping {
+    pub from_pin: str = ""
+    pub to_pin: str = ""
+    pub from_net: str = ""
+    pub to_net: str = ""
+    pub system_net: str = ""
+    pub swapped: bool = false
+}
+
+pub struct Connection {
+    pub id: str
+    pub label: str = ""
+    /// direct, wire, cable or harness
+    pub kind: str = "direct"
+    pub from_module: str = ""
+    pub from_entry: str = ""
+    pub to_module: str = ""
+    pub to_entry: str = ""
+    pub cable_length: f64 = 0.0
+    pub wire_gauge: str = ""
+    pub pins: Vec<Mapping> = []
+}
+
+pub struct Schematic {
+    pub version: i64 = 20261208
+    pub generator: str = "backplane_kicad"
+    pub title: str = ""
+    pub assembly: str = ""
+    /// The folder the modules' paths start from. Not in the file.
+    pub base: str = ""
+    pub modules: Vec<Module> = []
+    pub connections: Vec<Connection> = []
+}
+
+/// Translation in millimetres and XYZ Euler angles in degrees.
+pub struct Instance {
+    pub id: str
+    pub module: str = ""
+    pub pcb: str = ""
+    pub fixed: bool = false
+    pub at: [f64; 3] = [0.0, 0.0, 0.0]
+    pub deg: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+pub struct Mate {
+    pub id: str
+    pub from_instance: str = ""
+    pub from_connector: str = ""
+    pub to_instance: str = ""
+    pub to_connector: str = ""
+    pub standoff: f64 = 8.0
+    pub offset: [f64; 2] = [0.0, 0.0]
+    pub flip: bool = true
+    pub deg: f64 = 0.0
+}
+
+pub struct Assembly {
+    pub version: i64 = 20261208
+    pub generator: str = "backplane_kicad"
+    pub name: str = ""
+    pub schematic: str = ""
+    /// Not in the file.
+    pub base: str = ""
+    pub instances: Vec<Instance> = []
+    pub mates: Vec<Mate> = []
+}
+
+// ---- s-expressions, with the forgiving rules of KiCad's reader for these files
+
+@derive(Copy, Eq)
+enum Sort { List, Bare, Quoted }
+
+/// `next` is the place after everything in this one.
+@derive(Copy)
+struct Node { sort: Sort, from: u64, to: u64, next: u64 = 0 }
+
+struct Tree { text: str, nodes: Vec<Node>, tabs: bool }
+
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// `board` for a `.kicad_pcb`: there `;` begins no comment and `\t` is a t.
+fn parse(text: str, board: bool) -> Tree fails { Bad } {
+    let nodes: Vec<Node> = []
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    let n = text.len()
+    loop {
+        while i < n {
+            let c = text.byte(i)
+            if blank(c) { i += 1 }
+            else if c == '#' || (c == ';' && !board) { while i < n && text.byte(i) != '\n' { i += 1 } }
+            else { break }
+        }
+        if nodes.is_empty() && (i >= n || text.byte(i) != '(') { fail Bad { why: if board { "Invalid S-expression file" } else { "Expected '(' at start of S-expression" } } }
+        if i >= n { fail Bad { why: if board { "Unterminated list in S-expression" } else { "Unterminated S-expression list" } } }
+        let c = text.byte(i)
+        if c == '(' {
+            open.push(nodes.len())
+            nodes.push(Node { sort: .List, from: i, to: i })
+            i += 1
+        } else if c == ')' {
+            i += 1
+            let at = (try open.pop()).ok() ?? 0
+            nodes[at].to = i
+            nodes[at].next = nodes.len()
+            if open.is_empty() { break }
+        } else if c == '"' {
+            i += 1
+            let from = i
+            while i < n && text.byte(i) != '"' { i += if text.byte(i) == '\\' && i + 1 < n { 2 } else { 1 } }
+            if i >= n { fail Bad { why: if board { "Unterminated list in S-expression" } else { "Unterminated quoted string in S-expression" } } }
+            nodes.push(Node { sort: .Quoted, from, to: i, next: nodes.len() + 1 })
+            i += 1
+        } else {
+            let from = i
+            while i < n && !blank(text.byte(i)) && text.byte(i) != '(' && text.byte(i) != ')' { i += 1 }
+            nodes.push(Node { sort: .Bare, from, to: i, next: nodes.len() + 1 })
+        }
+    }
+    Tree { text: text.clone(), nodes, tabs: !board }
+}
+
+fn Tree.word(t: Tree, i: u64) -> str {
+    let n = t.nodes[i]
+    let raw = t.text[n.from..n.to]
+    if n.sort != .Quoted || !raw.contains("\\") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < raw.len() {
+        let c = raw.byte(k)
+        k += 1
+        if c == '\\' && k < raw.len() {
+            c = raw.byte(k)
+            k += 1
+            if c == 'n' { c = '\n' } else if c == 't' && t.tabs { c = '\t' }
+        }
+        out.push_byte(c)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// The lists in list `i`.
+fn Tree.lists(t: Tree, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = i + 1
+    while k < t.nodes[i].next {
+        if t.nodes[k].sort == .List { out.push(k) }
+        k = t.nodes[k].next
+    }
+    out
+}
+
+/// Whether list `i` begins with this word.
+fn Tree.is(t: Tree, i: u64, name: str) -> bool {
+    let n = t.nodes[i]
+    if n.sort != .List || n.next <= i + 1 { return false }
+    let first = t.nodes[i + 1]
+    first.sort != .List && t.text[first.from..first.to] == name
+}
+
+fn Tree.find(t: Tree, i: u64, name: str) -> Option<u64> {
+    let k = i + 1
+    while k < t.nodes[i].next {
+        if t.is(k, name) { return .Some(k) }
+        k = t.nodes[k].next
+    }
+    .None
+}
+
+/// The word at place `at` of list `i`, None when there is none or a list stands there.
+fn Tree.arg(t: Tree, i: u64, at: u64) -> Option<str> {
+    let (k, n) = (i + 1, 0u64)
+    while k < t.nodes[i].next {
+        if n == at { return if t.nodes[k].sort == .List { Option.None } else { Option.Some(t.word(k)) } }
+        k = t.nodes[k].next
+        n += 1
+    }
+    .None
+}
+
+fn Tree.str(t: Tree, i: u64, at: u64) -> str { t.arg(i, at) ?? "" }
+
+fn Tree.num(t: Tree, i: u64, at: u64, or: f64) -> f64 {
+    if t.arg(i, at) is .Some(s) { real(s) ?? or } else { or }
+}
+
+/// The first word after `name` in list `i`.
+fn Tree.text_of(t: Tree, i: u64, name: str) -> str { if t.find(i, name) is .Some(k) { t.str(k, 1) } else { "" } }
+
+fn Tree.flag(t: Tree, i: u64, name: str, or: bool) -> bool {
+    let .Some(k) = t.find(i, name) else { return or }
+    let s = t.str(k, 1)
+    if s == "yes" || s == "true" || s == "1" { return true }
+    if s == "no" || s == "false" || s == "0" { return false }
+    or
+}
+
+/// std::stod: the number a text begins with.
+fn real(s: str) -> Option<f64> {
+    let i: u64 = 0
+    while i < s.len() && blank(s.byte(i)) { i += 1 }
+    let from = i
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let digits: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; digits += 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let k = i + 1
+        if k < s.len() && (s.byte(k) == '+' || s.byte(k) == '-') { k += 1 }
+        if k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' {
+            while k < s.len() && s.byte(k) >= '0' && s.byte(k) <= '9' { k += 1 }
+            i = k
+        }
+    }
+    let word = s[from..i].clone()
+    if word.starts_with("+") { word = word[1..word.len()].clone() }
+    let (neg, body) = if word.starts_with("-") { (true, word[1..word.len()].clone()) } else { (false, word) }
+    if body.starts_with(".") { body = "0$body" }
+    if body.ends_with(".") { body = "${body}0" }
+    body = body.replace(".e", ".0e").replace(".E", ".0e")
+    let .Some(x) = (try std.num.parse_f64(body)).ok() else { return .None }
+    .Some(if neg { -x } else { x })
+}
+
+/// std::stoi: the whole number a text begins with and how much of it that is.
+fn whole(s: str) -> Option<(i64, u64)> {
+    let i: u64 = 0
+    while i < s.len() && blank(s.byte(i)) { i += 1 }
+    let neg = i < s.len() && s.byte(i) == '-'
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        v = v * 10 + (s.byte(i) - '0').to_i64()
+        if v > 2147483648 { return .None }
+        i += 1
+    }
+    if i == from || (v == 2147483648 && !neg) { return .None }
+    .Some((if neg { -v } else { v }, i))
+}
+
+fn upper(s: str) -> str { std.text.ascii_upper_str(s.clone()) }
+
+pub fn pin_kind(s: str) -> str {
+    match upper(s) {
+        "POWER_IN" | "PWR_IN" => "power_in",
+        "POWER_OUT" | "PWR_OUT" => "power_out",
+        "GROUND" | "GND" => "ground",
+        "INPUT" | "SIGNAL_IN" => "input",
+        "OUTPUT" | "SIGNAL_OUT" => "output",
+        "BIDIRECTIONAL" | "BIDI" => "bidirectional",
+        "UNCONNECTED" | "NC" => "unconnected",
+        _ => "passive",
+    }
+}
+
+fn link_kind(s: str) -> str {
+    match upper(s) { "WIRE" => "wire", "CABLE" => "cable", "HARNESS" => "harness", _ => "direct" }
+}
+
+pub fn read_schematic(text: str) -> Schematic fails { Bad } {
+    let t = parse(text, false)?
+    if t.str(0, 0) != "kicad_mbsch" { fail Bad { why: "Not a valid kicad_mbsch S-expression" } }
+    let s = Schematic { title: t.text_of(0, "title"), assembly: t.text_of(0, "assembly") }
+    if t.find(0, "version") is .Some(k) { if whole(t.str(k, 1)) is .Some((v, _)) { s.version = v } }
+    if t.find(0, "generator") is .Some(k) { s.generator = t.arg(k, 1) ?? s.generator }
+    for c in t.lists(0) {
+        if t.str(c, 0) == "module" { s.modules.push(read_module(t, c)) }
+        else if t.str(c, 0) == "connection" { s.connections.push(read_connection(t, c)) }
+    }
+    s
+}
+
+fn read_module(t: Tree, c: u64) -> Module {
+    let m = Module {
+        id: t.str(c, 1)
+        title: t.text_of(c, "title")
+        project: t.text_of(c, "project")
+        schematic: t.text_of(c, "schematic")
+        pcb: t.text_of(c, "pcb")
+        source_hash: t.text_of(c, "source_hash")
+    }
+    if t.find(c, "at") is .Some(k) { m.at = [t.num(k, 1, 20.0), t.num(k, 2, 20.0)] }
+    if t.find(c, "size") is .Some(k) { m.size = [t.num(k, 1, 70.0), t.num(k, 2, 50.0)] }
+    if t.find(c, "board_size") is .Some(k) { m.board = [t.num(k, 1, 80.0), t.num(k, 2, 50.0), t.num(k, 3, 1.6)] }
+    for x in t.lists(c) {
+        if t.str(x, 0) != "entry" { continue }
+        let e = Entry { reference: t.str(x, 1), value: t.text_of(x, "value"), footprint: t.text_of(x, "footprint") }
+        if t.find(x, "side") is .Some(k) { e.side = t.arg(k, 1) ?? "top" }
+        if t.find(x, "pcb_at") is .Some(k) {
+            e.x = t.num(k, 1, 0.0)
+            e.y = t.num(k, 2, 0.0)
+            e.deg = t.num(k, 3, 0.0)
+            e.height = t.num(k, 4, 6.0)
+        }
+        for p in t.lists(x) {
+            if t.str(p, 0) != "pin" { continue }
+            e.pins.push(Pin { number: t.str(p, 1), name: t.str(p, 2), net: t.str(p, 3), kind: pin_kind(t.str(p, 4)), x: t.num(p, 5, 0.0), y: t.num(p, 6, 0.0) })
+        }
+        m.entries.push(move e)
+    }
+    m
+}
+
+fn read_connection(t: Tree, c: u64) -> Connection {
+    let x = Connection { id: t.str(c, 1), label: t.text_of(c, "label"), kind: link_kind(t.text_of(c, "type")), wire_gauge: t.text_of(c, "wire_gauge") }
+    if t.find(c, "from") is .Some(k) { x.from_module = t.str(k, 1); x.from_entry = t.str(k, 2) }
+    if t.find(c, "to") is .Some(k) { x.to_module = t.str(k, 1); x.to_entry = t.str(k, 2) }
+    if t.find(c, "cable_length") is .Some(k) { x.cable_length = t.num(k, 1, 0.0) }
+    for p in t.lists(c) {
+        if t.str(p, 0) != "pin_map" { continue }
+        x.pins.push(Mapping {
+            from_pin: t.str(p, 1)
+            to_pin: t.str(p, 2)
+            from_net: t.text_of(p, "from_net")
+            to_net: t.text_of(p, "to_net")
+            system_net: t.text_of(p, "system_net")
+            swapped: t.flag(p, "swapped", false)
+        })
+    }
+    x
+}
+
+pub fn read_assembly(text: str) -> Assembly fails { Bad } {
+    let t = parse(text, false)?
+    if t.str(0, 0) != "kicad_mbasm" { fail Bad { why: "Not a valid kicad_mbasm S-expression" } }
+    let a = Assembly { name: t.text_of(0, "name"), schematic: t.text_of(0, "schematic") }
+    if t.find(0, "version") is .Some(k) { if whole(t.str(k, 1)) is .Some((v, _)) { a.version = v } }
+    if t.find(0, "generator") is .Some(k) { a.generator = t.arg(k, 1) ?? a.generator }
+    for c in t.lists(0) {
+        if t.str(c, 0) == "board_instance" {
+            let x = Instance { id: t.str(c, 1), module: t.text_of(c, "module"), pcb: t.text_of(c, "pcb"), fixed: t.flag(c, "fixed", false) }
+            if t.find(c, "translation") is .Some(k) { x.at = [t.num(k, 1, 0.0), t.num(k, 2, 0.0), t.num(k, 3, 0.0)] }
+            if t.find(c, "rotation") is .Some(k) { x.deg = [t.num(k, 1, 0.0), t.num(k, 2, 0.0), t.num(k, 3, 0.0)] }
+            a.instances.push(move x)
+        } else if t.str(c, 0) == "connector_mate" {
+            let x = Mate { id: t.str(c, 1), flip: t.flag(c, "flip", true) }
+            if t.find(c, "from") is .Some(k) { x.from_instance = t.str(k, 1); x.from_connector = t.str(k, 2) }
+            if t.find(c, "to") is .Some(k) { x.to_instance = t.str(k, 1); x.to_connector = t.str(k, 2) }
+            if t.find(c, "standoff") is .Some(k) { x.standoff = t.num(k, 1, 8.0) }
+            if t.find(c, "offset") is .Some(k) { x.offset = [t.num(k, 1, 0.0), t.num(k, 2, 0.0)] }
+            if t.find(c, "rotate") is .Some(k) { x.deg = t.num(k, 1, 0.0) }
+            a.mates.push(move x)
+        }
+    }
+    a
+}
+
+// ---- writing
+
+fn quoted(s: str) -> str {
+    let body = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+    "\"$body\""
+}
+
+/// Four places, without the zeros at the end.
+fn mm(x: f64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even(if x.abs() < 1.0e-9 { 0.0 } else { x }, 4)
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// A line with a quoted value, or nothing when it is empty.
+fn line(mut out: str, deep: str, name: str, value: str) {
+    if !value.is_empty() { out.push("$deep($name ${quoted(value)})\n") }
+}
+
+pub fn Schematic.text(s: Schematic) -> str {
+    let out = "(kicad_mbsch\n  (version ${s.version})\n  (generator ${quoted(s.generator)})\n"
+    line(mut out, "  ", "title", s.title)
+    line(mut out, "  ", "assembly", s.assembly)
+    for m in s.modules {
+        out.push("\n  (module ${quoted(m.id)}\n")
+        line(mut out, "    ", "title", m.title)
+        line(mut out, "    ", "project", m.project)
+        line(mut out, "    ", "schematic", m.schematic)
+        line(mut out, "    ", "pcb", m.pcb)
+        line(mut out, "    ", "source_hash", m.source_hash)
+        out.push("    (at ${mm(m.at[0])} ${mm(m.at[1])})\n")
+        out.push("    (size ${mm(m.size[0])} ${mm(m.size[1])})\n")
+        out.push("    (board_size ${mm(m.board[0])} ${mm(m.board[1])} ${mm(m.board[2])})\n")
+        for e in m.entries {
+            out.push("    (entry ${quoted(e.reference)}\n")
+            line(mut out, "      ", "value", e.value)
+            line(mut out, "      ", "footprint", e.footprint)
+            out.push("      (side ${quoted(e.side)})\n")
+            out.push("      (pcb_at ${mm(e.x)} ${mm(e.y)} ${mm(e.deg)} ${mm(e.height)})\n")
+            for p in e.pins { out.push("      (pin ${quoted(p.number)} ${quoted(p.name)} ${quoted(p.net)} ${p.kind} ${mm(p.x)} ${mm(p.y)})\n") }
+            out.push("    )\n")
+        }
+        out.push("  )\n")
+    }
+    for c in s.connections {
+        out.push("\n  (connection ${quoted(c.id)}\n")
+        line(mut out, "    ", "label", c.label)
+        out.push("    (type ${c.kind})\n")
+        out.push("    (from ${quoted(c.from_module)} ${quoted(c.from_entry)})\n")
+        out.push("    (to ${quoted(c.to_module)} ${quoted(c.to_entry)})\n")
+        if c.cable_length > 0.0 { out.push("    (cable_length ${mm(c.cable_length)})\n") }
+        line(mut out, "    ", "wire_gauge", c.wire_gauge)
+        for p in c.pins {
+            out.push("    (pin_map ${quoted(p.from_pin)} ${quoted(p.to_pin)} (from_net ${quoted(p.from_net)}) (to_net ${quoted(p.to_net)}) (system_net ${quoted(p.system_net)}) (swapped ${if p.swapped { "yes" } else { "no" }}))\n")
+        }
+        out.push("  )\n")
+    }
+    out.push(")\n")
+    out
+}
+
+pub fn Assembly.text(a: Assembly) -> str {
+    let out = "(kicad_mbasm\n  (version ${a.version})\n  (generator ${quoted(a.generator)})\n"
+    line(mut out, "  ", "name", a.name)
+    line(mut out, "  ", "schematic", a.schematic)
+    for x in a.instances {
+        out.push("\n  (board_instance ${quoted(x.id)}\n")
+        line(mut out, "    ", "module", x.module)
+        out.push("    (pcb ${quoted(x.pcb)})\n")
+        out.push("    (fixed ${if x.fixed { "yes" } else { "no" }})\n")
+        out.push("    (translation ${mm(x.at[0])} ${mm(x.at[1])} ${mm(x.at[2])})\n")
+        out.push("    (rotation ${mm(x.deg[0])} ${mm(x.deg[1])} ${mm(x.deg[2])})\n")
+        out.push("  )\n")
+    }
+    for x in a.mates {
+        out.push("\n  (connector_mate ${quoted(x.id)}\n")
+        out.push("    (from ${quoted(x.from_instance)} ${quoted(x.from_connector)})\n")
+        out.push("    (to ${quoted(x.to_instance)} ${quoted(x.to_connector)})\n")
+        out.push("    (standoff ${mm(x.standoff)})\n")
+        out.push("    (offset ${mm(x.offset[0])} ${mm(x.offset[1])})\n")
+        out.push("    (flip ${if x.flip { "yes" } else { "no" }})\n")
+        out.push("    (rotate ${mm(x.deg)})\n")
+        out.push("  )\n")
+    }
+    out.push(")\n")
+    out
+}
+
+pub fn Schematic.module(s: Schematic, id: str) -> Option<u64> { s.modules.find_index({ m => m.id == id }) }
+pub fn Schematic.connection(s: Schematic, id: str) -> Option<u64> { s.connections.find_index({ c => c.id == id }) }
+pub fn Module.entry(m: Module, reference: str) -> Option<u64> { m.entries.find_index({ e => e.reference == reference }) }
+pub fn Entry.pin(e: Entry, number: str) -> Option<u64> { e.pins.find_index({ p => p.number == number }) }
+pub fn Assembly.instance(a: Assembly, id: str) -> Option<u64> { a.instances.find_index({ x => x.id == id }) }
+
+// ---- reports, as nlohmann::json writes them: keys in order, two spaces
+
+fn js(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn ji(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let own = items.clone()
+    .List { items: move own.items }
+}
+
+fn row(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in fields { o.push(k, v.clone()) }
+    o.finish()
+}
+
+fn words(fields: Vec<(str, str)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in fields { o.push(k, js(v)) }
+    o.finish()
+}
+
+fn dump(mut out: str, v: std.json.Value, deep: u64) {
+    let gap = "\n${" ".repeat(deep + 2)}"
+    if v is .Object { keys, values } {
+        let order: Vec<u64> = []
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by { a, b => keys[a].cmp(keys[b]) }
+        if order.is_empty() { out.push("{}"); return }
+        out.push("{")
+        for n in 0..order.len() {
+            out.push("${if n > 0 { "," } else { "" }}$gap${std.json.encode(keys[order[n]])}: ")
+            dump(mut out, values[order[n]], deep + 2)
+        }
+        out.push("\n${" ".repeat(deep)}}")
+        return
+    }
+    if v.is_array() {
+        if v.len() == 0 { out.push("[]"); return }
+        out.push("[")
+        for i in 0..v.len() {
+            out.push("${if i > 0 { "," } else { "" }}$gap")
+            if v.at_view(i) is .Some(x) { dump(mut out, x, deep + 2) }
+        }
+        out.push("\n${" ".repeat(deep)}]")
+        return
+    }
+    out.push(v.encode())
+}
+
+fn report(v: std.json.Value) -> str {
+    let out = ""
+    dump(mut out, v, 0)
+    out
+}

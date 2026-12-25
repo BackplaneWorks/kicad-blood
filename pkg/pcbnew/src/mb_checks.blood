@@ -1,0 +1,1010 @@
+/// What KiCad works out from a multi-board schematic and the boards it names: the connectors
+/// and nets a board really has, the electrical check across boards, the system's nets and
+/// parts, and the changes that bring one side in line with the other
+/// (`mb_discovery.cpp`, `mb_erc.cpp`, `mb_eco.cpp`, `api_pcb_multiboard.cpp`).
+///
+/// Paths are put in order as text: links in them are not followed.
+namespace pcbnew.mb
+
+pub struct Part {
+    pub reference: str = ""
+    pub value: str = ""
+    pub footprint: str = ""
+    pub side: str = "top"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 4.0
+    pub depth: f64 = 4.0
+    pub height: f64 = 2.0
+    pub connector: bool = false
+}
+
+/// A board's outline box, thickness and parts. `valid` when it has an outline.
+pub struct Geometry {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 80.0
+    pub y1: f64 = 50.0
+    pub thickness: f64 = 1.6
+    pub valid: bool = false
+    pub parts: Vec<Part> = []
+}
+
+pub fn resolved(base: str, path: str) -> str {
+    if path.is_empty() || base.is_empty() || std.path.is_abs_in(std.path.host_flavor(), path) { return path.clone() }
+    std.path.normalize_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), base, path))
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { !path.is_empty() && (std.sys.Fs.exists(path) ?? false) }
+fn contents(path: str) -> str needs { std.sys.Fs } { if there(path) { std.sys.Fs.read_text(path) ?? "" } else { "" } }
+
+/// Folder, name without its last extension, and that extension.
+priv fn parts_of(path: str) -> (str, str, str) {
+    let flat = path.replace("\\", "/")
+    let cut = if flat.contains("/") { (std.text.rfind(flat, "/") ?? 0) + 1 } else { 0 }
+    let name = path[cut..path.len()]
+    let dot = if name.contains(".") { std.text.rfind(name, ".") ?? 0 } else { 0 }
+    if dot == 0 { return (path[0..cut].clone(), name.clone(), "") }
+    (path[0..cut].clone(), name[0..dot].clone(), name[dot..name.len()].clone())
+}
+
+/// `path` as seen from `base`.
+priv fn from_base(path: str, base: str) -> str {
+    if path.is_empty() || base.is_empty() { return path.clone() }
+    let flavor = std.path.host_flavor()
+    let a = std.path.normalize_in(flavor, path).replace("\\", "/").split("/")
+    let b = std.path.normalize_in(flavor, base).replace("\\", "/").split("/")
+    while !b.is_empty() && b[b.len() - 1].is_empty() { let _ = b.try_remove(b.len() - 1) }
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..b.len() { out.push("..") }
+    for i in same..a.len() { out.push(a[i].clone()) }
+    if out.is_empty() { "." } else { std.text.join(out, "/") }
+}
+
+/// The project, schematic and board beside a file, "" for one that is not there.
+priv fn siblings(path: str) -> (str, str, str) needs { std.sys.Fs } {
+    let whole_path = std.path.normalize_in(std.path.host_flavor(), path)
+    let (dir, stem, ext) = parts_of(whole_path)
+    let out: Vec<str> = []
+    for e in [".kicad_pro", ".kicad_sch", ".kicad_pcb"] {
+        let p = "$dir$stem$e"
+        out.push(if ext == e { whole_path.clone() } else if there(p) { p } else { "" })
+    }
+    (out[0].clone(), out[1].clone(), out[2].clone())
+}
+
+/// FNV-1a of the board's and then the schematic's bytes, in 16 hexadecimal digits.
+pub fn source_hash(pcb: str, sch: str) -> str needs { std.sys.Fs } { hash_of([contents(pcb), contents(sch)]) }
+
+priv fn hash_of(texts: Vec<str>) -> str {
+    let h: u64 = 14695981039346656037
+    for t in texts {
+        let b = std.bytes.of_str(t)
+        for i in 0..b.len() { h = std.u64.wrapping_mul(h ^ b[i].to_u64(), 1099511628211) }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..16 {
+        let d = ((h >> (60 - 4 * i)) & 15).to_u8()
+        out.push_byte(if d < 10 { d + '0' } else { d - 10 + 'a' })
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn is_connector(reference: str, value: str, footprint: str, marked: bool) -> bool {
+    if marked { return true }
+    let r = upper(reference)
+    if r.len() >= 2 && (r.byte(0) == 'J' || r.byte(0) == 'P' || r.byte(0) == 'X') && r.byte(1) >= '0' && r.byte(1) <= '9' { return true }
+    if r.starts_with("CN") || r.starts_with("CON") { return true }
+    let (f, v) = (upper(footprint), upper(value))
+    for w in ["CONNECTOR", "PINHEADER", "PINSOCKET", "HEADER", "MEZZ", "CONN_"] { if f.contains(w) || v.contains(w) { return true } }
+    false
+}
+
+/// What a net is by its name.
+pub fn net_kind(net: str) -> str {
+    if net.is_empty() { return "unconnected" }
+    let u = bare_net(net)
+    if u.starts_with("UNCONNECTED-") || u == "NC" || u == "N/C" || u == "NO_CONNECT" { return "unconnected" }
+    for w in ["GND", "AGND", "DGND", "PGND", "VSS", "AVSS", "DVSS", "GNDREF", "GNDA", "GNDD", "EARTH", "CHASSIS"] { if u == w { return "ground" } }
+    if u.starts_with("GND_") || u.contains("_GND") { return "ground" }
+    if u.starts_with("+") { return "power_in" }
+    for w in ["VCC", "VDD", "VDDA", "VDDD", "VBUS", "VBAT", "VIN", "VOUT", "VSYS", "VREF"] { if u == w { return "power_in" } }
+    for w in ["VCC_", "VDD_", "3V3", "5V", "12V", "1V8", "24V", "PWR_"] { if u.starts_with(w) { return "power_in" } }
+    "bidirectional"
+}
+
+/// Reference, value and whether the footprint is marked as a connector.
+priv fn names_of(t: Tree, f: u64) -> (str, str, bool) {
+    let (reference, value, marked) = ("", "", false)
+    for c in t.lists(f) {
+        let tag = t.str(c, 0)
+        if tag == "property" {
+            let (name, v) = (t.str(c, 1), t.str(c, 2))
+            if name == "Reference" { reference = v } else if name == "Value" { value = v }
+            else if name == "MB_CONNECTOR" && (v == "1" || v == "yes" || v == "true") { marked = true }
+        } else if tag == "fp_text" {
+            if t.str(c, 1) == "reference" && reference.is_empty() { reference = t.str(c, 2) }
+            else if t.str(c, 1) == "value" && value.is_empty() { value = t.str(c, 2) }
+        }
+    }
+    (reference, value, marked)
+}
+
+/// ExtractPcbGeometry on a board's text.
+pub fn geometry(text: str) -> Geometry fails { Bad } {
+    if text.is_empty() { return Geometry {} }
+    geometry_of(parse(text, true)?)
+}
+
+priv fn geometry_of(t: Tree) -> Geometry {
+    let g = Geometry {}
+    if t.str(0, 0) != "kicad_pcb" { return g }
+    if t.find(0, "general") is .Some(k) { if t.find(k, "thickness") is .Some(h) { g.thickness = t.num(h, 1, 1.6) } }
+    let (x0, y0, x1, y1) = (1.0e300f64, 1.0e300f64, -1.0e300f64, -1.0e300f64)
+    for c in t.lists(0) {
+        let tag = t.str(c, 0)
+        if tag == "gr_rect" || tag == "gr_line" || tag == "gr_poly" {
+            if t.text_of(c, "layer") != "Edge.Cuts" { continue }
+            let at: Vec<u64> = []
+            if tag == "gr_poly" {
+                if t.find(c, "pts") is .Some(p) { for q in t.lists(p) { if t.str(q, 0) == "xy" { at.push(q) } } }
+            } else { for w in ["start", "end"] { if t.find(c, w) is .Some(q) { at.push(q) } } }
+            for q in at {
+                let (x, y) = (t.num(q, 1, 0.0), t.num(q, 2, 0.0))
+                x0 = std.f64.min(x0, x)
+                y0 = std.f64.min(y0, y)
+                x1 = std.f64.max(x1, x)
+                y1 = std.f64.max(y1, y)
+            }
+        } else if tag == "footprint" { g.parts.push(part_of(t, c)) }
+    }
+    if x1 > x0 && y1 > y0 {
+        g.x0 = x0
+        g.y0 = y0
+        g.x1 = x1
+        g.y1 = y1
+        g.valid = true
+    }
+    g
+}
+
+priv fn part_of(t: Tree, c: u64) -> Part {
+    let (reference, value, marked) = names_of(t, c)
+    let p = Part { reference, value, footprint: t.str(c, 1) }
+    if t.text_of(c, "layer") == "B.Cu" { p.side = "bottom" }
+    if t.find(c, "at") is .Some(k) { p.x = t.num(k, 1, 0.0); p.y = t.num(k, 2, 0.0) }
+    let bounds: Option<(f64, f64, f64, f64)> = .None
+    for f in t.lists(c) {
+        if t.str(f, 0) != "pad" { continue }
+        let (x, y, w, h) = (0.0f64, 0.0f64, 1.5f64, 1.5f64)
+        if t.find(f, "at") is .Some(k) { x = t.num(k, 1, 0.0); y = t.num(k, 2, 0.0) }
+        if t.find(f, "size") is .Some(k) { w = t.num(k, 1, 1.5); h = t.num(k, 2, 1.5) }
+        let (a, b, d, e) = bounds ?? (1.0e300, 1.0e300, -1.0e300, -1.0e300)
+        bounds = .Some((std.f64.min(a, x - w * 0.5), std.f64.min(b, y - h * 0.5), std.f64.max(d, x + w * 0.5), std.f64.max(e, y + h * 0.5)))
+    }
+    if bounds is .Some((a, b, d, e)) {
+        p.width = std.f64.max(2.5, d - a + 2.0)
+        p.depth = std.f64.max(2.5, e - b + 2.0)
+    }
+    p.connector = is_connector(p.reference, p.value, p.footprint, marked)
+    let r = upper(p.reference)
+    p.height = if p.connector { 7.5 } else if r.starts_with("U") { 2.8 } else if r.starts_with("L") || r.starts_with("C") { 3.2 } else { 1.4 }
+    p
+}
+
+/// NaturalPinLess: whole numbers by size, anything else as text.
+priv fn natural(a: str, b: str) -> bool {
+    if whole(a) is .Some((x, n)) && whole(b) is .Some((y, m)) { if n == a.len() && m == b.len() { return x < y } }
+    a < b
+}
+
+/// The places of items ranked from the least as std::sort leaves them.
+priv fn placed(ranked: Vec<u64>, same: Vec<bool>) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.filled(ranked.len(), 0)
+    let rank: u64 = 0
+    for i in 0..ranked.len() {
+        if i > 0 && !same[i] { rank += 1 }
+        keys[ranked[i]] = rank
+    }
+    kicad_geom.order.library(keys)
+}
+
+/// DiscoverChildModule: what the files beside `path` hold. `id` is the file's name when empty.
+pub fn discover(path: str, base: str, id: str) -> Module needs { std.sys.Fs } fails { Bad } {
+    let (pro, sch, pcb) = siblings(path)
+    let stem = parts_of(path).1
+    let text = contents(pcb)
+    let m = Module {
+        id: if id.is_empty() { stem.clone() } else { id.clone() }
+        title: stem
+        project: from_base(pro, base)
+        schematic: from_base(sch, base)
+        pcb: from_base(pcb, base)
+        source_hash: hash_of([text.clone(), contents(sch)])
+    }
+    if text.is_empty() { return m }
+    let t = parse(text, true)?
+    if t.str(0, 0) != "kicad_pcb" { return m }
+    let g = geometry_of(t)
+    if g.valid { m.board = [g.x1 - g.x0, g.y1 - g.y0, g.thickness] }
+    let nets: Map<i64, str> = Map.new()
+    let feet: Vec<u64> = []
+    for c in t.lists(0) {
+        let tag = t.str(c, 0)
+        if tag == "footprint" { feet.push(c) }
+        else if tag == "net" && t.arg(c, 2).is_some() { if whole(t.str(c, 1)) is .Some((n, _)) { nets.insert(n, t.str(c, 2)) } }
+    }
+    let found: Vec<Entry> = []
+    for c in feet {
+        let (reference, value, marked) = names_of(t, c)
+        let e = Entry { reference, value, footprint: t.str(c, 1) }
+        if !is_connector(e.reference, e.value, e.footprint, marked) { continue }
+        if t.text_of(c, "layer") == "B.Cu" { e.side = "bottom" }
+        if t.find(c, "at") is .Some(k) { e.x = t.num(k, 1, 0.0); e.y = t.num(k, 2, 0.0); e.deg = t.num(k, 3, 0.0) }
+        e.pins = pads_of(t, c, nets)
+        found.push(move e)
+    }
+    let order: Vec<u64> = []
+    for i in 0..found.len() { order.push(i) }
+    order.sort_by { a, b => found[a].reference.cmp(found[b].reference).then(a.cmp(b)) }
+    let same: Vec<bool> = [false]
+    for i in 1..order.len() { same.push(found[order[i - 1]].reference == found[order[i]].reference) }
+    for i in placed(order, same) { m.entries.push(found[i].clone()) }
+    m
+}
+
+/// A footprint's pads by number: of several with one number the first that has a net.
+/// The net is named by the board's list of numbered nets; KiCad does not find the name a
+/// pad gives without a number, as boards have it since version 10.
+priv fn pads_of(t: Tree, c: u64, nets: Map<i64, str>) -> Vec<Pin> {
+    let by: Map<str, Pin> = Map.new()
+    for f in t.lists(c) {
+        if t.str(f, 0) != "pad" { continue }
+        let number = t.str(f, 1)
+        if number.is_empty() { continue }
+        let p = Pin { number: number.clone(), name: "Pin_$number" }
+        if t.find(f, "at") is .Some(k) { p.x = t.num(k, 1, 0.0); p.y = t.num(k, 2, 0.0) }
+        if t.find(f, "net") is .Some(k) {
+            p.net = t.str(k, 2)
+            if p.net.is_empty() { if whole(t.str(k, 1)) is .Some((n, _)) { p.net = nets.lookup(n) ?? "" } }
+        }
+        if t.find(f, "pinfunction") is .Some(k) { p.name = t.arg(k, 1) ?? p.name }
+        p.kind = net_kind(p.net)
+        if by.lookup(number) is .Some(old) { if !old.net.is_empty() || p.net.is_empty() { continue } }
+        by.insert(number, move p)
+    }
+    let names = by.keys()
+    names.sort()
+    let order: Vec<u64> = []
+    for i in 0..names.len() { order.push(i) }
+    order.sort_by { a, b => if natural(names[a], names[b]) { std.Ordering.Less } else if natural(names[b], names[a]) { std.Ordering.Greater } else { a.cmp(b) } }
+    let same: Vec<bool> = [false]
+    for i in 1..order.len() { same.push(!natural(names[order[i - 1]], names[order[i]])) }
+    let out: Vec<Pin> = []
+    for i in placed(order, same) { if by.lookup(names[i]) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+/// AutoMapEntryPins: pin by pin, as both sides list them.
+pub fn auto_map(a: Entry, b: Entry) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    for i in 0..std.num.min(a.pins.len(), b.pins.len()) {
+        let (p, q) = (a.pins[i].clone(), b.pins[i].clone())
+        out.push(Mapping { from_pin: p.number.clone(), to_pin: q.number.clone(), from_net: p.net.clone(), to_net: q.net.clone(), system_net: if p.net.is_empty() { q.net.clone() } else { p.net.clone() } })
+    }
+    out
+}
+
+// ---- the electrical check across boards
+
+/// Severity is error, warning or info.
+pub struct Violation {
+    pub severity: str
+    pub code: str
+    pub connection: str = ""
+    pub from_module: str = ""
+    pub from_entry: str = ""
+    pub from_pin: str = ""
+    pub to_module: str = ""
+    pub to_entry: str = ""
+    pub to_pin: str = ""
+    pub message: str
+}
+
+/// Without the slashes of its sheet, in capitals.
+priv fn bare_net(net: str) -> str {
+    let i: u64 = 0
+    while i < net.len() && net.byte(i) == '/' { i += 1 }
+    upper(net[i..net.len()].clone())
+}
+
+priv fn unconnected(net: str) -> bool {
+    let n = bare_net(net)
+    net.is_empty() || n.starts_with("UNCONNECTED-") || n == "NC" || n == "N/C" || n == "NO_CONNECT"
+}
+
+/// Does `a` send where `b` receives? "" on both sides of the ending is a bus of its own.
+fn crossed(a: str, b: str, short: bool) -> bool {
+    for (s, r) in [("_TX", "_RX"), ("_RX", "_TX")] {
+        if a.ends_with(s) && b.ends_with(r) && a[0..a.len() - 3] == b[0..b.len() - 3] && (short || a.len() > 3) { return true }
+    }
+    (a == "TX" && b == "RX") || (a == "RX" && b == "TX")
+}
+
+/// Same net, or the two ends of a crossed pair.
+fn agree(x: str, y: str) -> bool {
+    let (a, b) = (bare_net(x), bare_net(y))
+    a == b || crossed(a, b, false)
+}
+
+priv fn powers(k: str) -> bool { k == "power_in" || k == "power_out" }
+
+/// RunCrossBoardErc. Fills the nets the mappings leave open from the connectors.
+pub fn erc(mut s: Schematic) -> Vec<Violation> needs { std.sys.Fs } {
+    let out: Vec<Violation> = []
+    for m in s.modules {
+        let (pcb, sch) = (resolved(s.base, m.pcb), resolved(s.base, m.schematic))
+        if m.source_hash.is_empty() || (!there(pcb) && !there(sch)) { continue }
+        let now = source_hash(pcb, sch)
+        if now == m.source_hash { continue }
+        out.push(Violation { severity: "warning", code: "STALE_CHILD_BOARD", from_module: m.id.clone(), message: "Child board '${m.id}' has changed on disk since last sync (recorded ${short(m.source_hash)}, current ${short(now)}). Run Import Changes (ECO)." })
+    }
+    for i in 0..s.connections.len() {
+        let c = s.connections[i].clone()
+        check_link(s, mut c, mut out)
+        s.connections[i] = move c
+    }
+    out
+}
+
+priv fn short(hash: str) -> str { hash[0..std.num.min(8u64, hash.len())].clone() }
+
+priv fn end_of(s: Schematic, module: str, entry: str) -> Option<Entry> {
+    let .Some(m) = s.module(module) else { return .None }
+    let .Some(e) = s.modules[m].entry(entry) else { return .None }
+    .Some(s.modules[m].entries[e].clone())
+}
+
+priv fn check_link(s: Schematic, mut c: Connection, mut out: Vec<Violation>) {
+    let (one, two) = ("${c.from_module}:${c.from_entry}", "${c.to_module}:${c.to_entry}")
+    let at = Violation { severity: "error", code: "", connection: c.id.clone(), from_module: c.from_module.clone(), from_entry: c.from_entry.clone(), to_module: c.to_module.clone(), to_entry: c.to_entry.clone(), message: "" }
+    let say = at.clone()
+    let from_there = end_of(s, c.from_module, c.from_entry)
+    let to_there = end_of(s, c.to_module, c.to_entry)
+    if from_there.is_none() || to_there.is_none() {
+        say.code = "UNCONNECTED_MATING_PIN"
+        say.message = "Connection '${c.id}' references missing board entry ($one -> $two)."
+        out.push(move say)
+        return
+    }
+    let .Some(a) = from_there else { return }
+    let .Some(b) = to_there else { return }
+    if a.pins.len() != b.pins.len() && c.kind != "wire" && c.kind != "harness" {
+        say.code = "PIN_COUNT_MISMATCH"
+        say.message = "Pin count mismatch on ${c.id}: $one has ${a.pins.len()} pins, but $two has ${b.pins.len()} pins."
+        out.push(say.clone())
+    }
+    let mapped_a: Set<str> = Set.new()
+    let mapped_b: Set<str> = Set.new()
+    for p in mut c.pins {
+        let _ = mapped_a.insert(p.from_pin.clone())
+        let _ = mapped_b.insert(p.to_pin.clone())
+        if p.from_net.is_empty() { if a.pin(p.from_pin) is .Some(k) { p.from_net = a.pins[k].net.clone() } }
+        if p.to_net.is_empty() { if b.pin(p.to_pin) is .Some(k) { p.to_net = b.pins[k].net.clone() } }
+    }
+    let n = c.pins.len()
+    if n >= 2 {
+        let (ahead, back) = (0u64, 0u64)
+        for i in 0..n {
+            let (f, t, r) = (bare_net(c.pins[i].from_net), bare_net(c.pins[i].to_net), bare_net(c.pins[n - 1 - i].to_net))
+            if !f.is_empty() && !t.is_empty() && agree(f, t) { ahead += 1 }
+            if !f.is_empty() && !r.is_empty() && agree(f, r) { back += 1 }
+        }
+        if back > ahead && back >= (n + 1) / 2 {
+            say.code = "REVERSED_PINOUT"
+            say.message = "Reversed connector pinout detected on ${c.id} ($one <-> $two): reversing pin order improves net matches from $ahead/$n to $back/$n."
+            out.push(say.clone())
+        }
+    }
+    for p in c.pins {
+        let v = at.clone()
+        v.from_pin = p.from_pin.clone()
+        v.to_pin = p.to_pin.clone()
+        let (nc_a, nc_b) = (unconnected(p.from_net), unconnected(p.to_net))
+        if nc_a != nc_b {
+            v.severity = "warning"
+            v.code = "UNCONNECTED_MATING_PIN"
+            v.message = "Unconnected mating pin on ${c.id}: $one.${p.from_pin} (${if nc_a { "NC" } else { p.from_net }}) <-> $two.${p.to_pin} (${if nc_b { "NC" } else { p.to_net }})."
+            out.push(move v)
+            continue
+        }
+        if nc_a { continue }
+        let (ka, kb) = (net_kind(p.from_net), net_kind(p.to_net))
+        if (powers(ka) && kb == "ground") || (ka == "ground" && powers(kb)) {
+            v.code = "POWER_GROUND_SHORT"
+            v.message = "CRITICAL power-to-ground short across boards on ${c.id}: $one.${p.from_pin} (${p.from_net}) shorted to $two.${p.to_pin} (${p.to_net})."
+            out.push(move v)
+            continue
+        }
+        if agree(p.from_net, p.to_net) { continue }
+        let named_by_kicad = p.from_net.starts_with("Net-(") || p.to_net.starts_with("Net-(")
+        v.severity = if named_by_kicad { "info" } else if powers(ka) || powers(kb) { "error" } else { "warning" }
+        v.code = "NET_NAME_CONFLICT"
+        v.message = "${if named_by_kicad { "Auto-generated net rename candidate on " } else { "Net conflict on " }}${c.id}: $one.${p.from_pin} (${p.from_net}) <-> $two.${p.to_pin} (${p.to_net})."
+        out.push(move v)
+    }
+    for p in a.pins {
+        if mapped_a.contains(p.number) || unconnected(p.net) { continue }
+        out.push(Violation { severity: "warning", code: "UNCONNECTED_MATING_PIN", connection: c.id.clone(), from_module: c.from_module.clone(), from_entry: c.from_entry.clone(), from_pin: p.number.clone(), message: "Unmapped active pin on $one.${p.number} (${p.net}) in ${c.id}." })
+    }
+    for p in b.pins {
+        if mapped_b.contains(p.number) || unconnected(p.net) { continue }
+        out.push(Violation { severity: "warning", code: "UNCONNECTED_MATING_PIN", connection: c.id.clone(), to_module: c.to_module.clone(), to_entry: c.to_entry.clone(), to_pin: p.number.clone(), message: "Unmapped active pin on $two.${p.number} (${p.net}) in ${c.id}." })
+    }
+}
+
+priv fn counted(found: Vec<Violation>, severity: str) -> u64 {
+    let n: u64 = 0
+    for v in found { if v.severity == severity { n += 1 } }
+    n
+}
+
+pub fn erc_json(s: Schematic, found: Vec<Violation>) -> str {
+    let rows: Vec<std.json.Value> = []
+    for v in found {
+        rows.push(words([
+            ("severity", v.severity.clone()), ("code", v.code.clone()), ("connection", v.connection.clone()), ("from_module", v.from_module.clone()), ("from_entry", v.from_entry.clone()), ("from_pin", v.from_pin.clone()),
+            ("to_module", v.to_module.clone()), ("to_entry", v.to_entry.clone()), ("to_pin", v.to_pin.clone()), ("message", v.message.clone())
+        ]))
+    }
+    "${report(row([
+        ("schema", js("kicad_multiboard_erc_v1")), ("title", js(s.title)), ("modules", ji(s.modules.len())), ("connections", ji(s.connections.len())),
+        ("error_count", ji(counted(found, "error"))), ("warning_count", ji(counted(found, "warning"))), ("violations", jlist(rows))
+    ]))}\n"
+}
+
+pub fn erc_text(s: Schematic, found: Vec<Violation>) -> str {
+    let out = "Multi-Board Cross-Board ERC Report: ${s.title}\nModules: ${s.modules.len()} | Connections: ${s.connections.len()} | Errors: ${counted(found, "error")} | Warnings: ${counted(found, "warning")}\n${"-".repeat(72)}\n"
+    for v in found { out.push("[${v.severity}] ${v.code}: ${v.message}\n") }
+    if found.is_empty() { out.push("PASS: 0 cross-board ERC violations.\n") }
+    out
+}
+
+// ---- nets and parts of the whole system
+
+pub fn netlist_json(s: Schematic) -> str {
+    let ends: Map<str, Vec<std.json.Value>> = Map.new()
+    for c in s.connections {
+        for p in c.pins {
+            let name = p.system_net.clone()
+            if name.is_empty() { name = if p.from_net.is_empty() { p.to_net.clone() } else { p.from_net.clone() } }
+            if name.is_empty() { name = "${c.id}_PIN_${p.from_pin}" }
+            let list = ends.remove(name) ?? []
+            list.push(words([("module", c.from_module.clone()), ("entry", c.from_entry.clone()), ("pin", p.from_pin.clone()), ("local_net", p.from_net.clone())]))
+            list.push(words([("module", c.to_module.clone()), ("entry", c.to_entry.clone()), ("pin", p.to_pin.clone()), ("local_net", p.to_net.clone())]))
+            ends.insert(name, move list)
+        }
+    }
+    let names = ends.keys()
+    names.sort()
+    let nets: Vec<std.json.Value> = []
+    for n in names { nets.push(row([("name", js(n)), ("type", js(net_kind(n))), ("endpoints", jlist(ends.lookup(n) ?? []))])) }
+    "${report(row([("schema", js("kicad_multiboard_netlist_v1")), ("title", js(s.title)), ("net_count", ji(nets.len())), ("nets", jlist(nets))]))}\n"
+}
+
+/// module, reference, value, footprint, category; one of each.
+pub fn bom(s: Schematic) -> Vec<[str; 5]> needs { std.sys.Fs } fails { Bad } {
+    let out: Vec<[str; 5]> = []
+    for m in s.modules {
+        out.push([m.id.clone(), m.id.clone(), if m.title.is_empty() { m.id.clone() } else { m.title.clone() }, m.pcb.clone(), "Board Module"])
+        let pcb = resolved(s.base, m.pcb)
+        if there(pcb) {
+            for p in geometry(contents(pcb))?.parts { out.push([m.id.clone(), p.reference.clone(), p.value.clone(), p.footprint.clone(), if p.connector { "Connector" } else { "Component" }]) }
+        } else {
+            for e in m.entries { out.push([m.id.clone(), e.reference.clone(), e.value.clone(), e.footprint.clone(), "Connector"]) }
+        }
+    }
+    for c in s.connections {
+        if c.kind == "direct" { continue }
+        let what = c.kind.clone()
+        if c.cable_length > 0.0 { what.push(" ${c.cable_length.to_i64()}mm") }
+        if !c.wire_gauge.is_empty() { what.push(" ${c.wire_gauge}") }
+        out.push(["SYSTEM", c.id.clone(), if c.label.is_empty() { c.id.clone() } else { c.label.clone() }, what, "Cable/Harness"])
+    }
+    out
+}
+
+pub fn bom_json(rows: Vec<[str; 5]>) -> str {
+    let items: Vec<std.json.Value> = []
+    for r in rows { items.push(row([("module", js(r[0])), ("reference", js(r[1])), ("value", js(r[2])), ("footprint", js(r[3])), ("category", js(r[4])), ("quantity", ji(1))])) }
+    "${report(row([("schema", js("kicad_multiboard_bom_v1")), ("items", jlist(items))]))}\n"
+}
+
+pub fn bom_csv(rows: Vec<[str; 5]>) -> str {
+    let out = "Module,Reference,Value,Footprint,Category,Quantity\n"
+    for r in rows {
+        for w in r {
+            let odd = w.contains(",") || w.contains("\"") || w.contains("\n") || w.contains("\r")
+            out.push(if odd { "\"${w.replace("\"", "\"\"")}\"," } else { "$w," })
+        }
+        out.push("1\n")
+    }
+    out
+}
+
+// ---- changes between the schematic and its boards
+
+pub struct Action {
+    pub id: str
+    pub enabled: bool = true
+    /// To a board, else from one.
+    pub push: bool = false
+    pub category: str
+    pub module: str
+    pub target: str
+    pub old: str
+    pub new: str
+    pub description: str
+}
+
+pub fn actions_json(list: Vec<Action>) -> str {
+    let rows: Vec<std.json.Value> = []
+    for a in list {
+        rows.push(row([
+            ("id", js(a.id)), ("enabled", std.json.Value.Bool { value: a.enabled }), ("direction", js(if a.push { "update_child_board" } else { "import_from_child" })),
+            ("category", js(a.category)), ("module", js(a.module)), ("target", js(a.target)), ("old_value", js(a.old)), ("new_value", js(a.new)), ("description", js(a.description))
+        ]))
+    }
+    "${report(row([("schema", js("kicad_multiboard_eco_v1")), ("action_count", ji(list.len())), ("actions", jlist(rows))]))}\n"
+}
+
+priv fn or_none(net: str) -> str { if net.is_empty() { "(unconnected)" } else { net.clone() } }
+priv fn six(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 6) }
+
+/// ComputeImportEco: what the boards have that the schematic does not say.
+pub fn import_eco(s: Schematic) -> Vec<Action> needs { std.sys.Fs } fails { Bad } {
+    let out: Vec<Action> = []
+    for m in s.modules {
+        let pcb = resolved(s.base, m.pcb)
+        if !there(pcb) { continue }
+        let live = discover(pcb, s.base, m.id)?
+        let told: Vec<(str, str, str, str, str)> = []
+        for e in live.entries {
+            let r = e.reference
+            let .Some(k) = m.entry(r) else {
+                told.push(("Add Board Entry", r.clone(), "(none)", "$r (${e.pins.len()} pins)", "Add newly discovered connector $r to ${m.id}"))
+                continue
+            }
+            let old = m.entries[k]
+            if old.pins.len() != e.pins.len() { told.push(("Update Pin Count", r.clone(), "${old.pins.len()} pins", "${e.pins.len()} pins", "Update pin count of ${m.id}:$r")) }
+            for p in e.pins {
+                let .Some(q) = old.pin(p.number) else {
+                    told.push(("Add Pin", "$r.${p.number}", "(none)", p.net.clone(), "Add pin $r.${p.number} (${p.net}) to ${m.id}"))
+                    continue
+                }
+                if old.pins[q].net != p.net { told.push(("Update Pin Net", "$r.${p.number}", or_none(old.pins[q].net), or_none(p.net), "Sync net on ${m.id}:$r.${p.number} from child PCB")) }
+            }
+            if (old.x - e.x).abs() > 0.05 || (old.y - e.y).abs() > 0.05 || (old.deg - e.deg).abs() > 0.1 {
+                told.push(("Update Connector Position", r.clone(), "(${six(old.x)}, ${six(old.y)})", "(${six(e.x)}, ${six(e.y)})", "Update connector 3D mating coordinates for ${m.id}:$r"))
+            }
+        }
+        for e in m.entries {
+            if live.entry(e.reference).is_some() { continue }
+            told.push(("Remove Board Entry", e.reference.clone(), e.reference.clone(), "(removed)", "Remove deleted connector ${e.reference} from ${m.id}"))
+        }
+        if live.source_hash != m.source_hash {
+            told.push(("Refresh Board Snapshot", m.id.clone(), if m.source_hash.is_empty() { "(none)" } else { short(m.source_hash) }, short(live.source_hash), "Update recorded child board fingerprint for ${m.id}"))
+        }
+        for (category, target, old, new, description) in told {
+            out.push(Action { id: "ECO_IMP_${out.len() + 1}", category: category.clone(), module: m.id.clone(), target: target.clone(), old: old.clone(), new: new.clone(), description: description.clone() })
+        }
+    }
+    out
+}
+
+/// ComputePushEco: pads whose net is not the one the system gives them.
+pub fn push_eco(s: Schematic) -> Vec<Action> needs { std.sys.Fs } fails { Bad } {
+    let out: Vec<Action> = []
+    let seen: Map<str, Module> = Map.new()
+    for c in s.connections {
+        let .Some(k) = s.module(c.to_module) else { continue }
+        let pcb = resolved(s.base, s.modules[k].pcb)
+        if !there(pcb) { continue }
+        if !seen.contains(c.to_module) { seen.insert(c.to_module.clone(), discover(pcb, s.base, c.to_module)?) }
+        let .Some(live) = seen.lookup(c.to_module) else { continue }
+        let .Some(e) = live.entry(c.to_entry) else { continue }
+        for p in c.pins {
+            let want = if p.system_net.is_empty() { p.from_net.clone() } else { p.system_net.clone() }
+            if want.is_empty() { continue }
+            let .Some(q) = live.entries[e].pin(p.to_pin) else { continue }
+            let has = live.entries[e].pins[q].net
+            // A send line meets a receive line on purpose, unless the person swapped the pins.
+            if has == want || (!p.swapped && crossed(has, want, true)) { continue }
+            out.push(Action {
+                id: "ECO_PUSH_${out.len() + 1}"
+                push: true
+                category: if p.swapped { "Push Pin-Swap Net" } else { "Propagate System Net" }
+                module: c.to_module.clone()
+                target: "${c.to_entry}.${p.to_pin}"
+                old: or_none(has)
+                new: want.clone()
+                description: "Update pad ${c.to_entry}.${p.to_pin} on ${c.to_module} to net '$want' (from ${c.id})"
+            })
+        }
+    }
+    out
+}
+
+/// What came of applying: how many were, and why others were not.
+pub struct Outcome { pub applied: u64 = 0, pub errors: Vec<str> = [] }
+
+/// ApplyEcoActions. Pushes write the board files; use `pad_changes` for a board that is open.
+pub fn apply_eco(mut s: Schematic, list: Vec<Action>) -> Outcome needs { std.sys.Fs } fails { Bad } {
+    let out = Outcome {}
+    let seen: Map<str, Module> = Map.new()
+    for a in list {
+        if !a.enabled { continue }
+        let .Some(k) = s.module(a.module) else { out.errors.push("Module not found: ${a.module}"); continue }
+        let pcb = resolved(s.base, s.modules[k].pcb)
+        if a.push {
+            if push_file(mut s, k, a, pcb) is .Some(why) { out.errors.push(why) } else { out.applied += 1 }
+            continue
+        }
+        if !seen.contains(a.module) {
+            if !there(pcb) { out.errors.push("Child PCB missing for module: ${a.module}"); continue }
+            seen.insert(a.module.clone(), discover(pcb, s.base, a.module)?)
+        }
+        let .Some(live) = seen.lookup(a.module) else { continue }
+        if import_one(mut s, k, a, live) { out.applied += 1 }
+    }
+    out
+}
+
+/// "J1.3" as connector and pin, at the first dot.
+priv fn pin_target(target: str) -> Option<(str, str)> {
+    if !target.contains(".") { return .None }
+    let dot = std.text.find(target, ".") ?? 0
+    .Some((target[0..dot].clone(), target[dot + 1..target.len()].clone()))
+}
+
+priv fn import_one(mut s: Schematic, k: u64, a: Action, live: Module) -> bool {
+    if a.category == "Refresh Board Snapshot" {
+        s.modules[k].source_hash = live.source_hash.clone()
+        s.modules[k].board = live.board
+        return true
+    }
+    if a.category == "Remove Board Entry" {
+        let target = a.target.clone()
+        let kept: Vec<Entry> = []
+        for e in s.modules[k].entries { if e.reference != target { kept.push(e.clone()) } }
+        s.modules[k].entries = move kept
+        return true
+    }
+    if a.category == "Update Pin Net" || a.category == "Add Pin" {
+        let .Some((ref, number)) = pin_target(a.target) else { return false }
+        let .Some(i) = live.entry(ref) else { return false }
+        let .Some(e) = s.modules[k].entry(ref) else { return false }
+        let .Some(q) = live.entries[i].pin(number) else { return false }
+        let p = live.entries[i].pins[q].clone()
+        rename_ends(mut s, a.module, ref, number, p.net)
+        if s.modules[k].entries[e].pin(number) is .Some(j) { s.modules[k].entries[e].pins[j] = move p } else { s.modules[k].entries[e].pins.push(move p) }
+        return true
+    }
+    let .Some(i) = live.entry(a.target) else { return false }
+    let old = s.modules[k].entry(a.target)
+    if a.category == "Add Board Entry" { if old.is_none() { s.modules[k].entries.push(live.entries[i].clone()) } }
+    else if old is .Some(e) { s.modules[k].entries[e] = live.entries[i].clone() }
+    true
+}
+
+/// The net of a connector's pin, wherever a mapping names it.
+priv fn rename_ends(mut s: Schematic, module: str, ref: str, number: str, net: str) {
+    for c in mut s.connections {
+        let (from, to) = (c.from_module == module && c.from_entry == ref, c.to_module == module && c.to_entry == ref)
+        for p in mut c.pins {
+            if from && p.from_pin == number { p.from_net = net.clone() }
+            if to && p.to_pin == number { p.to_net = net.clone() }
+        }
+    }
+}
+
+/// Why the pad's net could not be written, or None.
+priv fn push_file(mut s: Schematic, k: u64, a: Action, pcb: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some((ref, number)) = pin_target(a.target) else { return .Some("Invalid ECO target: ${a.target}") }
+    let sch = resolved(s.base, s.modules[k].schematic)
+    let was = s.modules[k].source_hash.clone()
+    if !was.is_empty() {
+        let now = source_hash(pcb, sch)
+        // Never over what someone changed since the schematic was made.
+        if now != was { return .Some("Stale child board '${a.module}': file changed on disk since ECO preview (${short(was)} != ${short(now)}); aborted write.") }
+    }
+    let text = contents(pcb)
+    if text.is_empty() { return .Some("Could not read PCB file: $pcb") }
+    let next = with_pad_net(text, ref, number, a.new, pcb) catch { Bad { why } => return .Some(why) }
+    std.sys.Fs.write_atomic(pcb, std.bytes.of_str(next)) catch { _ => return .Some("Failed writing updated PCB file: $pcb") }
+    if s.modules[k].entry(ref) is .Some(e) {
+        if s.modules[k].entries[e].pin(number) is .Some(p) {
+            s.modules[k].entries[e].pins[p].net = a.new.clone()
+            s.modules[k].entries[e].pins[p].kind = net_kind(a.new)
+        }
+    }
+    rename_ends(mut s, a.module, ref, number, a.new)
+    s.modules[k].source_hash = source_hash(pcb, sch)
+    .None
+}
+
+/// The place of the `)` that ends the list at `from`.
+priv fn list_end(t: str, from: u64) -> Option<u64> {
+    let (deep, inside, i) = (0i64, false, from)
+    while i < t.len() {
+        let c = t.byte(i)
+        if inside { if c == '\\' { i += 1 } else if c == '"' { inside = false } }
+        else if c == '"' { inside = true }
+        else if c == '(' { deep += 1 }
+        else if c == ')' {
+            deep -= 1
+            if deep == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn after(t: str, what: str, from: u64) -> Option<u64> { (try std.text.find_from(t, what, from)).ok() }
+
+/// The `(net 5 "name")` at `at`: its number, its name and where it ends.
+priv fn numbered(t: str, at: u64) -> Option<(i64, str, u64)> {
+    let i = at + 4
+    let gap = i
+    while i < t.len() && blank(t.byte(i)) { i += 1 }
+    let from = i
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if gap == from || i == from { return .None }
+    let .Some((n, _)) = whole(t[from..i].clone()) else { return .None }
+    let gap2 = i
+    while i < t.len() && blank(t.byte(i)) { i += 1 }
+    if i == gap2 || i >= t.len() || t.byte(i) != '"' { return .None }
+    let .Some(end) = after(t, "\"", i + 1) else { return .None }
+    if end + 1 >= t.len() || t.byte(end + 1) != ')' { return .None }
+    .Some((n, t[i + 1..end].clone(), end + 2))
+}
+
+/// UpdatePcbPadNet: a board's text with a connector's pads of one number on another net,
+/// which is added to the board's list when it is new.
+pub fn with_pad_net(text: str, ref: str, number: str, net: str, path: str) -> str fails { Bad } {
+    let safe = net.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")
+    let t = text.clone()
+    let first = after(t, "(footprint ", 0)
+    let (most, id) = (0i64, -1i64)
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while after(t, "(net", i) is .Some(at) {
+        i = at + 4
+        let .Some((n, name, end)) = numbered(t, at) else { continue }
+        i = end
+        most = std.num.max(most, n)
+        if name == net { id = n }
+        if first is .Some(f) { if at >= f { continue } }
+        last = .Some(end)
+    }
+    if id < 0 {
+        id = most + 1
+        let line_of = "\n\t(net $id \"$safe\")"
+        if last is .Some(p) { t = "${t[0..p]}$line_of${t[p..t.len()]}" }
+        else if first is .Some(p) { t = "${t[0..p]}$line_of\n\t${t[p..t.len()]}" }
+    }
+    let new = "(net $id \"$safe\")"
+    let seek: u64 = 0
+    loop {
+        let .Some(from) = after(t, "(footprint ", seek) else { fail Bad { why: "Connector footprint '$ref' not found in $path" } }
+        let .Some(to) = list_end(t, from) else { fail Bad { why: "Malformed footprint S-expression in $path" } }
+        let part = t[from..to + 1].clone()
+        if !part.contains("(property \"Reference\" \"$ref\"") && !part.contains("(fp_text reference \"$ref\"") && !part.contains("(fp_text reference $ref ") {
+            seek = to + 1
+            continue
+        }
+        let (k, any) = (0u64, false)
+        while after(part, "(pad \"$number\"", k) is .Some(a) {
+            let .Some(b) = list_end(part, a) else { break }
+            let pad = part[a..b + 1].clone()
+            k = b + 1
+            if after(pad, "(net ", 0) is .Some(p) {
+                if list_end(pad, p) is .Some(q) { pad = "${pad[0..p]}$new${pad[q + 1..pad.len()]}"; any = true }
+            } else { pad = "${pad[0..pad.len() - 1]} $new)"; any = true }
+            let tail = part[k..part.len()].clone()
+            part = "${part[0..a]}$pad"
+            k = part.len()
+            part.push(tail)
+        }
+        if !any { fail Bad { why: "Pad '$number' not found on '$ref' in $path" } }
+        return "${t[0..from]}$part${t[to + 1..t.len()]}"
+    }
+}
+
+// ---- the api's commands
+
+/// The preview's actions with these ids. The preview is worked out again and must be the one
+/// the caller saw: its ids are places in a list.
+pub fn selected(s: Schematic, push: bool, expected: str, ids: Vec<str>) -> Vec<Action> needs { std.sys.Fs } fails { Bad } {
+    let all = if push { push_eco(s)? } else { import_eco(s)? }
+    if expected != actions_json(all) { fail Bad { why: "Stale ECO preview" } }
+    if ids.is_empty() { fail Bad { why: "Select ECO action IDs" } }
+    for id in ids { if all.find_index({ a => a.id == id }).is_none() { fail Bad { why: "Unknown ECO action ID" } } }
+    all.retain { a => ids.contains(a.id) }
+    all
+}
+
+/// Imports the selected actions into the schematic, or none of them.
+pub fn import_selected(mut s: Schematic, expected: str, ids: Vec<str>) needs { std.sys.Fs } fails { Bad } {
+    let list = selected(s, false, expected, ids)?
+    let next = s.clone()
+    let done = apply_eco(mut next, list)?
+    if !done.errors.is_empty() { fail Bad { why: done.errors[0].clone() } }
+    if done.applied != list.len() { fail Bad { why: "Incomplete ECO import" } }
+    s = move next
+}
+
+/// Pushes to the open board `b`, which is the file `path`: each pad's uuid and its new net.
+pub fn pad_changes(b: pcbnew.board.Board, path: str, s: Schematic, list: Vec<Action>) -> Vec<(str, str)> fails { Bad } {
+    let out: Vec<(str, str)> = []
+    let taken: Set<str> = Set.new()
+    for a in list {
+        let here = if s.module(a.module) is .Some(k) { resolved(s.base, s.modules[k].pcb) == std.path.normalize_in(std.path.host_flavor(), path) } else { false }
+        if !here { fail Bad { why: "Target the open child PCB for every selected action" } }
+        if !a.target.contains(".") { fail Bad { why: "Missing pin number" } }
+        let dot = std.text.rfind(a.target, ".") ?? 0
+        let (ref, number) = (a.target[0..dot].clone(), a.target[dot + 1..a.target.len()].clone())
+        let .Some(f) = b.fps.find_index({ f => f.reference == ref }) else { fail Bad { why: "Missing or locked connector" } }
+        if b.items[b.fps[f].item].locked { fail Bad { why: "Missing or locked connector" } }
+        let found = false
+        for it in b.items {
+            if it.kind != .Pad || it.fp != f || b.pads[it.sub].number != number { continue }
+            let net = if it.net < b.nets.len() { b.nets[it.net].name.clone() } else { "" }
+            if it.locked || or_none(net) != a.old { fail Bad { why: "Locked or changed pad: ${a.target}" } }
+            if !taken.insert(it.uuid.clone()) { fail Bad { why: "Duplicate ECO target: ${a.target}" } }
+            out.push((it.uuid.clone(), a.new.clone()))
+            found = true
+        }
+        if !found { fail Bad { why: "Missing pad: ${a.target}" } }
+    }
+    out
+}
+
+/// One change of EditMultiBoard. `record` is the s-expression of the item, a path for "discover".
+@derive(std.Json)
+pub struct Edit {
+    pub action: str
+    pub kind: str = ""
+    pub id: str = ""
+    pub module: str = ""
+    pub entry: str = ""
+    pub record: str = ""
+    pub row_a: u64 = 0
+    pub row_b: u64 = 0
+}
+
+/// Where the edit goes: an old place, or None to add the item it brings.
+priv fn target(e: Edit, at: Option<u64>, sent: Vec<str>) -> Option<u64> fails { Bad } {
+    if e.id.is_empty() { fail Bad { why: "Specify the record id" } }
+    if at.is_none() != (e.action == "create") { fail Bad { why: "Unknown or duplicate id: ${e.id}" } }
+    if e.action == "delete" { return at }
+    if sent.len() != 1 || sent[0] != e.id { fail Bad { why: "Expected one record matching id" } }
+    if e.action != "create" && e.action != "update" { fail Bad { why: "Invalid edit action" } }
+    at
+}
+
+fn change<T: std.Clone>(mut list: Vec<T>, e: Edit, at: Option<u64>, sent: Vec<T>, ids: Vec<str>) fails { Bad } {
+    let .Some(i) = target(e, at, ids)? else { list.push(sent[0].clone()); return }
+    if e.action == "delete" { let _ = list.try_remove(i) } else { list[i] = sent[0].clone() }
+}
+
+pub fn edit_schematic(mut s: Schematic, e: Edit) needs { std.sys.Fs } fails { Bad } {
+    if e.kind == "module" && e.action == "discover" {
+        if e.record.is_empty() { fail Bad { why: "Missing child path" } }
+        s.modules.push(discover(resolved(s.base, e.record), s.base, e.id)?)
+        return
+    }
+    if e.kind == "connection" && (e.action == "swap" || e.action == "reverse" || e.action == "auto_map") {
+        let at = s.connection(e.id)
+        if e.action == "auto_map" {
+            let .Some(i) = at else { fail Bad { why: "Unknown connection" } }
+            let c = s.connections[i]
+            let pins = auto_map(endpoint(s, c.from_module, c.from_entry)?, endpoint(s, c.to_module, c.to_entry)?)
+            s.connections[i].pins = move pins
+            return
+        }
+        let swap = e.action == "swap"
+        let why = if swap { "Cannot swap pins" } else { "Cannot reverse pins" }
+        let .Some(i) = at else { fail Bad { why } }
+        let n = s.connections[i].pins.len()
+        if (swap && (e.row_a >= n || e.row_b >= n || e.row_a == e.row_b)) || (!swap && n < 2) { fail Bad { why } }
+        if swap { cross(mut s.connections[i].pins, e.row_a, e.row_b, true) } else { for k in 0..n / 2 { cross(mut s.connections[i].pins, k, n - 1 - k, false) } }
+        return
+    }
+    let record = e.record.clone()
+    if e.kind == "pin" { record = "(entry J $record)" }
+    if e.kind == "pin" || e.kind == "entry" { record = "(module M $record)" }
+    let sent = read_schematic("(kicad_mbsch $record)")?
+    let ids: Vec<str> = []
+    if e.kind == "module" {
+        for m in sent.modules { ids.push(m.id.clone()) }
+        change(mut s.modules, e, s.module(e.id), sent.modules, ids)?
+        return
+    }
+    if e.kind == "connection" {
+        for c in sent.connections { ids.push(c.id.clone()) }
+        change(mut s.connections, e, s.connection(e.id), sent.connections, ids)?
+        return
+    }
+    let .Some(m) = s.module(e.module) else { fail Bad { why: "Unknown parent module" } }
+    if e.kind != "entry" && e.kind != "pin" { fail Bad { why: "Unknown schematic record" } }
+    let entries = sent.modules[0].entries.clone()
+    if e.kind == "entry" {
+        for x in entries { ids.push(x.reference.clone()) }
+        change(mut s.modules[m].entries, e, s.modules[m].entry(e.id), entries, ids)?
+        return
+    }
+    let .Some(k) = s.modules[m].entry(e.entry) else { fail Bad { why: "Unknown parent entry" } }
+    let pins = entries[0].pins.clone()
+    for p in pins { ids.push(p.number.clone()) }
+    change(mut s.modules[m].entries[k].pins, e, s.modules[m].entries[k].pin(e.id), pins, ids)?
+}
+
+/// Two rows trade their far ends. A swap undone is none; a reversal always counts as one.
+fn cross(mut pins: Vec<Mapping>, a: u64, b: u64, toggle: bool) {
+    let (pin, net) = (pins[a].to_pin.clone(), pins[a].to_net.clone())
+    pins[a].to_pin = pins[b].to_pin.clone()
+    pins[a].to_net = pins[b].to_net.clone()
+    pins[b].to_pin = move pin
+    pins[b].to_net = move net
+    pins[a].swapped = !toggle || !pins[a].swapped
+    pins[b].swapped = !toggle || !pins[b].swapped
+}
+
+priv fn endpoint(s: Schematic, module: str, entry: str) -> Entry fails { Bad } {
+    let .Some(e) = end_of(s, module, entry) else { fail Bad { why: "Unknown endpoint $module.$entry" } }
+    e
+}
+
+fn once(ids: Vec<str>) fails { Bad } {
+    let seen: Set<str> = Set.new()
+    for id in ids { if id.is_empty() || !seen.insert(id.clone()) { fail Bad { why: "Missing or duplicate key: $id" } } }
+}
+
+/// Every id once, every connection between connectors and pins that are there.
+pub fn verify_schematic(s: Schematic) fails { Bad } {
+    let ids: Vec<str> = []
+    for m in s.modules { ids.push(m.id.clone()) }
+    once(ids)?
+    let links: Vec<str> = []
+    for c in s.connections { links.push(c.id.clone()) }
+    once(links)?
+    for m in s.modules {
+        let refs: Vec<str> = []
+        for e in m.entries { refs.push(e.reference.clone()) }
+        once(refs)?
+        for e in m.entries {
+            let pins: Vec<str> = []
+            for p in e.pins { pins.push(p.number.clone()) }
+            once(pins)?
+        }
+    }
+    for c in s.connections {
+        let a = endpoint(s, c.from_module, c.from_entry)?
+        let b = endpoint(s, c.to_module, c.to_entry)?
+        for p in c.pins {
+            if (!p.from_pin.is_empty() && a.pin(p.from_pin).is_none()) || (!p.to_pin.is_empty() && b.pin(p.to_pin).is_none()) { fail Bad { why: "Dangling pin mapping in ${c.id}" } }
+        }
+    }
+}
+
+/// What ValidateMultiBoard answers for a schematic, each a report in JSON.
+pub struct Checks { pub erc: str, pub import: str, pub push: str, pub netlist: str, pub bom: str }
+
+/// Fills open nets of the mappings on the way, as `erc` does.
+pub fn validate_schematic(mut s: Schematic) -> Checks needs { std.sys.Fs } fails { Bad } {
+    let found = erc(mut s)
+    Checks { erc: erc_json(s, found), import: actions_json(import_eco(s)?), push: actions_json(push_eco(s)?), netlist: netlist_json(s), bom: bom_json(bom(s)?) }
+}

@@ -71,6 +71,7 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
         if args.len() == 4 && args[1] == "edit-fuzz" { return drc_probe.dirty.edit_fuzz(args[0], args[2], args[3]) }
         if args.len() == 3 && args[1] == "plans" { return plans(args[0], args[2]) }
+        if args.len() == 2 && args[0] == "multiboard" { return multiboard(args[1]) }
         if args.len() == 3 && args[1] == "edits" { return drc_probe.dirty.edits(args[0], args[2]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         let selected = args.len() == 3 && args[1] == "--variant"
@@ -189,6 +190,45 @@ priv fn plans(path: str, asked: str) -> u8 needs { std.sys.Host } {
     }
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     0
+}
+
+/// Answers the multi-board requests of a file, one in JSON on each line. A push names its
+/// open board in `board`, "eco" applies all changes as `kicad-cli multiboard eco` does.
+priv fn multiboard(asked: str) -> u8 needs { std.sys.Host } {
+    let out = std.bytes.Bytes.new()
+    for line in (std.sys.Fs.read_text(asked) ?? "").split("\n") {
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => { return 5 } }
+        let q = std.json.decode<pcbnew.mb.Request>(line) catch { std.json.Bad { .. } => { return 5 } }
+        let board = if v.get_view("board") is .Some(x) { (x.as_str() ?? "").clone() } else { "" }
+        out.push_str(multiboard_answer(q, board) catch { pcbnew.mb.Bad { why } => "{\"error\":${std.json.encode(why)}}" })
+        out.push_str("\n")
+    }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    0
+}
+
+priv fn multiboard_answer(q: pcbnew.mb.Request, board: str) -> str needs { std.sys.Host } fails { pcbnew.mb.Bad } {
+    if q.op == "push" {
+        let b = pcbnew.board.parse(std.sys.Fs.read_text(board) ?? "") catch { pcbnew.board.Bad { why } => fail pcbnew.mb.Bad { why } }
+        let (source, pads) = pcbnew.mb.push_to_board(q, b, board)?
+        let rows: Vec<Vec<str>> = []
+        for (uuid, net) in pads { rows.push([uuid.clone(), net.clone()]) }
+        return "{\"source\":${std.json.encode(source)},\"pads\":${std.json.encode(rows)}}"
+    }
+    if q.op == "eco import" || q.op == "eco push" {
+        let s = pcbnew.mb.load_schematic(q.path)?
+        let list = if q.op == "eco push" { pcbnew.mb.push_eco(s)? } else { pcbnew.mb.import_eco(s)? }
+        let done = pcbnew.mb.apply_eco(mut s, list)?
+        return "{\"source\":${std.json.encode(s.text())},\"diff\":${std.json.encode(pcbnew.mb.actions_json(list))},\"errors\":${std.json.encode(done.errors)}}"
+    }
+    if q.op == "texts" {
+        let s = pcbnew.mb.load_schematic(q.path)?
+        let csv = pcbnew.mb.bom_csv(pcbnew.mb.bom(s)?)
+        let found = pcbnew.mb.erc(mut s)
+        return "{\"erc\":${std.json.encode(pcbnew.mb.erc_text(s, found))},\"csv\":${std.json.encode(csv)}}"
+    }
+    std.json.encode(pcbnew.mb.answer(q)?)
 }
 
 namespace drc_probe.dirty
