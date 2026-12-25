@@ -1282,6 +1282,9 @@ impl Session for Doc {
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<track_drag::Held>> {
         self.hold_track(ids, at, free, alone)
     }
+    fn hold_block(&mut self, ids: &[u64], at: XY) -> R<Option<track_drag::Held>> {
+        self.hold_block(ids, at)
+    }
     fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
         self.drag_lead(held, to, way)
     }

@@ -582,9 +582,20 @@ impl Sheet {
     fn drag_along(&mut self) -> Result<(), String> {
         if let Some((ids, at, free)) = self.tools.to_hold() {
             let held = self.doc.hold_track(&ids, at, free, self.tools.alone).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
+            // Footprints, and vias and tracks together.
+            let held = match held {
+                Ok(None) if self.tools.drags() => self.doc.hold_block(&ids, at),
+                held => held,
+            };
             // What cannot be dragged with its tracks is not torn off them either.
             match held {
-                Ok(held) => self.tools.take_hold(held),
+                Ok(held) => {
+                    let stays = held.as_ref().map_or(0, |h| h.stays());
+                    self.tools.take_hold(held);
+                    if stays > 0 {
+                        return Err(format!("{} there: both ends are held", if stays == 1 { "A selected curve stays".into() } else { format!("{stays} selected curves stay") }));
+                    }
+                }
                 Err(why) => {
                     self.tools.let_go();
                     return Err(why);

@@ -785,7 +785,10 @@ impl Doc {
                     self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
-            Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,
+            Edit::Drag { ids, delta } => batch = match self.drag_block(ids, *delta)? {
+                Some(block) => block,
+                None => self.drag(ids, *delta)?,
+            },
             Edit::Zone { points, spec, .. } if self.kind == KB_DOC_SCHEMATIC && spec.keepout.is_some() => {
                 batch.put.push(sheet_rule_area::make(points)?);
             }
