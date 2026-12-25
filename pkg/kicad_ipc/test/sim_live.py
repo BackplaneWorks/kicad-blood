@@ -62,7 +62,7 @@ def session(binary, sheet):
                     data = expand_ibis_cache(data, cache)
                 return ty, data
 
-            yield call, str(project)
+            yield call, str(project), client
             client.send("kiapi.backplane.Shutdown", number(1, 1))
             assert p.wait(10) == 0
         finally:
@@ -160,24 +160,63 @@ def simulate(call):
     assert not any(struct.unpack("<9d", one(out, 7)))
     rectifier = collect(call("RunSimulation", number(12, 20))[1])
     assert one(rectifier, 1) == 1 and one(rectifier, 12) > 20
-    long_run = run(".tran 1n 200u", number(11, 0) + number(9, 3000) + number(12, 20))
+    long_run = run(".tran 1n 1m", number(11, 0) + number(9, 3000) + number(12, 20))
     _, stopped = call("StopSimulation", number(2, one(long_run, 15)))
     assert one(stopped, 1) == 1
     assert one(collect(long_run), 1) == 8
     print("Rectifier, 4 V divider, AC, async transient, thinning, cap, invalid run and cancellation passed")
 
 
+def isolation(call, project, client, sheet):
+    """A second document cannot collect or stop the first document's run."""
+    other = Path(project).parent / "second"
+    shutil.copytree(sheet.parent, other)
+    path = other / sheet.name
+
+    def opened():
+        status, msg, _, body = client.send("kiapi.common.commands.OpenDocument",
+                                          number(1, 1) + ld(2, str(path)))
+        assert status == "AS_OK", (status, msg)
+        return ld(1, one(body, 1))
+
+    doc = opened()
+    _, first = call("RunSimulation", ld(2, ".op") + ld(13, DECK) + number(11, 5000))
+    assert one(first, 1) == 1
+    for run_id in (0, one(first, 15)):
+        assert client.send(SIM + "GetSimulationResult", doc + number(2, run_id))[0] == "AS_BAD_REQUEST"
+    status, msg, _, result = client.send(SIM + "RunSimulation", doc + ld(2, ".op") +
+                                         ld(13, DECK.replace("0 6", "0 9")) + number(11, 5000) + number(7, 1))
+    assert status == "AS_OK" and one(result, 1) == 1, (status, msg, result[:200])
+    assert call("GetSimulationResult")[1] == first
+    _, pending = call("RunSimulation", ld(2, ".tran 1n 1m") + ld(13, DECK) + number(11, 0))
+    assert one(pending, 1) == 10
+    status, _, _, stopped = client.send(SIM + "StopSimulation", doc)
+    assert status == "AS_OK" and not one(stopped, 1, 0)
+    assert one(call("StopSimulation")[1], 1) == 1
+    assert client.send(SIM + "GetSimulationResult", doc)[3] == result
+    assert one(call("GetSimulationResult", number(3, 5000))[1], 1) == 8
+    # Close one of two active runs. The surviving solver must still be stoppable.
+    long_run = ld(2, ".tran 1n 1m") + ld(13, DECK) + number(11, 0) + number(12, 20)
+    assert one(client.send(SIM + "RunSimulation", doc + long_run)[3], 1) == 10
+    assert one(call("RunSimulation", long_run)[1], 1) == 10
+    assert client.send("kiapi.common.commands.CloseDocument", doc)[0] == "AS_OK"
+    assert one(call("StopSimulation")[1], 1) == 1
+    assert client.send(SIM + "GetSimulationResult", opened())[0] == "AS_BAD_REQUEST"
+    print("Independent simulation results, cancellation and close/reopen passed")
+
+
 def compare(server, sheet, run_solver):
     with session([RUNTIME + "/bin/kicad-cli", "api-server"], sheet) as oracle:
-        expected = read(*oracle)
+        expected = read(*oracle[:2])
     with session([server], sheet) as blood:
-        actual = read(*blood)
+        actual = read(*blood[:2])
         for i, (a, b) in enumerate(zip(expected, actual), 1):
             diff = "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines())) if a != b else ""
             assert a == b, f"{sheet.name} query {i}\n{diff[:800]}"
         print(sheet.name, "all five simulation queries match kicad-cli")
         if run_solver:
             simulate(blood[0])
+            isolation(*blood, sheet)
 
 
 if __name__ == "__main__":

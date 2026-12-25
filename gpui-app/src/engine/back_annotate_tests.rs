@@ -325,7 +325,7 @@ fn exchanged_pins_give_the_boards_nets() {
     let before = nets_of(&root);
     let options = BackOptions { pins: true, footprints: false, attributes: false, fields: false, ..Default::default() };
     let tree = HierarchyTree::from_root(&root).unwrap();
-    let plan = plan_back_annotation(&tree, &board, options).unwrap();
+    let plan = plan_back_annotation(&tree.root_file, &board, options).unwrap();
     assert_eq!(told(&plan), ["R1 pins 1 and 2 change places", "R2 pins 1 and 2 change places"], "{:?}", plan.warnings);
     let mut doc = crate::engine::Document::open(&root).unwrap();
     let was = doc.text().unwrap();
@@ -340,7 +340,7 @@ fn exchanged_pins_give_the_boards_nets() {
             assert_eq!(after[&(r.to_owned(), a.to_owned())], before[&(r.to_owned(), b.to_owned())]);
         }
     }
-    assert!(plan_back_annotation(&tree, &board, options).unwrap().lines.is_empty());
+    assert!(plan_back_annotation(&tree.root_file, &board, options).unwrap().lines.is_empty());
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == was);
 }
@@ -364,7 +364,7 @@ fn copy_of(root: &Path, tree: &HierarchyTree, u: &SchematicUpdate, to: &Path) ->
     to.join(root.file_name().unwrap())
 }
 fn nets_of(root: &Path) -> BTreeMap<(String, String), String> {
-    let (_, nodes) = read_netlist(&schematic(root).unwrap().0, root.parent().unwrap()).unwrap();
+    let (_, nodes) = read_netlist(&schematic(root).unwrap().netlist, root.parent().unwrap()).unwrap();
     nodes.into_iter().map(|(pin, n)| (pin, n.net)).collect()
 }
 
@@ -377,7 +377,7 @@ fn a_real_board_gives_its_names_back() {
     let tree = HierarchyTree::from_root(&root).unwrap();
     let text = fs::read_to_string(&file).unwrap();
     let began = std::time::Instant::now();
-    let u = plan_back_annotation(&tree, &text, BackOptions::default()).unwrap();
+    let u = plan_back_annotation(&tree.root_file, &text, BackOptions::default()).unwrap();
     println!("note: as it is, {} lines, {} warnings in {:?}", u.lines.len(), u.warnings.len(), began.elapsed());
     u.lines.iter().take(12).for_each(|l| println!("note:   {l:?}"));
     u.warnings.iter().for_each(|w| println!("note:   {w}"));
@@ -395,7 +395,7 @@ fn a_real_board_gives_its_names_back() {
         }
     }
     let options = BackOptions { references: false, footprints: false, values: false, attributes: false, fields: false, ..Default::default() };
-    let u = plan_back_annotation(&tree, &board.compact(), options).unwrap();
+    let u = plan_back_annotation(&tree.root_file, &board.compact(), options).unwrap();
     println!("note: renamed, {} lines, {} warnings", u.lines.len(), u.warnings.len());
     u.warnings.iter().for_each(|w| println!("note:   {w}"));
     let after = nets_of(&copy_of(&root, &tree, &u, &to));

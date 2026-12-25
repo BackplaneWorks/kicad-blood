@@ -11,6 +11,8 @@ pub(super) struct BackAnnotation {
     options: BackOptions,
     lines: Vec<BackLine>,
     warnings: Vec<String>,
+    /// The sheets the list was made from.
+    mark: u64,
     /// Why there is no list, or why it was not carried out.
     status: Option<String>,
 }
@@ -93,34 +95,30 @@ impl KicadBloodPane {
         self.sheets.insert(EditorMode::Schematic, Sheet::new(loaded));
         Ok(())
     }
-    /// What the board, as it is now, would change in the saved schematic.
+    /// What the board would change in the schematic, both as they are now, saved or not.
     fn back_plan(&mut self) -> Result<(SchematicUpdate, BackOptions), String> {
         let options = self.back_annotation.as_ref().map(|b| b.options).unwrap_or_default();
         self.bring_schematic()?;
         self.bring_board()?;
         let root = self.schematic_root_path().ok_or("This board has no schematic beside it")?;
-        if self.dirty(EditorMode::Schematic) {
-            return Err("Save the schematic first".into());
-        }
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         if !is_file(&root, &board.doc.path().with_extension("kicad_sch")) {
             return Err(format!("{} belongs to another schematic", board.doc.path().display()));
         }
-        let tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&root)?;
-        Ok((plan_back_annotation(&tree, &board.doc.text()?, options)?, options))
+        Ok((plan_back_annotation(&root, &board.doc.text()?, options)?, options))
     }
     fn plan_back(&mut self) {
         let made = self.back_plan();
         let Some(dialog) = &mut self.back_annotation else { return };
-        (dialog.lines, dialog.warnings, dialog.status) = match made {
-            Ok((plan, _)) => (plan.lines, plan.warnings, None),
-            Err(why) => (vec![], vec![], Some(why)),
+        (dialog.lines, dialog.warnings, dialog.mark, dialog.status) = match made {
+            Ok((plan, _)) => (plan.lines, plan.warnings, plan.mark, None),
+            Err(why) => (vec![], vec![], 0, Some(why)),
         };
     }
     /// Carry out the list on screen: all sheets and the board's links, or nothing.
     fn run_back(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let (plan, options) = self.back_plan()?;
-        if self.back_annotation.as_ref().is_none_or(|b| b.lines != plan.lines) {
+        if self.back_annotation.as_ref().is_none_or(|b| b.lines != plan.lines || b.mark != plan.mark) {
             return Err("The board or the schematic changed. Look at the new list, then update".into());
         }
         if plan.lines.is_empty() {
@@ -149,7 +147,7 @@ impl KicadBloodPane {
         // Labels give names within their sheet, which the board only learns from the schematic.
         let mut then = String::new();
         if options.nets && plan.lines.iter().any(|l| l.kind == BackKind::Net) {
-            then += ". Save, then run ERC and Update PCB from Schematic";
+            then += ". Now run Update PCB from Schematic";
         }
         if !plan.board.is_empty() {
             then += ". The board has new links: save it too";

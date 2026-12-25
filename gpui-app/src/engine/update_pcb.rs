@@ -2,6 +2,7 @@
 //! what the schematic says of them. Worked out first, then written as one undoable step.
 use super::board_edits::{flip_footprint, fresh};
 use super::*;
+use crate::editors::schematic_hierarchy::HierarchyTree;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use crate::canvas::Rect;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +43,8 @@ pub struct BoardUpdate {
     pub warnings: Vec<String>,
     pub(super) batch: Batch,
     pub(super) revision: u64,
+    /// Tells the sheets it was made from: their nets may change without a line of the list doing so.
+    pub sheets: u64,
 }
 
 pub(super) const MATCHES: &str = "The board already matches the schematic";
@@ -88,18 +91,15 @@ pub struct Drawn {
 }
 pub type Sheets = BTreeMap<String, Drawn>;
 
-fn read_sheets(root: &Path) -> R<Sheets> {
-    let tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(root)?;
-    let mut sheets: BTreeMap<&Path, Sexpr> = BTreeMap::new();
+pub(super) fn read_sheets(read: &Schematic) -> Sheets {
+    let tree = &read.tree;
+    let sheets: BTreeMap<&Path, &Sexpr> = read.files.iter().map(|(path, sheet)| (path.as_path(), sheet)).collect();
     let mut out = Sheets::new();
     for node in tree.nodes.iter().filter(|n| !n.missing && !n.looped) {
-        if !sheets.contains_key(node.file.as_path()) {
-            let text = fs::read_to_string(&node.file).map_err(|e| format!("{}: {e}", node.file.display()))?;
-            sheets.insert(&node.file, sexpr::parse(&text).map_err(|e| e.to_string())?);
-        }
+        let Some(sheet) = sheets.get(node.file.as_path()) else { continue };
         let here = node.board_path();
         let place = tree.kicad_instance_path(node);
-        for symbol in sheets[node.file.as_path()].all("symbol") {
+        for symbol in sheet.all("symbol") {
             let path = symbol
                 .get("instances")
                 .into_iter()
@@ -118,7 +118,7 @@ fn read_sheets(root: &Path) -> R<Sheets> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 pub(super) fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, String), Node>)> {
@@ -606,23 +606,53 @@ impl Doc {
     }
 }
 
-/// The saved schematic, as an update reads it.
-pub(super) fn schematic(root: &Path) -> R<(Sexpr, Sheets)> {
-    let reply = dispatch("sch.export_netlist", &serde_json::json!({ "schematic": root }))
+/// A schematic as an update reads it: as it stands, with what is unsaved in any pane or by any agent.
+pub(super) struct Schematic {
+    pub(super) tree: HierarchyTree,
+    pub(super) files: Vec<(PathBuf, Sexpr)>,
+    pub(super) netlist: Sexpr,
+    /// Tells its contents from others.
+    pub(super) mark: u64,
+}
+
+pub(super) fn schematic(root: &Path) -> R<Schematic> {
+    use std::hash::{Hash, Hasher};
+    // No agent changes a sheet between the tree, the sheets and the netlist.
+    let _turn = agents::person();
+    let mut mark = std::hash::DefaultHasher::new();
+    let mut read: BTreeMap<PathBuf, Sexpr> = BTreeMap::new();
+    let tree = HierarchyTree::read(root, &mut |file| {
+        if let Some(known) = read.get(file) {
+            return Ok(known.clone());
+        }
+        let text = text_of(file)?;
+        (file, &text).hash(&mut mark);
+        let sheet = sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        read.insert(file.to_owned(), sheet.clone());
+        Ok(sheet)
+    })?;
+    fs::read(root.with_extension("kicad_pro")).ok().hash(&mut mark);
+    let mark = mark.finish();
+    let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();
+    let paths: Vec<_> = files.iter().map(|f| f.0.clone()).collect();
+    let live = ask_open(&paths, "SchExportNetlist", serde_json::json!({ "root": root, "mark": mark.to_string() })).transpose();
+    let reply = live
+        .unwrap_or_else(|| dispatch("sch.export_netlist", &serde_json::json!({ "schematic": root })))
         .map_err(|e| format!("Cannot read the schematic: {e}"))?;
     if let Some(e) = reply["error"].as_str() {
         return Err(format!("Cannot read the schematic: {e}"));
     }
     let text = reply["netlist"].as_str().ok_or("The engine gave no netlist")?;
-    Ok((sexpr::parse(text).map_err(|e| e.to_string())?, read_sheets(root)?))
+    Ok(Schematic { tree, files, netlist: sexpr::parse(text).map_err(|e| e.to_string())?, mark })
 }
 
 impl Document {
-    /// What updating this board from the saved schematic would change.
+    /// What updating this board from its schematic, as that stands, would change.
     pub fn plan_update(&mut self, root: &Path, options: UpdateOptions) -> R<BoardUpdate> {
-        let (netlist, sheets) = schematic(root)?;
+        let read = schematic(root)?;
         let _turn = self.turn()?;
-        self.engine.plan_update(&netlist, sheets, options)
+        let plan = self.engine.plan_update(&read.netlist, read_sheets(&read), options)?;
+        Ok(BoardUpdate { sheets: read.mark, ..plan })
     }
 
     /// Carry out a plan as one step. Gives the ids of the new parts.
@@ -657,6 +687,6 @@ mod tests;
 #[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch"]
 fn separate_project_roots_use_board_links_without_the_top_uuid() {
     let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
-    let sheets = read_sheets(Path::new(&file)).unwrap();
+    let sheets = read_sheets(&schematic(Path::new(&file)).unwrap());
     assert_eq!(sheets["C1"].units, ["/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7"]);
 }

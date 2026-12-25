@@ -1,5 +1,5 @@
 /// `kicad-cli api-server` in Blood: one thread, one poller, any number of
-/// clients. The server owns its solver child and ends by the
+/// clients. The server owns its solver children and ends by the
 /// Shutdown command, when its parent goes, or after idling.
 namespace kicad_ipc_server.main
 
@@ -146,8 +146,46 @@ priv fn push(fd: i32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
     ok
 }
 
+// Run ids are local to an open schematic. A new open of the same path gets
+// a fresh document id and cannot collect or stop a previous session's run.
+priv struct SheetRun { id: str, solver: eeschema.sim.Runner }
+priv struct Simulations { runs: Vec<SheetRun> }
+
+priv fn Simulations.index(mut r: Simulations, id: str) -> u64 {
+    for i in 0..r.runs.len() { if r.runs[i].id == id { return i } }
+    r.runs.push(SheetRun { id: id.clone(), solver: eeschema.sim.Runner.new() })
+    r.runs.len() - 1
+}
+
+priv fn Simulations.busy(r: Simulations) -> bool {
+    r.runs.any({ entry => entry.solver.busy() })
+}
+
+priv fn Simulations.poll(mut r: Simulations, s: kicad_ipc.Server) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let i: u64 = 0
+    while i < r.runs.len() {
+        if !kicad_ipc.simulation_document_open(s, r.runs[i].id) {
+            let removed = r.runs.try_remove(i)
+            match move removed { .Some(entry) => entry.close(), .None => {} }
+            continue
+        }
+        if r.runs[i].solver.busy() { let _ = r.runs[i].solver.collect(0, 0) }
+        i += 1
+    }
+}
+
+priv fn SheetRun.close(move entry: SheetRun) needs { std.sys.Fs, std.sys.Process } {
+    let SheetRun { id: _, solver } = move entry
+    solver.close()
+}
+
+priv fn Simulations.close(move r: Simulations) needs { std.sys.Fs, std.sys.Process } {
+    let Simulations { runs } = move r
+    for entry in move runs { entry.close() }
+}
+
 /// Answer the whole frames in the inbox, up to one that waits. False to hang up.
-priv fn serve(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, pcbnew.ems.Card } {
+priv fn serve(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, pcbnew.ems.Card } {
     if !c.greeted {
         if c.inbox.len() < 8 { return true }
         if !kicad_ipc.greeted(c.inbox.view_of()) { return false }
@@ -171,15 +209,17 @@ priv fn serve(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: C
                 if a.mesh is .Some(task) { a = kicad_ipc.mesh_result(s, task) }
                 if a.simulation is .Some(task) {
                     let q = task.request
-                    a = match task.op {
+                    if task.op == "GetSimulationNetlist" {
                         // Measured IBIS drivers need ngspice even to produce the deck.
-                        "GetSimulationNetlist" => {
-                            let result = eeschema.sim.dispatch_solving(task.op, std.json.encode(q)) catch { _ => .None }
-                            kicad_ipc.simulation_netlist(s, result ?? "")
+                        let result = eeschema.sim.dispatch_solving(task.op, std.json.encode(q)) catch { _ => .None }
+                        a = kicad_ipc.simulation_netlist(s, result ?? "")
+                    } else {
+                        let index = runner.index(task.document_id)
+                        a = match task.op {
+                            "RunSimulation" => kicad_ipc.simulation_result(s, runner.runs[index].solver.run(q))
+                            "GetSimulationResult" => kicad_ipc.simulation_result(s, runner.runs[index].solver.collect(q.run_id, q.wait_ms ?? 250))
+                            _ => kicad_ipc.simulation_stopped(s, runner.runs[index].solver.stop(q.run_id))
                         }
-                        "RunSimulation" => kicad_ipc.simulation_result(s, runner.run(q))
-                        "GetSimulationResult" => kicad_ipc.simulation_result(s, runner.collect(q.run_id, q.wait_ms ?? 250))
-                        _ => kicad_ipc.simulation_stopped(s, runner.stop(q.run_id))
                     }
                 }
                 if a.again > now {
@@ -198,7 +238,7 @@ priv fn serve(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: C
 }
 
 /// Ask a waiting request again.
-priv fn retry(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, pcbnew.ems.Card } {
+priv fn retry(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks, pcbnew.ems.Card } {
     let now = millis()
     let a = kicad_ipc.handle_with_card(mut s, c.parked, c.arrived, now)
     if a.again > now { return true }
@@ -303,9 +343,9 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
     for _ in 0u64..65536 { buf.push(0u8) }
     let last = millis()
     let checked = last
-    let runner = eeschema.sim.Runner.new()
+    let runner = Simulations { runs: [] }
     while !s.stop {
-        if runner.busy() { let _ = runner.collect(0, 0) }
+        runner.poll(s)
         let busy = false
         loop {
             let cli = WinPipe.accept(listener)
@@ -422,9 +462,9 @@ priv fn run(o: Options) needs { std.os.Libc, std.sys.Host, WinPipe, std.tasks.Ta
     let ready: Vec<std.sys.PollEvent> = []
     let last = millis()
     let checked = last
-    let runner = eeschema.sim.Runner.new()
+    let runner = Simulations { runs: [] }
     while !s.stop {
-        if runner.busy() { let _ = runner.collect(0, 0) }
+        runner.poll(s)
         let now = millis()
         // Wake for the first waiting request, the idle limit or the parent.
         let due = now + if runner.busy() { 10 } else { 3600000 }

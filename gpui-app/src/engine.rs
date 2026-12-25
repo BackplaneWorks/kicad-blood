@@ -287,6 +287,9 @@ trait Origin: Send + Sync {
     fn view(self: Arc<Self>) -> Result<Box<dyn Session + Send>, String>;
     fn text(&self) -> Result<Vec<u8>, String>;
     fn unsaved(&self) -> Result<bool, String>;
+    fn handle(&self) -> u64;
+    /// An engine request about it as it stands.
+    fn ask(&self, op: &str, input: &Value) -> Result<Value, String>;
 }
 struct Opened {
     place: Arc<Common>,
@@ -583,6 +586,16 @@ pub fn unsaved_files() -> Vec<PathBuf> {
     let open: Vec<_> = lock_opened().iter().filter_map(|o| Some((o.origin.upgrade()?, o.place.path().clone()))).collect();
     open.into_iter().filter(|(origin, _)| origin.unsaved().unwrap_or(true)).map(|(_, path)| path).collect()
 }
+/// What the engine says of these files as they stand, with what is unsaved in those that are open. `None`
+/// when none is. Answers are kept by `input` and the first file's revision, so `input` has to tell apart
+/// what the others hold.
+fn ask_open(files: &[PathBuf], op: &str, mut input: Value) -> Result<Option<Value>, String> {
+    let open: Vec<_> = files.iter().filter_map(|f| Some((f.to_string_lossy(), opened_at(f, |o| o.origin.upgrade())?))).collect();
+    let Some((first, origin)) = open.first() else { return Ok(None) };
+    input["path"] = first.as_ref().into();
+    input["docs"] = open.iter().map(|(file, o)| (file.to_string(), Value::from(o.handle().to_string()))).collect::<serde_json::Map<_, _>>().into();
+    origin.ask(op, &input).map(Some)
+}
 /// The text of a file as it stands: with what is unsaved, when it is open somewhere.
 pub(crate) fn text_of(path: &Path) -> Result<String, String> {
     if let Some(origin) = opened_at(path, |o| o.origin.upgrade()) {
@@ -675,6 +688,10 @@ impl Document {
     /// Whether no other view shows it.
     pub fn alone(&self) -> bool {
         self.engine.views() < 2
+    }
+    /// The engine's number for the open document, the same in all of its views.
+    pub fn handle(&self) -> u64 {
+        self.engine.handle()
     }
     /// Whether it is a view of the same open document.
     pub fn same_as(&self, other: &Self) -> bool {
