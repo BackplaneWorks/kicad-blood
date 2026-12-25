@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "test/parity"))
+import flex_formats as formats
 from assembly import BP, call
 from oracle_diff import C, RUNTIME, Side, ld, one
 
@@ -101,6 +103,23 @@ def run(server, reader, *boards):
                 far = max(abs(x - y) for x, y in zip(b, c))
                 print(f"3D job{' folded' if folded else ''}{'' if bare else ' with parts'}: KiCad {v:.6f} mm3, ours {w:.6f}, box off by {far:.2e} mm")
                 assert math.isclose(v, w, rel_tol=2e-3) and far < 1e-4, (b, c)
+            # In other formats too: BREP, XAO, GLB, PLY and STL, as the job numbers them.
+            formats.build(Path(root) / "verify")
+            for number, form in ((3, "brep"), (4, "xao"), (5, "glb"), (7, "ply"), (8, "stl")):
+                for folded, bare in ((True, True), (False, True), (True, False), (False, False)):
+                    if form in ("brep", "xao") and not bare:
+                        continue
+                    seen = []
+                    for side in (oracle, native):
+                        out = Path(root) / f"job{side is native}{folded}{bare}.{form}"
+                        settings = ld(1, b"\x08\x03" + ld(4, side.file)) + ld(2, str(out))
+                        flags = b"\x18" + bytes([number]) + b"".join(varint(n << 3) + b"\x01" for n in ((8, 17, 19) if bare else (8, 15, 19, 20)))
+                        reply = side.ask(BP + "RunBoardStructureExport3D", ld(1, ld(1, settings) + flags) + (b"\x10\x01" if folded else b""))
+                        assert reply[0] == "AS_OK" and out.exists(), (form, side is native, reply)
+                        seen.append(formats.solids(str(Path(root) / "verify"), out)[0] if form in ("brep", "xao") else formats.meas(getattr(formats, form)(out), True))
+                    wrong = formats.apart(*seen)
+                    print(f"3D job {form}{' folded' if folded else ''}{'' if bare else ' with parts'}: {wrong or 'same'}")
+                    assert not wrong
             # A board with a part that cannot be used gives nothing. KiCad's server also refuses all later assemblies then.
             wrl = Path(root) / "part.wrl"
             wrl.write_text("#VRML V2.0 utf8\nShape { geometry Box { size 1 1 1 } }\n")
