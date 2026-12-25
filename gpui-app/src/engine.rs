@@ -243,6 +243,7 @@ use crate::{
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use blood::preview;
 pub(crate) use blood::pictures::LibraryPictures;
@@ -255,10 +256,8 @@ type Properties = Vec<(String, String, bool)>;
 /// Mutations require a unique borrow. Each actor has its own undo stack.
 pub struct Document {
     path: PathBuf,
-    /// Where it is now, for all of its views.
-    place: Arc<Mutex<PathBuf>>,
-    /// Had other views, whose last changes it may not have read yet, though they are gone.
-    shared: bool,
+    /// What all of its views have in common.
+    place: Arc<Common>,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
     /// The file as it was before it was read, or as it was written here.
@@ -269,6 +268,30 @@ pub struct Document {
     /// The person's own steps that can be undone and redone.
     steps: steps::Steps,
 }
+
+/// What the views of one open document have in common.
+struct Common {
+    path: Mutex<PathBuf>,
+    /// Has or had several views. One that is left may not have read the last changes of the others yet.
+    shared: AtomicBool,
+    /// The revisions it was opened at and last saved at.
+    opened: u64,
+    saved: AtomicU64,
+}
+/// What can give another view of an open document, for as long as it is open.
+trait Origin: Send + Sync {
+    fn view(self: Arc<Self>) -> Result<Box<dyn Session + Send>, String>;
+    fn text(&self) -> Result<Vec<u8>, String>;
+    fn unsaved(&self) -> Result<bool, String>;
+}
+struct Opened {
+    place: Arc<Common>,
+    origin: std::sync::Weak<dyn Origin>,
+    steps: steps::Steps,
+    stamp: Option<Stamp>,
+}
+/// What `open_shared` opened, the latest last.
+static OPENED: Mutex<Vec<Opened>> = Mutex::new(vec![]);
 
 // A group's revision changes every time it crosses stacks. Toggling its
 // identity tracks differences from disk even when a dependent edit is
@@ -440,9 +463,11 @@ trait Session {
         false
     }
     /// Another view of the same document, read as it is now.
-    fn beside(&self) -> Result<Box<dyn Session + Send>, String>;
+    fn origin(&self) -> std::sync::Weak<dyn Origin>;
     /// How many views there are of it.
     fn views(&self) -> usize;
+    /// This view no longer counts as one.
+    fn give_up(&mut self);
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
@@ -527,6 +552,41 @@ trait Session {
     fn tried(&mut self, id: u64, changes: &[(String, String)]) -> Result<Properties, String>;
 }
 
+impl Common {
+    fn path(&self) -> std::sync::MutexGuard<'_, PathBuf> {
+        self.path.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+fn lock_opened() -> std::sync::MutexGuard<'static, Vec<Opened>> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The open document at `path`, if there is one.
+fn find_opened<'a>(all: &'a [Opened], path: &Path) -> Option<&'a Opened> {
+    let real = fs::canonicalize(path).ok();
+    all.iter().rev().filter(|o| o.origin.strong_count() > 0).find(|o| {
+        let at = o.place.path().clone();
+        at == path || real.is_some() && fs::canonicalize(at).ok() == real
+    })
+}
+fn opened_at<T>(path: &Path, f: impl FnOnce(&Opened) -> Option<T>) -> Option<T> {
+    let mut all = lock_opened();
+    all.retain(|o| o.origin.strong_count() > 0);
+    find_opened(&all, path).and_then(f)
+}
+/// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
+/// undone may still be among them.
+pub fn unsaved_files() -> Vec<PathBuf> {
+    let open: Vec<_> = lock_opened().iter().filter_map(|o| Some((o.origin.upgrade()?, o.place.path().clone()))).collect();
+    open.into_iter().filter(|(origin, _)| origin.unsaved().unwrap_or(true)).map(|(_, path)| path).collect()
+}
+/// The text of a file as it stands: with what is unsaved, when it is open somewhere.
+pub(crate) fn text_of(path: &Path) -> Result<String, String> {
+    if let Some(origin) = opened_at(path, |o| o.origin.upgrade()) {
+        return decode_snapshot(origin.text()?);
+    }
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let stamp = Stamp::of(path);
@@ -534,8 +594,12 @@ impl Document {
         Ok(Self {
             stamp,
             path: path.to_owned(),
-            place: Arc::new(Mutex::new(path.to_owned())),
-            shared: false,
+            place: Arc::new(Common {
+                path: Mutex::new(path.to_owned()),
+                shared: AtomicBool::new(false),
+                opened: engine.revision(),
+                saved: AtomicU64::new(engine.revision()),
+            }),
             saved: SavePoint::at(engine.revision()),
             engine,
             news: vec![],
@@ -543,23 +607,70 @@ impl Document {
             steps: Default::default(),
         })
     }
-    /// Another view of the same document: with a drawing, and a copy of the sheet, of its own. What is
-    /// changed, undone or saved in one is so in all of them, once they have caught up.
-    pub fn beside(&mut self) -> Result<Self, String> {
-        let _turn = self.turn()?;
-        let engine = self.engine.beside()?;
-        self.shared = true;
-        Ok(Self {
-            stamp: self.stamp,
-            path: self.path.clone(),
-            place: self.place.clone(),
-            shared: true,
-            saved: self.saved.clone(),
-            engine,
-            news: vec![],
-            displaced: vec![],
-            steps: self.steps.clone(),
-        })
+    /// Another view of the document when it is already open: with a drawing, and a copy of the sheet, of
+    /// its own. What is changed, undone or saved in one is so in all of them, once they have caught up.
+    /// A file that someone else wrote is read again, unless changes would be lost.
+    pub fn open_shared(path: &Path) -> Result<Self, String> {
+        loop {
+            let was = find_opened(&lock_opened(), path).map(|o| Arc::as_ptr(&o.place) as usize);
+            if let Some(view) = Self::view_of(path)? {
+                return Ok(view);
+            }
+            let doc = Self::open(path)?;
+            let mut all = lock_opened();
+            // Another thread may have opened it meanwhile.
+            if find_opened(&all, path).is_some_and(|o| Some(Arc::as_ptr(&o.place) as usize) != was) {
+                drop(all);
+                continue;
+            }
+            all.push(Opened { place: doc.place.clone(), origin: doc.engine.origin(), steps: doc.steps.beside(), stamp: doc.stamp });
+            return Ok(doc);
+        }
+    }
+    fn view_of(path: &Path) -> Result<Option<Self>, String> {
+        let Some((origin, place, steps, stamp)) = opened_at(path, |o| Some((o.origin.upgrade()?, o.place.clone(), o.steps.beside(), o.stamp))) else {
+            return Ok(None);
+        };
+        let _turn = agents::person();
+        place.shared.store(true, Ordering::Relaxed);
+        let engine = origin.view()?;
+        let revision = engine.revision();
+        let path = place.path().clone();
+        let mut doc = Self { path, saved: SavePoint::at(place.opened), place, engine, stamp, news: vec![], displaced: vec![], steps };
+        // The log tells what was done, and the steps know which revision was which step.
+        if revision != doc.place.opened {
+            let saved = doc.place.saved.load(Ordering::Relaxed);
+            let changes = doc.engine.since(doc.place.opened)?;
+            if changes.last().map(|c| c.revision) != Some(revision) {
+                doc.track_log(&changes, revision);
+            }
+            for c in changes {
+                doc.track_change(&c);
+                if c.revision == saved {
+                    doc.saved = SavePoint::at(saved);
+                }
+            }
+            if !doc.engine.has_redo() {
+                doc.steps.clear_redo();
+            }
+        }
+        if !doc.engine.unsaved()? {
+            doc.saved = SavePoint::at(revision);
+        }
+        Ok((doc.saved.dirty(revision) || !doc.written_elsewhere()).then_some(doc))
+    }
+    /// Whether its file was opened anew since, because someone else had written it.
+    pub fn superseded(&self) -> bool {
+        let path = self.place.path().clone();
+        opened_at(&path, |o| Some(!Arc::ptr_eq(&o.place, &self.place))).unwrap_or(false)
+    }
+    /// Changes when the document does, or is saved, in any of its views once they have caught up.
+    pub fn mark(&self) -> (u64, u64) {
+        (self.engine.revision(), self.place.saved.load(Ordering::Relaxed))
+    }
+    /// Whether no other view shows it.
+    pub fn alone(&self) -> bool {
+        self.engine.views() < 2
     }
     /// Whether it is a view of the same open document.
     pub fn same_as(&self, other: &Self) -> bool {
@@ -567,7 +678,7 @@ impl Document {
     }
     /// It may have been saved under another name in another view.
     fn follow_name(&mut self) {
-        let place = self.place.lock().unwrap_or_else(|e| e.into_inner());
+        let place = self.place.path();
         if *place != self.path {
             self.path = place.clone();
         }
@@ -760,11 +871,11 @@ impl Document {
     }
     /// Whether it can change other than here: agents may be editing it through the KiCad API, or it has more views.
     pub fn served(&self) -> bool {
-        self.shared || agents::attached(self.engine.handle())
+        self.place.shared.load(Ordering::Relaxed) || agents::attached(self.engine.handle())
     }
     /// Whether the file is no longer the one read or written here.
     pub fn written_elsewhere(&self) -> bool {
-        Stamp::of(&self.path) != self.saved_stamp()
+        Stamp::of(&self.place.path()) != self.saved_stamp()
     }
     fn saved_stamp(&self) -> Option<Stamp> {
         agents::saved_stamp(self.engine.handle()).or(self.stamp)
@@ -778,6 +889,7 @@ impl Document {
         if self.engine.views() < 2 {
             agents::withdraw(self.engine.handle());
         }
+        self.engine.give_up();
     }
     /// Claims made through the KiCad API, and the copies of those made here.
     pub fn claims(&self) -> Vec<agents::Claim> {
@@ -894,6 +1006,8 @@ impl Document {
         decode_snapshot(self.engine.render()?)
     }
     pub fn save(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        self.follow_name();
         self.save_as(&self.path.clone())
     }
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
@@ -917,7 +1031,8 @@ impl Document {
         agents::saved(self.engine.handle(), path, stamp);
         self.stamp = stamp;
         self.path = path.to_owned();
-        *self.place.lock().unwrap_or_else(|e| e.into_inner()) = path.to_owned();
+        *self.place.path() = path.to_owned();
+        self.place.saved.store(self.engine.revision(), Ordering::Relaxed);
         self.saved = SavePoint::at(self.engine.revision());
         Ok(())
     }

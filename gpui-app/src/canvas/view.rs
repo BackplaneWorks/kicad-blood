@@ -147,6 +147,10 @@ impl Viewport {
         self.cursor = None;
         true
     }
+    /// It shows a whole area, however large the canvas is.
+    pub fn is_fitted(&self) -> bool {
+        self.auto_fit.is_some()
+    }
     pub fn camera(&self) -> (XY, f64) {
         if let Some([x, y, r, b]) = self.auto_fit {
             let center = [(x + r) * 0.5, (y + b) * 0.5];

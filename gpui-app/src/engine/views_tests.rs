@@ -29,8 +29,8 @@ fn moved(doc: &mut Document, at: XY, by: XY) {
 #[ignore = "requires the real Blood library"]
 fn what_one_view_changes_all_views_have() {
     let file = sheet("edit");
-    let mut a = Document::open(&file).unwrap();
-    let mut b = a.beside().unwrap();
+    let mut a = Document::open_shared(&file).unwrap();
+    let mut b = Document::open_shared(&file).unwrap();
     assert!(a.same_as(&b));
     let was = left(&mut a);
     assert_eq!(was, left(&mut b));
@@ -63,27 +63,70 @@ fn what_one_view_changes_all_views_have() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+/// However many threads open it at once, by whatever name, it is open once.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_file_is_open_once() {
+    let file = sheet("once");
+    let odd = file.parent().unwrap().join(".").join("..").join(file.parent().unwrap().file_name().unwrap()).join("a.kicad_sch");
+    for _ in 0..20 {
+        let start = std::sync::Barrier::new(4);
+        let all: Vec<Document> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..4).map(|i| {
+                let (start, path) = (&start, if i % 2 == 0 { &file } else { &odd });
+                s.spawn(move || {
+                    start.wait();
+                    Document::open_shared(path).unwrap()
+                })
+            }).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(all.iter().all(|d| d.same_as(&all[0])));
+    }
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
 #[test]
 #[ignore = "requires the real Blood library"]
 fn a_document_stays_open_until_its_last_view_is_gone() {
     let file = sheet("close");
-    let mut a = Document::open(&file).unwrap();
-    let mut b = a.beside().unwrap();
+    let mut a = Document::open_shared(&file).unwrap();
+    let mut b = Document::open_shared(&file).unwrap();
     moved(&mut a, [51., 49.5], [0., 10.]);
+    // Given up, it counts no more, although it is freed later.
+    assert!(!b.alone());
     a.withdraw();
+    assert!(b.alone() && b.dirty());
     drop(a);
-    assert!(b.dirty());
+    assert!(b.alone() && b.dirty());
     moved(&mut b, [81., 49.5], [0., 10.]);
     let new = file.with_file_name("b.kicad_sch");
-    let mut c = b.beside().unwrap();
+    let mut c = Document::open_shared(&file).unwrap();
+    // It knows what was done before it was there.
+    assert!(c.dirty() && c.steps() == (true, false) && c.history().last() == b.history().last());
     b.save_as(&new).unwrap();
-    left(&mut c);
+    // Saved here before it has seen the new name, it still goes to the new file.
+    let was = std::fs::read(&file).unwrap();
+    c.save().unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), was);
     assert_eq!(c.path(), new);
+    assert!(!Document::open_shared(&file).unwrap().same_as(&c));
     assert!(!c.dirty());
     c.undo().unwrap();
     c.save().unwrap();
     left(&mut b);
     assert!(!b.dirty());
+
+    // Written by someone else, it is read again, but not while changes would be lost.
+    let text = std::fs::read_to_string(&new).unwrap();
+    moved(&mut c, [81., 49.5], [0., 10.]);
+    std::fs::write(&new, text.replace("\"two\"", "\"three\"")).unwrap();
+    let mut d = Document::open_shared(&new).unwrap();
+    assert!(d.same_as(&c) && d.dirty() && !c.superseded());
+    d.undo().unwrap();
+    assert!(!d.dirty() && d.steps() == (true, true));
+    let e = Document::open_shared(&new).unwrap();
+    assert!(!e.same_as(&c) && c.superseded() && !e.superseded());
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
@@ -92,8 +135,8 @@ fn a_document_stays_open_until_its_last_view_is_gone() {
 #[ignore = "requires the real Blood library"]
 fn a_refused_change_is_offered_nowhere() {
     let file = sheet("refused");
-    let mut a = Document::open(&file).unwrap();
-    let mut b = a.beside().unwrap();
+    let mut a = Document::open_shared(&file).unwrap();
+    let mut b = Document::open_shared(&file).unwrap();
     moved(&mut a, [51., 49.5], [0., 10.]);
     a.take_back().unwrap();
     left(&mut b);

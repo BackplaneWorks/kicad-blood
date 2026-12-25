@@ -191,6 +191,8 @@ icons! {
     SheetLeave = "sheet-leave",
     SheetPin = "sheet-pin",
     Simulate = "simulate",
+    SplitDown = "split-down",
+    SplitRight = "split-right",
     Stackup = "stackup",
     Stop = "stop",
     Success = "success",

@@ -12,6 +12,7 @@ pub mod pad_shapes;
 pub mod page_settings;
 pub mod pair;
 pub mod pane;
+pub mod split;
 pub mod project;
 pub mod rotation;
 pub mod schematic_dialogs;

@@ -156,6 +156,23 @@ pub enum Command {
     ViaPrevious,
     LayerNext,
     LayerPrevious,
+    /// The same document again in a new pane.
+    SplitRight,
+    SplitDown,
+    /// The schematic, the board or the 3D view in a new pane.
+    Beside(EditorMode),
+    ClosePane,
+    NextPane,
+    NextTab,
+    PreviousTab,
+    CloseTab,
+}
+impl Command {
+    /// These work on every page.
+    pub fn of_panes(self) -> bool {
+        use Command::*;
+        matches!(self, SplitRight | SplitDown | Beside(_) | ClosePane | NextPane | NextTab | PreviousTab | CloseTab)
+    }
 }
 
 /// `key` is GPUI's lower-case key name; `cmd` is Ctrl, or Command on a Mac.
@@ -275,6 +292,13 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "k") | (true, true, false, "p") => Palette,
         (true, false, false, "p") if matches!(kind, Pcb | Schematic) => Print,
         (true, false, false, "e") => Export,
+        (true, false, false, "\\") => SplitRight,
+        (true, true, false, "\\" | "|") | (true, _, false, "|") => SplitDown,
+        (true, true, false, "w") => ClosePane,
+        (true, false, false, "w") => CloseTab,
+        (false, false, false, "f6") => NextPane,
+        (true, false, false, "tab") => NextTab,
+        (true, true, false, "tab") => PreviousTab,
         _ => return None,
     })
 }

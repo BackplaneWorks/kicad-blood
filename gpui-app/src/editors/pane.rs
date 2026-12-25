@@ -86,6 +86,10 @@ mod origins;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
+#[path = "pane/live_probe.rs"]
+pub mod live_probe;
+#[path = "pane/tabs.rs"]
+pub mod tabs;
 mod replace;
 mod page_settings;
 #[path = "pane/plan.rs"]
@@ -431,7 +435,7 @@ impl Sheet {
     /// The part of opening that runs off the UI thread.
     /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
     fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
-        let mut doc = Document::open(path)?;
+        let mut doc = Document::open_shared(path)?;
         let scene = doc.scene()?;
         let layers = doc.layers()?;
         // The missing connections take as long as the picture, so both are worked out at once.
@@ -963,6 +967,20 @@ const TREE_WIDTH: f32 = INSPECTOR_WIDTH + 216.;
 
 pub struct KicadBloodPane {
     options: Options,
+    me: WeakEntity<KicadBloodPane>,
+    /// The panes beside this one, and the main one's own picture while there are any.
+    group: Rc<super::split::Group>,
+    own: Option<Entity<super::split::Own>>,
+    tabs: tabs::Tabs,
+    wanted: Option<tabs::Wanted>,
+    /// A file that a view of another kind asked for: who, whether beside it, and the pane that has it.
+    asked: Option<(EntityId, PathBuf, bool, Option<EntityId>)>,
+    /// The state of the open files that the other panes know of.
+    told: Vec<(PathBuf, (u64, u64))>,
+    seen_tree: u64,
+    hover: Option<u64>,
+    /// What the other panes light up.
+    probed: (tabs::Shown, Option<u64>),
     focus: FocusHandle,
     theme: Theme,
     ui: UiState,
@@ -1240,7 +1258,25 @@ impl KicadBloodPane {
             }
         })
         .detach();
+        cx.on_focus_in(&focus, window, |this, _, cx| {
+            let (group, me) = (this.group.clone(), this.me.entity_id());
+            if group.active.replace(me) != me {
+                App::notify(cx, group.main.entity_id());
+            }
+        })
+        .detach();
+        let me = cx.weak_entity();
         let mut pane = Self {
+            group: super::split::Group::new(me.clone()),
+            me,
+            own: None,
+            tabs: Default::default(),
+            wanted: None,
+            asked: None,
+            told: vec![],
+            seen_tree: 0,
+            hover: None,
+            probed: Default::default(),
             focus,
             theme: Theme::default(),
             ui: UiState::default(),
@@ -1308,7 +1344,13 @@ impl KicadBloodPane {
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
         pane.report("window", pane.elapsed());
-        if let Some(early) = early {
+        if let Some(early) = early.as_ref().filter(|e| super::split::for_guest(&e.path)) {
+            // Beside the page with all the files of the project.
+            let path = early.path.clone();
+            pane.ui.apply_local(&UiAction::SwitchMode(EditorMode::Project));
+            pane.project.update(cx, |p, cx| p.load(path.clone(), cx));
+            pane.asked = Some((pane.id(), path, true, None));
+        } else if let Some(early) = early {
             pane.launching = true;
             pane.receive(early, None, cx);
         }
@@ -1322,22 +1364,46 @@ impl KicadBloodPane {
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
-    /// Documents with unsaved changes.
-    pub fn unsaved(&mut self, cx: &App) -> Vec<PathBuf> {
+    /// Documents with unsaved changes, in all panes.
+    pub fn unsaved(&mut self, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        let mut all = self.unsaved_here(cx);
+        for pane in self.other_panes() {
+            all.extend(pane.update(cx, |p, cx| p.unsaved_here(cx)));
+        }
+        all.extend(self.group.guests().iter().filter(|g| g.unsaved(cx)).map(|g| g.path(cx)));
+        let mut seen = HashSet::new();
+        all.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
+        all
+    }
+    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.save_here(cx)?;
+        for pane in self.other_panes() {
+            pane.update(cx, |p, cx| p.save_here(cx))?;
+        }
+        self.group.guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
+    }
+    fn unsaved_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let sheets = self
             .sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
-            .filter_map(|s| s.doc.dirty().then(|| s.doc.path().to_owned()));
+            .filter_map(|s| {
+                // It may have been saved in another pane.
+                let _ = s.doc.turn();
+                s.doc.dirty().then(|| s.doc.path().to_owned())
+            });
         let libraries = self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone());
         sheets.chain(libraries).collect()
     }
-    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.make_sheets()?;
         self.sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
-            .try_for_each(|s| if s.doc.dirty() { s.doc.save() } else { Ok(()) })?;
+            .try_for_each(|s| {
+                let _ = s.doc.turn();
+                if s.doc.dirty() { s.doc.save() } else { Ok(()) }
+            })?;
         for library in self.libraries.values() {
             library.update(cx, |l, cx| {
                 if !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) }
@@ -1376,7 +1442,7 @@ impl KicadBloodPane {
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
     fn unsaved_in(&mut self, mode: EditorMode, cx: &App) -> bool {
-        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty())
+        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty())
             || self.libraries.get(&mode).is_some_and(|l| l.read(cx).dirty())
     }
 
@@ -1417,6 +1483,10 @@ impl KicadBloodPane {
             .get(&EditorMode::Schematic)
             .is_some_and(|s| s.doc.path() == path)
         {
+            // Written by someone else: it is read again when nothing is lost by it.
+            if self.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| s.doc.written_elsewhere() && !s.doc.dirty()) {
+                return false;
+            }
             self.hierarchy.sync_open_file(path);
             return true;
         }
@@ -1466,6 +1536,7 @@ impl KicadBloodPane {
         } else {
             self.hierarchy.sync_open_file(path);
         }
+        self.follow_tab();
         Ok(())
     }
 
@@ -1474,6 +1545,19 @@ impl KicadBloodPane {
         if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path) {
             self.message = None;
             self.enter(EditorMode::Schematic, cx);
+            if let Some(reply) = reply {
+                reply.reply_ok(json!({ "path": path }));
+            }
+            return cx.notify();
+        }
+        if super::split::for_guest(&path) {
+            self.asked = Some((self.id(), path, true, None));
+            return cx.notify();
+        }
+        // The board that is open here already is only read again when someone else wrote it.
+        let same = |s: &mut Sheet| is_file(s.doc.path(), &path) && (s.doc.dirty() || !s.doc.written_elsewhere());
+        if editor_for(&path) == Ok(EditorMode::Pcb) && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(same) {
+            self.enter(EditorMode::Pcb, cx);
             if let Some(reply) = reply {
                 reply.reply_ok(json!({ "path": path }));
             }
@@ -1550,7 +1634,7 @@ impl KicadBloodPane {
                                 this.sheets.insert(mode, Sheet::new(*loaded));
                             } else {
                                 // An agent may have worked on it while the new one was being read.
-                                if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()) {
+                                if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty()) {
                                     errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
                                     continue;
                                 }
@@ -1600,6 +1684,7 @@ impl KicadBloodPane {
                 }
                 if let Some(mode) = last {
                     this.enter(mode, cx);
+                    this.as_wanted(cx);
                     if this.sheets.contains_key(&mode) {
                         this.opening = Some((asked, read_ms, std::mem::take(&mut this.launching)));
                     }
@@ -1647,6 +1732,7 @@ impl KicadBloodPane {
             }
         }
         self.ui.apply_local(&UiAction::SwitchMode(mode));
+        self.follow_tab();
         if let Some(kind) = check_kind(mode) {
             self.ui.show_check(kind);
         }
@@ -2702,6 +2788,8 @@ impl KicadBloodPane {
     }
     fn save_as(&mut self, mode: EditorMode, path: PathBuf) -> Result<(), String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        // By the name it has now, which another view may have changed.
+        let _turn = sheet.doc.turn()?;
         let path = sheet.doc.path().parent().unwrap_or(Path::new(".")).join(path);
         if path.exists() && path != sheet.doc.path() {
             return Err(format!("{} exists; choose another name", path.display()));
@@ -2859,7 +2947,7 @@ impl KicadBloodPane {
             return self.dismiss_review(cx);
         }
         match command {
-            Some(command) if drawing || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
+            Some(command) if drawing || command.of_panes() || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
             _ => cx.propagate(),
         }
     }
@@ -3017,6 +3105,18 @@ impl KicadBloodPane {
             GridNext => self.ui.status_bar.cycle_grid(),
             GridPrevious => self.ui.status_bar.step_grid(false),
             Page(mode) => self.enter(mode, cx),
+            SplitRight | SplitDown => self.show_beside(tabs::Beside::Same, command == SplitDown, window, cx)?,
+            Beside(mode) => self.show_beside(tabs::Beside::Partner(mode), false, window, cx)?,
+            ClosePane => {
+                let id = self.id();
+                self.close_leaf(id, window, cx);
+            }
+            NextPane => self.next_pane(window, cx),
+            NextTab | PreviousTab => self.step_tab(command == PreviousTab, cx),
+            CloseTab => {
+                let at = self.tab_at();
+                self.close_tab(at, window, cx);
+            }
             Undo => self.history(false)?,
             Redo => self.history(true)?,
             Save => self.save()?,
@@ -3672,6 +3772,7 @@ impl KicadBloodPane {
                 }
             }
         }
+        self.see_hover(raw, e.pressed_button.is_none());
         self.sync();
         cx.notify();
     }
@@ -3798,12 +3899,22 @@ impl KicadBloodPane {
         self.expire_later(cx);
         self.update_3d(cx);
         cx.notify();
+        // Agents may have changed what another pane shows.
+        let peers = self.other_panes();
+        cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
-    fn handle(&mut self, request: IpcEnvelope, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
             return self.review_request(cmd, params.clone(), request, cx);
+        }
+        // A document that only another pane has open.
+        if let Some(name) = request.document.as_deref()
+            && self.target(Some(name), false).is_err()
+            && let Some(pane) = self.other_panes().into_iter().find(|p| p.read(cx).target(Some(name), false).is_ok())
+        {
+            return window.defer(cx, move |window, cx| pane.update(cx, |p, cx| p.handle(request, window, cx)));
         }
         let result = match request.command.clone() {
             IpcCommand::Open { path } => return self.open(path, Some(request), cx),
@@ -4338,6 +4449,16 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
         "view.3d" => Command::Page(EditorMode::Viewer3D),
+        "view.split_right" => Command::SplitRight,
+        "view.split_down" => Command::SplitDown,
+        "view.schematic_beside" => Command::Beside(EditorMode::Schematic),
+        "view.board_beside" => Command::Beside(EditorMode::Pcb),
+        "view.3d_beside" => Command::Beside(EditorMode::Viewer3D),
+        "view.close_pane" => Command::ClosePane,
+        "view.next_pane" => Command::NextPane,
+        "view.next_tab" => Command::NextTab,
+        "view.previous_tab" => Command::PreviousTab,
+        "view.close_tab" => Command::CloseTab,
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
         "view.plan" => return Some(Act(UiAction::TogglePanel(ui::PanelId::Plan))),
         "view.plan_view" => Command::PlanView,
@@ -4544,6 +4665,13 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
 
 impl Render for KicadBloodPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draw_group(window, cx)
+    }
+}
+impl KicadBloodPane {
+    /// This pane without those beside it.
+    pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.keep_up(cx);
         if !self.painted {
             self.painted = true;
             let weak = cx.weak_entity();
@@ -4591,7 +4719,9 @@ impl Render for KicadBloodPane {
             }
         }
         self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
-        self.ui.status_bar.ipc = match self.ipc.socket_path() {
+        // The main pane answers for all.
+        let answers = if self.group.main.entity_id() == self.id() { None } else { self.group.main.upgrade() };
+        self.ui.status_bar.ipc = match answers.as_ref().map_or(&self.ipc, |p| &p.read(cx).ipc).socket_path() {
             Some(p) => ui::status_bar::IpcStatus::Listening {
                 socket: p.display().to_string(),
                 tx_count: self.ipc.tx_count(),
@@ -4602,6 +4732,8 @@ impl Render for KicadBloodPane {
         let cb: UiCallback = Rc::new(move |action, window, cx| {
             let _ = weak.update(cx, |this, cx| this.act(action, window, cx));
         });
+        let tab_row = self.tab_row(cx);
+        let tab_row_hidden = self.tab_count() == 0 && !self.group.is_split();
         let theme = &self.theme;
         let mode = self.mode();
         let strip = |text: String, color: Rgba| {
@@ -4796,7 +4928,8 @@ impl Render for KicadBloodPane {
         // Compact panels float above the drawing without changing its camera.
         let width = self.pane_width.get();
         let dock_tree = width >= TREE_WIDTH;
-        let dock_inspector = width >= INSPECTOR_WIDTH;
+        // Panes beside each other leave the room to their drawings.
+        let dock_inspector = width >= INSPECTOR_WIDTH + if self.group.is_split() { 200. } else { 0. };
         let schematic = mode == EditorMode::Schematic;
         if dock_tree || !schematic {
             self.compact_tree = false;
@@ -4867,6 +5000,14 @@ impl Render for KicadBloodPane {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                let [x, y] = [e.position.x, e.position.y].map(|p| f32::from(p) as f64);
+                let inside = this.canvas_frame.get().is_some_and(|[l, t, w, h]| x >= l && y >= t && x < l + w && y < t + h);
+                if !inside && this.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .when(!tab_row_hidden, |d| d.child(tab_row))
             .child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width))
             .when(mode == EditorMode::Schematic, |d| {
                 d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
@@ -5015,7 +5156,7 @@ impl KicadBloodPane {
     fn handle_hierarchy_action(
         &mut self,
         action: HierarchyAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !matches!(action, HierarchyAction::ToggleSidebar) {
@@ -5031,6 +5172,12 @@ impl KicadBloodPane {
                 } else {
                     self.message = Some(format!("Sheet file not found: {}", file.display()));
                 }
+            }
+            HierarchyAction::OpenBeside { instance_path, file } => {
+                let made = self.make_sheet(&file);
+                self.say(made);
+                let shown = self.show_beside(tabs::Beside::File(file, Some(instance_path)), false, window, cx);
+                self.say(shown);
             }
             HierarchyAction::EditPage { instance_path } => {
                 let asked = self.ask_page(Some(instance_path));
@@ -5207,6 +5354,11 @@ impl KicadBloodPane {
         self.project.update(cx, |p, cx| p.set_theme(theme, cx));
         for library in self.libraries.values() {
             library.update(cx, |l, cx| l.set_theme(theme, cx));
+        }
+        if self.group.main.entity_id() == self.id() {
+            self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_theme(theme, cx))));
         }
         cx.notify();
     }

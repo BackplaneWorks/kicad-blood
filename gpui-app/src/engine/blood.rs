@@ -277,7 +277,7 @@ struct Doc {
     looks: look::Looks,
     legacy_dots: Option<bool>,
     /// Closes the handle after the last view of it. A reader has none.
-    open: Option<std::sync::Arc<Open>>,
+    open: Option<Shown>,
     locked: HashMap<u64, bool>,
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
@@ -335,6 +335,45 @@ struct Doc {
 /// An open document, for as long as anything shows it.
 struct Open {
     h: u64,
+    project: String,
+    folder: PathBuf,
+    views: std::sync::atomic::AtomicUsize,
+    /// As they were when it was opened, for further views.
+    kept: std::sync::Mutex<(via_stacks::Stacks, board_text::Fonts)>,
+}
+/// One view of it. Freeing a view takes a while, so it counts no longer once it was given up.
+struct Shown {
+    open: std::sync::Arc<Open>,
+    given_up: bool,
+}
+impl Shown {
+    fn give_up(&mut self) {
+        if !std::mem::replace(&mut self.given_up, true) {
+            self.open.views.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.give_up();
+    }
+}
+impl Origin for Open {
+    fn view(self: std::sync::Arc<Self>) -> R<Box<dyn Session + Send>> {
+        let mut doc = Doc::default();
+        doc.h = self.h;
+        doc.show(self)?;
+        Ok(Box::new(doc))
+    }
+    fn unsaved(&self) -> R<bool> {
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        Ok(info.dirty != 0)
+    }
+    fn text(&self) -> R<Vec<u8>> {
+        let _turn = agents::person();
+        read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })
+    }
 }
 impl Drop for Open {
     fn drop(&mut self) {
@@ -446,25 +485,32 @@ fn open_doc(path: &Path) -> R<Doc> {
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
-    doc.open = Some(std::sync::Arc::new(Open { h }));
     status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
-    doc.project = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    doc.folder = path.parent().unwrap_or(Path::new("")).to_owned();
-    if routable {
-        doc.stacks = via_stacks::Stacks::of_file(path);
-        doc.fonts = board_text::Fonts::of_board(path);
-    }
-    doc.refresh()?;
-    doc.fonts.none = false;
+    doc.show(std::sync::Arc::new(Open {
+        h,
+        views: Default::default(),
+        project: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        folder: path.parent().unwrap_or(Path::new("")).to_owned(),
+        kept: std::sync::Mutex::new(if routable { (via_stacks::Stacks::of_file(path), board_text::Fonts::of_board(path)) } else { Default::default() }),
+    }))?;
     agents::offer(h, path, stamp);
     Ok(doc)
 }
 
 impl Doc {
+    fn show(&mut self, open: std::sync::Arc<Open>) -> R<()> {
+        self.project = open.project.clone();
+        self.folder = open.folder.clone();
+        {
+            let kept = open.kept.lock().unwrap_or_else(|e| e.into_inner());
+            (self.stacks, self.fonts) = (kept.0.beside(), kept.1.clone());
+        }
+        open.views.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.open = Some(Shown { open, given_up: false });
+        self.refresh()?;
+        self.fonts.none = false;
+        Ok(())
+    }
     fn text_at(&self, off: u32, len: u32) -> R<&str> {
         std::str::from_utf8(slice(&self.strings, off, len)?).map_err(|e| e.to_string())
     }
@@ -1671,20 +1717,17 @@ impl Session for Doc {
         }
         Ok(changes)
     }
-    fn beside(&self) -> R<Box<dyn Session + Send>> {
-        let mut doc = Doc::default();
-        doc.h = self.h;
-        doc.open = Some(self.open.clone().ok_or("A reader has no views")?);
-        doc.project = self.project.clone();
-        doc.folder = self.folder.clone();
-        doc.stacks = self.stacks.beside();
-        doc.fonts = self.fonts.clone();
-        doc.stable = self.stable.clone();
-        doc.refresh()?;
-        Ok(Box::new(doc))
+    fn origin(&self) -> std::sync::Weak<dyn Origin> {
+        let origin: Option<std::sync::Arc<dyn Origin>> = self.open.as_ref().map(|o| o.open.clone() as _);
+        origin.as_ref().map_or(std::sync::Weak::<Open>::new(), std::sync::Arc::downgrade)
     }
     fn views(&self) -> usize {
-        self.open.as_ref().map_or(0, std::sync::Arc::strong_count)
+        self.open.as_ref().map_or(0, |o| o.open.views.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn give_up(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.give_up();
+        }
     }
     fn reader(&self) -> Reader {
         let mut doc = Doc::default();

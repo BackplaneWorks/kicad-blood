@@ -476,7 +476,7 @@ impl KicadBloodPane {
             let mut other = None;
             let doc = match self.open_schematics().find(|s| is_file(file, s.doc.path())) {
                 Some(sheet) => &mut sheet.doc,
-                None => other.insert(Document::open(file)?),
+                None => other.insert(Document::open_shared(file)?),
             };
             let shown = doc.shown_copy();
             let mut all: HashMap<String, Vec<String>> = HashMap::new();
