@@ -39,7 +39,6 @@ priv fn push_xml_esc(mut out: std.bytes.Bytes, s: str) {
         else if c == '<' { out.push_str("&lt;") }
         else if c == '>' { out.push_str("&gt;") }
         else if c == '"' { out.push_str("&quot;") }
-        else if c == '\'' { out.push_str("&apos;") }
         else if c == 10 { out.push_str("&#xA;") }
         else if c == 9 { out.push_str("&#x9;") }
         else if c == 13 { out.push_str("&#xD;") }
@@ -430,6 +429,28 @@ priv fn one_outline(move loops: Vec<Vec<kicad_cli.model.Pt>>, board: kicad_cli.m
         for l in board.gr_circles { if l.layer == "Edge.Cuts" { own = true } }
         for l in board.gr_polys { if l.layer == "Edge.Cuts" { own = true } }
         if !own { return [] }
+    }
+    move out
+}
+
+/// A profile as KiCad's clipper leaves it: the same corners, starting after the topmost ones.
+priv fn settled_profile(move loops: Vec<Vec<kicad_cli.model.Pt>>) -> Vec<Vec<kicad_cli.model.Pt>> {
+    if loops.is_empty() { return loops }
+    let whole = kicad_plot.PolySet.new()
+    let rings: Vec<Vec<kicad_plot.P>> = []
+    for l in loops {
+        let ring: Vec<kicad_plot.P> = []
+        for p in l { if ring.is_empty() || ring[ring.len() - 1].x != p.x || ring[ring.len() - 1].y != -p.y { ring.push(kicad_plot.P { x: p.x, y: -p.y }) } }
+        rings.push(move ring)
+    }
+    whole.polys.push(move rings)
+    whole = whole.simplified()
+    if whole.polys.is_empty() { return loops }
+    let out: Vec<Vec<kicad_cli.model.Pt>> = []
+    for l in whole.polys[0] {
+        let ring: Vec<kicad_cli.model.Pt> = []
+        for p in l { ring.push(kicad_cli.model.Pt { x: p.x, y: -p.y }) }
+        out.push(move ring)
     }
     move out
 }
@@ -903,34 +924,40 @@ priv fn split_masked(
     }
 }
 
-priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions) -> str {
-    let w = std.num.max(diam_nm, 2)
-    let key = "UC_$w"
+/// What tells one drawn shape from another in the dictionary: KiCad goes by where it lies too, not by its layer.
+priv fn shape_key(kind: str, width: i64, fill: bool, hatch: bool, style: str, round: i64, x1: i64, y1: i64, x2: i64, y2: i64) -> str {
+    let filled: i64 = if hatch { 2 } else if fill { 1 } else { 0 }
+    let ends = if x1 > x2 || y1 > y2 { "$x2 $y2 $x1 $y1" } else { "$x1 $y1 $x2 $y2" }
+    "$kind $width $filled $style $round $ends"
+}
+
+/// The ring a hole or via pad is written as, drawn about `at`.
+priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions, at: kicad_cli.model.Pt = kicad_cli.model.Pt { x: 0, y: 0 }) -> str {
+    let reach = std.num.max((diam_nm + 1) / 2, 0)
+    let w = std.num.max(reach, 1) * 2
+    let key = "${shape_key("c", 100000, false, false, "", w / 2, at.x, at.y, at.x + reach, at.y)} ${at.x} ${at.y}"
     let body = "<UserSpecial><Circle diameter=\"${fmt_length(w, prec)}\"><LineDesc lineWidth=\"${fmt_length(100000, prec)}\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle></UserSpecial>"
     intern_usr(mut d, "UCIRCLE", key, body)
 }
 
-priv fn intern_pad_std_prim(mut d: Dicts, shape: str, sx: i64, sy: i64, radius: i64, prec: Dimensions) -> str {
+priv fn intern_pad_std_prim(mut d: Dicts, key: str, shape: str, sx: i64, sy: i64, radius: i64, prec: Dimensions) -> str {
+    if d.std_map.lookup(key) is .Some(id) { return id }
     let w = std.num.max(sx, 0)
     let h = std.num.max(sy, 0)
     if shape == "circle" {
-        let key = "C_$w"
         let body = "<Circle diameter=\"${fmt_length(w, prec)}\"/>"
         return intern_std(mut d, "CIRCLE", key, body)
     }
     if shape == "oval" {
-        let key = "O_${w}_$h"
         let body = "<Oval width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\"/>"
         return intern_std(mut d, "OVAL", key, body)
     }
     if shape == "roundrect" {
         let mn = std.num.min(w, h)
         let safe_r = std.num.min(radius, mn / 2)
-        let key = "RR_${w}_${h}_$safe_r"
         let body = "<RectRound width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\" radius=\"${fmt_length(safe_r, prec)}\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"/>"
-        return intern_std(mut d, "ROUNDRECT", key, body)
+        return intern_std(mut d, if key.contains(";rect ") { "RECT" } else { "ROUNDRECT" }, key, body)
     }
-    let key = "R_${w}_$h"
     let body = "<RectCenter width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\"/>"
     intern_std(mut d, "RECT", key, body)
 }
@@ -980,8 +1007,8 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
     let w = abs_i64(r.x2 - r.x1)
     let h = abs_i64(r.y2 - r.y1)
     if w <= 0 || h <= 0 { return }
-    let mx = (r.x1 + r.x2) / 2
-    let my = (r.y1 + r.y2) / 2
+    let mx = r.x1 + round_i64((r.x2 - r.x1).to_f64() / 2.0)
+    let my = r.y1 + round_i64((r.y2 - r.y1).to_f64() / 2.0)
     let b = std.bytes.Bytes.new()
     if (r.fill || r.hatch) && r.width_nm > 0 {
         // A filled rectangle's stroke rounds its corners.
@@ -1013,7 +1040,7 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
         }
     }
     let body = styled(b, r.style)
-    let uid = intern_usr(mut d, "URECT", body, body)
+    let uid = intern_usr(mut d, "URECT", shape_key("r", drawn_width(r.width_nm), r.fill, r.hatch, r.style, r.radius_nm, r.x1, r.y1, r.x2, r.y2), body)
     emit_gr_set_open(mut out, fp_ref, d.include_refdes)
     out.push_str("<Location x=\""); push_length(mut out, mx, prec)
     out.push_str("\" y=\""); push_length(mut out, -my, prec)
@@ -1039,7 +1066,8 @@ priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c:
         b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle></UserSpecial>")
     }
     let body = styled(b, c.style)
-    let uid = intern_usr(mut d, "UCIRCLE", body, body)
+    let key = "${shape_key("c", drawn_width(c.width_nm), c.fill, c.hatch, c.style, round_i64(rad), c.cx, c.cy, c.ex, c.ey)} ${c.cx} ${c.cy}"
+    let uid = intern_usr(mut d, "UCIRCLE", key, body)
     emit_gr_set_open(mut out, fp_ref, d.include_refdes)
     out.push_str("<Location x=\""); push_length(mut out, c.cx, prec)
     out.push_str("\" y=\""); push_length(mut out, -c.cy, prec)
@@ -1129,9 +1157,9 @@ pub fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
             let segs: Vec<Seg2> = []
             sample_arc_kicad(mut segs, prev.x, -prev.y, mid.x, -mid.y, cur.x, -cur.y, 1000)
             for s in segs {
-                out.push(kicad_cli.model.Pt { x: s.x2, y: -s.y2 })
+                if out.is_empty() || out[out.len() - 1].x != s.x2 || out[out.len() - 1].y != -s.y2 { out.push(kicad_cli.model.Pt { x: s.x2, y: -s.y2 }) }
             }
-        } else {
+        } else if out.is_empty() || out[out.len() - 1].x != cur.x || out[out.len() - 1].y != cur.y {
             out.push(cur)
         }
     }
@@ -1153,9 +1181,18 @@ priv fn push_poly_steps(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], pre
     push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
 }
 
+priv fn poly_key(p: kicad_cli.model.GrPoly, pts: [kicad_cli.model.Pt], width: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(shape_key("p", width, p.fill, p.hatch, p.style, 0, 0, 0, 0, 0))
+    for q in pts { out.push_str(" ${q.x} ${q.y}") }
+    out.to_str() ?? ""
+}
+
 priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: Dimensions) {
     if p.pts.len() < 3 { return }
     let pts = expand_poly_pts(p)
+    // One that comes back to its first corner has it twice.
+    if p.arcs.is_empty() && pts.len() > 3 && p.pts[0].x == p.pts[p.pts.len() - 1].x && p.pts[0].y == p.pts[p.pts.len() - 1].y { pts.push(p.pts[0].clone()) }
     let b = std.bytes.Bytes.new()
     b.push_str("<UserSpecial><Contour>")
     push_polygon_xml_styled(mut b, pts, if p.fill || p.hatch { p.width_nm } else { drawn_width(p.width_nm) }, p.fill || p.hatch, prec, true)
@@ -1167,7 +1204,7 @@ priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: k
     }
     b.push_str("</UserSpecial>")
     let body = styled(b, p.style)
-    let uid = intern_usr(mut d, "UPOLY", body, body)
+    let uid = intern_usr(mut d, "UPOLY", poly_key(p, pts, drawn_width(p.width_nm)), body)
     emit_gr_set_open(mut out, fp_ref, d.include_refdes)
     out.push_str("<Location x=\"0.0\" y=\"0.0\"/><UserPrimitiveRef id=\"")
     out.push_str(uid); out.push_str("\"/></Features></Set>\n")
@@ -1242,13 +1279,13 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
             body.push_str("<LineDescRef id=\""); body.push_str(lid); body.push_str("\"/></Outline>")
         }
     } else {
-        let lid = intern_line_desc(mut d, t.thickness_nm, prec)
         let at = kicad_scene.Pt { x: t.x, y: t.y }
         let style = kicad_scene.TextStyle {
             width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
             angle: t.angle_mdeg * 1000, spacing: 1000000, flags: t.flags,
         }
         let strokes = ipc_strokes(kicad_scene.stroke_text(kicad_cli.model.strokable(drawn), at, style))
+        let lid = if strokes.runs.is_empty() { "" } else { intern_line_desc(mut d, t.thickness_nm, prec) }
         for run in strokes.runs {
             let start = run.first.to_u64()
             let cnt = run.count.to_u64()
@@ -1315,7 +1352,7 @@ priv fn push_border(mut out: std.bytes.Bytes, mut d: Dicts, t: kicad_cli.model.G
     }
     b.push_str("</UserSpecial>")
     let body = (b.to_str() ?? "").replace("lineEnd=\"ROUND\"", "lineEnd=\"ROUND\"${line_property(t.border_style)}")
-    let uid = intern_usr(mut d, "URECT", body, body)
+    let uid = intern_usr(mut d, "URECT", "$mx $my ${q[0].x} ${q[0].y} $body", body)
     out.push_str("<Location x=\""); push_length(mut out, mx, prec)
     out.push_str("\" y=\""); push_length(mut out, -my, prec)
     out.push_str("\"/><UserPrimitiveRef id=\""); out.push_str(uid); out.push_str("\"/>")
@@ -1521,13 +1558,59 @@ priv fn trapezoid(pad: kicad_cli.model.Pad) -> Vec<kicad_cli.model.Pt> {
      kicad_cli.model.Pt { x: x - b, y: -y + a }, kicad_cli.model.Pt { x: -x + b, y: -y - a }]
 }
 
-priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, prec: Dimensions) -> (bool, str) {
+/// What KiCad tells one pad's shape from another's by. A drawn one's outline is taken as it lies, so its turn counts.
+priv fn pad_key(d: Dicts, whole: kicad_cli.model.Pad, turn: i64, over: bool = false) -> str {
+    let out = "${whole.kind}"
+    let at: Vec<str> = []
+    for l in whole.lands { at.push(l.layer.clone()) }
+    if at.is_empty() { at.push("F.Cu") }
+    for lay in at {
+        let p = if whole.lands.is_empty() { whole.clone() } else { kicad_cli.model.pad_on(whole, lay) }
+        let cut = kicad_cli.model.has_cuts(p)
+        out = "$out;${if cut { "chamfered" } else { p.shape.clone() }} ${p.sx} ${p.sy} ${p.offset_x} ${p.offset_y}"
+        if cut {
+            out = "$out ${p.chamfer_ppb}"
+            for c in ["top_left", "top_right", "bottom_left", "bottom_right"] { if p.chamfers.contains(c) { out = "$out $c" } }
+        } else if p.shape == "roundrect" { out = "$out ${kicad_cli.model.land_radius(p, kicad_cli.model.Pt { x: 0, y: 0 })}" }
+        else if p.shape == "trapezoid" { out = "$out ${p.delta_x} ${p.delta_y}" }
+        else if p.shape == "custom" {
+            out = "$out @${norm_deg_mdeg(turn)}"
+            for path in custom_pad_paths(p, 0) { for q in path { out = "$out ${q.x},${q.y}" } }
+        }
+    }
+    if whole.kind.ends_with("thru_hole") {
+        out = "$out;${whole.drill_nm} ${if whole.drill_y_nm > 0 { whole.drill_y_nm } else { whole.drill_nm }} ${whole.drill_oval} "
+        let none = bare_hole(whole)
+        for lay in d.copper { if pad_on_layer(whole, lay) { out = "$out${if none || whole.bare.contains(lay) { "0" } else { "1" }}" } }
+        for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen"] { if pad_on_layer(whole, lay) { out = "${out}1" } }
+        // Turning a part over leaves its pads only the copper layers the board has.
+        if over { out = "$out over" }
+    }
+    out
+}
+
+/// A pad's key on one of its layers.
+priv fn pad_layer_key(d: Dicts, whole: kicad_cli.model.Pad, turn: i64, lay: str, extra: kicad_cli.model.Pt, over: bool = false) -> str {
+    let own = if kicad_cli.model.land_at(whole.lands, lay) is .Some(i) { whole.lands[i].layer.clone() } else { "F.Cu" }
+    "${pad_key(d, whole, turn, over)}|$own ${extra.x} ${extra.y}"
+}
+
+/// The key of the round pad KiCad writes for a via.
+priv fn via_pad_key(d: Dicts, size: i64, drill: i64) -> str {
+    let out = "thru_hole;circle $size $size 0 0;$drill $drill false "
+    for _ in d.copper { out = "${out}1" }
+    "${out}11|F.Cu 0 0"
+}
+
+priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, turn: i64, prec: Dimensions, over: bool = false) -> (bool, str) {
     let pad = if whole.lands.is_empty() { whole.clone() } else { kicad_cli.model.pad_on(whole, lay) }
     if (bare_hole(pad) || pad.bare.contains(lay)) && lay.ends_with(".Cu") {
         let diam = round_drill(pad)
-        return (true, intern_hollow_circle(mut d, diam, prec))
+        return (true, intern_hollow_circle(mut d, diam / 2 * 2, prec, kicad_cli.model.Pt { x: pad.offset_x, y: pad.offset_y }))
     }
     let extra = kicad_cli.model.land_margin(pad, lay)
+    let key = pad_layer_key(d, whole, turn, lay, extra, over)
+    if d.std_map.lookup(key) is .Some(id) { return (false, id) }
     if pad.shape == "custom" {
         let paths = custom_pad_paths(pad, extra.x)
         if !paths.is_empty() {
@@ -1538,14 +1621,14 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, p
             push_polygon_xml(mut b, outer_pts, prec, true)
             b.push_str("</Contour>")
             let body = b.to_str() ?? ""
-            return (true, intern_usr(mut d, "UPOLY", body, body))
+            return (false, intern_std(mut d, "CUSTOM", key, body))
         }
     }
     if pad.shape == "trapezoid" {
         let ring = trapezoid(pad)
         if extra.x != 0 {
             let wide = grown([to_poly_ring(ring)], extra.x)
-            if wide.is_empty() { return (false, intern_std(mut d, "TRAPEZOID", "", "")) } else {
+            if wide.is_empty() { return (false, intern_std(mut d, "TRAPEZOID", key, "")) } else {
                 let pts: Vec<kicad_cli.model.Pt> = []
                 for p in wide[0] { pts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
                 ring = simplify_contour(move pts, 0.0)
@@ -1554,7 +1637,7 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, p
         let b = std.bytes.Bytes.new()
         b.push_str("<Contour>"); push_polygon_xml(mut b, ring, prec, true); b.push_str("</Contour>")
         let body = b.to_str() ?? ""
-        return (false, intern_std(mut d, "TRAPEZOID", body, body))
+        return (false, intern_std(mut d, "TRAPEZOID", key, body))
     }
     let sx = std.num.max(pad.sx + extra.x * 2, 0)
     let sy = std.num.max(pad.sy + extra.y * 2, 0)
@@ -1573,22 +1656,22 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, p
                 b.push_str("<Contour>"); push_polygon_xml(mut b, ring, prec, true); b.push_str("</Contour>")
             }
             let body = b.to_str() ?? ""
-            return (false, intern_std(mut d, "RECTCHAMFERED", body, body))
+            return (false, intern_std(mut d, "RECTCHAMFERED", key, body))
         }
         let cut = round_i64(std.num.min(sx, sy).to_f64() * pad.chamfer_ppb.to_f64() / 1000000000.0)
         let b = std.bytes.Bytes.new()
         b.push_str("<RectCham width=\""); push_length(mut b, sx, prec)
         b.push_str("\" height=\""); push_length(mut b, sy, prec)
         b.push_str("\" chamfer=\""); push_length(mut b, cut, prec); b.push_str("\"")
-        for c in [("top_right", "upperRight"), ("top_left", "upperLeft"), ("bottom_right", "lowerRight"), ("bottom_left", "lowerLeft")] {
+        for c in [("top_left", "upperLeft"), ("top_right", "upperRight"), ("bottom_left", "lowerLeft"), ("bottom_right", "lowerRight")] {
             if pad.chamfers.contains(c.0) { b.push_str(" "); b.push_str(c.1); b.push_str("=\"true\"") }
         }
         b.push_str("/>")
         let body = b.to_str() ?? ""
-        return (false, intern_std(mut d, "RECTCHAMFERED", body, body))
+        return (false, intern_std(mut d, "RECTCHAMFERED", key, body))
     }
     let shape = if pad.shape == "rect" && extra.x > 0 { "roundrect" } else { pad.shape }
-    (false, intern_pad_std_prim(mut d, shape, sx, sy, kicad_cli.model.land_radius(pad, extra), prec))
+    (false, intern_pad_std_prim(mut d, key, shape, sx, sy, kicad_cli.model.land_radius(pad, extra), prec))
 }
 
 /// KiCad's own number of a layer, by which its lists of layers go.
@@ -1615,7 +1698,15 @@ priv fn padstack_layers_order(cu_layers: [str]) -> Vec<str> {
     move out
 }
 
-priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], turn: i64, prec: Dimensions) -> str {
+priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], turn: i64, prec: Dimensions, over: bool = false) -> str {
+    let key = "${pad_key(d, pad, turn, over)}|"
+    for lay in ps_layers { key = "$key${if pad_on_layer(pad, lay) { "1" } else { "0" }}" }
+    for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste"] {
+        let more = kicad_cli.model.land_margin(kicad_cli.model.pad_on(pad, lay), lay)
+        key = "$key ${more.x} ${more.y}"
+    }
+    if pad.drill_nm > 0 { key = "$key${hole_key(pad.redrills, pad.front_cut, pad.back_cut)}" }
+    if d.ps_map.lookup(key) is .Some(name) { return move name }
     let body = std.bytes.Bytes.new()
     if pad.drill_nm > 0 && !is_drill_slot(pad) {
         let diam = round_drill(pad)
@@ -1631,7 +1722,7 @@ priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [
     }
     for lay in ps_layers {
         if !pad_on_layer(pad, lay) || (!d.labels.is_empty() && d.labels.lookup(lay) is .None) { continue }
-        let (is_usr, pid) = pad_prim_for_layer(mut d, pad, lay, prec)
+        let (is_usr, pid) = pad_prim_for_layer(mut d, pad, lay, turn, prec, over)
         body.push_str("          <PadstackPadDef layerRef=\""); push_xml_esc(mut body, label_of(d, lay))
         let own = kicad_cli.model.pad_on(pad, lay)
         body.push_str("\" padUse=\"REGULAR\"><Location x=\"${fmt_length(own.offset_x, prec)}\" y=\"${fmt_length(-own.offset_y, prec)}\"/>")
@@ -1642,12 +1733,7 @@ priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [
         }
         body.push_str("</PadstackPadDef>\n")
     }
-    // KiCad hashes the effective custom polygon in board coordinates relative
-    // to the pad centre. The XML primitive itself stays in pad coordinates.
     let xml = body.to_str() ?? ""
-    let key = if pad.shape == "custom" { "${norm_deg_mdeg(turn)}:$xml" } else { xml.clone() }
-    if pad.drill_nm > 0 { key = "$key${pad.fabrication}${hole_key(pad.redrills, pad.front_cut, pad.back_cut)}" }
-    if d.ps_map.lookup(key) is .Some(name) { return move name }
     let name = "PADSTACK_${d.ps_entries.len() + 1}"
     d.ps_entries.push((name.clone(), move xml))
     d.ps_map.insert(move key, name.clone())
@@ -1730,8 +1816,14 @@ priv fn side_size(via: kicad_cli.model.Via, k: u64) -> i64 {
 
 priv fn mask_opening(via: kicad_cli.model.Via, outer: str) -> i64 { std.num.max(kicad_cli.model.via_size_on(via, outer) + 2 * via.mask_margin, 0) }
 
-priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str], hole: HoleLayers, sides: [str], open: [bool], prec: Dimensions) -> (str, str) {
-    let prim = intern_hollow_circle(mut d, via.size_nm, prec)
+priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str], hole: HoleLayers, sides: [str], open: [bool], prec: Dimensions) -> str {
+    let key = "via ${via.drill_nm} ${hole.span.0} ${hole.span.1}"
+    for lay in d.copper { key = "$key ${kicad_cli.model.via_size_on(via, lay)}" }
+    for lay in copper { key = "$key $lay" }
+    key = "$key ${open[0]} ${open[1]} ${via.filling} ${via.capping}"
+    for k in 0u64..6 { key = "$key ${side_size(via, k) >= 0}" }
+    key = "$key${hole_key(via.redrills, via.front_cut, via.back_cut)}"
+    if d.ps_map.lookup(key) is .Some(name) { return move name }
     let body = std.bytes.Bytes.new()
     body.push_str("          <PadstackHoleDef name=\"PH"); body.push_i64(via.drill_nm)
     body.push_str("\" diameter=\""); push_length(mut body, via.drill_nm, prec)
@@ -1758,13 +1850,11 @@ priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str
         body.push_str(row.1); body.push_str("\"/></PadstackPadDef>\n")
     }
     let xml = body.to_str() ?? ""
-    let key = "$xml${hole_key(via.redrills, via.front_cut, via.back_cut)}"
-    if d.ps_map.lookup(key) is .Some(name) { return (move name, move prim) }
     let name = "PADSTACK_${d.ps_entries.len() + 1}"
     d.ps_entries.push((name.clone(), xml))
     d.ps_map.insert(key.clone(), name.clone())
     add_redrills(mut d, name, via.redrills, prec)
-    (move name, move prim)
+    move name
 }
 
 priv fn push_line_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, w: i64, prec: Dimensions) {
@@ -1798,7 +1888,7 @@ priv fn push_arc_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i6
 priv fn emit_pad_instance(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
                           pad: kicad_cli.model.Pad, pin_name: str, lay: str, ps_name: str, include_refdes: bool, prec: Dimensions) {
     let rot = norm_deg_mdeg(pad.angle_mdeg)
-    let (is_usr, pid) = pad_prim_for_layer(mut d, pad, lay, prec)
+    let (is_usr, pid) = pad_prim_for_layer(mut d, pad, lay, pad.angle_mdeg, prec)
     out.push_str("<Pad padstackDefRef=\""); out.push_str(ps_name); out.push_str("\">")
     if rot != 0 {
         out.push_str("<Xform rotation=\"")
@@ -2012,9 +2102,18 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, layer: str, unflip
 /// A courtyard as a package names it, with KiCad's 5 um inset.
 priv fn push_courtyard(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint, layer: str, unflip: bool, prec: Dimensions, indent: str) -> bool {
     let body = std.bytes.Bytes.new()
+    let whole = kicad_plot.PolySet.new()
     for ring in courtyard_loops(fp, layer, unflip) {
-        let less = deflate_courtyard(ring)
-        if less.len() >= 3 { push_polygon_xml(mut body, less, prec, false) }
+        let path: Vec<kicad_plot.P> = []
+        for p in ring { path.push(kicad_plot.P { x: p.x, y: -p.y }) }
+        whole.add(path)
+    }
+    whole = whole.grown(-5000, .Miter, 5000)
+    if whole.polys.len() > 1 { whole = whole.simplified() }
+    for poly in whole.polys {
+        let less: Vec<kicad_cli.model.Pt> = []
+        for p in poly[0] { less.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+        push_polygon_xml(mut body, less, prec, true)
     }
     if body.is_empty() { return false }
     let lid = intern_line_desc(mut d, courtyard_pen(fp, layer), prec)
@@ -2111,7 +2210,7 @@ priv fn has_ring(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, laye
 
 /// A part's first pin, and where it lies in the part's box: anything within 5% of the
 /// middle is central. Texts and shown fields count by their boxes.
-priv fn pin_one(fp: kicad_cli.model.Footprint) -> (str, str) {
+priv fn pin_one(d: Dicts, fp: kicad_cli.model.Footprint) -> (str, str) {
     let first = fp.pads.len()
     for i in 0..fp.pads.len() {
         if fp.pads[i].kind == "np_thru_hole" { continue }
@@ -2125,9 +2224,19 @@ priv fn pin_one(fp: kicad_cli.model.Footprint) -> (str, str) {
     let bare = fp.clone()
     bare.texts = []
     let bb = kicad_cli.model.bbox_empty()
-    for p in package_hull(bare, over, false, false) { bb = kicad_cli.model.bbox_include(bb, p.x, -p.y) }
-    for t in fp.texts {
+    for p in package_hull(bare, over, false) { bb = kicad_cli.model.bbox_include(bb, p.x, -p.y) }
+    for p in fp.zone_corners { let q = fp_local_pt(fp, p.x, p.y, over); bb = kicad_cli.model.bbox_include(bb, q.x, q.y) }
+    let texts = fp.texts.clone()
+    for t in fp.blanks { texts.push(t.clone()) }
+    for t in texts {
+        // A field on a layer the board doesn't have is not seen.
+        if t.is_field && d.labels.lookup(canon_layer(t.layer)) is .None { continue }
         let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
+        if txt.is_empty() {
+            let one = t.clone(); one.size_x_nm = 0
+            bb = package_text_bounds(bb, one, "", fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
+            continue
+        }
         bb = package_text_bounds(bb, t, txt, fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
     }
     let at = fp_local_pt(fp, fp.pads[first].x, fp.pads[first].y, over)
@@ -2139,42 +2248,6 @@ priv fn pin_one(fp: kicad_cli.model.Footprint) -> (str, str) {
     if dy < -high { return (name, "UPPER_$side") }
     if dy > high { return (name, "LOWER_$side") }
     (name, side)
-}
-
-/// Whether a package's body shows drawings of this layer.
-priv fn drawn_in_package(layer: str) -> bool {
-    let name = canon_layer(layer)
-    for shown in ["F.Silkscreen", "B.Silkscreen", "F.Fab", "B.Fab", "F.Courtyard", "B.Courtyard"] { if name == shown { return true } }
-    false
-}
-
-/// A part's drawings with front and back layers exchanged. Its place, and so its turning over, stay.
-priv fn from_above(part: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
-    let fp = part.clone()
-    for x in mut fp.lines { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.arcs { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.curves { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.rects { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.circles { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.polys { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    for x in mut fp.texts { x.layer = swap_fb_layer(canon_layer(x.layer)) }
-    move fp
-}
-
-/// A point of a part in its own axes, to 10 nm: turning a part moves points by a nanometre.
-priv fn near(fp: kicad_cli.model.Footprint, x: i64, y: i64) -> str {
-    let p = fp_local_pt(fp, x, y, fp.layer == "B.Cu")
-    "(${round_i64(p.x.to_f64() / 10.0)} ${round_i64(p.y.to_f64() / 10.0)})"
-}
-
-/// The corners of a shape, whichever it begins at.
-priv fn outline_key(rings: [Vec<pcbnew.polygon.Point>]) -> str {
-    let rows: Vec<str> = []
-    for r in rings { for p in r { rows.push("${round_i64(p.x.to_f64() / 10.0)},${round_i64(p.y.to_f64() / 10.0)}") } }
-    rows.sort()
-    let out = std.bytes.Bytes.new()
-    for r in rows { out.push_str(r); out.push_str(" ") }
-    out.to_str() ?? ""
 }
 
 /// A pad turned over: its land, cut corners and drawn shape mirrored in its own axes.
@@ -2345,7 +2418,7 @@ priv fn hull_text(mut pts: Vec<kicad_cli.model.Pt>, txt: str, at: kicad_cli.mode
     }
 }
 
-priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bool, odb: bool, extra: Vec<kicad_cli.model.Pt> = []) -> Vec<kicad_cli.model.Pt> {
+priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, extra: Vec<kicad_cli.model.Pt> = []) -> Vec<kicad_cli.model.Pt> {
     let pts: Vec<kicad_cli.model.Pt> = []
     for l in fp.lines {
         // The corners of round ends turn with the line.
@@ -2407,7 +2480,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
     }
     for t in fp.texts {
         if t.is_field { continue }
-        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, if odb { fp.refdes } else { fp.shown_ref }).replace(r#"${VALUE}"#, fp.value) }
+        let txt = t.text.replace(r#"${REFERENCE}"#, if odb { fp.refdes } else { fp.shown_ref }).replace(r#"${VALUE}"#, fp.value)
         if txt.is_empty() { continue }
         let at = fp_local_pt(fp, t.x, t.y, unflip)
         let tang = text_turn(fp, t, unflip)
@@ -2472,7 +2545,7 @@ priv fn on_sweep(cx: i64, cy: i64, a: kicad_cli.model.Pt, b: kicad_cli.model.Pt,
 }
 
 priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
-                            target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: Dimensions, dedup_mode: bool) {
+                            target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: Dimensions) {
     let abs_buf = std.bytes.Bytes.new()
     // Lines, arcs, polygons and texts stand in the file's order.
     let rows: Vec<(u64, str)> = []
@@ -2484,9 +2557,6 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         if ll != target_lay { continue }
         let p1 = fp_local_pt(fp, l.x1, l.y1, unflip)
         let p2 = fp_local_pt(fp, l.x2, l.y2, unflip)
-        // KiCad's hash_fp_item swaps if either coordinate decreases.
-        // Reversing a negative-slope line therefore changes package identity.
-        if dedup_mode && (p1.x > p2.x || p1.y > p2.y) { let p = p1.clone(); p1 = p2.clone(); p2 = p }
         let hw = l.width_nm / 2
         bb = kicad_cli.model.bbox_include(bb, p1.x - hw, p1.y - hw)
         bb = kicad_cli.model.bbox_include(bb, p1.x + hw, p1.y + hw)
@@ -2545,7 +2615,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         }
         b.push_str("</UserSpecial>")
         let body = styled(b, p.style)
-        let uid = intern_usr(mut d, "UPOLY", body, body)
+        let uid = intern_usr(mut d, "UPOLY", poly_key(p, lpts, p.width_nm), body)
         rows.push((p.seq, "<UserPrimitiveRef id=\"$uid\"/>"))
     }
     for r in fp.rects {
@@ -2624,11 +2694,11 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         if t.is_field { continue }
         let tl = canon_layer(t.layer)
         if tl != target_lay { continue }
-        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value) }
+        let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
         let lp = fp_local_pt(fp, t.x, t.y, unflip)
         if txt.is_empty() {
             // Only the margin around nothing is left of it.
-            if is_fab && !dedup_mode {
+            if is_fab {
                 let none = t.clone()
                 none.size_x_nm = 0; none.size_y_nm = 0
                 bb = package_text_bounds(bb, none, "", lp, 0)
@@ -2636,9 +2706,6 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             continue
         }
         let tang = text_turn(fp, t, unflip)
-        // What names the part differs from part to part anyway, so its angle says nothing either.
-        if dedup_mode && (txt.contains(r#"${REFERENCE}"#) || txt.contains(r#"${VALUE}"#)) { tang = 0 }
-        let lid = intern_line_desc(mut d, t.thickness_nm, prec)
         // AssemblyDrawing uses the complete text box, including the
         // Newstroke side bearings, pen margin and vertical clearance.
         if is_fab {
@@ -2650,6 +2717,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             angle: tang * 1000, spacing: 1000000, flags: if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags },
         }
         let strokes = ipc_strokes(kicad_scene.stroke_text(kicad_cli.model.strokable(txt), at, style))
+        let lid = if strokes.runs.is_empty() { "" } else { intern_line_desc(mut d, t.thickness_nm, prec) }
         let tbuf = std.bytes.Bytes.new()
         for run in strokes.runs {
             let start = run.first.to_u64()
@@ -2686,8 +2754,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
     for x in rows { abs_buf.push_str(x.1) }
     if abs_buf.is_empty() && rel_buf.is_empty() && !bb.valid { return }
     out.push_str("          <"); out.push_str(node_name); out.push_str(">\n")
-    // The frame around the texts moves with their justification; the package key leaves it out.
-    if is_fab && !dedup_mode && bb.valid && bb.max_x > bb.min_x {
+    if is_fab && bb.valid && bb.max_x > bb.min_x {
         let lid0 = intern_line_desc(mut d, 0, prec)
         let bpts: Vec<kicad_cli.model.Pt> = [
             kicad_cli.model.Pt { x: bb.min_x, y: -bb.min_y },
@@ -2763,7 +2830,7 @@ pub fn package_courtyard(fp: kicad_cli.model.Footprint, extra: Vec<kicad_cli.mod
     }
     // A package without a courtyard uses the hull of the physical
     // artwork and pads. Reference and value fields do not enlarge it.
-    let hull = package_hull(fp, false, false, true, extra)
+    let hull = package_hull(fp, false, true, extra)
     // ODB starts at the last vertex of the monotone chain.
     let local: Vec<kicad_cli.model.Pt> = []
     for i in 0..hull.len() {
@@ -2773,14 +2840,78 @@ pub fn package_courtyard(fp: kicad_cli.model.Footprint, extra: Vec<kicad_cli.mod
     move local
 }
 
-priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: Dimensions, dedup_mode: bool) -> str {
+/// A pad as its package has it, the same with its layers turned over too, how it is turned on the board or in the part, and in the part.
+priv fn package_pad(fp: kicad_cli.model.Footprint, placed: kicad_cli.model.Pad, unflip: bool) -> (kicad_cli.model.Pad, kicad_cli.model.Pad, i64, i64) {
+    let pad = if unflip { turned_over(placed) } else { placed.clone() }
+    let _ = squared(mut pad)
+    if pad.shape == "custom" { pad = alone(pad, unflip) }
+    let rel_ang = norm_deg_mdeg(placed.angle_mdeg - fp.angle_mdeg)
+    if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
+    let stacked = pad.clone()
+    if unflip {
+        let over: Vec<str> = []
+        for l in pad.layers { over.push(swap_fb_layer(l)) }
+        stacked.layers = move over
+    }
+    (pad, stacked, rel_ang, rel_ang)
+}
+
+/// What makes two parts one package to KiCad: all that is drawn in them and their pads, in whatever order, and on
+/// whatever layers the drawings are.
+priv fn package_key(d: Dicts, fp: kicad_cli.model.Footprint) -> str {
+    let unflip = fp.layer == "B.Cu"
+    let rows: Vec<str> = []
+    for g in fp.lines {
+        let a = fp_local_pt(fp, g.x1, g.y1, unflip); let b = fp_local_pt(fp, g.x2, g.y2, unflip)
+        rows.push(shape_key("l", g.width_nm, false, false, g.style, 0, a.x, a.y, b.x, b.y))
+    }
+    for g in fp.arcs {
+        let a = fp_local_pt(fp, g.x1, g.y1, unflip); let b = fp_local_pt(fp, g.x2, g.y2, unflip); let m = fp_local_pt(fp, g.mx, g.my, unflip)
+        rows.push("${shape_key("a", g.width_nm, false, false, g.style, 0, a.x, a.y, b.x, b.y)} ${m.x} ${m.y}")
+    }
+    for g in fp.rects {
+        let a = fp_local_pt(fp, g.x1, g.y1, unflip); let b = fp_local_pt(fp, g.x2, g.y2, unflip)
+        rows.push(shape_key("r", g.width_nm, g.fill, g.hatch, g.style, g.radius_nm, a.x, a.y, b.x, b.y))
+    }
+    for g in fp.circles {
+        let a = fp_local_pt(fp, g.cx, g.cy, unflip); let b = fp_local_pt(fp, g.ex, g.ey, unflip)
+        rows.push("${shape_key("c", g.width_nm, g.fill, g.hatch, g.style, 0, a.x, a.y, b.x, b.y)} ${a.x} ${a.y}")
+    }
+    for g in fp.polys {
+        let pts: Vec<kicad_cli.model.Pt> = []
+        for p in expand_poly_pts(g) { pts.push(fp_local_pt(fp, p.x, p.y, unflip)) }
+        rows.push(poly_key(g, pts, g.width_nm))
+    }
+    for g in fp.curves {
+        let row = "b ${g.width_nm} ${g.style}"
+        for p in g.pts { let q = fp_local_pt(fp, p.x, p.y, unflip); row = "$row ${q.x} ${q.y}" }
+        rows.push(row)
+    }
+    for t in fp.texts {
+        if t.is_field { continue }
+        let p = fp_local_pt(fp, t.x, t.y, unflip)
+        let row = "t ${t.text} ${if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags }} ${t.size_x_nm} ${t.size_y_nm} ${p.x} ${p.y}"
+        for f in t.frame { let q = fp_local_pt(fp, f.x, f.y, unflip); row = "$row ${q.x} ${q.y}" }
+        rows.push(row)
+    }
+    for placed in fp.pads {
+        let (_, stacked, turn, _) = package_pad(fp, placed, unflip)
+        let p = fp_local_pt(fp, placed.x, placed.y, unflip)
+        rows.push("${pad_key(d, stacked, turn, unflip)} ${p.x} ${p.y}")
+    }
+    rows.sort()
+    let out = std.bytes.Bytes.new()
+    for r in rows { out.push_str(r); out.push_str("\n") }
+    out.to_str() ?? ""
+}
+
+priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: Dimensions) -> str {
     let unflip = fp.layer == "B.Cu"
     let out = std.bytes.Bytes.with_capacity(2048)
 
     // Primary courtyard Outline (KiCad BuildCourtyardCaches deflates by 5000 nm)
-    // A box made up around the drawings and texts says nothing the package key lacks.
-    if !push_courtyard(mut out, mut d, fp, "F.Courtyard", unflip, prec, "          ") && !dedup_mode {
-        let cy_ring = package_hull(fp, unflip, false, false)
+    if !push_courtyard(mut out, mut d, fp, "F.Courtyard", unflip, prec, "          ") {
+        let cy_ring = package_hull(fp, unflip, false)
         let lid = intern_line_desc(mut d, 0, prec)
         out.push_str("          <Outline>")
         push_polygon_xml(mut out, cy_ring, prec, false)
@@ -2788,49 +2919,29 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
     }
     out.push_str("          <PickupPoint x=\"0.0\" y=\"0.0\"/>\n")
 
-    emit_pkg_layer_node(mut out, mut d, fp, "F.Silkscreen", "SilkScreen", false, unflip, prec, dedup_mode)
-    emit_pkg_layer_node(mut out, mut d, fp, "F.Fab", "AssemblyDrawing", true, unflip, prec, dedup_mode)
+    emit_pkg_layer_node(mut out, mut d, fp, "F.Silkscreen", "SilkScreen", false, unflip, prec)
+    emit_pkg_layer_node(mut out, mut d, fp, "F.Fab", "AssemblyDrawing", true, unflip, prec)
 
     // Pins sorted by pin_name
     let pin_seen: Map<str, bool> = Map.new()
     let pin_rows: Vec<(str, str)> = []
     for pi in 0..fp.pads.len() {
         let placed = fp.pads[pi]
-        let pad = if unflip { turned_over(placed) } else { placed.clone() }
-        let sharp = squared(mut pad)
-        if pad.shape == "custom" { pad = alone(pad, unflip) }
+        let (pad, stacked, turn, rel_ang) = package_pad(fp, placed, unflip)
         let pname = pin_names[pi]
-        let rel_ang = norm_deg_mdeg(placed.angle_mdeg - fp.angle_mdeg)
-        if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
-        if dedup_mode {
-            // Turns that leave the pad as it was don't make another package.
-            let round = pad.shape == "circle"
-            for l in pad.lands { if l.shape != "circle" { round = false } }
-            if round { rel_ang = 0 }
-            let even = pad.shape == "rect" || pad.shape == "oval" || pad.shape == "roundrect" && !kicad_cli.model.has_cuts(pad)
-            if even && pad.lands.is_empty() && pad.offset_x == 0 && pad.offset_y == 0 { rel_ang = rel_ang % 180000 }
-        }
-        let stacked = pad.clone()
-        if unflip {
-            let over: Vec<str> = []
-            for l in pad.layers { over.push(swap_fb_layer(l)) }
-            stacked.layers = move over
-        }
-        let turn = if unflip || sharp || pad.shape == "custom" { rel_ang } else { placed.angle_mdeg }
         if pin_seen.lookup(pname) is .Some(_) {
-            if !dedup_mode { let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec) }
+            let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec, unflip)
             continue
         }
         pin_seen.insert(pname.clone(), true)
         let lp = fp_local_pt(fp, placed.x, placed.y, unflip)
         let (is_usr, pid) = if pad.kind == "np_thru_hole" {
-            (false, intern_pad_std_prim(mut d, pad.shape, pad.sx, pad.sy, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }), prec))
+            let key = pad_layer_key(d, stacked, turn, "F.Cu", kicad_cli.model.Pt { x: 0, y: 0 }, unflip)
+            (false, intern_pad_std_prim(mut d, key, pad.shape, pad.sx, pad.sy, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }), prec))
         } else {
             let primary_lay = if pad_on_layer(pad, "F.Cu") || pad_on_layer(pad, "B.Cu") { "F.Cu" } else { "F.Mask" }
-            pad_prim_for_layer(mut d, pad, primary_lay, prec)
+            pad_prim_for_layer(mut d, stacked, primary_lay, turn, prec, unflip)
         }
-        // Turned over, a drawn shape begins elsewhere and runs the other way.
-        if dedup_mode && pad.shape == "custom" { pid = outline_key(custom_pad_paths(pad, 0)) }
         let pb = std.bytes.Bytes.new()
         pb.push_str("          <Pin number=\""); push_xml_esc(mut pb, pname)
         pb.push_str("\" electricalType=\"")
@@ -2855,15 +2966,15 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
         pb.push_str("</Pin>\n")
         pin_rows.push((pname.clone(), pb.to_str() ?? ""))
         // The padstack is named after the pin's own shape.
-        if !dedup_mode { let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec) }
+        let _ = intern_pad_padstack(mut d, stacked, ps_layers, turn, prec, unflip)
     }
     for pr in pin_rows { out.push_str(pr.1) }
 
     // OtherSideView (opposite-side courtyard/silk/fab)
     let osv = std.bytes.Bytes.new()
     let _ = push_courtyard(mut osv, mut d, fp, "B.Courtyard", unflip, prec, "            ")
-    emit_pkg_layer_node(mut osv, mut d, fp, "B.Silkscreen", "SilkScreen", false, unflip, prec, dedup_mode)
-    emit_pkg_layer_node(mut osv, mut d, fp, "B.Fab", "AssemblyDrawing", true, unflip, prec, dedup_mode)
+    emit_pkg_layer_node(mut osv, mut d, fp, "B.Silkscreen", "SilkScreen", false, unflip, prec)
+    emit_pkg_layer_node(mut osv, mut d, fp, "B.Fab", "AssemblyDrawing", true, unflip, prec)
     if !osv.is_empty() {
         out.push_str("          <OtherSideView>\n")
         out.push_bytes(osv.view_of())
@@ -2974,7 +3085,6 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let unit = if opts.inches { "INCH" } else { "MILLIMETER" }
     let dicts = dicts_new()
     dicts.include_refdes = opts.include_refdes
-    let identity = dicts_new()
 
     // Collect copper layers in stackup order (F.Cu, In1.Cu..InN.Cu, B.Cu)
     let cu_layers: Vec<str> = []
@@ -3007,7 +3117,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     for sm in full_stack(board, cu_layers) {
         stack.push(sm.clone())
         sheet_of.push(0)
-        for i in 0..sm.sheets.len() { stack.push(sm.sheets[i].clone()); sheet_of.push(i + 1) }
+        for i in 0..sm.sheets.len() { let x = sm.sheets[i].clone()
+            if x.material.is_empty() { x.material = "FR4" }
+            if x.epsilon.is_empty() { x.epsilon = "1" }
+            stack.push(move x); sheet_of.push(i + 1) }
     }
     let sheet_names: Vec<str> = []
     let colour_names: Vec<str> = []
@@ -3027,26 +3140,28 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     for l in layers {
         let cn = canon_layer(l.name)
         let label = if l.id < 0 { cn.clone() } else if l.label.is_empty() { if board.version < 20200922 { l.name.clone() } else { cn.clone() } } else { l.label.clone() }
-        identity.labels.insert(cn.clone(), label.clone())
         dicts.labels.insert(move cn, move label)
     }
     let board_name = fresh_name(mut dicts, board.name)
     let named: Map<str, bool> = Map.new()
+    let bases: Vec<str> = []
     for si in 0..stack.len() {
         let name = ""
         if stack[si].layer.starts_with("dielectric ") {
             if sheet_of[si] == 0 { sheets += 1 }
-            name = fresh_name(mut dicts, if sheet_of[si] == 0 { "DIELECTRIC_$sheets" } else { "DIELECTRIC_${sheets}_${sheet_of[si]}" })
+            bases.push(if sheet_of[si] == 0 { "DIELECTRIC_$sheets" } else { "DIELECTRIC_${sheets}_${sheet_of[si]}" })
+            name = fresh_name(mut dicts, bases[si])
         } else {
             let cn = canon_layer(stack[si].layer)
-            name = fresh_name(mut dicts, label_of(dicts, cn))
+            bases.push(label_of(dicts, cn))
+            name = fresh_name(mut dicts, bases[si])
             named.insert(cn.clone(), true)
             dicts.labels.insert(move cn, name.clone())
         }
         colour_names.push(if has_color(stack[si]) { fresh_name(mut dicts, name) } else { "" })
         sheet_names.push(move name)
     }
-    for name in sheet_names { spec_names.push(fresh_name(mut dicts, name)) }
+    for name in bases { spec_names.push(fresh_name(mut dicts, name)) }
     for l in layers {
         let cn = canon_layer(l.name)
         if named.lookup(cn) is .Some(_) { continue }
@@ -3122,50 +3237,15 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         let row: Vec<str> = []
         for _ in fp.pads { row.push("") }
         let sname = fp_short_name(fp.lib_id)
-        // Package identity is independent of output rounding.
-        // A part on the back is the same package as one on the front.
-        let front = if fp.layer == "B.Cu" { from_above(fp) } else { fp.clone() }
-        let dkey_body = build_package_body(mut identity, front, pnames, ps_layers, Dimensions {}, true)
-        // The same package may list its drawings in another order.
-        let parts = dkey_body.split("<")
-        parts.sort()
-        let pkey = std.bytes.Bytes.with_capacity(dkey_body.len() + 64)
-        for p in parts { pkey.push_str("\n"); pkey.push_str(p) }
-        // Artwork the body leaves out still keeps two packages apart, in whatever order it stands.
-        let art: Vec<str> = []
-        for l in front.lines { if !drawn_in_package(l.layer) { art.push("l ${canon_layer(l.layer)} ${l.width_nm} ${near(front, l.x1, l.y1)} ${near(front, l.x2, l.y2)}") } }
-        for a in front.arcs { if !drawn_in_package(a.layer) { art.push("a ${canon_layer(a.layer)} ${a.width_nm} ${near(front, a.x1, a.y1)} ${near(front, a.mx, a.my)} ${near(front, a.x2, a.y2)}") } }
-        for c in front.circles { if !drawn_in_package(c.layer) { art.push("c ${canon_layer(c.layer)} ${c.width_nm} ${near(front, c.cx, c.cy)} ${near(front, c.ex, c.ey)}") } }
-        for p in front.polys {
-            // A courtyard's outline loses which corner it began at, and that it was no rectangle.
-            if drawn_in_package(p.layer) && !canon_layer(p.layer).ends_with(".Courtyard") { continue }
-            let row = std.bytes.Bytes.new()
-            row.push_str("p ${canon_layer(p.layer)} ${p.width_nm}")
-            for v in expand_poly_pts(p) { row.push_str(near(front, v.x, v.y)) }
-            art.push(row.to_str() ?? "")
-        }
-        // What the drawings don't show: where a circle was begun, whether it is filled, bold texts.
-        for c in front.circles { art.push("o ${c.fill} ${near(front, c.cx, c.cy)} ${near(front, c.ex, c.ey)}") }
-        for t in front.texts { if !t.is_field && (t.flags & kicad_scene.BOLD) != 0 { art.push("b ${near(front, t.x, t.y)}") } }
-        for pad in front.pads { art.push("h ${pad.num} ${pad.kind} ${pad.drill_nm} ${pad.drill_y_nm} ${near(front, pad.x, pad.y)}") }
-        art.sort()
-        for row in art { pkey.push_str("\n"); pkey.push_str(row) }
-        for pad in fp.pads {
-            // A pad's making is part of the package too.
-            let f = pad.front_cut
-            let k = pad.back_cut
-            if !pad.fabrication.is_empty() || f.mode != 0 || k.mode != 0 {
-                pkey.push_str("\nm ${pad.num} ${pad.fabrication} ${f.mode} ${f.diameter} ${f.depth} ${f.angle} ${k.mode} ${k.diameter} ${k.depth} ${k.angle}")
-            }
-        }
-        if pkg_map.lookup(pkey.to_str() ?? "") is .Some(pname) {
+        let pkey = package_key(dicts, fp)
+        if pkg_map.lookup(pkey) is .Some(pname) {
             fp_pkg_refs.push(move pname)
         } else {
             let pname = fresh_name(mut dicts, "${sname}_${pkg_entries.len() + 1}")
-            let body = build_package_body(mut dicts, fp, pnames, ps_layers, prec, false)
+            let body = build_package_body(mut dicts, fp, pnames, ps_layers, prec)
             pkg_entries.push((pname.clone(), move body))
-            pkg_first.push(pin_one(fp))
-            pkg_map.insert(pkey.to_str() ?? "", pname.clone())
+            pkg_first.push(pin_one(dicts, fp))
+            pkg_map.insert(pkey, pname.clone())
             fp_pkg_refs.push(move pname)
         }
         fp_pad_ps.push(move row)
@@ -3395,6 +3475,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             loops = move merged
         }
     }
+    loops = settled_profile(loops)
     let declared_kinds: Vec<(str, str)> = []
     for dl in declared_layers { declared_kinds.push((dl.1.clone(), dl.2.clone())) }
 
@@ -3593,14 +3674,16 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str(flex_specs(opts.structure))
     out.push_str("    </CadHeader>\n")
     out.push_str("    <CadData>\n")
+    let flexed: Vec<str> = []
+    for x in flex_sheets(opts.structure) { flexed.push(x.name.clone()) }
     for dl in declared_layers {
         // Each kind of layer has its attributes in KiCad's own order.
         let over = sides.contains(dl.0)
         if over || dl.1 == "HOLEFILL" || dl.1 == "COATINGCOND" && !dl.3.is_empty() {
             out.push_str("      <Layer layerFunction=\""); out.push_str(dl.1); out.push_str("\" polarity=\"POSITIVE\" name=\""); push_xml_esc(mut out, dl.0)
             out.push_str("\" side=\""); out.push_str(dl.2); out.push_str("\"")
-        } else if dl.1 == "COATINGCOND" {
-            out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0); out.push_str("\" layerFunction=\"COATINGCOND\" side=\""); out.push_str(dl.2); out.push_str("\" polarity=\"POSITIVE\"")
+        } else if dl.1 == "COATINGCOND" || flexed.contains(dl.0) {
+            out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0); out.push_str("\" layerFunction=\"${dl.1}\" side=\""); out.push_str(dl.2); out.push_str("\" polarity=\"POSITIVE\"")
         } else {
             out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0)
             out.push_str("\" layerFunction=\""); out.push_str(dl.1)
@@ -3639,7 +3722,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 seq += 1
             }
             out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, sheet_names[si])
-            out.push_str("\" thickness=\""); push_length(mut out, sm.thickness, prec)
+            // KiCad gives every sheet the first one's thickness.
+            out.push_str("\" thickness=\""); push_length(mut out, stack[si - sheet_of[si]].thickness, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq)
             out.push_str("\"><SpecRef id=\""); push_xml_esc(mut out, spec_names[si]); out.push_str("\"/></StackupLayer>\n")
             seq += 1
@@ -4058,7 +4142,7 @@ test "a courtyard is named for the pen most of its lines have, and a hull takes 
     assert fp.pads[0].sx == 1000 && fp.pads[0].sy == 1000
     let far: i64 = 0
     fp.lines = []
-    for p in package_hull(fp, false, false, false) { far = std.num.max(far, p.x) }
+    for p in package_hull(fp, false, false) { far = std.num.max(far, p.x) }
     assert far == 1500000
 }
 
