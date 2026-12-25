@@ -29,7 +29,25 @@ def sectors(c):
         s=fat[s]
 WHERE=sectors(D[AT:AT+LONG])
 
+def packed(w,h,deep,n):
+    "Lines of a run-length bitmap: runs, plain pieces, jumps, early line ends and an early end."
+    out=bytearray(); v=lambda: R.randrange(n) if deep==8 else R.randrange(n)<<4|R.randrange(n)
+    y=0
+    while y<h:
+        x=0
+        while x<w:
+            q=R.random()
+            if q<.55: c=R.randint(1,min(255,w-x+(3 if R.random()<.1 else 0))); out+=bytes([c,v()]); x+=c
+            elif q<.9 and w-x>=3:
+                c=R.randint(3,min(255,w-x)); z=bytes(v() for _ in range(c if deep==8 else (c+1)//2)); out+=bytes([0,c])+z+bytes(len(z)%2); x+=c
+            elif q<.93 and y+3<h: a,b=R.randint(0,w-x),R.randint(0,2); out+=bytes([0,2,a,b]); x+=a; y+=b
+            elif q<.95 and x: break
+            elif q<.955: return bytes(out)+b'\0\1'
+        out+=b'\0\0'; y+=1
+    return bytes(out)+b'\0\1'
+
 def bitmap():
+    if R.random()<.4: return small_bitmap()
     deep=R.choice([1,4,8,16,24,24,32]); w,h=R.randint(1,90),R.randint(1,70)
     line=(w*deep+31)//32*4; few=0
     if deep<16: few=R.choice([0,R.randint(2,1<<deep)])
@@ -43,6 +61,23 @@ def bitmap():
     res=R.choice([0,2834,3780,3937,11811,99])
     f=54+len(cols)
     return b'BM'+struct.pack('<IHHI',f+len(rows),0,0,f)+struct.pack('<IiiHHIIiiII',40,w,h if R.random()<.8 else -h,1,deep,0,len(rows),res,res,few,0)+cols+bytes(rows)
+
+def small_bitmap():
+    "A run-length bitmap, or one with colour masks."
+    w,h=R.randint(1,90),R.randint(1,70); res=R.choice([0,2834,3937]); up=h if R.random()<.8 else -h
+    if R.random()<.5:
+        deep=R.choice([4,8]); n=R.choice([0,R.randint(2,1<<deep)]); m=n or 1<<deep
+        cols=b''.join(bytes([R.randrange(256) for _ in range(3)]+[0]) for _ in range(m)); d=packed(w,h,deep,m); f=54+len(cols)
+        return b'BM'+struct.pack('<IHHI',f+len(d),0,0,f)+struct.pack('<IiiHHIIiiII',40,w,up,1,deep,1 if deep==8 else 2,len(d),res,res,n,0)+cols+d
+    deep=R.choice([16,32]); a=0
+    if deep==16: r,g,b=R.choice([(0xf800,0x7e0,0x1f),(0x7c00,0x3e0,0x1f),(0x1f,0x7e0,0xf800),(0xf00,0xf0,0xf)])
+    else: r,g,b=R.choice([(0xff0000,0xff00,0xff),(0xff,0xff00,0xff0000),(0xff000000,0xff0000,0xff00),(0x3ff00000,0xffc00,0x3ff)]); a=R.choice([0,0xff000000&~(r|g|b)])
+    head=R.choice([56,108,124]) # after a head of 40 KiCad's last pixels are random memory
+    line=(w*deep+31)//32*4
+    d=bytearray(line*h)
+    for i in range(len(d)): d[i]=R.randrange(256) if R.random()<.4 else d[i-1]
+    more=struct.pack('<4I',r,g,b,a)+bytes(max(0,head-56)); f=54+len(more)
+    return b'BM'+struct.pack('<IHHI',f+len(d),0,0,f)+struct.pack('<IiiHHIIiiII',head,w,up,1,deep,3,len(d),res,res,0,0)+more+bytes(d)
 
 def metafile():
     X,Y=R.choice([(400,300),(4000,2250),(90,120),(20000,9000)]); rec=[]
@@ -59,8 +94,29 @@ def metafile():
     put(0x102,R.choice([1,2])); put(0x104,13)
     slots=[None]*6; saves=0
     pt=lambda:(R.randint(0,X)+ox,R.randint(0,Y)+oy)
+    def dib():
+        deep=R.choice([1,4,8,16,24,24,32]); w,h=R.randint(1,20),R.randint(1,16)
+        n=R.randint(1,1<<deep) if deep<=8 and R.random()<.8 else 0
+        rows=bytearray(((w*deep+31)//32*4)*h)
+        for i in range(len(rows)): rows[i]=R.randrange(256) if R.random()<.4 else rows[i-1]
+        b=struct.pack('<IiiHHIIiiII',40,w,h if R.random()<.8 else -h,1,deep,0,len(rows),0,0,n,0)+b''.join(bytes([R.randrange(256),R.randrange(256),R.randrange(256),0]) for _ in range(n))+bytes(rows)
+        return w,h,struct.unpack('<%dH'%(len(b)//2),b)
     for _ in range(R.randint(3,25)):
         q=R.random(); free=[i for i,s in enumerate(slots) if s is None]
+        if R.random()<.4:
+            a,b=pt(),pt(); k=R.randrange(9); size=(R.choice([1,1,1,-1])*R.randint(0,X//2),R.choice([1,1,1,-1])*R.randint(0,Y//2)); rop=R.choice([(0x20,0xcc),(0x29,0xaa),(0x42,0),(0x62,0xff),(0x21,0xf0)])
+            if k==0: c,d=R.choice([(pt(),pt()),(a,a)]); put(R.choice([0x817,0x81a,0x830]),d[1],d[0],c[1],c[0],b[1],b[0],a[1],a[0])
+            elif k==1: put(0x418,b[1],b[0],a[1],a[0])
+            elif k==2: put(0x61c,R.randint(0,Y//9),R.randint(0,X//9),b[1],b[0],a[1],a[0])
+            elif k==3: put(0x41f,R.randrange(65536),R.randrange(256),a[1],a[0])
+            elif k==4: put(*R.choice([(0x61d,*rop,size[1],size[0],a[1],a[0]),(0x940,*rop,0,0,0,size[1],size[0],a[1],a[0])]))
+            elif k==5: put(R.choice([0x416,0x416,0x415]),b[1],b[0],a[1],a[0])
+            elif k==6 and R.random()<.4: put(0x220,R.randint(-Y//9,Y//9),R.randint(-X//9,X//9))
+            elif k==7 and free and R.random()<.5: put(0x142,3,0,*dib()[2]); slots[free[0]]='b'
+            else:
+                w,h,b=dib(); m=(R.randint(0,w),R.randint(0,h),R.randint(1,w+3),R.randint(1,h+3)) if R.random()<.5 else (0,0,w,h)
+                put(*R.choice([(0xf43,*rop,0,m[3],m[2],m[1],m[0],size[1],size[0],a[1],a[0]),(0xb41,*rop,m[3],m[2],m[1],m[0],size[1],size[0],a[1],a[0]),(0x940,*rop,m[1],m[0],size[1],size[0],a[1],a[0]),(0xd33,0,h,0,m[1],m[0],size[1],size[0],a[1],a[0])]),*b)
+            continue
         if q<.18 and free: put(0x2fa,R.choice([0,0,0,1,2,3,4,5,6]),R.choice([0,1,1,X//200,X//40]),0,R.choice([0,R.randrange(65536)]),R.choice([0,R.randrange(256)])); slots[free[0]]='p'
         elif q<.36 and free: put(0x2fc,R.choice([0,0,0,1,2]),R.randrange(65536),R.randrange(256),R.randrange(7)); slots[free[0]]='b'
         elif q<.42:

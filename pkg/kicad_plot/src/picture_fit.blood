@@ -20,7 +20,7 @@ priv fn picture_facts(x: u64, y: u64, listed: bool) -> Vec<u8> {
     out.into_vec()
 }
 
-/// The pixels of an uncompressed BMP file, as wxWidgets reads them. Nothing for another file.
+/// The pixels of a BMP file, as wxWidgets reads them. Nothing for one that it does not read.
 pub fn read_bmp(d: [u8]) -> Option<LoosePicture> {
     if d.len() < 54 || d[0] != 'B' || d[1] != 'M' { return .None }
     let head = le32(d, 14)
@@ -32,9 +32,23 @@ pub fn read_bmp(d: [u8]) -> Option<LoosePicture> {
     let from = le32(d, 10)
     let colors = le32(d, 46)
     if colors == 0 && bits < 16 { colors = 1 << bits }
-    if head < 40 || head > 200 || le32(d, 30) != 0 || !(bits is 1 | 4 | 8 | 16 | 24 | 32) || w == 0 || h == 0 || w > 32767 || h > 32767 || colors > 256 { return .None }
+    if head < 40 || head > 200 || !(bits is 1 | 4 | 8 | 16 | 24 | 32) || w == 0 || h == 0 || w > 32767 || h > 32767 || colors > 256 { return .None }
+    let packed = le32(d, 30)
+    let table = 14 + head
+    // Red, green and blue in a pixel: how far up, and how many bits.
+    let parts: [(u64, u64); 3] = if bits == 16 { [(10, 5), (5, 5), (0, 5)] } else { [(16, 8), (8, 8), (0, 8)] }
+    if packed == 3 {
+        if !(bits is 16 | 32) || d.len() < 70 { return .None }
+        // After a short head the masks stand by themselves. wxWidgets then counts them twice, starts
+        // 16 bytes late and leaves whatever was in memory in the last pixels: here they are read right.
+        if head < 52 { table = 66 }
+        for c in 0..3 { parts[c] = mask_part(le32(d, 54 + c * 4)) }
+    } else if packed is 1 | 2 {
+        if (if packed == 1 { bits != 8 } else { bits != 4 }) || from < table + colors * 4 { return .None }
+        return unpacked_bmp(d, w, h, down, packed == 1, table, colors, from)
+    } else if packed != 0 { return .None }
     let line = (w * bits + 31) / 32 * 4
-    if from < 14 + head + colors * 4 || from + line * h > d.len() { return .None }
+    if from < table + colors * 4 || from + line * h > d.len() { return .None }
     let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if bits == 32 { w * h } else { 0 }) }
     let seen = false
     for y in 0..h {
@@ -43,15 +57,20 @@ pub fn read_bmp(d: [u8]) -> Option<LoosePicture> {
             if bits < 16 {
                 let i = d[row + x * bits / 8].to_u64() >> (8 - bits - x * bits % 8) & ((1u64 << bits) - 1)
                 if i >= colors { return .None }
-                let c = 14 + head + i * 4
+                let c = table + i * 4
                 out.rgb.push(d[c + 2])
                 out.rgb.push(d[c + 1])
                 out.rgb.push(d[c])
             } else if bits == 16 {
                 let v = d[row + x * 2].to_u64() + d[row + x * 2 + 1].to_u64() * 256
-                for s in [10u64, 5, 0] { out.rgb.push(((v >> s & 31) << 3).to_u8()) }
+                for (up, wide) in parts { out.rgb.push(((v >> up & ((1u64 << wide) - 1)) << (if wide < 8 { 8 - wide } else { 0 }) & 255).to_u8()) }
             } else {
                 let c = row + x * bits / 8
+                if packed == 3 {
+                    let v = le32(d, c)
+                    for (up, wide) in parts { out.rgb.push((v >> up & ((1u64 << wide) - 1) & 255).to_u8()) }
+                    continue
+                }
                 out.rgb.push(d[c + 2])
                 out.rgb.push(d[c + 1])
                 out.rgb.push(d[c])
@@ -62,6 +81,67 @@ pub fn read_bmp(d: [u8]) -> Option<LoosePicture> {
     // Four bytes a pixel with nothing in the fourth are no see-through picture.
     if !seen { out.alpha = [] }
     .Some(LoosePicture { k: out, said: picture_facts(le32(d, 38) / 100, le32(d, 42) / 100, colors > 0 && bits < 16) })
+}
+
+/// Where a mask starts, and how many bits it has up to its last.
+priv fn mask_part(mask: u64) -> (u64, u64) {
+    let (low, high) = (0u64, 0u64)
+    let seen = false
+    for i in 0..32 { if mask >> i & 1 == 1 { if !seen { low = i; seen = true }; high = i + 1 } }
+    (low, high - low)
+}
+
+/// A BMP file with runs of equal pixels, of 256 colours (`whole`) or of 16.
+priv fn unpacked_bmp(d: [u8], w: u64, h: u64, down: bool, whole: bool, table: u64, colors: u64, from: u64) -> Option<LoosePicture> {
+    if w * h > 100000000 { return .None }
+    let dots: Vec<u64> = Vec.filled(w * h, 0)
+    let at = from
+    let row: u64 = 0
+    while row < h {
+        let x: u64 = 0
+        while x < w {
+            if at + 1 >= d.len() { return .None }
+            let (count, v) = (d[at].to_u64(), d[at + 1].to_u64())
+            at += 2
+            let line = (if down { row } else { h - 1 - row }) * w
+            if count > 0 {
+                for i in 0..count {
+                    if x >= w { break }
+                    dots[line + x] = if whole { v } else if i % 2 == 0 { v >> 4 } else { v & 15 }
+                    x += 1
+                }
+            } else if v == 0 {
+                if x != 0 { x = w }
+            } else if v == 1 {
+                x = w
+                row = h
+            } else if v == 2 {
+                if at + 1 >= d.len() { return .None }
+                x += d[at].to_u64()
+                row += d[at + 1].to_u64()
+                at += 2
+                // wxWidgets goes on below the picture.
+                if row >= h { return .None }
+            } else {
+                let size = if whole { v } else { (v + 1) / 2 }
+                // A run that goes past its line is written into the next one.
+                if at + size + size % 2 > d.len() || x + v > w { return .None }
+                for i in 0..v {
+                    let b = d[at + if whole { i } else { i / 2 }].to_u64()
+                    dots[line + x + i] = if whole { b } else if i % 2 == 0 { b >> 4 } else { b & 15 }
+                }
+                x += v
+                at += size + size % 2
+            }
+        }
+        row += 1
+    }
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    for i in dots {
+        if i >= colors { return .None }
+        for c in 0..3 { out.rgb.push(d[table + i * 4 + 2 - c]) }
+    }
+    .Some(LoosePicture { k: out, said: picture_facts(le32(d, 38) / 100, le32(d, 42) / 100, true) })
 }
 
 /// The pixels of a BMP, PNG or JPEG file.
@@ -171,4 +251,32 @@ test "a picture is turned over" {
     assert p.k.rgb == [2, 2, 2, 1, 1, 1, 4, 4, 4, 3, 3, 3] && p.k.alpha == [6, 5, 8, 7]
     let q = turned_over(p, true, true)
     assert q.k.rgb == [3, 3, 3, 4, 4, 4, 1, 1, 1, 2, 2, 2] && q.k.alpha == [7, 8, 5, 6]
+}
+
+priv fn small_bmp(head: [u8], w: u64, h: u64, bits: u64, packed: u64, colors: u64, more: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = ['B', 'M']
+    let long = head.len() + 54
+    for v in [long + more.len(), 0, long, 40, w, h, 1 + bits * 65536, packed, 0, 0, 0, colors, 0] {
+        for i in 0..4 { d.push((v >> (i * 8) & 255).to_u8()) }
+    }
+    for b in head { d.push(b) }
+    for b in more { d.push(b) }
+    d
+}
+
+test "runs and masks of a BMP" {
+    let four: [u8] = [0, 0, 0, 0, 30, 20, 10, 0, 60, 50, 40, 0]
+    // Two of colour 1, then 2 0 1 as they are, padded; the next line is one jump and one pixel.
+    let eight = small_bmp(four, 5, 2, 8, 1, 3, [2, 1, 0, 3, 2, 0, 1, 0, 0, 0, 0, 2, 4, 0, 1, 2, 0, 1])
+    let Some(p) = read_bmp(eight) else { assert false; return }
+    assert p.k.rgb[12..15] == [40, 50, 60] && p.k.rgb[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert p.k.rgb[15..30] == [10, 20, 30, 10, 20, 30, 40, 50, 60, 0, 0, 0, 10, 20, 30]
+    let half = small_bmp(four, 3, 1, 4, 2, 3, [3, 0x12, 0, 1])
+    let Some(q) = read_bmp(half) else { assert false; return }
+    assert q.k.rgb == [10, 20, 30, 40, 50, 60, 10, 20, 30]
+    // Five, six and five bits, with the masks after a head of 40 bytes.
+    let masks: [u8] = [0, 0xf8, 0, 0, 0xe0, 7, 0, 0, 0x1f, 0, 0, 0]
+    let Some(r) = read_bmp(small_bmp(masks, 2, 1, 16, 3, 0, [0, 0xf8, 0xff, 7])) else { assert false; return }
+    assert r.k.rgb == [248, 0, 0, 0, 252, 248]
+    assert read_bmp(small_bmp(four, 5, 2, 8, 1, 3, [2, 1])).is_none()
 }
