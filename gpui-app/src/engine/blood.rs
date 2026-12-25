@@ -106,7 +106,7 @@ mod tune;
 mod ratsnest;
 #[path = "recycle.rs"]
 mod recycle;
-pub use ratsnest::{Loose, Unrouted};
+pub use ratsnest::{Loose, RouteTarget, Unrouted};
 #[path = "board_text.rs"]
 mod board_text;
 #[path = "look.rs"]
@@ -1277,8 +1277,8 @@ impl Session for Doc {
     ) -> R<PairLead> {
         self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }
-    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY) -> R<()> {
-        self.check_layer_change(from, next, pair, span, at)
+    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
+        self.check_layer_change(from, next, pair, span, at, anchor)
     }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
@@ -1828,7 +1828,7 @@ impl Session for Doc {
     fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
         Doc::loose(self, ids)
     }
-    fn targets(&mut self, net: &str, from: XY) -> R<Vec<XY>> {
+    fn targets(&mut self, net: &str, from: XY) -> R<Vec<RouteTarget>> {
         Doc::targets(self, net, from)
     }
     fn connects(&mut self, at: XY) -> R<bool> {

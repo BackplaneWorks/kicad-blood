@@ -953,6 +953,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for dim in board.dimensions {
         let t = dim.1
         if canon_layer(t.layer) != lay { continue }
+        t.text = pcbnew.dimension.saying(dim.0, t.text)
         emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
         let art = dimension_art(mut font, dim)
         let sym = sym_intern(mut syms, "r${fmt_um(art.width)}")
@@ -1938,7 +1939,11 @@ priv fn stack_entry(board: kicad_cli.model.BoardModel, layer_name: str) -> Optio
         let name = odb_layer_name(sm.layer)
         if name == want { return .Some(sm.clone()) }
         for i in 0..sm.sheets.len() {
-            if want == "${name}_${i+2}" { return .Some(sm.sheets[i].clone()) }
+            if want == "${name}_${i+2}" {
+                let sub = sm.sheets[i].clone()
+                if sub.spec_freq.is_empty() { sub.spec_freq = "0" }
+                return .Some(sub)
+            }
         }
     }
     .None
@@ -3495,8 +3500,258 @@ pub fn strict_edge_bbox(board: kicad_cli.model.BoardModel) -> kicad_cli.model.BB
     bb
 }
 
-pub fn export_odb_dir(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
+priv fn odb_load_text_vars(input_path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if !input_path.ends_with(".kicad_pcb") { return out }
+    let pro_path = "${input_path[0..input_path.len() - 10]}.kicad_pro"
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return out }
+    let root = std.json.Value.parse(raw) catch { _ => return out }
+    if root.get_view("text_variables") is .Some(tv) {
+        if tv is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(s) { out.insert(keys[i].clone(), s.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn odb_expand_vars(s: str, vars: Map<str, str>) -> str {
+    if vars.is_empty() || !s.contains(r#"${"#) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == '$' && s.byte(i + 1) == '{' {
+            let e = i + 2
+            while e < s.len() && s.byte(e) != '}' { e += 1 }
+            if e < s.len() {
+                let k = s[i + 2..e].clone()
+                if vars.lookup(k) is .Some(v) {
+                    out.push_str(v)
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn odb_sexpr_atom(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    let raw = src[nodes[idx].start..nodes[idx].end].clone()
+    kicad_scene.unquote(raw)
+}
+
+priv fn odb_sexpr_arg(src: str, nodes: [kicad_sexpr.Node], list_idx: u64, k: u64) -> str {
+    let j = list_idx + 2 + k
+    if j >= nodes[list_idx].after || nodes[j].list { return "" }
+    odb_sexpr_atom(src, nodes, j)
+}
+
+priv fn odb_sexpr_child_arg(src: str, nodes: [kicad_sexpr.Node], parent: u64, name: str, k: u64) -> str {
+    if kicad_sexpr.child(src, nodes, parent, name) is .Some(ch) {
+        return odb_sexpr_arg(src, nodes, ch, k)
+    }
+    ""
+}
+
+priv fn odb_wrap_text(text: str, column_nm: i64, size_x_nm: i64, size_y_nm: i64, pen_nm: i64, bold: bool, italic: bool) -> str {
+    if column_nm <= 0 { return text.clone() }
+    let font = kicad_plot.Font.new()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let para_lines = text.split("\n")
+    for pi in 0..para_lines.len() {
+        if pi > 0 { out.push_byte('\n') }
+        let words = para_lines[pi].split(" ")
+        let cur = ""
+        for wi in 0..words.len() {
+            let w = words[wi]
+            if w.is_empty() { continue }
+            let cand = if cur.is_empty() { w.clone() } else { "$cur $w" }
+            let lbl = kicad_plot.Label { text: cand.clone(), at: kicad_plot.P { x: 0, y: 0 }, angle: 0.0, w: size_x_nm, h: size_y_nm, hjust: -1, vjust: 0, italic, bold, mirror: false }
+            let bx = font.text_box(lbl, pen_nm, true)
+            let cw = bx.w
+            if !cur.is_empty() && cw > column_nm {
+                out.push_str(cur)
+                out.push_byte('\n')
+                cur = w.clone()
+            } else {
+                cur = move cand
+            }
+        }
+        out.push_str(cur)
+    }
+    out.into_str_lossy()
+}
+
+priv fn odb_inject_extras(mut board: kicad_cli.model.BoardModel, src: str, input_path: str, error: i64) needs { std.sys.Fs } {
+    let vars = odb_load_text_vars(input_path)
+    if !vars.is_empty() {
+        for i in 0..board.gr_texts.len() {
+            board.gr_texts[i].text = odb_expand_vars(board.gr_texts[i].text, vars)
+        }
+    }
+    if src.is_empty() { return }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return }
+    if nodes.is_empty() || !nodes[0].list { return }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let head = odb_sexpr_atom(src, nodes, j + 1)
+            if head == "gr_text_box" {
+                let raw = odb_expand_vars(odb_sexpr_arg(src, nodes, j, 0), vars)
+                let layer = odb_sexpr_child_arg(src, nodes, j, "layer", 0)
+                if !layer.is_empty() {
+                    let sx = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "start", 0))
+                    let sy = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "start", 1))
+                    let ex = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "end", 0))
+                    let ey = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "end", 1))
+                    let x0 = std.num.min(sx, ex)
+                    let x1 = std.num.max(sx, ex)
+                    let y0 = std.num.min(sy, ey)
+                    let y1 = std.num.max(sy, ey)
+                    let fx = kicad_sexpr.child(src, nodes, j, "effects")
+                    let size_x: i64 = 1_000_000
+                    let size_y: i64 = 1_000_000
+                    let pen: i64 = 150_000
+                    let flags: u32 = 0
+                    let bold = false
+                    let italic = false
+                    let h_left = false
+                    let h_right = false
+                    let v_top = false
+                    let v_bot = false
+                    let mirror = false
+                    if fx is .Some(fi) {
+                        if kicad_sexpr.child(src, nodes, fi, "font") is .Some(fn_i) {
+                            let sw = odb_sexpr_child_arg(src, nodes, fn_i, "size", 0)
+                            let sh = odb_sexpr_child_arg(src, nodes, fn_i, "size", 1)
+                            if !sw.is_empty() { size_x = kicad_cli.model.mm_to_nm(sw) }
+                            if !sh.is_empty() { size_y = kicad_cli.model.mm_to_nm(sh) }
+                            let th = odb_sexpr_child_arg(src, nodes, fn_i, "thickness", 0)
+                            if !th.is_empty() { pen = kicad_cli.model.mm_to_nm(th) }
+                            let k = fn_i + 2
+                            while k < nodes[fn_i].after {
+                                if !nodes[k].list {
+                                    let w = odb_sexpr_atom(src, nodes, k)
+                                    if w == "bold" { bold = true; flags = flags | kicad_scene.BOLD }
+                                    if w == "italic" { italic = true; flags = flags | kicad_scene.ITALIC }
+                                }
+                                k = nodes[k].after
+                            }
+                        }
+                        if kicad_sexpr.child(src, nodes, fi, "justify") is .Some(ji) {
+                            let k = ji + 2
+                            while k < nodes[ji].after {
+                                if !nodes[k].list {
+                                    match odb_sexpr_atom(src, nodes, k) {
+                                        "left" => { h_left = true; flags = flags | kicad_scene.LEFT }
+                                        "right" => { h_right = true; flags = flags | kicad_scene.RIGHT }
+                                        "top" => { v_top = true; flags = flags | kicad_scene.TOP }
+                                        "bottom" => { v_bot = true; flags = flags | kicad_scene.BOTTOM }
+                                        "mirror" => { mirror = true; flags = flags | kicad_scene.MIRROR }
+                                        _ => {}
+                                    }
+                                }
+                                k = nodes[k].after
+                            }
+                        }
+                    }
+                    let stroke_w: i64 = 100_000
+                    if kicad_sexpr.child(src, nodes, j, "stroke") is .Some(si) {
+                        let sw = odb_sexpr_child_arg(src, nodes, si, "width", 0)
+                        if !sw.is_empty() { stroke_w = kicad_cli.model.mm_to_nm(sw) }
+                    }
+                    let ml = (size_y * 3) / 4 + stroke_w / 2
+                    let mt = ml
+                    let mr = ml
+                    let mb = ml
+                    if kicad_sexpr.child(src, nodes, j, "margins") is .Some(mi) {
+                        ml = kicad_cli.model.mm_to_nm(odb_sexpr_arg(src, nodes, mi, 0))
+                        mt = kicad_cli.model.mm_to_nm(odb_sexpr_arg(src, nodes, mi, 1))
+                        mr = kicad_cli.model.mm_to_nm(odb_sexpr_arg(src, nodes, mi, 2))
+                        mb = kicad_cli.model.mm_to_nm(odb_sexpr_arg(src, nodes, mi, 3))
+                    }
+                    let ax = if h_left { x0 + ml } else if h_right { x1 - mr } else { (x0 + x1) / 2 }
+                    let ay = if v_top { y0 + mt } else if v_bot { y1 - mb } else { (y0 + y1) / 2 }
+                    let col = (x1 - x0) - ml - mr
+                    let wrapped = odb_wrap_text(raw, col, size_x, size_y, pen, bold, italic)
+                    board.gr_texts.push(kicad_cli.model.GrText {
+                        text: wrapped,
+                        x: ax, y: ay,
+                        angle_mdeg: 0,
+                        size_x_nm: size_x, size_y_nm: size_y,
+                        thickness_nm: pen,
+                        flags,
+                        layer: layer.clone(),
+                    })
+                    if odb_sexpr_child_arg(src, nodes, j, "border", 0) == "yes" {
+                        board.gr_lines.push(kicad_cli.model.GrLine { x1: x0, y1: y0, x2: x1, y2: y0, width_nm: stroke_w, layer: layer.clone() })
+                        board.gr_lines.push(kicad_cli.model.GrLine { x1: x1, y1: y0, x2: x1, y2: y1, width_nm: stroke_w, layer: layer.clone() })
+                        board.gr_lines.push(kicad_cli.model.GrLine { x1: x1, y1: y1, x2: x0, y2: y1, width_nm: stroke_w, layer: layer.clone() })
+                        board.gr_lines.push(kicad_cli.model.GrLine { x1: x0, y1: y1, x2: x0, y2: y0, width_nm: stroke_w, layer: layer.clone() })
+                    }
+                }
+            } else if head == "barcode" {
+                let raw = odb_expand_vars(odb_sexpr_child_arg(src, nodes, j, "text", 0), vars)
+                let layer = odb_sexpr_child_arg(src, nodes, j, "layer", 0)
+                if !raw.is_empty() && !layer.is_empty() {
+                    let bx = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "at", 0))
+                    let by = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "at", 1))
+                    let deg = std.num.parse_f64(odb_sexpr_child_arg(src, nodes, j, "at", 2)) ?? 0.0
+                    let sw = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "size", 0))
+                    let sh = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "size", 1))
+                    let kind = odb_sexpr_child_arg(src, nodes, j, "type", 0)
+                    if kind.is_empty() { kind = "qr" }
+                    let level = odb_sexpr_child_arg(src, nodes, j, "ecc_level", 0)
+                    let ecc: u64 = if level == "H" && kind != "microqr" { 3 } else if level == "Q" || level == "H" { 2 } else if level == "M" { 1 } else { 0 }
+                    let back = layer.starts_with("B.")
+                    let knockout = odb_sexpr_child_arg(src, nodes, j, "knockout", 0) == "yes"
+                    let mx = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "margins", 0))
+                    let my = kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "margins", 1))
+                    let hide = odb_sexpr_child_arg(src, nodes, j, "hide", 0) == "yes"
+                    let th = if hide { 0 } else { kicad_cli.model.mm_to_nm(odb_sexpr_child_arg(src, nodes, j, "text_height", 0)) }
+                    if sw > 0 && sh > 0 {
+                        let geo = pcbnew.geom.Geo.new()
+                        let (span, _) = pcbnew.barcode_linear.draw(
+                            mut geo, kind, raw,
+                            pcbnew.geom.pt(bx, by), pcbnew.geom.pt(sw, sh),
+                            deg, back, knockout,
+                            pcbnew.geom.pt(mx, my), th, ecc, error,
+                            pcbnew.geom.pt(0, 0), 0.0
+                        )
+                        let whole = kicad_plot.PolySet.new()
+                        for k in span.first..span.first + span.len {
+                            let p = geo.prims[k]
+                            if p.len < 3 { continue }
+                            let pts: Vec<kicad_plot.P> = []
+                            for idx in p.first..p.first + p.len {
+                                let q = geo.pts[idx]
+                                pts.push(kicad_plot.P { x: q.x, y: q.y })
+                            }
+                            whole.add(pts)
+                        }
+                        let frac = (move whole).fractured()
+                        for poly in frac.polys {
+                            let pts: Vec<kicad_cli.model.Pt> = []
+                            for q in poly[0] { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
+                            if pts.len() >= 3 {
+                                board.gr_polys.push(kicad_cli.model.GrPoly { pts, width_nm: 0, layer: layer.clone(), fill: true })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+}
+
+pub fn export_odb_dir(board_in: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000, src: str = "", input_path: str = "") -> bool needs { std.sys.Fs } {
     let board = normalize_layers(board_in)
+    odb_inject_extras(mut board, src, input_path, error)
     let front = copper_name(board, "F.Cu")
     let back = copper_name(board, "B.Cu")
     let span = drill_span(board)
@@ -3577,6 +3832,7 @@ pub fn export_odb_dir(board_in: kicad_cli.model.BoardModel, out_dir: str, height
     let has_bot_silk = false
     for l in board.gr_lines { if canon_layer(l.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(l.layer) == "B.Silkscreen" { has_bot_silk = true } }
     for t in board.gr_texts { if canon_layer(t.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(t.layer) == "B.Silkscreen" { has_bot_silk = true } }
+    for p in board.gr_polys { if canon_layer(p.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(p.layer) == "B.Silkscreen" { has_bot_silk = true } }
     for fp in board.footprints {
         for l in fp.lines { if canon_layer(l.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(l.layer) == "B.Silkscreen" { has_bot_silk = true } }
         for t in fp.texts { if canon_layer(t.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(t.layer) == "B.Silkscreen" { has_bot_silk = true } }
@@ -4596,11 +4852,11 @@ priv fn product_name(stem: str) -> str {
     if name.is_empty() { "odb" } else { name }
 }
 
-pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000) -> bool needs { std.sys.Fs } {
+pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new(), hidden: Set<str> = Set.new(), error: i64 = 5000, src: str = "", input_path: str = "") -> bool needs { std.sys.Fs } {
     let stage = kicad_cli.job_archive.stage(dest)
     if stage.is_empty() { return false }
     let root = kicad_cli.paths.join(stage, product_name(stem))
-    let success = export_odb_dir(board, root, heights, hidden, error)
+    let success = export_odb_dir(board, root, heights, hidden, error, src, input_path)
     kicad_cli.job_archive.finish(stage, dest, success, true)
 }
 

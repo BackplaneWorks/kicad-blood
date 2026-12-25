@@ -141,7 +141,7 @@ struct Sheet {
     figured: Option<(u64, u64)>,
     /// What the tools' ghost was drawn from.
     ghosted: Option<Edit>,
-    aim: Option<(u64, String, XY, Vec<XY>)>,
+    aim: Option<RouteAim>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
@@ -155,7 +155,25 @@ type Region = (u64, String, Vec<u64>, Rect);
 /// How long Blood keeps a region whose owner here has gone. This side ends them itself.
 const CLAIM: Duration = Duration::from_secs(600);
 
+type RouteAim = (u64, String, XY, Vec<crate::engine::RouteTarget>);
+
+fn nearest_target(aim: &RouteAim, head: XY) -> Option<crate::engine::RouteTarget> {
+    let distance = |p: XY| (head[0] - p[0]).powi(2) + (head[1] - p[1]).powi(2);
+    // Island iteration order varies. Break ties by position, then prefer the
+    // widest bore at a shared endpoint so a track cannot hide a through via.
+    let coord = |a: f64, b: f64| if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) };
+    aim.3.iter().min_by(|a, b| {
+        distance(a.at).total_cmp(&distance(b.at))
+            .then_with(|| coord(a.at[0], b.at[0]))
+            .then_with(|| coord(a.at[1], b.at[1]))
+            .then_with(|| b.hole_layers.count_ones().cmp(&a.hole_layers.count_ones()))
+            .then_with(|| b.layers.count_ones().cmp(&a.layers.count_ones()))
+            .then_with(|| (a.layers, a.hole_layers).cmp(&(b.layers, b.hole_layers)))
+    }).copied()
+}
+
 struct Pick<'a> {
+    aim: Option<&'a RouteAim>,
     doc: &'a mut Document,
     scene: &'a Scene,
     filter: &'a ui::SelectionFilterState,
@@ -238,8 +256,15 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn check_layer_change(&mut self, tools: &Tools, next: &str, toggle: bool, span: Option<&super::tools::Span>, at: XY) -> Result<(), String> {
-        self.doc.check_layer_change(tools.leg_layer(), next, toggle.then_some(&tools.rules.pair), span, at)
+    fn check_layer_change(&mut self, tools: &Tools, next: &str, toggle: bool, span: Option<&super::tools::Span>, at: XY) -> Result<String, String> {
+        let anchor = self.aim.and_then(|aim| {
+            let (net, from, _) = tools.heading()?;
+            if !toggle || aim.0 != self.doc.revision() || aim.1 != net || aim.2 != from {
+                return None;
+            }
+            nearest_target(aim, at)
+        });
+        self.doc.check_layer_change(tools.leg_layer(), next, toggle.then_some(&tools.rules.pair), span, at, anchor)
     }
     fn via_fits(&mut self, tools: &Tools, at: XY, span: Option<&super::tools::Span>) -> bool {
         // A via dropped alone is checked where it lands.
@@ -554,7 +579,7 @@ impl Sheet {
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
-        (&mut self.tools, Pick { doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+        (&mut self.tools, Pick { aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
     }
     /// What these turn about, or mirror at.
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
@@ -644,11 +669,10 @@ impl Sheet {
         match self.tools.heading() {
             Some((net, from, head)) => {
                 if !self.aim.as_ref().is_some_and(|a| a.0 == revision && a.1 == net && a.2 == from) {
-                    self.aim = Some((revision, net.into(), from, self.doc.targets(net, from)?));
+                    self.aim = Some((revision, net.into(), from, self.doc.route_targets(net, from)?));
                 }
-                let targets = self.aim.iter().flat_map(|a| &a.3);
-                let nearest = targets.min_by(|a, b| far(head, **a).total_cmp(&far(head, **b)));
-                self.scene.guides.extend(nearest.map(|&p| [head, p]));
+                let nearest = self.aim.as_ref().and_then(|a| nearest_target(a, head));
+                self.scene.guides.extend(nearest.map(|p| [head, p.at]));
             }
             None => self.aim = None,
         }
@@ -5005,6 +5029,26 @@ mod tests {
     use crate::canvas::{Item, Shape};
     // gpui exports a `test` macro of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    fn routing_guide_and_toggle_follow_the_same_nearest_endpoint() {
+        use crate::engine::RouteTarget;
+        let back = RouteTarget { at: [6., 0.], layers: 4, hole_layers: 0 };
+        let inner = RouteTarget { at: [0., 2.], layers: 16, hole_layers: 0 };
+        let mut aim: RouteAim = (1, "N".into(), [0.; 2], vec![back, inner]);
+        assert_eq!(nearest_target(&aim, [5., 0.]), Some(back));
+        assert_eq!(nearest_target(&aim, [0., 1.]), Some(inner));
+        let through = RouteTarget { at: [6., -0.], layers: 85, hole_layers: 85 };
+        let blind = RouteTarget { layers: 68, hole_layers: 68, ..back };
+        aim.3.extend([blind, through]);
+        for _ in 0..2 {
+            assert_eq!(nearest_target(&aim, [6., 0.]), Some(through));
+            assert_eq!(nearest_target(&aim, [3., 1.]), Some(inner));
+            aim.3.reverse();
+        }
+        aim.3.clear();
+        assert_eq!(nearest_target(&aim, [0.; 2]), None);
+    }
 
     #[test]
     fn via_keys_are_those_of_kicad() {

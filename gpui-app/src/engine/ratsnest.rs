@@ -4,6 +4,14 @@ use super::review::{Copper, join, pieces};
 use super::*;
 use std::collections::HashSet;
 
+/// A possible end of a single track, including all copper faces of its owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteTarget {
+    pub at: XY,
+    pub layers: u64,
+    pub hole_layers: u64,
+}
+
 /// The lines still missing in one net.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unrouted {
@@ -130,17 +138,44 @@ impl Doc {
     }
 
     /// The ends of `net` that nothing connects to the copper at `from` yet.
-    pub(super) fn targets(&self, net: &str, from: XY) -> R<Vec<XY>> {
+    pub(super) fn targets(&self, net: &str, from: XY) -> R<Vec<RouteTarget>> {
         let mut copper = vec![];
+        let mut owners = vec![];
+        let mut faces = HashMap::<u32, u64>::new();
         self.each_copper(|n, item, owner, t| {
             if n == net {
                 copper.push(Copper::new(item, owner, t.kind));
+                owners.push(owner);
+                if (0..64).contains(&item.layer) {
+                    *faces.entry(owner).or_default() |= 1u64 << item.layer;
+                }
             }
         })?;
         let (joined, apart): (Vec<_>, Vec<_>) =
             pieces(&copper).into_iter().partition(|(members, _)| members.iter().any(|&i| copper[i].holds(from, 0., None)));
-        // From empty space there is nothing it is part of.
-        Ok(if joined.is_empty() { vec![] } else { apart.into_iter().flat_map(|p| p.1).collect() })
+        if joined.is_empty() || apart.is_empty() {
+            return Ok(vec![]);
+        }
+        // A drilled pad can have a through bore even when its copper is segmented.
+        let scene = self.scene.as_ref().ok_or("No Blood scene available")?;
+        let all = self.layers.iter().filter(|l| l.copper && (0..64).contains(&l.id)).fold(0u64, |mask, l| mask | (1u64 << l.id));
+        let drilled: HashSet<_> = scene.items().iter().zip(&self.owners)
+            .filter(|(item, _)| item.layer == KB_LAYER_HOLE as i32)
+            .map(|(_, &owner)| owner).collect();
+        let mut targets = vec![];
+        for (members, _) in apart {
+            for i in members {
+                let owner = owners[i];
+                let layers = faces.get(&owner).copied().unwrap_or_default();
+                let hole_layers = match self.items[owner as usize].kind {
+                    KB_ITEM_PAD if drilled.contains(&owner) => all,
+                    KB_ITEM_VIA => layers,
+                    _ => 0,
+                };
+                targets.extend(copper[i].ends().into_iter().map(|at| RouteTarget { at, layers, hole_layers }));
+            }
+        }
+        Ok(targets)
     }
 
     /// What `canvas::class` calls this record.

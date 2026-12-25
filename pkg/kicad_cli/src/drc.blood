@@ -107,6 +107,31 @@ priv fn participant_rpt(b: pcbnew.board.Board, i: u64, unit: str, mut report: st
     report.push_byte('\n')
 }
 
+/// The clock and the time zone, and how the language in use writes the time.
+pub fn world_here() -> kicad_doc.text_math.World needs { std.sys.Clock, std.sys.Env } {
+    let kicad_plot.World { now, zone, .. } = kicad_cli.plot.world_now()
+    let tongue = ""
+    for name in ["LC_ALL", "LC_TIME", "LANG"] { if tongue.is_empty() { tongue = std.sys.Env.var(name) ?? "" } }
+    kicad_doc.text_math.World { now, zone, noon: tongue.starts_with("en_US") }
+}
+
+/// Tells a board the time, and answers what its texts ask of version control.
+fn tell_world(mut b: pcbnew.board.Board, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let w = world_here()
+    let file = path.clone()
+    if !kicad_cli.paths.absolute(file) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { file = kicad_cli.paths.join(here, file) } }
+    // An answer can lead to another question.
+    for _ in 0..12 {
+        pcbnew.board.tell(mut b, w)
+        let news = false
+        for q in pcbnew.board.questions(b) {
+            if w.answers.contains(q.key()) { continue }
+            if (try kicad_plot.vcs_answer(q.name, q.args, file)).ok() is .Some(v) { w.answers.insert(q.key(), v); news = true }
+        }
+        if !news { break }
+    }
+}
+
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
 /// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`).
 /// Returns 254 when `--schematic-parity` is combined with `--variant`.
@@ -124,6 +149,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let sch_parity = false
     let refill_zones = false
     let save_board = false
+    let defines: Vec<(str, str)> = []
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -150,6 +176,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             else if a == "--units" { unit = v.clone() }
             else if a == "--variant" { variant = v.clone() }
             else if a == "-o" || a == "--output" { dest = kicad_cli.paths.portable(v) }
+            else {
+                let eq = v.find("=") ?? 0
+                if eq > 0 { defines.push((v[0..eq].clone(), v[eq + 1..v.len()].clone())) }
+            }
         } else if a.starts_with("-") || !path.is_empty() { return error("Unexpected argument $a") }
         else { path = kicad_cli.paths.portable(a) }
     }
@@ -181,6 +211,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         pcbnew.board.read_legacy_variables(mut b, legacy)
     }
     let _ = pcbnew.drc.load_drawing_sheet(mut b, pcb_text, path)
+    for x in defines { pcbnew.board.define(mut b, x.0, x.1) }
+    tell_world(mut b, path)
     if pcbnew.drc.asks_region(rules) { pcbnew.drc.load_structure(mut b, pcbnew.drc.structure_source(path, .None)) }
     let state = pcbnew.drc.prepare(mut b, project, rules)
     if state.rules.fault is .Some(f) {

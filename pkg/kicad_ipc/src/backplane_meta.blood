@@ -1125,24 +1125,42 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
             let leaves = flatten_assembly(input, p) catch { Failed { why } => return assembly_failure(why) }
+            if leaves.is_empty() { return assembly_failure("no instances to export STEP") }
+            let with_parts = false
+            for leaf in leaves { if leaf.part { with_parts = true } }
             let inst_steps: Vec<(str, f64, f64, f64)> = []
+            let placed: Vec<kicad_cli.step.StepInstance> = []
             for leaf in leaves {
                 let bp = leaf.file
                 let id = leaf.id
                 let pose = leaf.pose
-                if !bp.ends_with(".kicad_pcb") || leaf.folded { return assembly_failure("only flat board sources supported") }
-                let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
-                let model = kicad_cli.model.checked_board(kicad_cli.plot.known_layers(btext), id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
-                let step_text = kicad_cli.step.export_step_default(model)
-                if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
-                let rotated_text = rotate_step(step_text, pose.rot)
-                let y = if leaf.legacy { pose.pos.y } else { -pose.pos.y }
-                inst_steps.push((rotated_text, pose.pos.x, y, pose.pos.z))
+                let step_text = if leaf.part {
+                    let raw = std.sys.Fs.read(bp) catch { _ => return assembly_failure("could not read STEP part $bp") }
+                    std.text.from_utf8_lossy(raw.view_of())
+                } else {
+                    if !bp.ends_with(".kicad_pcb") || leaf.folded { return assembly_failure("only flat board sources supported") }
+                    let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
+                    let model = kicad_cli.model.checked_board(kicad_cli.plot.known_layers(btext), id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
+                    let step_text = kicad_cli.step.export_step_default(model)
+                    if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
+                    move step_text
+                }
+                let y = if leaf.legacy { -pose.pos.y } else { pose.pos.y }
+                if with_parts {
+                    let x = asm_rotate(XYZ { x: 1.0 }, pose.rot)
+                    let z = asm_rotate(XYZ { z: 1.0 }, pose.rot)
+                    placed.push(kicad_cli.step.StepInstance {
+                        id: id.clone(), data: move step_text, pos: [pose.pos.x, y, pose.pos.z],
+                        x_axis: [x.x, x.y, x.z], z_axis: [z.x, z.y, z.z]
+                    })
+                } else {
+                    inst_steps.push((rotate_step(step_text, pose.rot), pose.pos.x, -y, pose.pos.z))
+                }
             }
-            if inst_steps.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
-            let combined = merge_assembly_steps(inst_steps)
+            let combined = if with_parts { kicad_cli.step.placed_step(js(input, "name"), placed) } else { merge_assembly_steps(inst_steps) }
+            if combined.is_empty() { return assembly_failure("could not import STEP assembly products") }
             std.sys.Fs.write_atomic(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
-            encode_assembly_reply(1, out, "", "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":${inst_steps.len()},\"bytes\":${combined.len()},\"exported\":true}")
+            encode_assembly_reply(1, out, "", "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":${leaves.len()},\"bytes\":${combined.len()},\"exported\":true}")
         }
         _ => unhandled(c.kind),
     }

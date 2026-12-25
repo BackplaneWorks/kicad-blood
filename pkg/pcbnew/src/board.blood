@@ -320,6 +320,8 @@ pub struct Footprint {
     pub jumpers: Vec<Vec<str>> = []
     pub same_number_jumpers: bool = false
     pub classes: Vec<str>
+    /// With those the project assigns, once the rules are prepared.
+    all_classes: Option<Vec<str>> = .None
     pub sheet: str = ""
     pub path: str = ""
     pub allow_missing_courtyard: bool = false
@@ -335,7 +337,7 @@ pub struct Footprint {
     pub overrides: Vec<(str, str)> = []
     /// Those of them that are no fields of the footprint itself, so `${NAME}` does not find them.
     pub added: Vec<str> = []
-    /// What only `${PROPERTY.NAME}` asks for, by its small-letter name; empty when no text on the board does.
+    /// What only `${PROPERTY.NAME}` and `${R1:PROPERTY.NAME}` ask for, by its small-letter name; empty when no text on the board does.
     pub facts: Vec<(str, str)> = []
     pub clearance: Option<i64> = .None
     pub mask_margin: Option<i64> = .None
@@ -484,6 +486,10 @@ pub struct Board {
     pub vars: Map<str, str>
     /// The board's file, for `${FILENAME}` and its like; empty when nobody said.
     pub file: str = ""
+    /// The time and what version control says, for the texts that ask. See `tell`.
+    pub world: kicad_doc.text_math.World = kicad_doc.text_math.World {}
+    /// Counted when a text may ask for them.
+    pub drillings: Option<Drillings> = .None
     /// Net class names by net, when a text asks for one.
     pub class_names: Map<str, str> = Map.new()
     pub copper: u64 = 0
@@ -1059,7 +1065,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     v.drops = drop_style(d, i)
     v.keep_ends = flag(d, i, "keep_end_layers")
     let full = string(d, i, "filling")
-    v.filled = if full.is_empty() { b.vias_filled } else { full == "yes" }
+    v.filled = if full == "yes" || full == "no" { full == "yes" } else { b.vias_filled }
     let z = kid(d, i, "zone_layer_connections")
     if z != NONE {
         let j = z + 2
@@ -3116,7 +3122,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
-    let asks = src.contains(r"${PROPERTY.")
+    // Also of another part, as in `${R1:PROPERTY.Height}`.
+    let asks = src.contains("PROPERTY.")
     let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new(), asks }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
@@ -3342,6 +3349,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     }
     // A board's own copy of the variables is out of date: KiCad drops it for the project's, even without a project.
     b.sheet_vars = b.vars.clone()
+    if d.src.contains("DRILL_") { count_drillings(mut b, d) }
     letter(mut b, false)
     // Chains join nets that something earlier in the file is on or declares.
     let chains = kid(d, 0, "net_chains")
@@ -3632,7 +3640,7 @@ priv fn letter_range(mut b: Board, again: bool, start_item: u64, end_item: u64) 
         }
         if !(kind is .Text | .Field | .TextBox | .Dimension) { continue }
         let sub = b.items[i].sub
-        if again && !b.texts[sub].text.contains(r"${") { continue }
+        if again && !b.texts[sub].text.contains(r"${") && !b.texts[sub].text.contains("@{") { continue }
         if again && b.texts[sub].resolved_text is .Some(previous) && previous != shown(b,i) {
             b.texts[sub].cache = pcbnew.geom.Span {}
             b.texts[sub].resolved_text = .None
@@ -3794,6 +3802,8 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
         }
     }
     name_classes(mut b, root)
+    resolve_via_drills(mut b, root)
+    if b.drillings.is_some() || json.contains("DRILL_") { recount_drillings(mut b) }
     if root.get_view("text_variables") is .Some(v) {
         if v is .Object { keys, values } {
             for i in 0..keys.len() {
@@ -3805,7 +3815,6 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
         }
     }
     apply_project_setup(mut b.setup,root)
-    resolve_via_drills(mut b, root)
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("rules") is .Some(r) {

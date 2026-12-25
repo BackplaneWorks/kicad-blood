@@ -120,6 +120,24 @@ def run(server, board):
             step = out.read_text().splitlines()
             assert step.count("ISO-10303-21;") == step.count("END-ISO-10303-21;") == 1
             assert sum("=MANIFOLD_SOLID_BREP(" in line for line in step) == 3
+            block = demo.parent.parent / "backplane-assembly/mechanical-block.step"
+            if block.is_file():
+                part = {"kind": "part", "id": "block", "source": str(block),
+                        "transform": {"translation": [10, 5, 3], "rotation": [0, 0, 90]}}
+                parts = {"schema": 1, "instances": [part]}
+                for side in (oracle, native):
+                    result = call(side, "ExportAssemblyStep", parts, ld(3, str(out)))
+                    assert one(result, 1) == 1, result
+                    assert out.read_bytes().count(b"MANIFOLD_SOLID_BREP(") == 1
+                mixed = {"schema": 1, "instances": [part, {"id": "pcb", "source": native.path}]}
+                result = call(native, "ExportAssemblyStep", mixed, ld(3, str(out)))
+                assert one(result, 1) == 1, result
+                data = out.read_text()
+                assert data.count("MANIFOLD_SOLID_BREP(") == 2
+                assert data.count("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 2
+                assert "CARTESIAN_POINT('',(10.000000,5.000000,3.000000))" in data
+                assert "DIRECTION('',(0.000000,1.000000,0.000000))" in data
+
             folder = Path(root) / "sub"
             folder.mkdir()
             child = folder / "child.json"

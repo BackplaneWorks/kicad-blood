@@ -1,0 +1,36 @@
+namespace kicad_ipc
+
+test "STEP part occurrences keep nested transformations and fail atomically" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let s = meta_test_server("/board.kicad_pcb")
+        let src = std.sys.Fs.read_text("/board.kicad_pcb") ?? ""
+        let model = kicad_cli.model.parse_board(src, "pin #42")
+        let part = kicad_cli.step.export_step_default(model)
+        assert !part.is_empty()
+        std.sys.Fs.write("/pin.stp", std.bytes.of_str(part)) ?? ()
+        let sub = r#"{"instances":[{"id":"pin","kind":"part","source":"pin.stp","transform":{"translation":[2,0,3]}}]}"#
+        std.sys.Fs.write("/sub.json", std.bytes.of_str(sub)) ?? ()
+        let manifest = r#"{"name":"Test","instances":[{"id":"A","kind":"assembly","source":"/sub.json","transform":{"rotation":[0,0,90],"translation":[10,5,0]}},{"id":"B","kind":"part","source":"/pin.stp"}]}"#
+        let body = std.bytes.Bytes.new()
+        put_text(mut body, 2, manifest)
+        put_text(mut body, 3, "/result.step")
+        let call = meta_call("kiapi.backplane.ExportAssemblyStep", "human")
+        let reply = handle_assembly(s, call, body.view_of())
+        assert uint(reply.body.view_of(), 1) == 1
+        let data = std.sys.Fs.read_text("/result.step") ?? ""
+        assert data.contains("PRODUCT('pin #42'") && data.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','A/pin'")
+        assert data.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','B'")
+        assert data.contains("CARTESIAN_POINT('',(10.000000,7.000000,3.000000))") && data.contains("DIRECTION('',(0.000000,1.000000,0.000000))")
+        let mixed = std.bytes.Bytes.new()
+        put_text(mut mixed, 2, r#"{"instances":[{"id":"P","kind":"part","source":"/pin.stp"},{"id":"PCB","kind":"board","source":"/board.kicad_pcb"}]}"#)
+        put_text(mut mixed, 3, "/result.step")
+        let ok = handle_assembly(s, call, mixed.view_of())
+        assert uint(ok.body.view_of(), 1) == 1
+        let before = std.sys.Fs.read_text("/result.step") ?? ""
+        assert before.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','PCB'")
+        std.sys.Fs.write("/pin.stp", std.bytes.of_str("ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;")) ?? ()
+        let bad = handle_assembly(s, call, mixed.view_of())
+        assert uint(bad.body.view_of(), 1) != 1
+        assert (std.sys.Fs.read_text("/result.step") ?? "") == before
+    }
+}
