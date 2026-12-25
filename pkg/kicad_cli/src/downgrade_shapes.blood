@@ -1,0 +1,66 @@
+/// Replace editable barcodes with the printed ink for KiCad 9.
+namespace kicad_cli.downgrade;
+
+priv fn barcode_ink(b: pcbnew.board.Board, i: u64) -> kicad_plot.PolySet {
+    let span = b.items[i].visual
+    let ink = kicad_plot.PolySet.new()
+    for k in span.first..span.first + span.len {
+        let p = b.geo.prims[k]
+        if p.len < 3 { continue }
+        let pts: Vec<kicad_plot.P> = []
+        for j in p.first..p.first + p.len {
+            let q = b.geo.pts[j]
+            pts.push(kicad_plot.P { x: q.x, y: q.y })
+        }
+        ink.add(pts)
+    }
+    // A polygon stores one outline. Join holes to it with cuts so the QR
+    // finder rings keep their unprinted centres.
+    (move ink).fractured()
+}
+
+priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let fp = t.is("footprint")
+    for x in t.parts() {
+        if x.is("footprint") && x.find("barcode").is_some() {
+            out.push(printed_codes(x, b, mut gone)?)
+            continue
+        }
+        if !x.is("barcode") { out.push(x.clone()); continue }
+        let id = x.value("uuid", 0)
+        let ids: Vec<str> = []
+        for i in 0..b.items.len() {
+            if b.items[i].uuid != id || !pcbnew.board.is_barcode(b, i) { continue }
+            let ink = barcode_ink(b, i)
+            for poly in ink.polys {
+                if poly.len() != 1 || poly[0].len() < 3 { fail refuse("barcode outline") }
+                let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+                for p in poly[0] {
+                    pts.push(kicad_sexpr.atoms("xy", [kicad_scene.millimetres(p.x), kicad_scene.millimetres(p.y)]))
+                }
+                let xy: kicad_sexpr.Tree = .List(move pts)
+                let uuid = kicad_cli.upgrade.made_id("barcode/$id/${ids.len()}")
+                ids.push(uuid.arg(0))
+                let shape: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if fp { "fp_poly" } else { "gr_poly" })]
+                shape.push(if fp { Frame.of(t).moved(xy, .Home) } else { move xy })
+                shape.push(.List([kicad_sexpr.atom("stroke"), node("width", "0"), node("type", "default")]))
+                shape.push(yes("fill"))
+                if x.value("locked", 0) == "yes" { shape.push(yes("locked")) }
+                shape.push(kicad_sexpr.strings("layer", [x.value("layer", 0)]))
+                shape.push(move uuid)
+                out.push(.List(move shape))
+            }
+            break
+        }
+        if ids.is_empty() { fail refuse("a barcode without printable geometry") }
+        gone.insert(id, move ids)
+    }
+    .List(move out)
+}
+
+priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let b = pcbnew.board.parse(t.pretty()) catch { _ => fail refuse("board with barcodes") }
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => fail refuse("barcode project variables") } }
+    printed_codes(t, b, mut gone)?
+}
