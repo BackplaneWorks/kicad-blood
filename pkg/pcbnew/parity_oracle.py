@@ -3,7 +3,8 @@
 Each case is one of KiCad's own demo or QA projects with a few random edits to its board, its schematic sheets and its
 project variables; both programs then run `pcb drc --schematic-parity` with every other check switched off.
 
-usage: parity_oracle.py KICAD_CLI_NEXT CORPUS... [--seed N] [--cases N] [--most BYTES] [--jobs N] [--keep DIR] [--show N] [--only CASE]
+usage: parity_oracle.py KICAD_CLI_NEXT CORPUS... [--seed N] [--cases N] [--most BYTES] [--jobs N] [--keep DIR] [--show N] [--only CASE] [--variants]
+       (with --variants the designs get variants at random, and one of them is asked for)
        (KICAD_CLI_NEXT is kicad_cli.main.main; CORPUS are folders with projects; $KICAD_CLI is KiCad's)"""
 import argparse, difflib, json, os, random, re, resource, shutil, subprocess, sys, tempfile
 from collections import Counter
@@ -18,6 +19,9 @@ TEXTS = ["", "~", "X", "10k", "10K", "${VALUE}", "${REFERENCE}", "${TV}", "a${TV
          "${NET_NAME(1)}", "${SHORT_NET_NAME(1)}", "${PIN_NAME(1)}", "${PROJECTNAME}", "${TV2}", "a{space}b", "100%", "%s", "${}"]
 NAMES = ["Extra", "MPN", "datasheet", "Description", "Datasheet", "value", "Reference", "Component Class", "a{slash}b", "Sim.Device",
          "ki_keywords", "ki_fp_filters", "ki_description", "Footprint", "footprint", "a b", "${TV}"]
+
+
+VARIANTS = ["V1", "V1", "v two", "V1", "v1", "{slash}x"]
 
 
 def words(r):
@@ -86,6 +90,18 @@ class Tree:
         return t
 
 
+def variant(r, sch):
+    """A variant of a part: a few flags and field texts. A sheet's parts know a few more flags than a board's."""
+    out = "(name %s)" % q(r.choice(VARIANTS))
+    flags = ["dnp", "exclude_from_sim"] + (["in_bom", "on_board", "in_pos_files"] if sch else ["exclude_from_bom", "exclude_from_pos_files"])
+    for k in r.sample(flags, r.randint(0, 3)):
+        out += " (%s %s)" % (k, r.choice(["yes", "no"]))
+    for _ in range(r.randint(0, 3)):
+        name = r.choice(["Value", "Value", "Datasheet", "Description", "New"] + NAMES)
+        out += " (field (name %s) (value %s))" % (q(name), q(r.choice(["Lib:Other", "Other", "a:b:c", ""]) if name == "Footprint" else words(r)))
+    return "(variant %s)" % out
+
+
 def fresh(r, text):
     """A copy with new ids."""
     return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
@@ -151,6 +167,15 @@ def board(r, text, count):
                 body = re.sub(r'^(\(\w+\s+")[^"]*"', r'\1Lib:Twin"', body)
             t.add(root, body)
         log.append("pcb " + kind)
+    if A.variants:
+        for f in fps:
+            for _ in range(r.choice([0, 0, 1, 1, 2])):
+                t.add(f, variant(r, False))
+        for v in t.kids(root, "variants"):
+            t.cut(v)
+        names = ["V1", "v two", "{slash}x"] if r.random() < .9 else ["V1"]
+        for a in t.kids(root, "layers")[:1]:
+            t.put((t.at[a][0],) * 2, "(variants %s)" % " ".join('(variant (name "%s") (description "about %s"))' % (n, n) for n in names))
     return t.done(), log
 
 
@@ -207,6 +232,13 @@ def sheet(r, text, count):
         elif kind == "twin":
             t.add(root, fresh(r, text[f:t.at[f][0]]).replace("(at ", "(at 1", 1) if r.random() < .3 else "")
         log.append("sch " + kind)
+    if A.variants:
+        for f in parts + t.kids(root, "sheet"):
+            for i in t.kids(f, "instances"):
+                for p in t.kids(i, "project"):
+                    for path in t.kids(p, "path"):
+                        for _ in range(r.choice([0, 0, 1, 1, 2])):
+                            t.add(path, variant(r, True))
     return t.done(), log
 
 
@@ -234,6 +266,8 @@ def project(r, text):
     if r.random() < .15:
         d["rule_severities"][r.choice(KINDS)] = r.choice(["ignore", "ignore", "warning"])
     j.setdefault("text_variables", {}).update({"TV": r.choice(["tv", "", "10k", "${TV2}"]), "TV2": "${VALUE}"})
+    if A.variants:
+        j.setdefault("schematic", {})["variants"] = [{"name": n, "description": "about " + n} for n in ("V1", "v two", "{slash}x")[:r.randint(1, 3)]]
     return json.dumps(j)
 
 
@@ -277,11 +311,13 @@ def run(case):
         log += l
         f.write_text(t, encoding="utf-8")
     (d / (stem + ".kicad_pro")).write_text(project(r, src.with_suffix(".kicad_pro").read_text(encoding="utf-8", errors="replace")))
+    ask = ["--variant", r.choice(["V1", "V1", "v1", "v two", "V TWO", "{slash}x", "< default >", "Nope", ""])] if A.variants else []
+    log += ask
     got = []
     for name, exe in (("k", KICAD), ("o", A.ours)):
         out = d / (name + ".json")
         try:
-            p = subprocess.run([exe, "pcb", "drc", "--schematic-parity", "--severity-all", "--format", "json", "-o", str(out), str(d / src.name)],
+            p = subprocess.run([exe, "pcb", "drc", "--schematic-parity", "--severity-all", "--format", "json", *ask, "-o", str(out), str(d / src.name)],
                                capture_output=True, text=True, timeout=120, preexec_fn=limit)
         except subprocess.TimeoutExpired:
             got.append((None, "timeout"))
@@ -305,6 +341,7 @@ if __name__ == "__main__":
     for k, v in (("seed", 1), ("cases", 200), ("most", 400_000), ("jobs", 4), ("show", 3), ("only", -1)):
         ap.add_argument("--" + k, type=int, default=v)
     ap.add_argument("--keep")
+    ap.add_argument("--variants", action="store_true")
     A = ap.parse_args()
     KICAD = os.environ.get("KICAD_CLI", "kicad-cli")
     all_ = [p for c in A.corpus for p in sorted(Path(c).rglob("*.kicad_pcb"))

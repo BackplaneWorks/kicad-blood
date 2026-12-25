@@ -762,6 +762,17 @@ pub struct SpiceSimState {
     pub ngspice_available: bool,
 }
 
+fn ngspice_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ngspice");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
 impl Default for SpiceSimState {
     fn default() -> Self {
         Self {
@@ -770,7 +781,7 @@ impl Default for SpiceSimState {
             deck: default_rc_demo_deck(),
             result: None,
             error: None,
-            ngspice_available: Command::new("ngspice")
+            ngspice_available: ngspice_command()
                 .arg("--version")
                 .output()
                 .is_ok(),
@@ -990,7 +1001,7 @@ pub fn run_ngspice(deck: &str) -> Result<SpiceRunResult, String> {
     std::fs::write(&deck_path, deck)
         .map_err(|e| format!("Cannot write SPICE deck {}: {e}", deck_path.display()))?;
 
-    let out = Command::new("ngspice")
+    let out = ngspice_command()
         .arg("-b")
         .arg(&deck_path)
         .output()
