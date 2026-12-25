@@ -243,6 +243,7 @@ pub fn sketch_route(points: Vec<Point>, trace: Trace, world: Vec<Segment>, margi
 priv struct Displacement {
     removed: Vec<u64>,
     added: Vec<Segment>,
+    bent: Vec<Bent> = [],
 }
 
 priv fn on_span(s: Segment,p: Point) -> bool {
@@ -474,22 +475,22 @@ priv fn propagate(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: 
     for s in world {
         if !s.trace.movable && !visible(s,path) { return .None }
     }
-    displace(path,world,[],margin,budget)
+    displace(path,world,[],[],margin,budget)
 }
 
 // For a caller that checks the path itself. Capsules standing in for pads
 // may reach farther than the pads do and touch a path that is clear of them.
-priv fn displace(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, margin: i64, budget: u64) -> Option<Displacement> {
+priv fn displace(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, curves: Vec<Curve>, margin: i64, budget: u64) -> Option<Displacement> {
     // Tracks move beside the path only. Where that leaves no room for what
     // they push in turn, they may move along their whole length.
     let mode = DetourMode { local:true }
-    if displace_as(path,world,joints,margin,budget,mut mode) is .Some(change) { return .Some(move change) }
+    if displace_as(path,world,joints,curves,margin,budget,mut mode) is .Some(change) { return .Some(move change) }
     if !mode.used { return .None }
     mode.local = false
-    displace_as(path,world,joints,margin,budget,mut mode)
+    displace_as(path,world,joints,curves,margin,budget,mut mode)
 }
 
-priv fn displace_as(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, margin: i64, budget: u64,
+priv fn displace_as(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, curves: Vec<Curve>, margin: i64, budget: u64,
                     mut mode: DetourMode) -> Option<Displacement> {
     let fixed = path.clone()
     for s in world {
@@ -499,18 +500,22 @@ priv fn displace_as(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>,
     }
     let result = Displacement { removed:[],added:[] }
     let pending: Vec<u64> = []
-    for i in highlight(path,world) { if world[i].trace.movable { pending.push(i) } }
+    for i in highlight(path,world) {
+        let k = chord_of(curves,i)
+        if world[k].trace.movable && !pending.contains(k) { pending.push(k) }
+    }
     let cursor: u64 = 0
     while cursor < pending.len() {
         if cursor >= budget { return .None }
+        // Vias first, then curves, which take the tracks beside them along.
+        let first = cursor
         for j in cursor..pending.len() {
-            if world[pending[j]].a == world[pending[j]].b {
-                let tmp = pending[cursor]
-                pending[cursor] = pending[j]
-                pending[j] = tmp
-                break
-            }
+            if world[pending[j]].a == world[pending[j]].b { first = j; break }
+            if first == cursor && curve_at(curves,pending[cursor]).is_none() && curve_at(curves,pending[j]).is_some() { first = j }
         }
+        let tmp = pending[cursor]
+        pending[cursor] = pending[first]
+        pending[first] = tmp
         let i = pending[cursor]
         cursor += 1
         if result.removed.contains(i) { continue }
@@ -519,13 +524,22 @@ priv fn displace_as(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>,
         let change = if s.a == s.b {
             let .Some(v) = relocate(i,world,joints,fixed,result.removed,margin,budget) else { return .None }
             move v
+        } else if curve_at(curves,i) is .Some(c) {
+            let .Some(v) = rebend(curves[c],world,fixed,result.removed,margin) else { return .None }
+            move v
         } else {
             let .Some(v) = detour(i,world,joints,fixed,result.removed,margin,budget,mut mode) else { return .None }
             move v
         }
         for j in change.removed { if !result.removed.contains(j) { result.removed.push(j) } }
-        for j in highlight(change.added,world) {
+        for hit in highlight(change.added,world) {
+            let j = chord_of(curves,hit)
             if world[j].trace.movable && !pending.contains(j) && !result.removed.contains(j) { pending.push(j) }
+        }
+        for one in change.bent {
+            let moved = one
+            moved.at += result.added.len()
+            result.bent.push(moved)
         }
         for t in change.added {
             fixed.push(t)
@@ -1014,10 +1028,11 @@ priv struct Request {
     priv drill: i64 = 0,
     // The world comes from a board, against which the path was checked.
     priv joints: Vec<Joint> = [],
+    priv curves: Vec<Curve> = [],
 }
 
 priv fn displaced(r: Request) -> Option<Displacement> {
-    displace(r.path,r.world,r.joints,r.margin,r.budget)
+    displace(r.path,r.world,r.joints,r.curves,r.margin,r.budget)
 }
 
 // Bound JSON arithmetic before using signed differences and scaled costs.

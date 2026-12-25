@@ -7,15 +7,46 @@ pub struct BoardShove {
     pub displaced: Vec<Segment>,
     pub ids_required: u64,
     pub names: Vec<Names> = [],
+    /// Curves with another radius and the tracks at their ends. They keep
+    /// their UUIDs and are in neither of the lists above.
+    pub reshaped: Vec<Reshaped> = [],
+}
+
+@derive(std.Json)
+pub struct Reshaped {
+    pub uuid: str,
+    pub a: Point,
+    /// The middle of a curve; a straight track has none.
+    pub mid: Option<Point> = .None,
+    pub b: Point,
+    pub trace: Trace,
 }
 
 priv fn describe_shove(r: Request) -> Option<BoardShove> {
     let .Some(change) = displaced(r) else { return .None }
+    let kept: Set<u64> = Set.new()
+    let chords: Set<u64> = Set.new()
+    let reshaped: Vec<Reshaped> = []
+    for one in change.bent {
+        let c = one.curve
+        for k in c.first..c.first+c.len { let _ = kept.insert(k) }
+        for k in one.at..one.at+one.len+2 { let _ = chords.insert(k) }
+        let trace = r.world[c.before].trace
+        reshaped.push(Reshaped { uuid:r.world_ids[c.first].clone(),a:c.a,mid:.Some(c.mid),b:c.b,trace })
+        for (k,n) in [(c.before,one.at+one.len),(c.after,one.at+one.len+1)] {
+            let _ = kept.insert(k)
+            let s = change.added[n]
+            reshaped.push(Reshaped { uuid:r.world_ids[k].clone(),a:s.a,b:s.b,trace:s.trace })
+        }
+    }
     let replaced: Vec<str> = []
-    for i in change.removed { replaced.push(r.world_ids[i].clone()) }
+    for i in change.removed { if !kept.contains(i) { replaced.push(r.world_ids[i].clone()) } }
+    let displaced: Vec<Segment> = []
+    for n in 0..change.added.len() { if !chords.contains(n) { displaced.push(change.added[n]) } }
     let count = r.path.len()
-    for s in change.added { if s.a != s.b { count += 1 } }
-    .Some(BoardShove { replaced:move replaced,path:r.path.clone(),displaced:change.added.clone(),ids_required:count,names:r.names.clone() })
+    for s in displaced { if s.a != s.b { count += 1 } }
+    .Some(BoardShove { replaced:move replaced,path:r.path.clone(),displaced:move displaced,ids_required:count,
+                       names:r.names.clone(),reshaped:move reshaped })
 }
 
 priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool {
@@ -323,6 +354,7 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
     let owners: Set<u64> = Set.new()
     let fixed: Set<u64> = Set.new()
     let wide: Set<u64> = Set.new()
+    let stiff: Set<u64> = Set.new()
     for _ in 0..q.budget {
         let .Some(change) = displaced(r) else { return .None }
         let proposed = r.path.clone()
@@ -352,8 +384,14 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
             for hit in hits {
                 let e = idx.entries[hit.0]
                 let item = b.items[e.item]
-                if item.kind == .Track || item.kind == .Via {
+                let bends = q.curves && item.kind == .Arc && !stiff.contains(e.item)
+                if item.kind == .Track || item.kind == .Via || bends {
                     if owners.insert(e.item) {
+                        if bends {
+                            if !add_curve(mut r,b,idx,e.item,hit.1,mut owners) { let _ = stiff.insert(e.item) }
+                            added = true
+                            continue
+                        }
                         if !add_copper(mut r,b,e.item,hit.1) { return .None }
                         let at = r.world.len()-1
                         if r.world[at].trace.movable && !contacts(mut r,b,idx,e.item,mut owners,0) {
@@ -430,7 +468,7 @@ pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
         reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
     let q = std.json.decode<BoardQuery>(input) catch { std.json.Bad { .. } => { return .None } }
     // This plan does not take the old copper away, so it cannot look past it.
-    if !q.shove || !q.moving.is_empty() || !valid_query(q) { return .None }
+    if !q.shove || !q.moving.is_empty() || q.curves || !valid_query(q) { return .None }
     let .Some(r) = snapshot_shove(mut snap,q) else { return .None }
     protected_delta(actor,base_seq,r,reg,true)
 }
