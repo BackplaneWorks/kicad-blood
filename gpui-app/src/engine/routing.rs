@@ -157,14 +157,15 @@ impl Doc {
     pub(super) fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64) -> R<Value> {
         self.ask_route_within(op, net, path, drill, None, None)
     }
-    /// What gives way to one track, or to both halves of a pair at once. Null when nothing can.
-    fn ask_shove(&mut self, halves: &[Path], drill: f64) -> R<Value> {
-        let (first, mate) = match halves {
-            [one] => (one, None),
-            [one, two] => (one, Some(*two)),
-            _ => return Err("Push one track or one pair".into()),
-        };
-        let found = self.ask_route_within("route.board_hits", first.0, first.1, drill, Some(mate), None)?;
+    /// What gives way to one track, both halves of a pair or more tracks at once. Null when nothing can.
+    /// `going` are tracks that are taken away with it, which are not in the way.
+    fn ask_shove(&mut self, halves: &[Path], drill: f64, going: &[String]) -> R<Value> {
+        let (first, more) = halves.split_first().ok_or("Nothing to push for")?;
+        // As many as the engine takes.
+        if more.len() > 256 {
+            return Ok(Value::Null);
+        }
+        let found = self.ask_route_within("route.board_hits", first.0, first.1, drill, Some((more, going)), None)?;
         // An engine that only knows single tracks would leave the other half out.
         let all: usize = halves.iter().map(|h| h.1.len()).sum();
         if !found.is_null() && found["path"].as_array().is_none_or(|p| p.len() != all) {
@@ -173,7 +174,7 @@ impl Doc {
         Ok(found)
     }
     /// `room` widens the search for a way round: how far aside, in mm, and how many steps.
-    fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, push: Option<Option<Path>>, room: Option<(f64, u32)>) -> R<Value> {
+    fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, push: Option<(&[Path], &[String])>, room: Option<(f64, u32)>) -> R<Value> {
         let shove = push.is_some();
         let rules = self.rules.clone();
         let ruled = !rules.project.is_empty() && !rules.refused;
@@ -185,9 +186,18 @@ impl Doc {
             // As much short of a clearance as KiCad's router lets pass: its DRC epsilon, in nm.
             input["slack"] = json!(500);
         }
-        if let Some(Some((net, path))) = push {
-            input["mate_net"] = json!(net);
-            input["mate_path"] = json!(path);
+        if let Some((_, going)) = push.filter(|p| !p.1.is_empty()) {
+            input["moving"] = json!(going);
+        }
+        match push.map(|p| p.0) {
+            Some([(mate, path)]) if *mate != net => {
+                input["mate_net"] = json!(mate);
+                input["mate_path"] = json!(path);
+            }
+            Some(more) if !more.is_empty() => {
+                input["mates"] = more.iter().map(|(net, path)| json!({ "net": net, "path": path })).collect();
+            }
+            _ => {}
         }
         if let Some((aside, steps)) = room {
             input["margin"] = json!(units(aside)?);
@@ -268,7 +278,7 @@ impl Doc {
                     }
                     let run = elbow(turn);
                     let path = self.legs(&run, sizes.width, mask)?;
-                    if let Some(pushed) = self.push_aside(&[(net, &path)], sizes.drill)? {
+                    if let Some(pushed) = self.push_aside(&[(net, &path)], sizes.drill, &[])? {
                         return Ok(lead(run[1..].to_vec(), true, pushed));
                     }
                 }
@@ -282,8 +292,8 @@ impl Doc {
         }
         Ok(lead(direct[1..].to_vec(), false, vec![]))
     }
-    pub(super) fn push_aside(&mut self, halves: &[Path], drill: f64) -> R<Option<Vec<Pushed>>> {
-        let found = self.ask_shove(halves, drill)?;
+    pub(super) fn push_aside(&mut self, halves: &[Path], drill: f64, going: &[String]) -> R<Option<Vec<Pushed>>> {
+        let found = self.ask_shove(halves, drill, going)?;
         if found.is_null() { Ok(None) } else { self.pushed(&found).map(Some) }
     }
     fn pushed(&self, found: &Value) -> R<Vec<Pushed>> {
@@ -369,7 +379,7 @@ impl Doc {
     }
 
     /// The route in `path` with what it pushes aside: the new places of what moves, and what goes.
-    pub(super) fn shove(&mut self, halves: &[Path], drill: f64, mut put: Vec<Sexpr>) -> R<Batch> {
+    pub(super) fn shove(&mut self, halves: &[Path], drill: f64, going: &[String], mut put: Vec<Sexpr>) -> R<Batch> {
         let mut batch = Batch::default();
         let mut clear = true;
         for (net, path) in halves {
@@ -380,7 +390,7 @@ impl Doc {
             batch.put = put;
             return Ok(batch);
         }
-        let found = self.ask_shove(halves, drill)?;
+        let found = self.ask_shove(halves, drill, going)?;
         if found.is_null() {
             return Err("Nothing here can be pushed out of the way".into());
         }

@@ -433,17 +433,33 @@ impl Copper {
                 along.rem_euclid(360.) <= sweep.abs()
                     || arc_ends(*c, *r, *start, *sweep).into_iter().any(|end| far(p, end) <= reach)
             }
-            Shape::Rect(c, size, angle, _) => {
+            Shape::Rect(c, size, angle, radius) => {
                 let (s, k) = angle.to_radians().sin_cos();
                 let [u, v] = [p[0] - c[0], p[1] - c[1]];
-                (u * k - v * s).abs() <= size[0] * 0.5 + near && (u * s + v * k).abs() <= size[1] * 0.5 + near
+                // Measure from the inner rectangle so the pad radius and the
+                // track's round cap add radially, even at a square pad corner.
+                let [x, y] = size.map(|side| side * 0.5);
+                let r = radius.min(x).min(y).max(0.);
+                let dx = ((u * k - v * s).abs() - (x - r)).max(0.);
+                let dy = ((u * s + v * k).abs() - (y - r)).max(0.);
+                dx * dx + dy * dy <= (r + near).powi(2)
             }
-            Shape::Polygon(v, _) => match rows {
-                Some(rows) => rows.inside(v, p),
-                None if crossings(v, 0..v.len(), p) => true,
-                // Such as a pad with round corners. A pour must hold the end itself.
-                None => self.kind != KB_ITEM_ZONE && (0..v.len()).any(|i| apart(p, v[i], v[(i + 1) % v.len()]) <= near),
-            },
+            Shape::Polygon(v, _) => {
+                let inside = match rows {
+                    Some(rows) => rows.inside(v, p),
+                    None => crossings(v, 0..v.len(), p),
+                };
+                // A pour must hold the end itself. For pads also check edges
+                // within the track radius, including those in adjacent rows.
+                if inside || self.kind == KB_ITEM_ZONE || near < 0. {
+                    return inside;
+                }
+                let touches = |i: usize| apart(p, v[i], v[(i + 1) % v.len()]) <= near;
+                match rows {
+                    Some(rows) => rows.across(p[1] - near, p[1] + near).any(touches),
+                    None => (0..v.len()).any(touches),
+                }
+            }
             Shape::Text(..) | Shape::Strokes(..) => false,
         }
     }
@@ -779,6 +795,32 @@ mod tests {
             }).collect();
             assert_eq!(indexed_join(groups.clone()), scan_join(groups));
         }
+    }
+
+    #[test]
+    fn pad_contacts_respect_round_corners_and_track_width() {
+        let pad = |r| piece(0, KB_ITEM_PAD, 0, Shape::Rect([1., 2.], [4., 2.], 90., r));
+        assert!(pad(0.).holds([1.95, 3.95], 0., None));
+        assert!(!pad(0.5).holds([1.95, 3.95], 0.1, None));
+        assert!(pad(0.5).holds([1.95, 3.95], 0.15, None));
+        assert!(!pad(0.).holds([2.08, 4.08], 0.1, None));
+
+        // With enough vertices to use the row index, the track end only
+        // touches the pad through its radius. A pour uses the centre instead.
+        let points: Vec<XY> = (0..64).map(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / 64.).sin_cos();
+            [c, s]
+        }).collect();
+        let polygon = |kind| piece(0, kind, 0, Shape::Polygon(points.clone().into(), 0.));
+        let pad = polygon(KB_ITEM_PAD);
+        let rows = Rows::new(&points, pad.area);
+        for index in [None, Some(&rows)] {
+            assert!(pad.holds([0., 1.08], 0.1, index));
+            assert!(!pad.holds([0., 1.11], 0.1, index));
+            assert!(!polygon(KB_ITEM_ZONE).holds([0., 1.08], 0.1, index));
+        }
+        let track = piece(1, KB_ITEM_TRACK, 0, Shape::Line([0., 1.08], [0., 2.], 0.2));
+        assert!(unrouted(&[pad, track]).is_empty());
     }
 
     #[test]

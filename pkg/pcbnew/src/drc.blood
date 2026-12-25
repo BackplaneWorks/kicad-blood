@@ -1016,6 +1016,7 @@ priv fn silk_order_changed(s: State, b: pcbnew.board.Board, c: Change, area: pcb
         for l in if side == 0 { FRONT_SIDE } else { BACK_SIDE } {
             if !pcbnew.board.has(layers,l) { continue }
             if !custom && !(l is 5 | 7) && !(b.mask_min_width <= 0 && (l is 1 | 3)) { continue }
+            if silk_tree(s,b,l).tied { return true }
             let bounds = tree_bounds(s,b,l)
             if area.x0 > bounds.x0 && area.x1 < bounds.x1 && area.y0 > bounds.y0 && area.y1 < bounds.y1 { continue }
             if c.items.len() != 1 { return true }
@@ -1798,7 +1799,7 @@ priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
 /// Does a touch closer than the clearance count? KiCad allows half a micron, and always a real overlap.
 priv fn hit(h: pcbnew.geom.Hit, clearance: i64) -> bool {
     let least: i64 = std.num.max(0i64, clearance - EPS)
-    h.d == 0.0 || h.d < least.to_f64()
+    h.sure || h.d == 0.0 || h.d < least.to_f64()
 }
 
 /// The point KiCad marks where `i` and `j` come closer than `clearance`, given their copper or holes.
@@ -2525,7 +2526,7 @@ priv fn courtyards(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
         if stretched(b, b.fps[f]) { add(mut log, b, s, single("footprint_scaled_with_pads", i, it.at, low(it.layers))) }
         let bb = pcbnew.geom.box_union(it.bb, pcbnew.geom.box_union(r.front[f].bb, r.back[f].bb))
         if !live(run, b, i) { continue }
-        for g in pcbnew.boxes.query(s.yards, pcbnew.geom.box_grow(bb, far)) {
+        for g in pcbnew.boxes.query(s.yards, pcbnew.geom.box_grow(it.bb, far)) {
             let j = b.fps[g].item
             if !mine(run, b, i, j) { continue }
             let pair = pair_order(run,b,i,j)
@@ -3093,7 +3094,7 @@ priv fn swollen(h: pcbnew.geom.Hit, extra: i64) -> pcbnew.geom.Hit {
 
 /// KiCad's collision test: round shapes that only touch do not collide.
 priv fn hits(h: pcbnew.geom.Hit, limit: i64) -> bool {
-    h.d < pcbnew.geom.FAR && ((h.d == 0.0 && !h.rim) || h.d < limit.to_f64())
+    h.d < pcbnew.geom.FAR && (h.sure || (h.d == 0.0 && !h.rim) || h.d < limit.to_f64())
 }
 
 const FRONT_SIDE: [u64; 9] = [5, 1, 9, 13, 31, 35, 0, 25, 27]
@@ -3200,7 +3201,11 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     let f = pcbnew.rules.find(s.rules, b, .Silk, i, NONE, l)
     let c = f.min ?? 0
     if f.severity == .Ignore || c < 0 { return }
-    for j in near {
+    let zone = pcbnew.geom.box_grow(b.items[i].bb, c + b.mask_min_width + EPS)
+    let ghosts: Vec<u64> = []
+    for j in s.ghosts { if pcbnew.geom.box_hits(zone, b.items[j].bb) { ghosts.push(j) } }
+    for k in 0..near.len() + ghosts.len() {
+        let j = if k < near.len() { near[k] } else { ghosts[k - near.len()] }
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
         if pcbnew.board.is_cell(b, j) { continue }
@@ -3350,7 +3355,7 @@ priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
             let it = b.items[i]
             if pcbnew.board.has(it.layers, mask_l) { opening(mut log, run, s, b, i, mask_l, cu_l) }
             if !pcbnew.board.has(it.layers, cu_l) || pcbnew.board.has(it.layers, mask_l) { continue }
-            for j in pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(pcbnew.geom.span_box(b.geo, b.texts[it.sub].ghost), far)) {
+            for j in pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far)) {
                 let o = b.items[j]
                 if o.kind == .Zone || !(live(run, b, i) || live(run, b, j)) || !pcbnew.board.has(on_mask(b, j), mask_l) { continue }
                 if (o.kind == .Pad && bare_hole(b, j)) || aperture(b, j) || mask_pair_ok(s, b, i, j) { continue }
@@ -3395,8 +3400,7 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
     let web = b.mask_min_width
     let c = b.setup.mask_to_copper
     let far = s.swell * 2 + std.num.max(web, c)
-    let bb = if unseen(b, i) { pcbnew.geom.span_box(b.geo, b.texts[it.sub].ghost) } else { it.bb }
-    for j in pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(bb, far)) {
+    for j in pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far)) {
         let o = b.items[j]
         let net = net_of(b, j)
         if i == j || net == NONE || net == 0 || !pcbnew.board.has(o.layers, cu_l) { continue }
@@ -3404,7 +3408,7 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
             if b.zones[o.sub].rule_area { continue }
             let (me, extra) = mouth(s, b, i, mask_l)
             let l = if cu_l == 0 { 0 } else { b.copper - 1 }
-            for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(bb, std.num.max(0, extra) + c)) {
+            for f in pcbnew.boxes.query(s.pours[l], pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + c)) {
                 if s.fills[f].item != j { continue }
                 let h = swollen(pcbnew.geom.gap(b.geo, me, s.fills[f].span, std.num.max(0, c + extra)), extra)
                 if !hits(h, c) { continue }
