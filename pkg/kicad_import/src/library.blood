@@ -33,12 +33,17 @@ fn Layers.over(s: Layers, copper: i64) -> Layers {
     out
 }
 
+/// The layers a board with that much copper has.
+fn Layers.on(s: Layers, copper: i64) -> Layers { s.less(ALL_COPPER).either(s.both(layers_of(copper_of(copper)))) }
+
 fn sided(k: i64) -> bool { is_copper(k) || (k >= 1 && k <= 15) || (k >= B_YARD && k <= F_FAB) }
 
 fn mirrored(p: kicad_plot.P, back: bool) -> kicad_plot.P { if back { pt(p.x, -p.y) } else { p } }
 
 fn Ring.laid(r: Ring, f: Foot) -> Ring {
     let out = r.clone()
+    out.flat = r.marked()
+    for i in 0..out.flat.len() { out.flat[i].0 = mirrored(f.inside(out.flat[i].0), f.back) }
     for i in 0..out.nodes.len() {
         let n = out.nodes[i]
         out.nodes[i] = Node { p: mirrored(f.inside(n.p), f.back), m: mirrored(f.inside(n.m), f.back), e: mirrored(f.inside(n.e), f.back), round: n.round }
@@ -64,6 +69,7 @@ fn Drawn.over(d: Drawn) -> Drawn {
     let out = d.clone()
     out.a.y = -d.a.y; out.m.y = -d.m.y; out.b.y = -d.b.y
     if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
+    for i in 0..d.rings.len() { for j in 0..d.rings[i].flat.len() { out.rings[i].flat[j].0.y = -d.rings[i].flat[j].0.y } }
     for i in 0..d.rings.len() { for j in 0..d.rings[i].nodes.len() { let n = d.rings[i].nodes[j]; out.rings[i].nodes[j] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
     out
 }
@@ -88,7 +94,8 @@ fn Pad.laid(p: Pad, f: Foot, copper: i64) -> Pad {
     out.angle = turned(p.angle - f.angle)
     if !f.back { return out }
     out.angle = turned(-out.angle)
-    out.layers = p.layers.over(copper)
+    // Turned over, a pad has the copper of this board only.
+    out.layers = p.layers.on(copper).over(copper)
     out.tent_front = p.tent_back
     out.tent_back = p.tent_front
     let lands: Vec<Land> = []
@@ -229,16 +236,28 @@ fn Drawn.place(d: Drawn) -> str {
 
 fn near(a: kicad_plot.P, b: kicad_plot.P) -> bool { size_of(a.x - b.x) <= SLACK && size_of(a.y - b.y) <= SLACK }
 
-/// Whether two outlines have the same corners, from whichever they start.
-fn same_ring(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
-    if a.len() != b.len() { return false }
-    if a.is_empty() { return true }
-    for from in 0..a.len() {
-        let i: u64 = 0
-        while i < a.len() && near(a[i], b[(i + from) % b.len()]) { i += 1 }
-        if i == a.len() { return true }
-    }
-    false
+/// The corners by their angle around the middle of them all.
+fn around_middle(all: [kicad_plot.P]) -> Vec<kicad_plot.P> {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for p in all { x += p.x.to_f64(); y += p.y.to_f64() }
+    let n = all.len().to_f64()
+    let rows: Vec<(f64, kicad_plot.P)> = []
+    for p in all { rows.push((std.f64.atan2(p.y.to_f64() - y / n, p.x.to_f64() - x / n), p)) }
+    rows.sort_by() { a, b => a.0.cmp(b.0) }
+    let out: Vec<kicad_plot.P> = []
+    for r in rows { out.push(r.1) }
+    out
+}
+
+/// Whether KiCad takes two outlines for the same. It looks at the corners by angle, so in an outline that is not convex
+/// corners in one direction can change places by a nanometre, and the outlines then differ.
+fn same_ring(a: Ring, b: Ring) -> bool {
+    let (x, y) = (plain_corners(a.marked()), plain_corners(b.marked()))
+    if x.len() != y.len() { return false }
+    let (p, q) = (around_middle(x), around_middle(y))
+    for i in 0..p.len() { if !near(p[i], q[i]) { return false } }
+    true
 }
 
 fn same_shape(a: Drawn, b: Drawn, in_pad: bool) -> bool {
@@ -247,7 +266,7 @@ fn same_shape(a: Drawn, b: Drawn, in_pad: bool) -> bool {
     if !in_pad && a.layer != b.layer { return false }
     if a.form == Form.Poly {
         if a.rings.is_empty() || b.rings.is_empty() { return false }
-        return same_ring(a.rings[0].points(), b.rings[0].points())
+        return a.rings[0].marked().len() == b.rings[0].marked().len() && same_ring(a.rings[0], b.rings[0])
     }
     near(a.a, b.a) && near(a.b, b.b) && (a.form != Form.Arc || apart(a.m, b.m) <= 500.0)
 }
@@ -277,7 +296,7 @@ fn same_bridge(a: Land, b: Land) -> bool {
 
 fn same_pad(a: Pad, b: Pad, copper: i64) -> bool {
     if a.name != b.name || a.die != b.die || a.die_delay != b.die_delay || a.mount != b.mount || a.slot != b.slot || !alike(a.drill, b.drill) { return false }
-    if !near(a.at, b.at) || !a.layers.same(b.layers) || !same_turn(a, b) { return false }
+    if !near(a.at, b.at) || !a.layers.on(copper).same(b.layers.on(copper)) || !same_turn(a, b) { return false }
     if a.mask != b.mask || a.paste != b.paste || a.tent_front != b.tent_front || a.tent_back != b.tent_back { return false }
     let ways: Vec<i64> = if a.mode == 0 && b.mode == 0 { [F_CU] } else { copper_of(copper) }
     for k in ways {
@@ -295,7 +314,7 @@ fn same_zone(a: Zone, b: Zone) -> bool {
     if a.priority != b.priority || a.rule != b.rule || a.no_vias != b.no_vias || a.no_tracks != b.no_tracks || a.no_pour != b.no_pour || a.no_pads != b.no_pads { return false }
     if !a.layers.same(b.layers) || a.join != b.join || a.clear != b.clear || a.gap != b.gap || a.spoke != b.spoke || a.thin != b.thin { return false }
     if a.hatched != b.hatched || a.hatch != b.hatch || a.hatch_gap != b.hatch_gap || a.hatch_turn != b.hatch_turn || a.rings.len() != b.rings.len() { return false }
-    for i in 0..a.rings.len() { if !same_ring(a.rings[i].points(), b.rings[i].points()) { return false } }
+    for i in 0..a.rings.len() { if !same_ring(a.rings[i], b.rings[i]) { return false } }
     true
 }
 
@@ -427,4 +446,17 @@ test "names in a library are free of path letters and unique without regard to c
     assert free_name("R/0402", mut taken) == "R_0402"
     assert free_name("r_0402", mut taken) == "r_0402_1"
     assert free_name("C", mut taken) == "C"
+}
+
+test "outlines are the same from any corner on, and corners on a line do not count" {
+    let a = ring_of([pt(0, 0), pt(500000, 0), pt(1000000, 0), pt(1000000, 700000), pt(0, 700000)])
+    let b = ring_of([pt(1000005, 0), pt(1000000, 700000), pt(0, 699995), pt(0, 0)])
+    assert same_ring(a, b)
+    assert !same_ring(a, ring_of([pt(1000020, 0), pt(1000000, 700000), pt(0, 700000), pt(0, 0)]))
+}
+
+test "a through pad turned over keeps only the board's own copper" {
+    let all = ALL_COPPER.either(layers_of([F_MASK, B_MASK]))
+    let left = all.on(4).over(4)
+    assert left.same(layers_of([F_CU, IN1_CU, IN1_CU + 2, B_CU, F_MASK, B_MASK]))
 }
