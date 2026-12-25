@@ -1252,8 +1252,8 @@ impl Doc {
 }
 
 impl Session for Doc {
-    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
-        self.route_start(path, at, layer, reach)
+    fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> R<Start> {
+        self.route_start(path, at, grid, layer, reach)
     }
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> R<Option<track_drag::Held>> {
         self.hold_track(ids, at, free, alone)

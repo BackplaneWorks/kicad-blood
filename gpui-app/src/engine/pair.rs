@@ -71,7 +71,7 @@ impl Doc {
     }
 
     pub(super) fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
-        let start = self.route_start(path, at, layer, reach)?;
+        let start = self.route_start(path, at, None, layer, reach)?;
         let (other, positive) = partner(&start.net).ok_or_else(|| {
             format!("{} is not half of a pair. Pairs are named with + and -, or P and N, at the end", start.net)
         })?;
@@ -503,7 +503,7 @@ impl Doc {
         let pitch = sizes.pitch();
         let mut end = None;
         for (i, net) in nets.iter().enumerate().filter(|_| !vias) {
-            let Some((_, at, _)) = self.joint(raw, Some(&leg.layer), reach, Some(net))? else { continue };
+            let Some((_, at, _)) = self.joint(raw, None, Some(&leg.layer), reach, Some(net))? else { continue };
             if leg.from.iter().any(|p| far(*p, at) < 1e-6) {
                 continue;
             }

@@ -53,6 +53,17 @@ fn onto(p: XY, a: XY, b: XY) -> XY {
     let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len).clamp(0., 1.);
     [a[0] + t * dx, a[1] + t * dy]
 }
+/// Where the lines of the grid through `grid`, or its diagonals, cross the run from `a` to `b`: the nearest place, as
+/// KiCad's `PCB_GRID_HELPER::AlignToSegment`.
+fn crossing(grid: XY, a: XY, b: XY) -> Option<XY> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let at = |[x, y]: XY| {
+        let by = d[0] * y - d[1] * x;
+        let t = ((grid[0] - a[0]) * y - (grid[1] - a[1]) * x) / by;
+        (by.abs() > 1e-9 && (0. ..=1.).contains(&t)).then(|| [a[0] + t * d[0], a[1] + t * d[1]])
+    };
+    [[1., 0.], [0., 1.], [1., 1.], [1., -1.]].into_iter().filter_map(at).min_by(|p, q| away(*p, grid).total_cmp(&away(*q, grid)))
+}
 
 impl Rules {
     pub(super) fn clearance(&self) -> f64 {
@@ -75,15 +86,16 @@ impl Doc {
 
     /// Where a track would join copper at `at`: the middle of a pad or via, or the end of a track.
     /// What is right under `at` goes before what is only near.
-    pub(super) fn joint(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
+    /// On the middle of a track it is where the grid at `grid` crosses that.
+    pub(super) fn joint(&mut self, at: XY, grid: Option<XY>, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
         for near in [0., 0.25, 0.5] {
-            if let Some(found) = self.joint_within(at, layer, reach * near, net)? {
+            if let Some(found) = self.joint_within(at, grid, layer, reach * near, net)? {
                 return Ok(Some(found));
             }
         }
-        self.joint_within(at, layer, reach, net)
+        self.joint_within(at, grid, layer, reach, net)
     }
-    fn joint_within(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
+    fn joint_within(&mut self, at: XY, grid: Option<XY>, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
         let layers: Vec<i32> =
             self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
         let (x, y, r) = (units(at[0])?, units(at[1])?, units(reach)?);
@@ -109,7 +121,7 @@ impl Doc {
                 let end = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
                 if let (Some(a), Some(b)) = (end("start"), end("end")) {
                     let close = if away(at, a) < away(at, b) { a } else { b };
-                    let p = if away(at, close) <= reach.max(0.1) { close } else if s.key() == "arc" { close } else { onto(at, a, b) };
+                    let p = if away(at, close) <= reach.max(0.1) { close } else if s.key() == "arc" { close } else { grid.and_then(|g| crossing(g, a, b)).unwrap_or_else(|| onto(at, a, b)) };
                     // On the nanometre, where tracks end.
                     track = Some((name, [mm(units(p[0])?), mm(units(p[1])?)], t.layer));
                 }
@@ -119,13 +131,13 @@ impl Doc {
     }
 
     /// Take up a route on the copper at `at`. A pad that is only on another layer changes to it.
-    pub(super) fn route_start(&mut self, path: &FilePath, at: XY, layer: &str, reach: f64) -> R<Start> {
-        let found = match self.joint(at, Some(layer), reach, None)? {
+    pub(super) fn route_start(&mut self, path: &FilePath, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> R<Start> {
+        let found = match self.joint(at, grid, Some(layer), reach, None)? {
             Some(j) => Some(j),
-            None => self.joint(at, None, reach, None)?,
+            None => self.joint(at, grid, None, reach, None)?,
         };
         let (net, at, on) = found.ok_or("Start on a pad, via or track that has a net")?;
-        let same = self.joint(at, Some(layer), 1e-3, Some(&net))?.is_some();
+        let same = self.joint(at, None, Some(layer), 1e-3, Some(&net))?.is_some();
         let layer = if same {
             layer.to_owned()
         } else {
@@ -254,7 +266,7 @@ impl Doc {
         &mut self, net: &str, layer: &str, sizes: Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
     ) -> R<Lead> {
         let mask = self.mask(layer)?;
-        let joint = self.joint(raw, Some(layer), reach, Some(net))?.map(|j| j.1).filter(|p| away(*p, from) > 1e-6);
+        let joint = self.joint(raw, Some(to), Some(layer), reach, Some(net))?.map(|j| j.1).filter(|p| away(*p, from) > 1e-6);
         let to = joint.unwrap_or(to);
         let lead = |points: Vec<XY>, clear, pushed| Lead { points, clear, joined: joint.is_some(), pushed };
         let elbow = |straight| -> Vec<XY> {
@@ -485,8 +497,12 @@ pub(super) fn place(key: &str, p: XY) -> Sexpr {
 
 impl Document {
     pub fn route_start(&mut self, at: XY, layer: &str, reach: f64) -> Result<Start, String> {
+        self.route_start_on(at, None, layer, reach)
+    }
+    /// The same with the place on the grid that is nearest to `at`.
+    pub fn route_start_on(&mut self, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> Result<Start, String> {
         let _turn = agents::person();
-        self.engine.route_start(&self.path, at, layer, reach)
+        self.engine.route_start(&self.path, at, grid, layer, reach)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn route_lead(
