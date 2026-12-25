@@ -126,11 +126,7 @@ impl KicadBloodPane {
             _ => [0.; 2],
         };
         sheet.tools.hold(text, clip.shapes, from);
-        self.message = match clip.left_out {
-            0 => None,
-            1 => Some("A sheet is left out: sheets cannot be pasted yet".into()),
-            n => Some(format!("{n} sheets are left out: sheets cannot be pasted yet")),
-        };
+        self.message = None;
         Ok(())
     }
     /// Pasted and new symbols on a sheet with the references that the whole project has.

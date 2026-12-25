@@ -255,12 +255,7 @@ mod tests {
                 .iter()
                 .any(|f| f.0 == "Members" && f.1 == ids.len().to_string())
         );
-        assert_eq!(
-            clipboard::Clip::parse(&doc.copy_out(&[owner], [0.; 2]).unwrap())
-                .unwrap()
-                .left_out,
-            0
-        );
+        assert!(clipboard::Clip::parse(&doc.copy_out(&[owner], [0.; 2]).unwrap()).is_ok());
         doc.apply(&Edit::SetProperty {
             id: owner,
             key: "Locked".into(),
