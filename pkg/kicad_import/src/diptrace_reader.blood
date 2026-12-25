@@ -1,0 +1,322 @@
+namespace kicad_import
+
+// A DipTrace board: numbers of three and four bytes that count from a million and a thousand million, texts, and records
+// that are found by the bytes around them. Lengths are thirds of a hundred nanometres.
+
+const DIP_FAR: i64 = 50000000
+const DIP_MOST: i64 = 5000000
+/// From here on, texts have two bytes a letter.
+const DIP_OLD: i64 = 37
+
+/// A layer: its number, name, whether it is a plane and of which net.
+struct DipLayer { id: i64, name: str, plane: bool, net: i64 }
+/// A way to make vias.
+struct DipVia { size: i64, drill: i64, from: i64, to: i64 }
+struct DipCorner { x: i64, y: i64, round: bool }
+
+struct Dip {
+    d: Vec<u8>, at: u64 = 0, version: i64 = 0, old_head: bool = false
+    low: kicad_plot.P, high: kicad_plot.P, outline: Vec<DipCorner> = [], layers: Vec<DipLayer> = [], ways: Vec<DipVia> = []
+    /// Where the layers and the rules end, and the parts at the latest.
+    layers_end: u64 = 0, rules_end: u64 = 0, bound: u64 = 0, names: i64 = 0
+}
+
+/// Whether KiCad takes a file for a DipTrace board.
+pub fn is_diptrace(d: [u8]) -> bool {
+    if d.len() < 8 || (d[0] != 7 && d[0] != 11) { return false }
+    let name = std.bytes.of_str("DTBOARD")
+    for i in 0..7u64 { if d[i + 1] != name[i] { return false } }
+    true
+}
+
+/// An offset the way KiCad tells it.
+fn dip_hex(v: u64) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    let shift = 20u64
+    while v >> shift >= 16 { shift += 4 }
+    while true { let n = (v >> shift) & 15; out.push(digits[n..n + 1]); if shift == 0 { break }; shift -= 4 }
+    "0x$out"
+}
+
+fn wrapped_int(v: i64) -> i64 { if v > 2147483647 { v - 4294967296 } else if v < -2147483648 { v + 4294967296 } else { v } }
+
+/// The numbers at a place. Beyond the file there are zeros.
+fn Dip.b(r: Dip, at: u64) -> i64 { if at < r.d.len() { r.d[at].to_i64() } else { 0 } }
+fn Dip.at3(r: Dip, at: u64) -> i64 { (r.b(at) << 16 | r.b(at + 1) << 8 | r.b(at + 2)) - 1000000 }
+fn Dip.at4(r: Dip, at: u64) -> i64 { wrapped_int((r.b(at) << 24 | r.b(at + 1) << 16 | r.b(at + 2) << 8 | r.b(at + 3)) - 1000000000) }
+fn Dip.at2(r: Dip, at: u64) -> u64 { (r.b(at) << 8 | r.b(at + 1)).to_u64() }
+
+fn Dip.need(r: Dip, n: u64) fails { Broken } {
+    let left = r.d.len() - r.at
+    if n > left { fail broken("Unexpected end of file at offset ${dip_hex(r.at)}: need $n bytes, have $left remaining.") }
+}
+fn Dip.byte(mut r: Dip) -> i64 fails { Broken } { r.need(1)?; let v = r.b(r.at); r.at += 1; v }
+fn Dip.skip(mut r: Dip, n: u64) fails { Broken } { r.need(n)?; r.at += n }
+fn Dip.int3(mut r: Dip) -> i64 fails { Broken } { r.need(3)?; let v = r.at3(r.at); r.at += 3; v }
+fn Dip.int4(mut r: Dip) -> i64 fails { Broken } { r.need(4)?; let v = r.at4(r.at); r.at += 4; v }
+
+/// What stands for a text that KiCad cannot turn into letters.
+const DIP_ODD: str = "\u{ffff}"
+/// A text as KiCad writes it, which is up to a letter that is none.
+fn dip_seen(s: str) -> str fails { Broken } {
+    if s == DIP_ODD { fail broken("") }
+    for i in 0..s.len() { if s.byte(i) == 0 { return s[0..i].clone() } }
+    s.clone()
+}
+
+/// Letters of two bytes.
+fn Dip.wide_text(r: Dip, at: u64, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < count {
+        let c = r.at2(at + 2 * i)
+        i += 1
+        if c >= 0xd800 && c <= 0xdfff {
+            let next = if i < count { r.at2(at + 2 * i) } else { 0 }
+            if c >= 0xdc00 || next < 0xdc00 || next > 0xdfff { return DIP_ODD.clone() }
+            i += 1
+            c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00)
+        }
+        out.push_str(letter_or_nul(c))
+    }
+    out.into_str_lossy()
+}
+fn letter_or_nul(c: u64) -> str { if c == 0 { "\0" } else { letter(c) } }
+
+fn Dip.narrow_text(r: Dip, at: u64, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..count { out.push_str(letter_or_nul(r.b(at + i).to_u64())) }
+    out.into_str_lossy()
+}
+
+fn Dip.text(mut r: Dip) -> str fails { Broken } {
+    if r.version <= DIP_OLD {
+        let n = r.int3()?
+        if n == 0 { return "" }
+        if n < 0 || n > 10000 { fail broken("Unreasonable v37 string length $n at offset ${dip_hex(r.at - 3)}.") }
+        r.need(n.to_u64())?
+        let out = r.narrow_text(r.at, n.to_u64())
+        r.at += n.to_u64()
+        return out
+    }
+    r.need(2)?
+    let n = r.at2(r.at)
+    r.at += 2
+    if n == 0 { return "" }
+    if n > 10000 { fail broken("Unreasonable string length $n at offset ${dip_hex(r.at - 2)}.") }
+    r.need(2 * n)?
+    let out = r.wide_text(r.at, n)
+    r.at += 2 * n
+    out
+}
+
+/// How many bytes a text takes, 0 for none there.
+fn Dip.text_size(r: Dip, at: u64) -> u64 {
+    if r.version <= DIP_OLD {
+        let n = r.at3(at)
+        return if at + 3 > r.d.len() || n < 0 || n > 10000 || at + 3 + n.to_u64() > r.d.len() { 0 } else { 3 + n.to_u64() }
+    }
+    let n = r.at2(at)
+    if at + 2 > r.d.len() || n > 10000 || at + 2 + 2 * n > r.d.len() { 0 } else { 2 + 2 * n }
+}
+
+/// The text at a place, when there is one of letters that can be shown.
+fn Dip.shown_text(r: Dip, at: u64) -> Option<str> {
+    let old = r.version <= DIP_OLD
+    let head = if old { 3u64 } else { 2 }
+    if at + head > r.d.len() { return .None }
+    let n = if old { r.at3(at) } else { r.at2(at).to_i64() }
+    if n == 0 { return .Some("") }
+    if n < 0 || n > 500 { return .None }
+    let count = n.to_u64()
+    if at + head + (if old { count } else { 2 * count }) > r.d.len() { return .None }
+    for i in 0..count {
+        let c = if old { r.b(at + 3 + i).to_u64() } else { r.at2(at + 2 + 2 * i) }
+        if c == 10 || c == 13 || c == 9 { continue }
+        if !is_printable(c) || (old && c >= 127) { return .None }
+    }
+    .Some(if old { r.narrow_text(at + 3, count) } else { r.wide_text(at + 2, count) })
+}
+
+/// The text here, when it has nothing in it but letters; else nothing is read.
+fn Dip.net_name(mut r: Dip) -> Option<str> {
+    let old = r.version <= DIP_OLD
+    let head = if old { 3u64 } else { 2 }
+    if r.at + head > r.d.len() { return .None }
+    let n = if old { r.at3(r.at) } else { r.at2(r.at).to_i64() }
+    if n < 0 || n > 500 { return .None }
+    let count = n.to_u64()
+    let bytes = if old { count } else { 2 * count }
+    if r.at + head + bytes > r.d.len() { return .None }
+    let out = if old { r.narrow_text(r.at + 3, count) } else { r.wide_text(r.at + 2, count) }
+    if out != DIP_ODD { for i in 0..out.len() { let c = out.byte(i); if c < 32 && c != 9 && c != 10 && c != 13 { return .None } } }
+    r.at += head + bytes
+    .Some(out)
+}
+
+fn Dip.is_at(r: Dip, what: [u8], at: u64) -> bool {
+    if at + what.len() > r.d.len() { return false }
+    for i in 0..what.len() { if r.d[at + i] != what[i] { return false } }
+    true
+}
+
+/// The first place of these bytes that lies between the two, or no place.
+fn Dip.find(r: Dip, what: [u8], from: u64, to: u64) -> Option<u64> {
+    let end = std.num.min(to, r.d.len())
+    let at = from
+    let first = what[0]
+    while at + what.len() <= end {
+        if r.d[at] == first && r.is_at(what, at) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+fn Dip.find_all(r: Dip, what: [u8], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = from
+    while r.find(what, at, to) is .Some(p) { out.push(p); at = p + 1 }
+    out
+}
+
+/// Where a text of two bytes a letter starts, its length before it.
+fn Dip.find_text(r: Dip, what: str, from: u64, to: u64) -> Option<u64> {
+    let bytes: Vec<u8> = []
+    for i in 0..what.len() { bytes.push(0); bytes.push(what.byte(i)) }
+    let p = r.find(bytes, from, to) ?? return .None
+    if p < 2 { .None } else { .Some(p - 2) }
+}
+
+fn dip_count(n: i64, most: i64, what: str) -> i64 fails { Broken } { if n < 0 || n > most { fail broken("$what $n.") }; n }
+
+fn dip_digit(c: i64) -> bool { c >= 48 && c <= 57 }
+
+/// All before the parts: the board's outline, its layers and its ways to make vias.
+fn Dip.read_head(mut r: Dip) fails { Broken } {
+    let long = r.byte()?
+    r.skip(long.to_u64())?
+    r.old_head = long == 11
+    if r.old_head {
+        if !dip_digit(r.b(8)) || r.b(9) != 46 || !dip_digit(r.b(10)) || !dip_digit(r.b(11)) { fail broken("DipTrace: invalid legacy board version suffix") }
+        r.version = (r.b(10) - 48) * 10 + r.b(11) - 48
+    } else { r.version = r.int3()? }
+    let _ = r.int4()?
+    let _ = r.int3()?
+    let _ = r.int3()?
+    let _ = r.text()?
+    let _ = r.byte()?
+    let (x0, y0) = (r.int4()?, r.int4()?)
+    let (x1, y1) = (r.int4()?, r.int4()?)
+    r.low = pt(x0, y0)
+    r.high = pt(x1, y1)
+    let corners = dip_count(r.int3()?, 1000000, "DipTrace import: invalid outline vertex count")?
+    for i in 0..corners {
+        let (x, y) = (r.int4()?, r.int4()?)
+        r.outline.push(DipCorner { x, y, round: r.byte()? == 1 })
+    }
+    let _ = r.byte()?
+    for w in [3u64, 3, 4, 4, 1, 4, 4, 4, 4, 1, 1, 1] { r.skip(w)? }
+    let count = dip_count(r.int3()?, 100000, "DipTrace import: invalid layer count")?
+    for i in 0..count {
+        let _ = r.byte()?
+        let id = r.int3()?
+        for c in 0..3u64 { r.skip(1)? }
+        let name = r.text()?
+        let kind = r.int3()?
+        let _ = r.int3()?
+        let net = r.int3()?
+        let _ = r.int4()?
+        let _ = r.byte()?
+        r.layers.push(DipLayer { id, name, plane: kind == 1, net })
+    }
+    r.layers_end = r.at
+    r.read_fonts()?
+    r.read_rules()?
+    r.rules_end = r.at
+}
+
+fn Dip.read_fonts(mut r: Dip) fails { Broken } {
+    for i in 0..6u64 { r.skip(3)? }
+    let _ = r.text()?
+    for w in [4u64, 4, 1, 4, 4] { r.skip(w)? }
+    if r.old_head { r.skip(12)?; r.names = r.int3()?; return }
+    if r.version <= DIP_OLD { for w in [5u64, 3, 3, 1] { r.skip(w)? } } else {
+        r.skip(7)?
+        if r.at + 2 <= r.d.len() && r.b(r.at) == 0 && r.b(r.at + 1) > 0 && r.b(r.at + 1) <= 100 {
+            let _ = r.text()?
+            for w in [1u64, 3, 3] { r.skip(w)? }
+            r.names = r.int3()?
+            if r.names < 0 || r.names > 10000 { fail broken("DipTrace: invalid implicit pattern-style entry count ${r.names}") }
+            return
+        }
+        r.skip(3)?
+    }
+    let styles = r.int3()?
+    if styles > 0 {
+        if styles > 10000 { fail broken("DipTrace: invalid pattern-style group count $styles at offset ${dip_hex(r.at - 3)}") }
+        for i in 0..styles {
+            let _ = r.text()?
+            for w in [3u64, 3, 3, 3] { r.skip(w)? }
+            let n = r.int3()?
+            if n < 0 || n > 10000 { fail broken("DipTrace: invalid pattern-style entry count $n") }
+            r.names += n
+        }
+        return
+    }
+    let groups = r.int3()?
+    if groups < 0 || groups > 10000 { fail broken("DipTrace: invalid pattern-name group count $groups at offset ${dip_hex(r.at - 3)}") }
+    for i in 0..groups {
+        let _ = r.text()?
+        let _ = r.int3()?
+        let n = r.int3()?
+        if n < 0 || n > 10000 { fail broken("DipTrace: invalid pattern-name block count $n") }
+        for j in 0..n { let _ = r.int3()?; let _ = r.text()? }
+    }
+    r.names = r.int3()?
+}
+
+fn Dip.read_rules(mut r: Dip) fails { Broken } {
+    let i: i64 = 0
+    while i < r.names {
+        i += 1
+        let name = r.text()?
+        let _ = r.byte()?
+        let (size, drill) = (r.int4()?, r.int4()?)
+        let (from, to) = (r.int3()?, r.int3()?)
+        if name.starts_with("ViaStyle") { r.ways.push(DipVia { size, drill, from, to }) }
+    }
+    let sets = r.int3()?
+    let k: i64 = 0
+    while k < sets {
+        k += 1
+        let _ = r.text()?
+        let _ = r.int3()?
+        for f in 0..4u64 { r.skip(1)? }
+        let blocks = r.int3()?
+        let n: i64 = 0
+        while n < blocks { n += 1; for v in 0..25u64 { r.skip(4)? } }
+        r.skip(4)?
+        r.skip(4)?
+        let extra = r.int3()?
+        if extra < 0 || extra > 10000 { fail broken("DipTrace: invalid design-rule extra count $extra") }
+        for e in 0..extra { r.skip(3)? }
+        for w in [4u64, 3, 3] { r.skip(w)? }
+        if k == sets { break }
+        let from = r.at
+        r.skip(4)?
+        if !r.is_at([0x4d, 0x7c, 0x6d, 0x00], from) { fail broken("DipTrace: invalid ruleset transition marker at ${dip_hex(from)}") }
+        for w in [4u64, 4, 3] { r.skip(w)? }
+        if r.version > DIP_OLD && r.is_at([0x01, 0x00, 0x14, 0x89, 0x03], r.at) { r.at += 5 } else { r.skip(3)? }
+    }
+}
+
+test "numbers and texts of a DipTrace file" {
+    let d: Vec<u8> = [0x0f, 0x42, 0x41, 0x3b, 0x9a, 0xca, 0x00, 0, 2, 0, 65, 0, 233, 0, 1, 0xd8, 0]
+    let r = Dip { d, version: 45, low: pt(0, 0), high: pt(0, 0) }
+    assert r.int3()? == 1 && r.int4()? == 0
+    assert r.shown_text(7) is .Some(s) && s == "Aé"
+    assert r.text()? == "Aé" && r.at == 13
+    assert r.text()? == DIP_ODD
+    assert (try r.int3()).ok().is_none() && dip_hex(0x1f) == "0x00001F" && dip_hex(0x1234567) == "0x1234567"
+}

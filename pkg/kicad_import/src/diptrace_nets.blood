@@ -1,0 +1,296 @@
+namespace kicad_import
+
+// The texts, nets, tracks and zones of a DipTrace board, which follow its parts.
+
+struct DipWords { text: str, layer: i64, line: i64, a: kicad_plot.P, b: kicad_plot.P }
+/// `size` and `drill` are those of its usual vias; `pins` are a part's number and a pad's.
+struct DipNet { id: i64, name: str, size: i64 = 0, drill: i64 = 0, pins: Vec<(i64, i64)> = [] }
+/// `way` is how its via is made, -1 for none.
+struct DipNode { at: kicad_plot.P, layer: i64, width: i64, size: i64, drill: i64, way: i64 }
+struct DipChain { net: i64, nodes: Vec<DipNode> }
+/// `spokes` and `smd_spokes` are -1 when they are not told.
+struct DipZone {
+    net: i64, layer: i64, clear: i64, thin: i64, least: i64, spokes: i64 = -1, spoke: i64 = 0, ring: Vec<kicad_plot.P> = []
+    edge: i64 = 0, smd_spokes: i64 = -1, solid_vias: bool = false, by_size: bool = false, inside: bool = false, loose: bool = false
+}
+
+const DIP_NET: [u8; 9] = [0x0f, 0x42, 0x40, 0x0f, 0x42, 0x3f, 0x0f, 0x42, 0x3f]
+
+/// One text; only looked at when `most` says where the texts end at the latest.
+fn Dip.one_text(mut r: Dip, last: bool) -> DipWords fails { Broken } {
+    for w in [3u64, 1, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1] { r.skip(w)? }
+    let line = r.int4()?
+    let layer = r.int3()?
+    let (x1, y1) = (r.int4()?, r.int4()?)
+    let (x2, y2) = (r.int4()?, r.int4()?)
+    let text = r.text()?
+    let _ = r.text()?
+    for w in [1u64, 3, 1, 4, 4, 3, 1] { r.skip(w)? }
+    if !last { r.skip(1)?; r.skip(1)? }
+    DipWords { text, layer, line, a: pt(x1, y1), b: pt(x2, y2) }
+}
+
+/// The texts that start here, when all of them are good ones.
+fn Dip.texts_at(mut r: Dip, count: i64, end: u64) -> Vec<DipWords> fails { Broken } {
+    let out: Vec<DipWords> = []
+    for i in 0..count {
+        let w = r.one_text(i + 1 == count)?
+        if w.line < 0 || w.line > 10000000 || w.layer < -100 || w.layer > 100 || r.at > end { fail broken("") }
+        out.push(w)
+    }
+    out
+}
+
+fn Dip.read_texts(mut r: Dip, from: u64, end: u64) -> Vec<DipWords> {
+    let at = from
+    while at + 20 < end {
+        let p = r.find([0x0f, 0x42, 0x40, 0x0f, 0x42, 0x40, 0x0f, 0x42, 0x40], at, end) ?? break
+        if p + 14 > end { break }
+        let n = r.at3(p + 9)
+        if n >= 1 && n <= 1000 && r.b(p + 12) == 1 && r.b(p + 13) == 0 {
+            r.at = p + 14
+            if (try r.texts_at(n, end)).ok() is .Some(all) { return all.clone() }
+        }
+        at = p + 1
+    }
+    []
+}
+
+fn Dip.read_nets(mut r: Dip, parts: u64, from: u64, end: u64, mut nets: Vec<DipNet>, mut chains: Vec<DipChain>) fails { Broken } {
+    for p in r.find_all(DIP_NET, from, end) {
+        if nets.len() >= 10000 { break }
+        if p + 25 > r.d.len() { continue }
+        r.at = p + 9
+        let (id, kind) = (r.int3()?, r.int3()?)
+        let (one, two) = (r.int4()?, r.int4()?)
+        if kind < 0 || kind > 10 || id < 0 || id >= 10000 || one < 0 || one > DIP_MOST || two < 0 || two > DIP_MOST { continue }
+        let name = r.net_name() ?? {
+            if id != nets.len().to_i64() { continue }
+            fail broken("DipTrace import: invalid net name for net index $id at offset ${dip_hex(r.at)}.")
+        }
+        let net = DipNet { id, name }
+        r.read_routes(mut net, parts.to_i64(), mut chains)?
+        nets.push(net)
+    }
+}
+
+fn Dip.node(r: Dip, p: u64) -> DipNode { DipNode { at: pt(r.at4(p), r.at4(p + 4)), layer: r.at3(p + 8), width: r.at4(p + 14), size: r.at4(p + 18), way: r.at3(p + 27), drill: r.at4(p + 30) } }
+
+/// Whether a track's first corner can be what stands here.
+fn Dip.good_node(r: Dip, p: u64, end: u64) -> bool {
+    if p + 41 > end { return false }
+    let (n, mode) = (r.node(p), r.at3(p + 37))
+    !past(n.at.x, 99999999) && !past(n.at.y, 99999999) && n.layer >= 0 && n.layer <= 50 && n.width > 0 && n.width <= DIP_MOST && n.way >= -1 && n.way <= 10000 && mode >= 0 && mode <= 10 && r.b(p + 40) <= 10
+}
+
+fn Dip.read_routes(r: Dip, mut net: DipNet, parts: i64, mut chains: Vec<DipChain>) fails { Broken } {
+    let from = r.at
+    let end = std.num.min(from + 65536, r.d.len())
+    if r.find(DIP_NET, from + 20, end) is .Some(p) { end = p }
+    let at = from
+    if from + 22 <= end {
+        let zeros = true
+        for i in 9..16u64 { if r.b(from + i) != 0 { zeros = false } }
+        let count = r.at3(from + 19)
+        if r.b(from + 8) <= 1 && zeros && r.at3(from + 16) == 0 && count >= 0 && count <= std.num.max(512, 12 * parts) && from + 22 + 6 * count.to_u64() <= end {
+            let pins: Vec<(i64, i64)> = []
+            let (zero, one) = (0i64, 0i64)
+            for i in 0..count.to_u64() {
+                let (part, pad) = (r.at3(from + 22 + 6 * i), r.at3(from + 25 + 6 * i))
+                if part < 0 || pad <= 0 { continue }
+                pins.push((part, pad))
+                if part < parts { zero += 1 }
+                if part >= 1 && part <= parts { one += 1 }
+            }
+            if std.num.max(zero, one) >= std.num.min(4, pins.len().to_i64()) {
+                let (size, drill) = (r.at4(from), r.at4(from + 4))
+                if size > 0 && size <= DIP_MOST { net.size = size }
+                if drill > 0 && drill <= DIP_MOST { net.drill = drill }
+                net.pins = pins
+                at = from + 22 + 6 * count.to_u64()
+            }
+        }
+    }
+    while at + 53 <= end {
+        let p = r.find([0, 0, 0, 0x0f, 0x42, 0x3f], at, end) ?? break
+        let head = p + 6
+        if head + 6 > r.d.len() { break }
+        let (id, count) = (r.at3(head), r.at3(head + 3))
+        let few = count < 1 || count > 10000
+        if id < 0 || few || head + 6 + 41 * count.to_u64() > end {
+            if id >= 0 && r.good_node(head + 6, end) { fail broken("DipTrace import: ${if few { "invalid route-chain" } else { "route-chain" }} node count $count for net '${net.name}'${if few { "" } else { " overruns record" }} at offset ${dip_hex(head + 3)}.") }
+            at = p + 1
+            continue
+        }
+        let chain = DipChain { net: net.id, nodes: [] }
+        let good = true
+        for i in 0..count.to_u64() {
+            let n = r.node(head + 6 + 41 * i)
+            if n.width <= 0 || n.width > DIP_MOST || n.layer < 0 || n.layer > 50 { good = false; break }
+            chain.nodes.push(n)
+        }
+        if good { chains.push(chain) }
+        at = head + 6 + 41 * count.to_u64()
+    }
+}
+
+/// Gives pads without a net the one that names them, whether parts are counted from 0 or 1.
+fn dip_join(mut parts: Vec<DipPart>, nets: [DipNet]) {
+    let total: u64 = 0
+    for n in nets { total += n.pins.len() }
+    if parts.is_empty() || total == 0 || total > std.num.max(5000, parts.len() * 64) { return }
+    let score: [(u64, u64); 2] = [(0, 0), (0, 0)]
+    for base in 0..2u64 {
+        for n in nets { for q in n.pins {
+            let i = q.0 - base.to_i64()
+            if i < 0 || i >= parts.len().to_i64() || q.1 > parts[i.to_u64()].pads.len().to_i64() { continue }
+            score[base].0 += 1
+            if parts[i.to_u64()].pads[(q.1 - 1).to_u64()].net < 0 { score[base].1 += 1 }
+        } }
+    }
+    if score[0] == score[1] { return }
+    let base: u64 = if score[1].0 > score[0].0 || (score[1].0 == score[0].0 && score[1].1 > score[0].1) { 1 } else { 0 }
+    if score[base].0 < 8 { return }
+    for n in nets { for q in n.pins {
+        let i = q.0 - base.to_i64()
+        if i < 0 || i >= parts.len().to_i64() || q.1 > parts[i.to_u64()].pads.len().to_i64() { continue }
+        let (part, pad) = (i.to_u64(), (q.1 - 1).to_u64())
+        if parts[part].pads[pad].net < 0 { parts[part].pads[pad].net = n.id }
+    } }
+}
+
+/// Whether a zone can start here; with `low` and `high` its corners have to lie between those.
+fn Dip.zone_at(r: Dip, p: u64, end: u64, low: kicad_plot.P, high: kicad_plot.P) -> bool {
+    if !r.zone_shape(p, end) || !r.zone_sizes(p) { return false }
+    let n = r.at3(p + 27).to_u64()
+    for i in [0u64, 1, 2, n - 1] { let v = pt(r.at4(p + 30 + 8 * i), r.at4(p + 34 + 8 * i)); if v.x < low.x || v.x > high.x || v.y < low.y || v.y > high.y { return false } }
+    true
+}
+
+fn Dip.zone_sizes(r: Dip, p: u64) -> bool {
+    let (thin, clear, least) = (r.at4(p + 6), r.at4(p + 10), r.at4(p + 14))
+    clear > 0 && clear <= DIP_MOST && thin > 0 && thin <= DIP_MOST && least >= 0 && least <= DIP_MOST
+}
+
+fn Dip.zone_shape(r: Dip, p: u64, end: u64) -> bool {
+    if p + 30 > end || r.b(p + 3) > 2 || r.b(p + 5) > 2 { return false }
+    let (one, two, gap, layer, n) = (r.at3(p), r.at3(p + 24), r.at3(p + 18), r.at3(p + 21), r.at3(p + 27))
+    one >= 0 && one <= 10000 && two >= -1 && two <= 10000 && gap <= 0 && layer >= -10 && layer <= 100 && n >= 3 && n <= 50000 && p + 30 + 8 * n.to_u64() <= end
+}
+
+/// Where the bytes after a font's name and sizes start, by the first such font from here on.
+fn Dip.after_font(r: Dip, from: u64, end: u64) -> Option<u64> fails { Broken } {
+    let out: Option<u64> = .None
+    for name in ["Arial", "Tahoma", "Times New Roman", "Courier New", "Verdana", "Calibri"] {
+        let at = from
+        while r.find_text(name, at, end) is .Some(p) {
+            let q = p + 2 + 2 * r.at2(p)
+            if r.version <= DIP_OLD {
+                let n = r.at3(p)
+                if n < 0 || n > 500 { at = p + 3; continue }
+                q = p + 3 + n.to_u64()
+            }
+            if q + 16 > end { break }
+            let (size, high, wide) = (r.at3(q), r.at4(q + 4), r.at4(q + 8))
+            if size >= 5 && size <= 30 && r.b(q + 3) <= 1 && high > 0 && high < 10000000 && wide > 0 && wide < 10000000 && r.at4(q + 12) == -20000 {
+                if out is .Some(best) { if best < q + 16 { break } }
+                out = .Some(q + 16)
+                break
+            }
+            // KiCad would find the same name again for ever.
+            if q <= p + 2 { fail broken("") }
+            at = q
+        }
+    }
+    out
+}
+
+fn Dip.read_zones(r: Dip, from: u64, end: u64) -> Vec<DipZone> fails { Broken } {
+    let out: Vec<DipZone> = []
+    let (low, high) = (r.low, r.high)
+    if !r.outline.is_empty() {
+        let all: Vec<kicad_plot.P> = []
+        for v in r.outline { all.push(pt(v.x, v.y)) }
+        let (a, b) = bounds(all)
+        low = a
+        high = b
+    }
+    low = pt(low.x - DIP_MOST, low.y - DIP_MOST)
+    high = pt(high.x + DIP_MOST, high.y + DIP_MOST)
+    let start: Option<u64> = .None
+    let fonts = r.after_font(from, end)?
+    while fonts is .Some(p) {
+        if r.zone_at(p + 3, end, low, high) { start = .Some(p + 3); break }
+        if r.zone_shape(p + 3, end) { fail broken("DipTrace import: invalid copper-pour zone header after font preamble at offset ${dip_hex(p + 3)}.") }
+        fonts = r.after_font(p + 1, end)?
+    }
+    let at = from
+    while start.is_none() && at + 30 <= end { if r.zone_at(at, end, low, high) { start = .Some(at) }; at += 1 }
+    at = start ?? return out
+    while out.len() < 100 && at + 30 < end {
+        if !r.zone_shape(at, end) || !r.zone_sizes(at) { break }
+        let z = DipZone { net: r.at3(at + 24), layer: r.at3(at + 21), thin: r.at4(at + 6), clear: r.at4(at + 10), least: r.at4(at + 14) }
+        let n = r.at3(at + 27).to_u64()
+        let good = true
+        for i in 0..n {
+            let v = pt(r.at4(at + 30 + 8 * i), r.at4(at + 34 + 8 * i))
+            if v.x < low.x || v.x > high.x || v.y < low.y || v.y > high.y { good = false; break }
+            z.ring.push(v)
+        }
+        if !good { break }
+        at += 30 + 8 * n
+        let more = r.after_zone(mut at, mut z, end)
+        if !more { out.push(z); break }
+        let rest = at
+        while at + 30 <= end && !r.zone_at(at, end, low, high) { at += 1 }
+        let found = at + 30 <= end
+        if !found || at > rest { r.zone_end(mut z, rest, if found { at } else { end }) }
+        out.push(z)
+        if !found { break }
+    }
+    out
+}
+
+/// Passes over a zone's copper to its spokes; false when that cannot be right.
+fn Dip.after_zone(r: Dip, mut at: u64, mut z: DipZone, end: u64) -> bool {
+    if at + 3 > end { return false }
+    let lines = r.at3(at)
+    if lines < 0 || lines > 500000 { return false }
+    at += 3 + 19 * lines.to_u64()
+    if at + 3 > end { return false }
+    let areas = r.at3(at)
+    if areas < 0 || areas > 50000 { return false }
+    at += 3
+    for i in 0..areas {
+        if at + 3 > end { break }
+        let n = r.at3(at)
+        if n < 0 || n > 50000 { break }
+        at += 6 + 8 * n.to_u64()
+        if at > end { break }
+    }
+    if at + 14 <= end && r.at3(at) == 0 {
+        let (kind, gap, width) = (r.at3(at + 3), r.at4(at + 6), r.at4(at + 10))
+        if kind >= 0 && kind <= 4 && gap > 0 && gap <= DIP_MOST && width > 0 && width <= DIP_MOST { z.spokes = kind; z.spoke = width }
+    }
+    true
+}
+
+/// The last bytes that can be a zone's end, which say more of how it is poured.
+fn Dip.zone_end(r: Dip, mut z: DipZone, from: u64, end: u64) {
+    if end <= from || end - from < 28 { return }
+    let p = end - 28 + 1
+    while p > from {
+        p -= 1
+        let (count, edge, id, kind, width) = (r.at3(p), r.at4(p + 7), r.at3(p + 14), r.at3(p + 19), r.at4(p + 22))
+        if count < 0 || count > 100000 || r.at4(p + 3) != -1000000000 || edge < 0 || edge > DIP_MOST { continue }
+        if r.b(p + 11) > 1 || r.b(p + 12) > 1 || r.b(p + 13) > 1 || r.b(p + 17) > 1 || r.b(p + 18) > 1 || r.b(p + 26) > 2 || r.b(p + 27) > 1 { continue }
+        if id < 0 || id > 100000 || kind < 0 || kind > 4 || width <= 0 || width > DIP_MOST { continue }
+        z.edge = edge
+        z.by_size = r.b(p + 11) == 1
+        z.inside = r.b(p + 12) == 1
+        z.loose = r.b(p + 13) == 1
+        z.solid_vias = r.b(p + 17) == 1
+        z.smd_spokes = kind
+        return
+    }
+}

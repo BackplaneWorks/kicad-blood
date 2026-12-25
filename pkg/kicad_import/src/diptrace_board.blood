@@ -1,0 +1,493 @@
+namespace kicad_import
+
+// What KiCad makes of a DipTrace board. Only its rules go to a file beside the one that is read.
+
+struct DipBoard { b: Board, layers: Vec<DipLayer>, nets: Map<i64, u64>, usual_size: i64 = 600000, usual_drill: i64 = 300000 }
+
+/// A number as KiCad keeps it, in 32 bits.
+fn kept_int(v: i64) -> i64 { let n = v & 0xffffffff; if n > 2147483647 { n - 4294967296 } else { n } }
+/// Nanometres.
+fn dip_mm(v: i64) -> i64 { kept_int(v * 100 / 3) }
+fn dip_place(p: kicad_plot.P) -> kicad_plot.P { pt(dip_mm(p.x), dip_mm(p.y)) }
+
+fn dip_layer(k: i64) -> i64 {
+    match k {
+        0 => F_CU, 1 => B_CU, 2 => F_SILK, 3 => B_SILK, 4 => F_MASK, 5 => B_MASK, 6 => F_PASTE, 7 => B_PASTE, 8 => F_FAB, 9 => B_FAB, 10 => DWGS
+        _ => if k >= 14 && k <= 44 { IN1_CU + 2 * (k - 14) } else { LOST },
+    }
+}
+
+/// The copper a layer of the file is, by its place among them.
+fn DipBoard.copper(o: DipBoard, k: i64) -> i64 {
+    let at: i64 = -1
+    for i in 0..o.layers.len() { if o.layers[i].id == k { at = i.to_i64() } }
+    if at < 0 { return LOST }
+    if at == 0 { return F_CU }
+    if at >= std.num.max(2, o.layers.len().to_i64()) - 1 { return B_CU }
+    if at > 30 { LOST } else { IN1_CU + 2 * (at - 1) }
+}
+
+fn DipBoard.layer(o: DipBoard, k: i64) -> i64 { let own = o.copper(k); if own < 0 { dip_layer(k) } else { own } }
+fn DipBoard.metal(o: DipBoard, k: i64) -> i64 { let to = o.layer(k); if is_copper(to) { to } else { LOST } }
+
+/// How deep a layer of copper lies, the back below all others.
+fn dip_depth(layer: i64) -> i64 { if layer == F_CU { 0 } else if layer == B_CU { 31 } else { layer / 2 - 1 } }
+
+fn DipBoard.set_layers(mut o: DipBoard) fails { Broken } {
+    let n = std.num.max(2, o.layers.len().to_i64())
+    o.b.copper = n + n % 2
+    if o.b.copper > 32 { fail broken("") }
+    o.b.enabled = o.b.enabled.either(layers_of(copper_of(o.b.copper)))
+    let on = o.b.enabled
+    for l in o.layers {
+        let to = o.layer(l.id)
+        if to < 0 { continue }
+        if on.has(to) && !l.name.is_empty() && !l.name.contains("\"") { o.b.names.insert(to, l.name.clone()) }
+        o.b.enabled.put(to)
+    }
+}
+
+fn dip_ring(all: [kicad_plot.P]) -> Ring {
+    let r = Ring.new()
+    for p in all { r.point(p) }
+    r
+}
+
+fn dip_cross(a: kicad_plot.P, b: kicad_plot.P) -> i64 {
+    let (p, q) = (wrapped(a), wrapped(b))
+    std.i64.wrapping_sub(std.i64.wrapping_mul(p.x, q.y), std.i64.wrapping_mul(p.y, q.x))
+}
+
+/// Whether three points are no arc whose middle KiCad could keep.
+fn no_arc(a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P) -> bool {
+    if alike(a, b) { return false }
+    if dip_cross(minus(m, a), minus(b, a)) == 0 { return true }
+    let c = kicad_plot.arc_center(kicad_plot.real(a), kicad_plot.real(m), kicad_plot.real(b))
+    !(c.x >= -2147483548.0 && c.x <= 2147483547.0 && c.y >= -2147483548.0 && c.y <= 2147483547.0)
+}
+
+fn DipBoard.edge(mut o: DipBoard, r: Dip) {
+    let (a, b) = (dip_place(r.low), dip_place(r.high))
+    if r.outline.is_empty() {
+        if r.low.x == 0 && r.high.x == 0 { return }
+        let c: [kicad_plot.P] = [a, pt(b.x, a.y), b, pt(a.x, b.y)]
+        for i in 0..4u64 { o.b.drawn.push(line(c[i], c[(i + 1) % 4], 50000, EDGE)) }
+        return
+    }
+    let n = r.outline.len()
+    let start: u64 = 0
+    while start < n && r.outline[start].round { start += 1 }
+    if n < 2 || start == n { return }
+    let way: Vec<kicad_plot.P> = []
+    for v in r.outline { way.push(dip_place(pt(v.x, v.y))) }
+    let (i, steps) = (start, 0u64)
+    let out: Vec<Drawn> = []
+    while steps < 4 * n {
+        steps += 1
+        let next = (i + 1) % n
+        if !r.outline[next].round { out.push(line(way[i], way[next], 50000, EDGE)); i = next } else {
+            let last = (next + 1) % n
+            let (p, m, e) = (way[i], way[next], way[last])
+            let d = line(p, e, 50000, EDGE)
+            let flat = alike(p, m) || alike(m, e) || alike(p, e) || size_of(dip_cross(minus(m, p), minus(e, m))) < 100
+            if !flat && !no_arc(p, m, e) { d.form = Form.Arc; d.set_arc(p, m, e) }
+            out.push(d)
+            i = last
+        }
+        if i == start { break }
+    }
+    // An arc that ends where another one is half way never comes round.
+    if steps >= 4 * n { out = []; for k in 0..n { out.push(line(way[k], way[(k + 1) % n], 50000, EDGE)) } }
+    for d in out { o.b.drawn.push(d.clone()) }
+}
+
+fn DipBoard.set_nets(mut o: DipBoard, nets: [DipNet]) fails { Broken } {
+    let named: Map<str, u64> = Map.new()
+    for n in nets {
+        let name = if n.name.is_empty() { "DipTrace_Net_${n.id}" } else { n.name.clone() }
+        let seen = dip_seen(name)?
+        let k = named.lookup(name) ?? { let k = o.b.nets.len(); o.b.nets.push(seen.clone()); named.insert(name.clone(), k); k }
+        if !o.nets.contains(n.id) { o.nets.insert(n.id, k) }
+    }
+}
+
+fn DipBoard.net(o: DipBoard, k: i64) -> u64 { if k < 0 { 0 } else { o.nets.lookup(k) ?? 0 } }
+
+/// Whether the file gives the size of the turned part, though its drawings are told unturned.
+fn DipPart.lying(c: DipPart) -> bool {
+    if c.quarters is .Some(q) { return q % 2 == 1 }
+    let all: Vec<kicad_plot.P> = []
+    for m in c.marks { all.push(m.a); all.push(m.b) }
+    let (low, high) = bounds(all)
+    if high.x <= low.x || high.y <= low.y { return false }
+    let wide = (high.x - low.x).to_f64() * size_of(c.size.x).to_f64() / 10000.0
+    let tall = (high.y - low.y).to_f64() * size_of(c.size.y).to_f64() / 10000.0
+    let shape = wide / tall
+    shape < 0.2 || shape > 5.0
+}
+
+fn DipPart.angle_of(c: DipPart) -> f64 {
+    if c.angle is .Some(a) {
+        let v = a % 360.0
+        if v < 0.0 { v += 360.0 }
+        let near = std.f64.round(v / 90.0) * 90.0
+        return if std.f64.abs(v - near) < 0.02 { near % 360.0 } else { v }
+    }
+    let q = c.quarters ?? nearest(c.turn.to_f64() * ((180.0 / PI) / 1.0e4) / 90.0)
+    90.0 * (((q % 4) + 4) % 4).to_f64()
+}
+
+fn DipBoard.pad(o: DipBoard, p: DipPad, before: Option<DipPad>) -> Pad {
+    let size = dip_place(p.size)
+    let look = if p.style == 2 { Look.Box } else if p.size.x == p.size.y { Look.Circle } else { Look.Oval }
+    let land = Land { layer: F_CU, look, size, offset: pt(0, 0), spoke: .Some(45.0) }
+    if !p.ring.is_empty() {
+        let least = std.num.min(size.x, size.y)
+        land.look = Look.Custom
+        land.size = pt(least, least)
+        let way: Vec<kicad_plot.P> = []
+        for v in p.ring { way.push(dip_place(v)) }
+        land.parts.push(Drawn { form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), filled: true, rings: [dip_ring(way)] })
+    }
+    let out = Pad { name: p.name.clone(), net: o.net(p.net), at: dip_place(p.at), angle: 0.0, mount: Mount.Smd, drill: pt(0, 0), slot: false, layers: layers_of([F_CU, F_MASK, F_PASTE]), mode: 0, lands: [land] }
+    if !p.smd {
+        let (w, h) = (p.drill.x, p.drill.y)
+        if w > 0 && h <= 0 { h = w }
+        if h > 0 && w <= 0 { w = h }
+        out.mount = Mount.Plated
+        out.layers = ALL_COPPER.either(layers_of([F_MASK, B_MASK]))
+        out.drill = if w > 0 && h > 0 { dip_place(pt(w, h)) } else { pt(762000, 762000) }
+        out.slot = w > 0 && h > 0 && w != h
+    }
+    // Each pad's way is told by the one before it, the first one's by itself.
+    if p.size.x != p.size.y { let way = if before is .Some(q) { q.way } else { p.way }; if way == 1 { out.angle = 90.0 } }
+    out
+}
+
+const DIP_SIDES: [(i64, i64); 7] = [(1, 35), (2, 1), (3, 13), (9, 31), (16, 31), (18, 35), (0, 5)]
+
+/// A place told in ten thousandths of a part's size.
+fn dip_share(p: kicad_plot.P, room: kicad_plot.P) -> kicad_plot.P { pt(dip_mm(kept_int(p.x * room.x / 10000)), dip_mm(kept_int(p.y * room.y / 10000))) }
+
+fn DipPart.draw(c: DipPart, mut f: Foot) {
+    if c.marks.is_empty() || c.size.x == 0 || c.size.y == 0 { return }
+    let (wide, tall) = if c.lying() { (c.size.y, c.size.x) } else { (c.size.x, c.size.y) }
+    let room = pt(wide, tall)
+    let body = c.marks.any({ m => m.layer == 1 })
+    for m in c.marks {
+        // The body stands for the outline on the silkscreen, but not for its dots.
+        if body && m.layer == 0 && m.kind != DIP_DOT { continue }
+        let layer = F_SILK
+        for s in DIP_SIDES { if s.0 == m.layer { layer = s.1 } }
+        let width = dip_mm(if m.width <= 0 { 3000 } else { m.width })
+        let (a, b) = (dip_share(m.a, room), dip_share(m.b, room))
+        let d = line(a, b, width, layer)
+        d.pen = 1
+        if m.kind == DIP_BOX {
+            let all: [kicad_plot.P] = [a, pt(b.x, a.y), b, pt(a.x, b.y)]
+            for i in 0..4u64 { let e = d.clone(); e.a = all[i]; e.m = all[i]; e.b = all[(i + 1) % 4]; f.drawn.push(e) }
+            continue
+        }
+        if m.kind == DIP_ARC {
+            let mid = dip_share(m.m, room)
+            // KiCad's numbers wrap around here, for a part of some centimetres already.
+            let bow = dip_cross(minus(b, a), minus(mid, a))
+            let way = wrapped(minus(b, a))
+            let long = std.i64.wrapping_add(std.i64.wrapping_mul(way.x, way.x), std.i64.wrapping_mul(way.y, way.y))
+            if long != 0 && std.i64.wrapping_mul(if bow < 0 { std.i64.wrapping_sub(0, bow) } else { bow }, 1000) >= long { d.form = Form.Arc; d.set_arc(a, mid, b) }
+        } else if m.kind != DIP_LINE {
+            let center = pt(kept_int(a.x + b.x) / 2, kept_int(a.y + b.y) / 2)
+            let to = wrapped(minus(b, a))
+            let r = if m.kind == DIP_DOT { std.num.min(size_of(to.x), size_of(to.y)) } else { nearest(length(to)) }
+            d.form = Form.Circle
+            d.a = center
+            d.m = center
+            d.b = pt(center.x + r / 2, center.y)
+            if m.kind == DIP_DOT { d.filled = true; d.width = 0 }
+        }
+        f.drawn.push(d)
+    }
+}
+
+fn DipBoard.part(mut o: DipBoard, c: DipPart) fails { Broken } {
+    let f = blank_foot(dip_seen(c.pattern)?, dip_place(c.at), F_FAB)
+    f.reference.text = dip_seen(c.name)?
+    f.value.text = dip_seen(c.value)?
+    for i in 0..c.pads.len() { f.pads.push(o.pad(c.pads[i], if i > 0 { .Some(c.pads[i - 1].clone()) } else { .None })) }
+    for h in c.holes {
+        let size = dip_mm(std.num.max(h.size, h.drill))
+        let drill = dip_mm(h.drill)
+        let land = Land { layer: F_CU, look: Look.Circle, size: pt(size, size), offset: pt(0, 0), spoke: .Some(45.0) }
+        f.pads.push(Pad { name: "", net: 0, at: dip_place(h.at), angle: 0.0, mount: Mount.Bare, drill: pt(drill, drill), slot: false, layers: layers_of([F_CU, B_CU, F_MASK, B_MASK]), mode: 0, lands: [land] })
+    }
+    c.draw(mut f)
+    for w in ["Datasheet", "Description"] { f.more.push((w.clone(), hidden_field("", F_FAB, 0.0))) }
+    f.angle = to_half(c.angle_of())
+    f.back = c.back
+    if c.back {
+        let copper = o.b.copper
+        for i in 0..f.drawn.len() { let layer = other_side(f.drawn[i].layer, copper); f.drawn[i] = f.drawn[i].over(); f.drawn[i].layer = layer }
+        for i in 0..f.pads.len() { f.pads[i].flip(copper); f.pads[i].at.y = -f.pads[i].at.y; f.pads[i].angle = -f.pads[i].angle }
+        f.reference.flip(copper)
+        f.value.flip(copper)
+        for i in 0..f.more.len() { f.more[i].1.flip(copper) }
+    }
+    for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + f.angle) }
+    let words = turned(if c.back { f.angle + 180.0 } else { f.angle })
+    f.reference.angle = words
+    f.value.angle = words
+    for i in 0..f.more.len() { f.more[i].1.angle = words }
+    if c.labels is .Some(l) {
+        // These go down the board however the part is turned.
+        f.reference.at = f.seen_from(plus(f.at, pt(0, dip_mm(l.0))))
+        f.value.at = f.seen_from(plus(f.at, pt(0, dip_mm(l.1))))
+        f.reference.hidden = !l.2
+        f.value.hidden = !l.2
+    }
+    o.b.foots.push(f)
+}
+
+fn DipBoard.text(mut o: DipBoard, w: DipWords) fails { Broken } {
+    if w.text.is_empty() { return }
+    let layer = dip_layer(w.layer)
+    let at = dip_place(pt((w.a.x + w.b.x) / 2, (w.a.y + w.b.y) / 2))
+    let high = size_of(dip_mm(kept_int(w.b.y - w.a.y)))
+    o.b.words.push(plain_words(dip_seen(w.text)?, if layer < 0 { F_SILK } else { layer }, at, if high > 0 { text_size(high) } else { 1000000 }, if w.line > 0 { dip_mm(w.line) } else { 150000 }))
+}
+
+fn dip_via(at: kicad_plot.P, size: i64, drill: i64, kind: u64, net: u64) -> Via {
+    Via { at, size, drill, from: F_CU, to: B_CU, kind, net, locked: false, tent_front: false, tent_back: false, mode: 0, sizes: [], usual_tents: true }
+}
+
+fn DipBoard.at_depth(o: DipBoard, d: i64) -> i64 { if d == 0 { F_CU } else if d >= o.b.copper - 1 { B_CU } else { 2 * d + 2 } }
+
+/// The kind of via between two layers.
+fn DipBoard.via_kind(o: DipBoard, from: i64, to: i64) -> u64 { if from == F_CU && to == B_CU { 0 } else if from == F_CU || to == B_CU { 1 } else { 2 } }
+
+fn DipBoard.tracks(mut o: DipBoard, chains: [DipChain], nets: [DipNet], ways: [DipVia]) {
+    // Which layers meet at a place of a net, and which nets at a place.
+    let deep: Map<(i64, i64, i64), (i64, i64)> = Map.new()
+    let owner: Map<(i64, i64), i64> = Map.new()
+    let shared: Set<(i64, i64)> = Set.new()
+    for c in chains { for n in c.nodes {
+        let to = o.metal(n.layer)
+        if to >= 0 {
+            let (k, d) = ((c.net, n.at.x, n.at.y), dip_depth(to))
+            let old = deep.lookup(k) ?? (d, d)
+            deep.insert(k, (std.num.min(old.0, d), std.num.max(old.1, d)))
+        }
+        let p = (n.at.x, n.at.y)
+        if owner.lookup(p) is .Some(other) { if other != c.net { shared.insert(p) } } else { owner.insert(p, c.net) }
+    } }
+    let first: Map<i64, u64> = Map.new()
+    for i in 0..nets.len() { if !first.contains(nets[i].id) { first.insert(nets[i].id, i) } }
+    let done: Set<(i64, i64, i64)> = Set.new()
+    for c in chains {
+        let net = o.net(c.net)
+        for i in 1..c.nodes.len() {
+            let to = o.metal(c.nodes[i].layer)
+            let (a, b) = (dip_place(c.nodes[i - 1].at), dip_place(c.nodes[i].at))
+            if to >= 0 { o.b.tracks.push(Track { a, m: a, b, center: a, round: false, width: dip_mm(c.nodes[i].width), layer: to, net }) }
+        }
+        for i in 0..c.nodes.len() {
+            let n = c.nodes[i]
+            let k = (c.net, n.at.x, n.at.y)
+            if n.way < 0 || shared.contains((n.at.x, n.at.y)) || done.contains(k) { continue }
+            let (size, drill, kind) = (n.size, n.drill, 0u64)
+            let reach = deep.lookup(k)
+            for j in [i, i + 2] {
+                if j == 0 || j > c.nodes.len() { continue }
+                let to = o.metal(c.nodes[j - 1].layer)
+                if to < 0 { continue }
+                let d = dip_depth(to)
+                let old = reach ?? (d, d)
+                reach = .Some((std.num.min(old.0, d), std.num.max(old.1, d)))
+            }
+            if reach is .Some(r) {
+                if r.0 < r.1 {
+                    let (from, to) = (o.at_depth(r.0), o.at_depth(r.1))
+                    if from != to { kind = o.via_kind(from, to) }
+                }
+            }
+            if n.way < ways.len().to_i64() {
+                let w = ways[n.way.to_u64()]
+                size = w.size
+                drill = w.drill
+                let (a, b) = (o.metal(w.from), o.metal(w.to))
+                if a >= 0 && b >= 0 && a != b { kind = if dip_depth(a) <= dip_depth(b) { o.via_kind(a, b) } else { o.via_kind(b, a) } }
+            }
+            if first.lookup(c.net) is .Some(q) { if size <= 0 { size = nets[q].size }; if drill <= 0 { drill = nets[q].drill } }
+            size = if size > 0 { dip_mm(size) } else { 0 }
+            drill = if drill > 0 { dip_mm(drill) } else { 0 }
+            o.b.vias.push(dip_via(dip_place(n.at), if size > 0 { size } else { o.usual_size }, if drill > 0 { drill } else { o.usual_drill }, kind, net))
+            done.insert(k)
+        }
+    }
+}
+
+/// The vias that the file has as parts.
+fn DipBoard.loose_vias(mut o: DipBoard, parts: [DipPart]) {
+    let met: Set<(i64, i64, i64)> = Set.new()
+    for v in o.b.vias { if v.net > 0 { met.insert((v.at.x, v.at.y, v.net.to_i64())) } }
+    for c in parts {
+        if !c.is_via() { continue }
+        let (at, size, drill, net) = (c.at, std.num.max(c.size.x, c.pad_wide), c.drill, 0u64)
+        if !c.pads.is_empty() {
+            let p = c.pads[0].clone()
+            at = pt(kept_int(at.x + p.at.x), kept_int(at.y + p.at.y))
+            net = o.net(p.net)
+            if p.size.x > 0 { size = p.size.x }
+            if p.drill.x > 0 { drill = p.drill.x } else if p.drill.y > 0 { drill = p.drill.y }
+        }
+        if size <= 0 || drill <= 0 { continue }
+        let to = dip_place(at)
+        if met.insert((to.x, to.y, net.to_i64())) { o.b.vias.push(dip_via(to, dip_mm(size), dip_mm(drill), 0, net)) }
+    }
+}
+
+fn DipBoard.zones(mut o: DipBoard, all: [DipZone], r: Dip) {
+    // How the pads of a net are joined, -1 where its zones differ in it.
+    let ways: Map<i64, i64> = Map.new()
+    for q in all {
+        if q.ring.len() < 3 { continue }
+        let to = o.layer(q.layer)
+        let way: Vec<kicad_plot.P> = []
+        for v in q.ring { way.push(dip_place(v)) }
+        let z = Zone { layers: layers_of([if to < 0 { F_CU } else { to }]), net: o.net(q.net), rings: [dip_ring(way)], islands: 1, least: 10000000 }
+        if q.clear > 0 { z.clear = dip_mm(q.clear) }
+        if q.thin > 0 { z.thin = std.num.max(dip_mm(q.thin), 25400) }
+        if q.spoke > 0 { z.spoke = dip_mm(q.spoke) }
+        if q.spokes == 0 { z.join = 1 } else if q.spokes > 0 && q.smd_spokes == 0 { z.join = 3 }
+        if q.inside || q.loose { z.islands = 0 } else if q.by_size {
+            z.islands = 2
+            if q.least > 0 {
+                let side = dip_mm(q.least)
+                z.least = side * side / 1000000
+                if z.least > 2147483647 { z.least = -2147483648 }
+            }
+        }
+        o.b.zones.push(z)
+        if q.net >= 0 && q.spokes >= 0 { if ways.lookup(q.net) is .Some(old) { if old != q.spokes { ways.insert(q.net, -1) } } else { ways.insert(q.net, q.spokes) } }
+    }
+    let by_net: Map<u64, i64> = Map.new()
+    for k in ways.keys_view() { let v = ways.lookup(k) ?? -1; let net = o.net(k); if v >= 0 && net > 0 { by_net.insert(net, v) } }
+    for i in 0..o.b.foots.len() { for j in 0..o.b.foots[i].pads.len() {
+        if o.b.foots[i].pads[j].mount == Mount.Smd { continue }
+        let v = by_net.lookup(o.b.foots[i].pads[j].net) ?? continue
+        if v > 0 { o.b.foots[i].pads[j].lands[0].spoke = .Some(if v == 1 || v == 4 { 90.0 } else { 45.0 }) }
+    } }
+    // Layers that are planes are zones as large as the board.
+    let way: Vec<kicad_plot.P> = []
+    if r.outline.len() >= 3 { for v in r.outline { way.push(dip_place(pt(v.x, v.y))) } }
+    else if r.low.x != 0 || r.high.x != 0 { let (a, b) = (dip_place(r.low), dip_place(r.high)); way = [a, pt(b.x, a.y), b, pt(a.x, b.y)] }
+    let ring = dip_ring(way)
+    if ring.nodes.len() < 3 { return }
+    for l in o.layers {
+        let (to, net) = (o.copper(l.id), o.net(l.net))
+        if l.plane && to >= 0 && net > 0 { o.b.zones.push(Zone { layers: layers_of([to]), net, rings: [ring.clone()], islands: 1, name: "DipTrace Plane" }) }
+    }
+}
+
+/// What KiCad has no other place for: how far zones stay from the edge, and nets whose vias join them whole.
+fn DipBoard.rules(o: DipBoard, all: [DipZone]) -> str {
+    let edge: i64 = 0
+    let whole: Map<str, bool> = Map.new()
+    for z in all {
+        if z.edge > 0 { edge = std.num.max(edge, dip_mm(z.edge)) }
+        let net = o.net(z.net)
+        if z.solid_vias && net > 0 { whole.insert(o.b.nets[net].clone(), true) }
+    }
+    if edge <= 0 && whole.is_empty() { return "" }
+    let out = "(version 1)\n"
+    if edge > 0 { out.push("\n(rule \"DipTrace zone board clearance\"\n  (condition \"A.Type == 'Zone'\")\n  (constraint edge_clearance (min ${mm(edge)}mm)))\n") }
+    let names: Vec<str> = []
+    for n in whole.keys_view() { names.push(n.clone()) }
+    names.sort()
+    for n in names { out.push("\n(rule \"DipTrace via direct $n\"\n  (condition \"A.Type == 'Via' && A.NetName == '${n.replace("'", "\\'")}'\")\n  (constraint zone_connection solid))\n") }
+    out
+}
+
+/// The board in a DipTrace file. An empty reason leaves the file to KiCad.
+pub fn read_diptrace(move d: Vec<u8>) -> Board fails { Broken } {
+    let r = Dip { d: move d, low: pt(0, 0), high: pt(0, 0) }
+    r.read_head()?
+    let parts = r.read_parts()?
+    r.fine_angles(mut parts)
+    let from = std.num.min(r.at, r.bound)
+    let end = r.find_text("Project Libraries", 0, r.d.len()) ?? r.d.len()
+    let texts = r.read_texts(from, end)
+    let (nets, chains): (Vec<DipNet>, Vec<DipChain>) = ([], [])
+    r.read_nets(parts.len(), from, end, mut nets, mut chains)?
+    let zones = r.read_zones(from, end)?
+    dip_join(mut parts, nets)
+    let o = DipBoard { b: Board.new(), layers: r.layers.clone(), nets: Map.new() }
+    for i in 0..o.layers.len() { o.layers[i].name = dip_seen(o.layers[i].name)? }
+    o.b.thick = 1600000
+    o.set_layers()?
+    if !r.ways.is_empty() {
+        if r.ways[0].size > 0 { o.usual_size = dip_mm(r.ways[0].size) }
+        if r.ways[0].drill > 0 { o.usual_drill = dip_mm(r.ways[0].drill) }
+    }
+    o.edge(r)
+    o.set_nets(nets)?
+    for c in parts { if !c.is_via() { o.part(c)? } }
+    for w in texts { o.text(w)? }
+    o.tracks(chains, nets, r.ways)
+    o.loose_vias(parts)
+    o.zones(zones, r)
+    o.b.dru = o.rules(zones)
+    o.b.name_layers()
+    o.b.clone()
+}
+
+fn dip_put(mut out: std.bytes.Bytes, kind: str, v: i64) {
+    let n = if kind == "3" { v + 1000000 } else if kind == "4" { v + 1000000000 } else { v }
+    let size: u64 = if kind == "3" { 3 } else if kind == "4" { 4 } else { 1 }
+    for i in 0..size { out.push_byte((n >> (8 * (size - 1 - i)).to_i64() & 255).to_u8()) }
+}
+fn dip_say(mut out: std.bytes.Bytes, s: str) { out.push_byte(0); out.push_byte(s.len().to_u8()); for i in 0..s.len() { out.push_byte(0); out.push_byte(s.byte(i)) } }
+
+test "a small DipTrace board: its edge with an arc, its layers and one that is a plane without a net" {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(7)
+    d.push_str("DTBOARD")
+    let start: [(str, i64); 4] = [("3", 45), ("4", 0), ("3", 0), ("3", 0)]
+    for x in start { dip_put(mut d, x.0, x.1) }
+    dip_say(mut d, "")
+    let box: [(str, i64); 6] = [("1", 0), ("4", 0), ("4", 0), ("4", 300000), ("4", 300000), ("3", 4)]
+    for x in box { dip_put(mut d, x.0, x.1) }
+    let edge: [(i64, i64, i64); 4] = [(0, 0, 0), (300000, 0, 0), (360000, 150000, 1), (300000, 300000, 0)]
+    for v in edge { dip_put(mut d, "4", v.0); dip_put(mut d, "4", v.1); dip_put(mut d, "1", v.2) }
+    dip_put(mut d, "1", 0)
+    for k in ["3", "3", "4", "4", "1", "4", "4", "4", "4", "1", "1", "1"] { dip_put(mut d, k, 0) }
+    dip_put(mut d, "3", 3)
+    let layers: [(str, i64, i64); 3] = [("Top", 0, 0), ("Mid", 14, 1), ("Low", 1, 0)]
+    for l in layers {
+        let before: [(str, i64); 5] = [("1", 0), ("3", l.1), ("1", 0), ("1", 0), ("1", 0)]
+        for x in before { dip_put(mut d, x.0, x.1) }
+        dip_say(mut d, l.0)
+        let after: [(str, i64); 5] = [("3", l.2), ("3", 0), ("3", 5), ("4", 0), ("1", 0)]
+        for x in after { dip_put(mut d, x.0, x.1) }
+    }
+    // Nothing of its styles and rules.
+    for i in 0..6u64 { dip_put(mut d, "3", 0) }
+    dip_say(mut d, "")
+    for k in ["4", "4", "1", "4", "4"] { dip_put(mut d, k, 0) }
+    for i in 0..10u64 { d.push_byte(1) }
+    for i in 0..4u64 { dip_put(mut d, "3", 0) }
+    let bytes: Vec<u8> = []
+    for b in d.view_of() { bytes.push(b) }
+    assert is_diptrace(bytes)
+    let b = read_diptrace(bytes.clone())?
+    assert b.copper == 4 && b.names.lookup(0) is .Some(top) && top == "Top"
+    assert b.names.lookup(4) is .Some(mid) && mid == "Mid" && b.names.lookup(2) is .Some(low) && low == "Low"
+    assert b.drawn.len() == 3 && b.drawn[0].b.x == 10000000 && b.drawn[1].form == Form.Arc && b.drawn[1].m.x == 12000000 && b.drawn[2].form == Form.Line
+    assert b.zones.is_empty() && b.foots.is_empty() && b.dru.is_empty()
+    let part = bytes[0..40].to_vec()
+    assert (try read_diptrace(move part)).ok().is_none()
+}
+
+test "a length and the cross of two ways wrap around as KiCad's do" {
+    assert dip_mm(3) == 100 && dip_mm(-10) == -333 && dip_mm(100000000) == -961633963
+    assert dip_cross(pt(2, 0), pt(0, 3)) == 6 && dip_depth(B_CU) == 31 && dip_depth(IN1_CU) == 1
+}
