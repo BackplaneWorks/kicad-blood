@@ -22,13 +22,35 @@ pub async fn check(board: Board3dSummary, out: PathBuf, cx: &mut AsyncApp) -> Re
         view
     })?;
     let mut means = vec![];
-    for step in ["ready", "top", "copy", "export"] {
+    for step in ["ready", "retry", "top", "copy", "export"] {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             let (ready, status) = viewer.update(cx, |view, cx| -> Result<_> {
-                ensure!(view.preparing || view.studio.is_some(), "{}", view.status);
+                ensure!(
+                    view.preparing || view.studio.is_some(),
+                    "{}",
+                    view.update_error.as_ref().unwrap_or(&view.status)
+                );
+                if let Some(error) = &view.update_error {
+                    bail!("Studio reload failed: {error}");
+                }
                 let ready = match step {
                     "ready" if view.stream.image.is_some() => {
+                        view.finish_preparation(
+                            Err(anyhow::anyhow!("simulated update failure")),
+                            cx,
+                        );
+                        ensure!(view.update_error.is_some(), "Lost update failure");
+                        view.run_action("copy", cx);
+                        view.run_action("export", cx);
+                        ensure!(view.stream.copy.is_none(), "Queued stale PNG");
+                        view.retry();
+                        view.prepare(cx);
+                        view.run_action("copy", cx);
+                        ensure!(view.stream.copy.is_none(), "Queued PNG during retry");
+                        true
+                    }
+                    "retry" if view.current_scene() => {
                         view.run_action("inspector", cx);
                         ensure!(view.inspector, "Studio panel did not open");
                         view.run_action("top", cx);

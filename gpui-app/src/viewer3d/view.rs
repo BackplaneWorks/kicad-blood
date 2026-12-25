@@ -22,6 +22,7 @@ pub struct Viewer3dView {
     preparing: bool,
     dirty: bool,
     force_refresh: bool,
+    update_error: Option<String>,
     status: String,
     focus: Option<FocusHandle>,
     hint: Option<(&'static str, &'static str)>,
@@ -44,6 +45,7 @@ impl Viewer3dView {
             preparing: false,
             dirty: true,
             force_refresh: false,
+            update_error: None,
             status: String::new(),
             focus: None,
             hint: None,
@@ -69,6 +71,17 @@ impl Viewer3dView {
             s.hide();
         }
     }
+    // A failed update leaves the last good picture visible. It must not
+    // become exportable again just because the preparation task ended.
+    fn current_scene(&self) -> bool {
+        !self.dirty && !self.preparing && self.update_error.is_none()
+    }
+
+    fn retry(&mut self) {
+        self.force_refresh = true;
+        self.dirty = true;
+    }
+
     pub fn capture_png(
         &self,
         path: &std::path::Path,
@@ -85,7 +98,7 @@ impl Viewer3dView {
             scene_json: self
                 .studio
                 .as_ref()
-                .filter(|_| !self.dirty && !self.preparing)
+                .filter(|_| self.current_scene())
                 .map(|s| s.scene.manifest.clone()),
         };
         capture_3d_png(&self.board, &SexcrandrBridge::discover(), &req, path)
@@ -96,6 +109,7 @@ impl Viewer3dView {
         }
         self.dirty = false;
         self.preparing = true;
+        self.update_error = None;
         self.status = "Preparing board…".into();
         let board = self.board.clone();
         let (tx, rx) = async_channel::bounded(8);
@@ -125,18 +139,22 @@ impl Viewer3dView {
             }
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.preparing = false;
-                if !this.dirty {
-                    this.status.clear();
-                    if let Err(e) = result.and_then(|scene| this.show(scene, cx)) {
-                        this.status = format!("{e:#}");
-                    }
-                }
+                this.finish_preparation(result, cx);
                 cx.notify();
             });
         })
         .detach();
     }
+    fn finish_preparation(&mut self, result: anyhow::Result<Scene>, cx: &mut Context<Self>) {
+        self.preparing = false;
+        if !self.dirty {
+            self.status.clear();
+            if let Err(e) = result.and_then(|scene| self.show(scene, cx)) {
+                self.update_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
     fn show(&mut self, scene: Scene, cx: &mut Context<Self>) -> anyhow::Result<()> {
         if let Some(s) = &mut self.studio {
             return s.reload(scene);
@@ -189,10 +207,7 @@ impl Viewer3dView {
                                 this.stream.image = Some(image);
                                 this.stream.samples = samples;
                             }
-                            Event::Refresh => {
-                                this.force_refresh = true;
-                                this.dirty = true;
-                            }
+                            Event::Refresh => this.retry(),
                             Event::Escape => {
                                 if this.inspector {
                                     if let Some(s) = &this.studio {
@@ -286,8 +301,11 @@ impl Render for Viewer3dView {
                 {
                     return;
                 }
-                if k.key == "enter" && !this.preparing && this.studio.is_none() {
-                    this.dirty = true;
+                if k.key == "enter"
+                    && !this.preparing
+                    && (this.studio.is_none() || this.update_error.is_some())
+                {
+                    this.retry();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -322,11 +340,30 @@ impl Render for Viewer3dView {
         if self.ready {
             root = root.child(self.controls(cx));
         }
-        if !self.status.is_empty() {
-            use crate::ui::icons::{Icon, icon, tooltip};
+        let message = self.update_error.as_deref().unwrap_or(&self.status);
+        if !message.is_empty() {
+            use crate::ui::icons::{Icon, icon};
             let t = self.theme;
             if self.ready {
-                root = root.child(div().px_3().py_2().child(self.status.clone()));
+                root = if self.update_error.is_some() {
+                    root.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .child(self.retry_button(cx))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Showing previous board. {message}")),
+                            ),
+                    )
+                } else {
+                    root.child(div().px_3().py_2().child(message.to_owned()))
+                };
             } else {
                 let retry = !self.preparing && self.studio.is_none();
                 let title = if retry {
@@ -362,33 +399,12 @@ impl Render for Viewer3dView {
                                 .flex_wrap()
                                 .gap_x(px(4.))
                                 .text_color(t.text())
-                                .children(self.status.split_whitespace().map(|word| {
+                                .children(message.split_whitespace().map(|word| {
                                     div().max_w_full().truncate().child(word.to_owned())
                                 })),
                         )
                         .when(retry, |d| {
-                            d.child(
-                                div().flex().child(
-                                    div()
-                                        .id("retry-studio")
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3()
-                                        .py_2()
-                                        .bg(t.active())
-                                        .text_color(t.accent())
-                                        .cursor_pointer()
-                                        .hover(move |d| d.bg(t.hover()))
-                                        .child(icon(Icon::Refresh).text_color(t.accent()))
-                                        .child("Retry")
-                                        .tooltip(tooltip("Start SexyRendr again", "Enter", &t))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dirty = true;
-                                            cx.notify();
-                                        })),
-                                ),
-                            )
+                            d.child(div().flex().child(self.retry_button(cx)))
                         });
                 root = root.child(
                     div()
@@ -464,6 +480,30 @@ impl Render for Viewer3dView {
 }
 
 impl Viewer3dView {
+    fn retry_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use crate::ui::icons::{Icon, icon, tooltip};
+        let t = self.theme;
+        div()
+            .id("retry-studio")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(t.active())
+            .text_color(t.accent())
+            .cursor_pointer()
+            .hover(move |d| d.bg(t.hover()))
+            .child(icon(Icon::Refresh).text_color(t.accent()))
+            .child("Retry")
+            .tooltip(tooltip("Retry 3D preparation", "Enter", &t))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.retry();
+                cx.notify();
+            }))
+    }
+
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::icons::{Icon::*, icon};
         let theme = self.theme;
@@ -499,6 +539,9 @@ impl Viewer3dView {
             ("export", Save, "Save PNG", ""),
         ];
         for (index, (action, symbol, label, key)) in buttons.into_iter().enumerate() {
+            if matches!(action, "copy" | "export") && !self.current_scene() {
+                continue;
+            }
             let active = match action {
                 "ortho" => self.ortho,
                 "inspector" => self.inspector,
@@ -557,5 +600,28 @@ impl Viewer3dView {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Board3dSummary, Viewer3dView};
+    #[test]
+    fn stale_scene_stays_unavailable_for_png_until_retry_succeeds() {
+        let mut view = Viewer3dView::new(Board3dSummary::from_text("(kicad_pcb)").unwrap());
+        assert!(!view.current_scene());
+        view.dirty = false;
+        view.preparing = true;
+        assert!(!view.current_scene());
+        view.preparing = false;
+        view.update_error = Some("Scene preparation failed".into());
+        view.status.clear();
+        assert!(!view.current_scene());
+        view.retry();
+        assert!(view.force_refresh);
+        assert!(!view.current_scene());
+        view.dirty = false;
+        view.update_error = None;
+        assert!(view.current_scene());
     }
 }
