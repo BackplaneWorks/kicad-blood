@@ -837,6 +837,10 @@ impl Doc {
             }
             Edit::Duplicate { ids, delta, numbers } => {
                 let mut copies = HashMap::new();
+                // Texts of footprints stay behind when there is something else to repeat, as in KiCad.
+                let text = |id: &u64| board && pieces::is_piece(*id) && !pieces::is_pad(*id);
+                let rest: Vec<u64> = ids.iter().copied().filter(|id| !text(id)).collect();
+                let ids = if rest.is_empty() { ids } else { &rest };
                 for t in self.owners(ids)? {
                     let mut n = self.expression(t)?;
                     if n.key() == "group" {
