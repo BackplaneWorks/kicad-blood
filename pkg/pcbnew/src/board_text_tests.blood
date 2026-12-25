@@ -1,0 +1,73 @@
+namespace pcbnew.board
+
+test "texts are filled in as KiCad does it" {
+    let b = parse(r#"(kicad_pcb (version 20261031) (title_block (title "Main") (rev "${TV}"))
+      (property "TV" "4") (property "KEY" "TV") (property "OPEN" "@{2*3") (property "SELF" "${SELF}!") (property "ESC" "a{slash}b")
+      (footprint "Lib:R_1" (layer "F.Cu") (uuid "12345678-1111-4222-8333-444444444444") (attr smd exclude_from_bom)
+        (property "Reference" "R1") (property "Value" "${TV}k") (property "My Field" "f")
+        (pad "1" smd rect (layers "F.Cu") (net "/x/N") (pinfunction "K"))))"#)?
+    for x in [
+        ("a{slash}b", "a/b"), ("{nope} {", "{nope} {"), ("~{a{slash}b}", "~{a/b}"), ("a{return}b", "a\nb"),
+        (r"${VALUE}/${REFERENCE}", "4k/R1"), (r"${${KEY}}", "4"), (r"${REVISION}", "4"), (r"${TV", "4"), (r"${}", ""), (r"${NOPE}", r"${NOPE}"),
+        (r"\${TV} ${TV}", r"${TV} 4"), ("\\@{1+1} @{1+1}", "@{1+1} 2"), (r"@{${TV}*2}", "8"), (r"${OPEN}", "6"), ("@{'a}'+'b'", "a}b"),
+        (r"${ESC}", "a{slash}b"), (r"${NET_NAME(1)} ${SHORT_NET_NAME(1)} ${PIN_NAME(1)} ${NET_CLASS(1)}", "/x/N N K Default"),
+        (r"${EXCLUDE_FROM_BOM}${DNP}", "Excluded from BOM"), (r"${My Field}${my field}", r"f${my field}"),
+        (r"${r1:VALUE} ${R1:TV} ${R1:x} ${R9:VALUE}", "4k 4 <Unresolved: R1:x> <Unresolved: R9:VALUE>"),
+        (r"${12345678-1111-4222-8333-444444444444:REFERENCE}", "R1"), (r"${FOOTPRINT_LIBRARY}:${FOOTPRINT_NAME}", "Lib:R_1"),
+        (r"a${DRC_ERROR x}b", "ab"), (r"${LAYER} ${TITLE}${COMPANY}", "F.Cu Main"),
+    ] {
+        assert field_shown(b, 0, "", x.0) == x.1
+    }
+    b.file = "/a/b/x.kicad_pcb"
+    assert field_shown(b, 0, "", r"${FILENAME} ${PROJECTNAME} ${FILEPATH}") == "x.kicad_pcb x /a/b/x.kicad_pcb"
+    // A text that names itself comes to an end.
+    assert field_shown(b, 0, "", r"${SELF}").contains("!")
+}
+
+test "notes and variables with letters beyond ASCII" {
+    let b = parse(r#"(kicad_pcb (version 20261031)
+      (gr_text "${µF} µ${DRC_WARNING µ!}" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+      (gr_text "${µF}" (at 5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+      (gr_text "\\${µF}" (at 9 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))))"#)?
+    provide { std.tasks.PoolTasks } {
+        let state = pcbnew.drc.prepare(mut b, "", "")
+        let said = ""
+        for v in pcbnew.drc.check(state, b, .None).found { if v.kind == "unresolved_variable" || v.kind == "generic_warning" { said.push("${v.kind} ${v.items[0]} ${v.description};") } }
+        assert said == "generic_warning 0 µ!;unresolved_variable 1 ;"
+    }
+    assert shown(b, 2) == r"${µF}" && shown_kept(b, 2) == r"\${µF}"
+}
+
+test "table cells know their place" {
+    let b = parse(r#"(kicad_pcb (version 20261031) (table (column_count 2) (layer "F.SilkS") (column_widths 9 9) (row_heights 5 5) (cells
+      (table_cell "a" (start 0 0) (end 9 5) (layer "F.SilkS") (effects (font (size 1 1))))
+      (table_cell "b" (start 9 0) (end 18 5) (layer "F.SilkS") (effects (font (size 1 1))))
+      (table_cell "c" (start 0 5) (end 9 10) (layer "F.SilkS") (effects (font (size 1 1))))
+      (table_cell "${ROW}/${COL}/${ADDR}" (start 9 5) (end 18 10) (layer "F.SilkS") (effects (font (size 1 1)))))))"#)?
+    let said = ""
+    for i in 0..b.items.len() { if cell_place(b, i) is .Some(at) { said.push("${cell_name(at)} ${shown(b, i)};") } }
+    assert said == "A1 a;B1 b;A2 c;B2 2/2/B2;"
+    assert cell_name((3, 26)) == "Z3" && cell_name((1, 27)) == "AA1" && cell_name((1, 703)) == "AAA1"
+}
+
+test "values that name themselves stop where KiCad stops" {
+    let b = parse(r#"(kicad_pcb (version 20261031) (title_block (title "${TITLE}"))
+      (footprint "Lib:R_1" (layer "F.Cu") (uuid "12345678-1111-4222-8333-444444444444")
+        (property "Reference" "R1") (property "Value" "k${VALUE}")))"#)?
+    assert field_shown(b, 0, "Value", r"k${VALUE}") == r"kkkkkkkkkkkkk${VALUE}"
+    assert expand(b, NONE, 1, r"${TITLE}", 0) == r"${${${${${${${TITLE}}}}}}}"
+}
+
+priv fn long(t: str) -> i64 {
+    pcbnew.stroke.width(pcbnew.stroke.Font.new(), t, pcbnew.stroke.Style { width: 1000000, height: 1000000, thick: 150000 })
+}
+
+test "groups close where KiCad closes them" {
+    // `{x}` belongs to the text of a group, anything else in brackets does not.
+    assert long("~{a{x}b}c") == long("a{x}bc")
+    assert long("~{a{(1)}b}") == long("a{(1)b}")
+    assert long("~{a{x") == long("~a{{x")
+    // No groups inside a web address.
+    assert long("http://a~{b} ~{c}") == long("http://a~{b} c")
+    assert long("http://a~{b}") > long("a~{b}") + long("http://")
+}
