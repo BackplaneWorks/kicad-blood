@@ -1,0 +1,193 @@
+namespace kicad_import
+
+// The lines of a PADS file and the words on them, taken the way C++ takes them from a stream.
+
+/// One line. After a word that is not what was asked for, nothing more is read: `bad`.
+struct Scan { text: str, at: u64 = 0, bad: bool = false }
+
+fn is_gap(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn scan(text: str) -> Scan { Scan { text: text.clone() } }
+
+/// Whether another word follows.
+fn Scan.more(mut s: Scan) -> bool {
+    if s.bad { return false }
+    while s.at < s.text.len() && is_gap(s.text.byte(s.at)) { s.at += 1 }
+    if s.at < s.text.len() { return true }
+    s.bad = true
+    false
+}
+
+/// All that is left of the line, but for one space.
+fn Scan.after(s: Scan) -> str {
+    let from = if s.at < s.text.len() && s.text.byte(s.at) == ' ' { s.at + 1 } else { s.at }
+    s.text[from..s.text.len()].clone()
+}
+
+fn Scan.word(mut s: Scan) -> str {
+    if !s.more() { return "" }
+    let from = s.at
+    while s.at < s.text.len() && !is_gap(s.text.byte(s.at)) { s.at += 1 }
+    s.text[from..s.at].clone()
+}
+
+/// A whole number; `other` when the line has ended, zero when something else stands there.
+fn Scan.int(mut s: Scan, other: i64 = 0) -> i64 {
+    if !s.more() { return other }
+    let less = s.text.byte(s.at) == '-'
+    if less || s.text.byte(s.at) == '+' { s.at += 1 }
+    let from = s.at
+    let out: i64 = 0
+    while s.at < s.text.len() && is_digit(s.text.byte(s.at)) {
+        if out < 100000000000 { out = out * 10 + (s.text.byte(s.at) - '0').to_i64() }
+        s.at += 1
+    }
+    if s.at == from { s.bad = true; return 0 }
+    if less { out = -out }
+    if out > 2147483647 { s.bad = true; return 2147483647 }
+    if out < -2147483648 { s.bad = true; return -2147483648 }
+    out
+}
+
+fn Scan.real(mut s: Scan, other: f64 = 0.0) -> f64 {
+    if !s.more() { return other }
+    let from = s.at
+    let (n, digits, point, power) = (s.text.len(), false, false, false)
+    if s.text.byte(s.at) == '-' || s.text.byte(s.at) == '+' { s.at += 1 }
+    while s.at < n {
+        let c = s.text.byte(s.at)
+        if is_digit(c) { digits = true }
+        else if c == '.' && !point && !power { point = true }
+        else if (c == 'e' || c == 'E') && digits && !power {
+            power = true
+            if s.at + 1 < n && (s.text.byte(s.at + 1) == '-' || s.text.byte(s.at + 1) == '+') { s.at += 1 }
+        }
+        else { break }
+        s.at += 1
+    }
+    let found = number_at(s.text[from..s.at])
+    if !digits || found.1 != s.at - from { s.bad = true; return 0.0 }
+    found.0
+}
+
+/// The number a text starts with, and how long it is; nothing for no number.
+fn number_at(t: str) -> (f64, u64) {
+    let (i, n): (u64, u64) = (0, t.len())
+    if n > 0 && (t.byte(0) == '-' || t.byte(0) == '+') { i = 1 }
+    let from = i
+    while i < n && is_digit(t.byte(i)) { i += 1 }
+    let whole = t[from..i].clone()
+    let part = ""
+    if i < n && t.byte(i) == '.' {
+        let k = i + 1
+        while k < n && is_digit(t.byte(k)) { k += 1 }
+        part = t[i + 1..k].clone()
+        if whole.is_empty() && part.is_empty() { return (0.0, 0) }
+        i = k
+    }
+    if whole.is_empty() && part.is_empty() { return (0.0, 0) }
+    let power = ""
+    if i < n && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        let k = i + 1
+        if k < n && (t.byte(k) == '-' || t.byte(k) == '+') { k += 1 }
+        let first = k
+        while k < n && is_digit(t.byte(k)) { k += 1 }
+        if k > first { power = "e${if t.byte(i + 1) == '-' { "-" } else { "" }}${t[first..k]}"; i = k }
+    }
+    let v = real_or("${if whole.is_empty() { "0" } else { whole }}.${if part.is_empty() { "0" } else { part }}$power", 0.0)
+    (if t.byte(0) == '-' { -v } else { v }, i)
+}
+
+/// The whole number a word starts with.
+fn int_or(word: str, other: i64) -> i64 {
+    let s = scan(word)
+    let v = s.int()
+    if s.bad { other } else { v }
+}
+
+/// The number a word starts with.
+fn start_real(word: str, other: f64) -> f64 { let v = number_at(word); if v.1 == 0 { other } else { v.0 } }
+
+fn only_digits(s: str) -> bool {
+    for i in 0..s.len() { if !is_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+/// The lines of the file, without the space around them, empty ones and remarks.
+/// Those that are no UTF-8 are in Windows' Western letters; `odd` tells which.
+struct Lines { all: Vec<str>, odd: Set<u64>, at: u64 = 0 }
+
+const WESTERN: [i64; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+]
+
+fn western(data: [u8]) -> str {
+    let plain = data.any({ c => c >= 0x80 && c < 0xa0 && WESTERN[(c - 0x80).to_u64()] == 0 })
+    let out = ""
+    for c in data {
+        let v = c.to_i64()
+        if !plain && c >= 0x80 && c < 0xa0 { v = WESTERN[(c - 0x80).to_u64()] }
+        out.push(one_letter(v))
+    }
+    out
+}
+
+/// The letter with that number, in UTF-8.
+fn one_letter(v: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    if v < 0x80 { b.push_byte(v.to_u8()) }
+    else if v < 0x800 { b.push_byte((0xc0 | (v >> 6)).to_u8()); b.push_byte((0x80 | (v & 63)).to_u8()) }
+    else { b.push_byte((0xe0 | (v >> 12)).to_u8()); b.push_byte((0x80 | ((v >> 6) & 63)).to_u8()); b.push_byte((0x80 | (v & 63)).to_u8()) }
+    b.into_str_lossy()
+}
+
+fn lines_of(data: [u8]) -> Lines {
+    let out = Lines { all: [], odd: Set.new() }
+    let (from, n): (u64, u64) = (0, data.len())
+    while from < n {
+        let end = from
+        while end < n && data[end] != '\n' { end += 1 }
+        let (a, b) = (from, end)
+        while a < b && (data[a] == ' ' || data[a] == '\t' || data[a] == '\r') { a += 1 }
+        while b > a && (data[b - 1] == ' ' || data[b - 1] == '\t' || data[b - 1] == '\r') { b -= 1 }
+        from = end + 1
+        if a == b { continue }
+        let row = if (try std.text.from_utf8_slice(data[a..b])).ok() is .Some(t) { t.clone() } else { out.odd.insert(out.all.len()); western(data[a..b]) }
+        if !row.starts_with("*REMARK*") { out.all.push(move row) }
+    }
+    out
+}
+
+fn Lines.next(mut l: Lines) -> Option<str> {
+    if l.at >= l.all.len() { return .None }
+    l.at += 1
+    .Some(l.all[l.at - 1].clone())
+}
+
+/// Gives the last line back, to be read again.
+fn Lines.back(mut l: Lines) { l.at -= 1 }
+
+/// The next line of a section, which ends before the next star.
+fn Lines.row(mut l: Lines) -> Option<str> {
+    if l.at >= l.all.len() || l.all[l.at].byte(0) == '*' { return .None }
+    l.next()
+}
+
+fn Lines.skip(mut l: Lines) { while l.row().is_some() {} }
+
+test "words and numbers of a line, as a stream gives them" {
+    let s = scan(" A.1  -12.5x 7 1e3 q 5")
+    assert s.word() == "A.1" && s.real() == -12.5 && !s.bad
+    assert s.word() == "x" && s.int() == 7 && s.real() == 1000.0 && s.int() == 0 && s.bad
+    assert s.word() == "" && s.int(4) == 4
+    let t = scan("3.75 .5 5.")
+    assert t.int() == 3 && t.real() == 0.75 && t.real() == 0.5 && t.real() == 5.0 && t.real(9.0) == 9.0 && t.bad
+    assert int_or("12a", 3) == 12 && int_or("a", 3) == 3 && start_real("0.5mm", 1.0) == 0.5
+}
+
+test "the lines of a file, in whichever letters" {
+    let l = lines_of([' ', 'a', 0x80, 0xc9, '\r', '\n', '\n', '*', 'R', 'E', 'M', 'A', 'R', 'K', '*', ' ', 'x', '\n', 'b', 0xc3, 0x89])
+    assert l.all.len() == 2 && l.all[0] == "a€É" && l.all[1] == "bÉ" && l.odd.contains(0) && !l.odd.contains(1)
+}
