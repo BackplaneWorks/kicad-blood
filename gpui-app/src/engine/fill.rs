@@ -13,7 +13,9 @@ pub const STALE: &str = "The board changed while its zones were being filled. Fi
 /// A board to be poured, detached from the document it came from.
 pub struct Fill {
     text: Vec<u8>,
+    /// Those of copper first: older engines know only how to fill these.
     layers: Vec<String>,
+    copper: usize,
     revision: u64,
     /// The project's settings and custom rules, which set the clearances.
     project: Option<String>,
@@ -184,7 +186,7 @@ impl Fill {
             }
         }
         if zones.is_empty() && reply.drops.is_none() {
-            return Err("The board has no copper zones".into());
+            return Err("The board has no zones".into());
         }
         let mut rings = HashMap::new();
         for Ring { uuid, layers } in reply.rings {
@@ -202,7 +204,7 @@ impl Fill {
         let text = &self.text;
         let copies = std::thread::scope(|s| {
             let all: Vec<_> = self
-                .layers
+                .layers[..self.copper]
                 .iter()
                 .map(|layer| {
                     s.spawn(move || -> R<(Copy, u64, Vec<String>)> {
@@ -221,7 +223,7 @@ impl Fill {
         let jobs: Vec<(usize, &str)> =
             copies.iter().enumerate().flat_map(|(l, c)| c.2.iter().map(move |z| (l, z.as_str()))).collect();
         if jobs.is_empty() {
-            return Err("The board has no copper zones".into());
+            return Err("The board has no zones".into());
         }
         let next = AtomicUsize::new(0);
         let ruled = AtomicBool::new(self.project.is_some());
@@ -355,8 +357,9 @@ impl Doc {
         if self.kind != KB_DOC_BOARD {
             return Err("Only a board has zones".into());
         }
-        let layers = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
-        Ok(Fill { text: self.render()?, layers, revision: self.rev, project: None, dru: None })
+        let of = |copper: bool| self.layers.iter().filter(move |l| l.copper == copper).map(|l| l.name.clone());
+        let (copper, layers) = (of(true).count(), of(true).chain(of(false)).collect());
+        Ok(Fill { text: self.render()?, layers, copper, revision: self.rev, project: None, dru: None })
     }
     pub(super) fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         if filled.revision != self.rev {
@@ -445,7 +448,7 @@ impl Document {
 fn board_fill_groups_layers_but_rejects_duplicate_layer() {
     let fill = Fill {
         text: vec![], layers: vec!["F.Cu".into(), "B.Cu".into()],
-        revision: 42, project: None, dru: None,
+        copper: 1, revision: 42, project: None, dru: None,
     };
     let reply = |second: &str| {
         let row = |layer: &str| json!({
@@ -469,7 +472,7 @@ fn board_fill_groups_layers_but_rejects_duplicate_layer() {
 #[test]
 fn rings_go_to_the_pads_and_vias_they_are_for() {
     let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
-    let fill = Fill { text: vec![], layers: ["F.Cu", "In1.Cu", "B.Cu"].map(String::from).to_vec(), revision: 1, project: None, dru: None };
+    let fill = Fill { text: vec![], layers: ["F.Cu", "In1.Cu", "B.Cu"].map(String::from).to_vec(), copper: 1, revision: 1, project: None, dru: None };
     let reply = |rings: Value| serde_json::from_value::<BoardFill>(json!({"base_seq":0, "rules":true, "replacements":[], "drops":[], "rings":rings})).unwrap();
     let rows = json!([{"uuid":id(1), "layers":["In1.Cu"]}, {"uuid":id(2), "layers":[]}, {"uuid":id(4), "layers":["In1.Cu"]}]);
     let rings = fill.collect_board(reply(rows)).unwrap().rings;
@@ -568,7 +571,7 @@ fn zone_edge_convention_survives_edits_until_refill() {
 fn older_fill_engines_must_not_silently_skip_generated_copper() {
     let needs = |version: u32, items: &str, target: &str| Fill {
         text: format!("(kicad_pcb (version {version}) {items})").into_bytes(),
-        layers: vec![], revision: 0, dru: None,
+        layers: vec![], copper: 1, revision: 0, dru: None,
         project: Some(json!({"board":{"design_settings":{"teardrop_parameters":[
             {"td_target_name":target,"td_enabled":true}
         ]}}}).to_string()),

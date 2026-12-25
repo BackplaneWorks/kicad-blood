@@ -329,6 +329,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if !board => vec![],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
+        Mode::Zone if !tools.layer.ends_with(".Cu") => vec![Layer, MinWidth, Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
         _ => vec![],
     };
@@ -462,7 +463,7 @@ pub fn render(
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [
-            (false, Icon::Zone, "Copper zone: joins a net"),
+            (false, Icon::Zone, "Zone: filled, and on copper joined to a net"),
             (true, Icon::Keepout, "Rule area: keeps things out"),
         ];
         let kinds = kinds.map(|(area, image, tip)| {

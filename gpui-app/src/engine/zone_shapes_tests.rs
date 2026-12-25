@@ -159,3 +159,42 @@ fn merges_and_cuts_a_real_board() {
     std::fs::write(out.join("done.json"), serde_json::to_vec(&done).unwrap()).unwrap();
     println!("result: {} zones, {merged} merges, {} cuts, refused {refused:?}", start.len(), done.len() - merged);
 }
+
+/// A zone of silkscreen: no net, filled like any other, and what KiCad makes of it is for `KICAD_TEST_OUT`.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_zone_lies_on_silkscreen() {
+    use crate::editors::{sexpr::parse, tools::ZoneSpec};
+    let folder = std::env::var_os("KICAD_TEST_OUT").map_or(std::env::temp_dir(), std::path::PathBuf::from);
+    let file = folder.join("silk.kicad_pcb");
+    std::fs::write(&file, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (7 "B.SilkS" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "A")
+        (segment (start 20 20) (end 30 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "11111111-0000-4000-8000-000000000001"))
+        (gr_text "KO" (at 20 20 0) (layer "F.SilkS" knockout) (uuid "11111111-0000-4000-8000-000000000002") (effects (font (size 2 2) (thickness 0.3))))
+        (gr_rect (start 5 5) (end 45 45) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "11111111-0000-4000-8000-000000000003")))"#).unwrap();
+    let mut doc = Document::open(&file).unwrap();
+    let spec = ZoneSpec { net: "A".into(), ..ZoneSpec::default() };
+    let points = vec![[10., 10.], [40., 10.], [40., 40.], [10., 40.]];
+    let id = doc.apply(&Edit::Zone { layer: "F.SilkS".into(), points: points.clone(), spec: spec.clone() }).unwrap()[0];
+    let names = |doc: &mut Document, id: u64| doc.properties(id).unwrap().into_iter().filter(|p| p.2).map(|p| p.0).collect::<Vec<_>>();
+    let own = names(&mut doc, id);
+    assert!(own.contains(&"Minimum width".into()) && !own.iter().any(|k| ["Net", "Priority", "Clearance", "Pad connection"].contains(&k.as_str())), "{own:?}");
+    assert!(doc.apply(&Edit::SetProperty { id, key: "Net".into(), value: "A".into() }).is_err());
+    let both = ZoneSpec { layers: vec!["F.Cu".into()], ..spec.clone() };
+    assert!(doc.apply(&Edit::Zone { layer: "F.SilkS".into(), points: points.clone(), spec: both }).is_err());
+    let two = ZoneSpec { layers: vec!["B.SilkS".into()], ..spec.clone() };
+    doc.apply(&Edit::Zone { layer: "F.SilkS".into(), points: vec![[41., 10.], [44., 10.], [44., 40.]], spec: two }).unwrap();
+    let filled = doc.start_fill().unwrap().run().unwrap();
+    doc.finish_fill(None, filled).unwrap();
+    let node = parse(&doc.text().unwrap()).unwrap();
+    let on: Vec<BTreeSet<String>> = node.all("zone").map(|z| z.all("filled_polygon").map(|p| p.get("layer").unwrap().arg(0)).collect()).collect();
+    assert_eq!(on, [BTreeSet::from(["F.SilkS".to_owned()]), BTreeSet::from(["F.SilkS".to_owned(), "B.SilkS".to_owned()])]);
+    let zone = node.get("zone").unwrap();
+    assert!(zone.get("net").is_none() && zone.get("filled_polygon").is_some(), "{}", zone.compact());
+    doc.save().unwrap();
+    // A pour of copper that moves to silkscreen loses its net.
+    let copper = doc.apply(&Edit::Zone { layer: "F.Cu".into(), points, spec }).unwrap()[0];
+    assert!(names(&mut doc, copper).contains(&"Net".into()));
+    doc.apply(&Edit::SetProperty { id: copper, key: "Layer".into(), value: "B.SilkS".into() }).unwrap();
+    let node = parse(&doc.text().unwrap()).unwrap();
+    assert!(node.all("zone").all(|z| z.get("net").is_none()));
+}

@@ -490,7 +490,10 @@ fn retold(old: &Sexpr, lib: &Sexpr, how: &Taking, words: bool, what: &mut BTreeS
         what.insert("looks of texts");
     }
     if how.places && elsewhere(old, lib) && let Some(at) = lib.get("at") {
+        // An older file says in the place whether it stays upright, which is not taken with it.
+        let free = is_free(&out);
         out.set(at.clone());
+        stand(&mut out, !free);
         what.insert("places of texts");
     }
     if out != *old {

@@ -403,5 +403,12 @@ fn a_value_that_reads_hide_or_unlocked_stays() {
         let new = retold(&old, &lib, &how, false, &mut Default::default());
         assert_eq!((new.arg(1).as_str(), new.get("layer").unwrap().arg(0).as_str(), is_free(&new)), (word, "F.SilkS", false));
         assert_eq!(new.at(&["effects", "font", "size"]).unwrap().num(0), Some(2.));
+        // With its place alone it goes on turning on its head, and the other way round.
+        let how = Taking { places: true, looks: false, layers: false, ..Taking::usual(true) };
+        let mut there = lib.clone();
+        there.set(crate::editors::sexpr::list("at", [3., 4., 0.].map(crate::editors::sexpr::num)));
+        let new = retold(&old, &there, &how, false, &mut Default::default());
+        assert_eq!((new.xy("at"), is_free(&new)), (Some([3., 4.]), true));
+        assert!(!is_free(&retold(&there, &old, &how, false, &mut Default::default())));
     }
 }
