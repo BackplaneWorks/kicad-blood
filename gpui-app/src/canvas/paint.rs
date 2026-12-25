@@ -178,6 +178,9 @@ impl Mesh {
                     l >= -MARGIN && u >= -MARGIN && r <= right && d <= bottom
                 }))
     }
+    fn vertices(&self) -> usize {
+        self.chunks.iter().map(|c| c.vertices()).sum()
+    }
     fn paint(&self, w: &mut Window, t: Transform, light: bool) {
         let (zoom, delta) = self.placement(t);
         for (path, color) in self.chunks.iter().flat_map(|c| &c.paths) {
@@ -192,8 +195,15 @@ pub(super) struct Cache {
     mesh: Mesh,
     previous: Option<Mesh>,
     stream: Option<Stream>,
+    /// Chunks that came from the stream and have not been sent to the GPU ahead of being shown.
+    unsent: Vec<usize>,
+    /// Frames still to be drawn before all of the mesh is on the GPU.
+    settling: usize,
     failed: bool,
 }
+
+/// Vertices sent ahead in one frame, 32 MB: half of what the renderer sends in one.
+const AHEAD: usize = 1 << 21;
 
 impl Cache {
     fn matches(&self, scene: &Scene) -> bool {
@@ -251,18 +261,67 @@ impl Cache {
                     }
                 };
                 self.mesh.chunks[index] = chunk;
+                if Window::KEPT_VERTICES > 0 {
+                    self.unsent.push(index);
+                }
                 stream.remaining -= 1;
                 if stream.remaining == 0 {
                     self.stream = None;
-                    self.previous = None;
                     break;
                 }
             }
         }
+        self.settle();
+    }
+
+    /// Lets go of the last picture once this one is whole and on the GPU.
+    fn settle(&mut self) {
+        if self.stream.is_none() && self.unsent.is_empty() && !self.failed {
+            if let Some(last) = self.previous.take() {
+                // Both together may have been more than is kept: the rest follows with the frames that show it.
+                let over = (last.vertices() + self.mesh.vertices()).saturating_sub(Window::KEPT_VERTICES);
+                self.settling = if Window::KEPT_VERTICES > 0 { over.div_ceil(AHEAD) } else { 0 };
+            }
+        }
+    }
+
+    /// The chunks whose turn it is to be sent.
+    fn next(&mut self) -> Vec<std::sync::Arc<Batch>> {
+        let mut out = vec![];
+        let mut room = AHEAD;
+        while let Some(&i) = self.unsent.last() {
+            let count = self.mesh.chunks[i].vertices();
+            if count > room && !out.is_empty() {
+                break;
+            }
+            self.unsent.pop();
+            room = room.saturating_sub(count);
+            if count > 0 {
+                out.push(self.mesh.chunks[i].clone());
+            }
+        }
+        out
+    }
+
+    /// Send some of the new picture while the last is shown. A picture sent as a whole with the first frame that
+    /// shows it holds that frame up, or the next one that somebody waits for.
+    fn send(&mut self, w: &mut Window) {
+        for batch in self.next() {
+            for (path, _) in &batch.paths {
+                w.send_path_ahead(path);
+            }
+        }
+        if self.stream.is_some() || self.previous.is_some() && !self.failed || !self.unsent.is_empty() || self.settling > 0 {
+            w.request_animation_frame();
+        }
+        self.settling = self.settling.saturating_sub(1);
     }
 }
 
 impl Batch {
+    fn vertices(&self) -> usize {
+        self.paths.iter().map(|(path, _)| path.vertex_count()).sum()
+    }
     fn paint(&self, w: &mut Window, delta: XY) {
         for (path, color) in &self.paths {
             w.paint_path_at(path, screen(delta), rgba(*color));
@@ -560,6 +619,8 @@ fn ensure_mesh(
             mesh,
             previous: previous.filter(|_| stream.is_some()),
             stream,
+            unsent: vec![],
+            settling: 0,
             failed: false,
         });
     }
@@ -583,11 +644,9 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     for picture in scene.prints() { picture.paint(w, t, frame); }
     super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
-    let slot = view.cache.borrow();
-    let cache = slot.as_ref().unwrap();
-    if cache.stream.is_some() {
-        w.request_animation_frame();
-    }
+    let mut slot = view.cache.borrow_mut();
+    let cache = slot.as_mut().unwrap();
+    cache.send(w);
     // Avoid submitting a nearly full mesh twice on consecutive frames.
     // Keep the previous picture during edits, but allow progressive display
     // on slow opens after the typical board's first-frame budget.
@@ -600,7 +659,8 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     {
         cache.mesh.paint(w, t, light);
     }
-    let mut complete = cache.stream.is_none() && !cache.failed;
+    let mut complete = cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
+    drop(slot);
     match &scene.review {
         None => drop(view.review.take()),
         Some(review) => {
@@ -609,12 +669,10 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             batch.paint(w, [0.; 2]);
             batch.paths.clear();
             ensure_mesh(Some(cx.background_executor()), view, &view.review, &review.visible(scene), frame);
-            let slot = view.review.borrow();
-            let cache = slot.as_ref().unwrap();
-            complete &= cache.stream.is_none() && !cache.failed;
-            if cache.stream.is_some() {
-                w.request_animation_frame();
-            }
+            let mut slot = view.review.borrow_mut();
+            let cache = slot.as_mut().unwrap();
+            cache.send(w);
+            complete &= cache.stream.is_none() && cache.previous.is_none() && !cache.failed;
             // A schematic has thin strokes on bare paper. A board has
             // solid copper and dark pad labels that need bright fills.
             cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, light && scene.nets.is_empty());
@@ -1333,6 +1391,38 @@ fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
             .iter()
             .all(|batch| batch.paths.is_empty())
     );
+}
+
+#[test]
+fn the_last_picture_stays_until_the_next_is_on_the_gpu() {
+    let dot = |i: usize| super::Item { id: i as u64, layer: 1, color: 0xffffffff, shape: Shape::Line([0., 0.], [10., 5.], 0.01) };
+    let scene = Scene::new((0..CHUNK * 2 + 1).map(dot).collect());
+    let frame = [44., 32., 1208., 894.];
+    let mut view = Viewport::default();
+    view.adopt(prepare(&scene, frame));
+    let last = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
+    view.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
+    ensure_mesh(None, &view, &view.cache, &scene, frame);
+    let mut slot = view.cache.borrow_mut();
+    let cache = slot.as_mut().unwrap();
+    assert!(cache.stream.is_none());
+    if Window::KEPT_VERTICES > 0 {
+        assert!(Arc::ptr_eq(&last, &cache.previous.as_ref().unwrap().chunks[0]));
+        let mut sent = vec![];
+        while !cache.unsent.is_empty() {
+            let turn = cache.next();
+            assert!(turn.len() == 1 || turn.iter().map(|b| b.vertices()).sum::<usize>() <= AHEAD);
+            sent.extend(turn);
+        }
+        assert!(sent.len() == 3 && cache.mesh.chunks.iter().all(|c| sent.iter().any(|s| Arc::ptr_eq(s, c))));
+        // A picture that was never finished does not take its place.
+        cache.failed = true;
+        cache.receive();
+        assert!(cache.previous.is_some());
+        cache.failed = false;
+        cache.receive();
+    }
+    assert!(cache.previous.is_none() && cache.settling == 0);
 }
 
 #[test]

@@ -86,6 +86,7 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
   up to 512 MB; what does not fit is sent each frame as before. Each path is one draw whose instance is its index, and the vertex shader
   places it (`PathRasterizationPath::offset`, `scale`), where the CPU moved and sent every vertex of the plot again each frame. An entry is
   named by its `Arc` and holds a `Weak`, so vertices go once the client drops them. The Metal and DirectX renderers still send all of them.
-  With `KB_PROFILE_GPU` set, each frame that sends some says how many.
+  With `KB_PROFILE_GPU` set, each frame that sends some says how many. `Window::send_path_ahead` sends the vertices of a path that a
+  later frame paints (`Scene::ahead`), and `Window::KEPT_VERTICES` is the limit, 0 on the platforms that keep none.
 - `src/scene.rs`: `Path::append`, `vertex_count` and `bounds`, so a painter can put many filled shapes of one colour into one path, and
   `outset`, so the box a path is clipped to does not cut its antialiased edge.

@@ -796,7 +796,7 @@ impl BladeRenderer {
         self.atlas.before_frame(&mut self.command_encoder);
         #[cfg(target_os = "linux")]
         self.kept_vertices
-            .prepare(&self.gpu, &mut self.command_encoder, &scene.paths);
+            .prepare(&self.gpu, &mut self.command_encoder, &scene.paths, &scene.ahead);
 
         let frame = {
             profiling::scope!("acquire frame");

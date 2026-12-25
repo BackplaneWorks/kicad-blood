@@ -21,7 +21,7 @@ const FEW: usize = 20_000;
 /// Vertices sent in one frame at most: 64 MB. The rest follow with the next frames.
 const SENT: u64 = 1 << 22;
 /// Vertices held at most: 512 MB. What does not fit is sent every frame.
-const HELD: u64 = 1 << 25;
+const HELD: u64 = crate::Window::KEPT_VERTICES as u64;
 /// Buffers of a kind that wait to be used again, as each zoom replaces the whole picture: making one takes milliseconds.
 const SPARE: usize = 4;
 
@@ -75,6 +75,7 @@ impl KeptVertices {
         gpu: &gpu::Context,
         encoder: &mut gpu::CommandEncoder,
         paths: &[Path<ScaledPixels>],
+        ahead: &[Arc<Vertices>],
     ) {
         const { assert!(size_of::<PathVertex<Pixels>>() as u64 == VERTEX) };
         let start = std::time::Instant::now();
@@ -82,33 +83,36 @@ impl KeptVertices {
         self.forget();
         self.trim(gpu);
         self.places.clear();
-        if paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
+        if ahead.is_empty() && paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
             return;
         }
         let mut sent: Vec<(usize, u32, &Arc<Vertices>)> = Vec::new();
         let mut total = 0;
-        for path in paths {
-            let count = path.vertices.len() as u32;
+        // Those sent ahead come first: once their turn is over they are not offered again before they are drawn.
+        for (vertices, drawn) in ahead.iter().map(|v| (v, false)).chain(paths.iter().map(|p| (&p.vertices, true))) {
+            let count = vertices.len() as u32;
             let mut at = None;
             if count > 0 {
-                let kept = self.kept.entry(Arc::as_ptr(&path.vertices) as usize).or_insert_with(|| Kept {
-                    owner: Arc::downgrade(&path.vertices),
+                let kept = self.kept.entry(Arc::as_ptr(vertices) as usize).or_insert_with(|| Kept {
+                    owner: Arc::downgrade(vertices),
                     count,
                     at: None,
                     seen: false,
                 });
-                let lasting = kept.seen || Arc::strong_count(&path.vertices) > 1;
+                let lasting = kept.seen || Arc::strong_count(vertices) > 1;
                 kept.seen = true;
                 if lasting && kept.at.is_none() && total + count as u64 <= SENT.max(count as u64) {
                     kept.at = room(&mut self.pages, &mut self.old, self.frame, gpu, count);
                     if let Some((page, start)) = kept.at {
-                        sent.push((page, start, &path.vertices));
+                        sent.push((page, start, vertices));
                         total += count as u64;
                     }
                 }
                 at = kept.at;
             }
-            self.places.push(at);
+            if drawn {
+                self.places.push(at);
+            }
         }
         if sent.is_empty() {
             return;
