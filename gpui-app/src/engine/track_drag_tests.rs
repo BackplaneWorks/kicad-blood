@@ -597,3 +597,27 @@ fn redrawing_keeps_nets_whole() {
     assert!(cut > 0);
     assert!(doc.text().unwrap() == was, "undone");
 }
+
+/// A route from one via onto the middle of a track that comes from another: what is left beyond goes.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_new_route_clears_the_dead_end_it_leaves() {
+    let id = |n: usize| format!("22222222-2222-4222-8222-2222222222{n:02}");
+    let via = |n: usize, at: XY| format!(r#"(via (at {} {}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "{}"))"#, at[0], at[1], id(n));
+    let zone = r#"(zone (net "A") (layer "F.Cu") (uuid "22222222-2222-4222-8222-222222222277") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy 18 8) (xy 24 8) (xy 24 12) (xy 18 12))))"#;
+    let made = format!(r#"(generated (uuid "{}") (type tuning_pattern) (name "T") (layer "F.Cu") (members "{}"))"#, id(9), id(1));
+    for (more, keep_loops, left) in [("", false, 2), ("", true, 3), (zone, false, 3), (&made, false, 3), (&via(4, [20., 10.]), false, 3)] {
+        let path = std::env::temp_dir().join(format!("dead-{}-{left}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "{}")) {} {} {more})"#, id(1), via(2, [10., 10.]), via(3, [15., 5.]))).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let was = doc.text().unwrap();
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[15., 5.], [15., 10.]] };
+        doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops, shove: true }).unwrap();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        assert_eq!(tree.all("segment").count(), left, "{more} {keep_loops}");
+        assert!(tree.all("segment").any(|s| s.get("uuid").unwrap().arg(0) == id(1)), "the half to the via keeps the UUID");
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was);
+    }
+}
