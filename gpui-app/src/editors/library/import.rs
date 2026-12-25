@@ -29,12 +29,7 @@ pub(super) struct Import {
 
 /// A name as a file manager or a terminal copies it.
 fn plain(text: &str) -> String {
-    let text = text.trim().trim_matches(['"', '\'']);
-    let text = text.strip_prefix("file://").unwrap_or(text);
-    match (text.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
-        _ => text.to_owned(),
-    }
+    crate::editors::project::plain_path(text)
 }
 
 /// An item of a board or a sheet as a footprint or a symbol has it.

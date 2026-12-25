@@ -63,12 +63,7 @@ fn row(layer: &str) -> String {
 }
 /// A path as a person types or pastes it.
 fn plain(text: &str) -> String {
-    let text = text.trim().trim_matches(['"', '\'']);
-    let text = text.strip_prefix("file://").unwrap_or(text);
-    match (text.strip_prefix("~/"), std::env::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest).display().to_string(),
-        _ => text.to_owned(),
-    }
+    crate::editors::project::plain_path(text)
 }
 
 impl Form {
