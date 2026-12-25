@@ -75,7 +75,7 @@ shapes=("$ROOT"/test/parity/sch_shapes/*/*.kicad_sch)
 [ -e "$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch" ] && shapes+=("$ref/qa/data/eeschema/api_kitchen_sink.kicad_sch")
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${shapes[@]}"
 python3 "$ROOT/test/parity/sch_dxf_diff.py" "$bin" "${shapes[@]}"
-python3 "$ROOT/test/parity/png_diff.py" "$bin" sch sch-mono "$ROOT"/test/parity/sch_shapes/{images/images,texts/texts,pins/pins,flags/flags}
+python3 "$ROOT/test/parity/png_diff.py" "$bin" sch sch-mono "$ROOT"/test/parity/sch_shapes/{images/images,texts/texts,pins/pins,flags/flags,photos/photos}
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

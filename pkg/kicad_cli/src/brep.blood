@@ -1,0 +1,537 @@
+/// Native `pcb export brep` and `pcb export xao` (OpenCascade `CASCADE Topology V1` B-rep + XAO XML).
+namespace kicad_cli.brep
+
+priv const TWO_PI: f64 = 6.283185307179586
+
+priv struct BrepWriter {
+    curves2d: Vec<str> = []
+    curves3d: Vec<str> = []
+    surfaces: Vec<str> = []
+    tshapes: Vec<str> = []
+    offset_x: i64 = 0
+    offset_y: i64 = 0
+}
+
+priv fn fmt_mm(nm: i64) -> str {
+    let neg = nm < 0
+    let a = nm.abs()
+    let whole = a / 1_000_000
+    let frac = a % 1_000_000
+    if frac == 0 {
+        return "${if neg && whole != 0 { "-" } else { "" }}$whole"
+    }
+    let s = "${1_000_000 + frac}"
+    let end: u64 = 7
+    while end > 1 && s.byte(end - 1) == '0' { end -= 1 }
+    "${if neg { "-" } else { "" }}$whole.${s[1..end]}"
+}
+
+priv fn fmt_f(v: f64) -> str {
+    if std.f64.abs(v) < 1e-12 { return "0" }
+    "$v"
+}
+
+priv fn BrepWriter.add_c2d(mut w: BrepWriter, s: str) -> u64 {
+    w.curves2d.push(s.clone())
+    w.curves2d.len()
+}
+
+priv fn BrepWriter.add_c3d(mut w: BrepWriter, s: str) -> u64 {
+    w.curves3d.push(s.clone())
+    w.curves3d.len()
+}
+
+priv fn BrepWriter.add_surf(mut w: BrepWriter, s: str) -> u64 {
+    w.surfaces.push(s.clone())
+    w.surfaces.len()
+}
+
+/// Appends a TShape and returns its 0-based creation index (converted to reverse 1-based ID on finish).
+priv fn BrepWriter.add_ts(mut w: BrepWriter, s: str) -> u64 {
+    let idx = w.tshapes.len()
+    w.tshapes.push(s.clone())
+    idx
+}
+
+/// Placeholder reference token resolved to `N - idx` when the total TShape count `N` is known.
+priv fn tref(sign: str, idx: u64) -> str { "${sign}@${idx}@" }
+
+priv fn resolve_trefs(body: str, total: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    let i: u64 = 0
+    let n = body.len()
+    while i < n {
+        if body.byte(i) == '@' {
+            let j = i + 1
+            while j < n && body.byte(j) >= '0' && body.byte(j) <= '9' { j += 1 }
+            if j > i + 1 && j < n && body.byte(j) == '@' {
+                let idx: u64 = 0
+                for k in (i + 1)..j { idx = idx * 10 + (body.byte(k) - '0').to_u64() }
+                let id = total - idx
+                out.push_u64(id)
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(body.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn BrepWriter.vertex(mut w: BrepWriter, x_nm: i64, y_nm: i64, z_nm: i64) -> u64 {
+    let x = fmt_mm(x_nm + w.offset_x)
+    let y = fmt_mm(y_nm + w.offset_y)
+    let z = fmt_mm(z_nm)
+    w.add_ts("Ve\n1e-07\n$x $y $z\n0 0\n\n0101101\n*\n")
+}
+
+priv fn BrepWriter.line_edge(mut w: BrepWriter, v1: u64, v2: u64, x_nm: i64, y_nm: i64, z_nm: i64, dx: f64, dy: f64, dz: f64, len_mm: f64) -> u64 {
+    let px = fmt_mm(x_nm + w.offset_x)
+    let py = fmt_mm(y_nm + w.offset_y)
+    let pz = fmt_mm(z_nm)
+    let c3 = w.add_c3d("1 $px $py $pz ${fmt_f(dx)} ${fmt_f(dy)} ${fmt_f(dz)} ")
+    let lm = fmt_f(len_mm)
+    w.add_ts("Ed\n 1e-07 1 1 0\n1  $c3 0 0 $lm\n0\n\n0101000\n${tref("+", v1)} 0 ${tref("-", v2)} 0 *\n")
+}
+
+priv fn BrepWriter.wire(mut w: BrepWriter, refs: [str]) -> u64 {
+    let s = std.bytes.Bytes.with_capacity(64)
+    s.push_str("Wi\n\n0101100\n")
+    for r in refs {
+        s.push_str(r)
+        s.push_str(" 0 ")
+    }
+    s.push_str("*\n")
+    w.add_ts(s.into_str_lossy())
+}
+
+priv fn BrepWriter.face(mut w: BrepWriter, surf: u64, wire_refs: [str]) -> u64 {
+    let s = std.bytes.Bytes.with_capacity(64)
+    s.push_str("Fa\n0  1e-07 $surf 0\n\n0101000\n")
+    for r in wire_refs {
+        s.push_str(r)
+        s.push_str(" 0 ")
+    }
+    s.push_str("*\n")
+    w.add_ts(s.into_str_lossy())
+}
+
+priv fn BrepWriter.finish(w: BrepWriter) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    o.push_str("\nCASCADE Topology V1, (c) Matra-Datavision\n")
+    o.push_str("Locations 0\n")
+    o.push_str("Curve2ds ${w.curves2d.len()}\n")
+    for c in w.curves2d { o.push_str(c); o.push_str("\n") }
+    o.push_str("Curves ${w.curves3d.len()}\n")
+    for c in w.curves3d { o.push_str(c); o.push_str("\n") }
+    o.push_str("Polygon3D 0\n")
+    o.push_str("PolygonOnTriangulations 0\n")
+    o.push_str("Surfaces ${w.surfaces.len()}\n")
+    for s in w.surfaces { o.push_str(s); o.push_str("\n") }
+    o.push_str("Triangulations 0\n\n")
+    let total = w.tshapes.len()
+    o.push_str("TShapes $total\n")
+    for ts in w.tshapes {
+        o.push_str(resolve_trefs(ts, total))
+    }
+    o.push_str("\n+1 0 \n")
+    o.into_str_lossy()
+}
+
+priv fn seg_dist2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = ((px - ax) * dx + (py - ay) * dy) / l2
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let qx = ax + tc * dx - px
+    let qy = ay + tc * dy - py
+    qx * qx + qy * qy
+}
+
+priv fn pt_inside(poly: [kicad_cli.step.Pt2], px: i64, py: i64) -> bool {
+    let hit = false
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[(i + 1) % poly.len()]
+        if (a.y > py) != (b.y > py) {
+            if (px - a.x).to_f64() < (b.x - a.x).to_f64() * (py - a.y).to_f64() / (b.y - a.y).to_f64() {
+                hit = !hit
+            }
+        }
+    }
+    hit
+}
+
+priv fn ring_overlaps_circle(ring: [kicad_cli.step.Pt2], cx: i64, cy: i64, r: i64) -> bool {
+    if ring.is_empty() { return false }
+    let min_x = ring[0].x
+    let max_x = ring[0].x
+    let min_y = ring[0].y
+    let max_y = ring[0].y
+    for pt in ring {
+        if pt.x < min_x { min_x = pt.x }
+        if pt.x > max_x { max_x = pt.x }
+        if pt.y < min_y { min_y = pt.y }
+        if pt.y > max_y { max_y = pt.y }
+    }
+    let pad = r + 1000
+    if cx + pad < min_x || cx - pad > max_x || cy + pad < min_y || cy - pad > max_y { return false }
+    if pt_inside(ring, cx, cy) { return true }
+    let r2 = pad.to_f64() * pad.to_f64()
+    let pxf = cx.to_f64()
+    let pyf = cy.to_f64()
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if seg_dist2(pxf, pyf, a.x.to_f64(), a.y.to_f64(), b.x.to_f64(), b.y.to_f64()) <= r2 { return true }
+    }
+    false
+}
+
+priv fn circle_clip_ring(cx: i64, cy: i64, r: i64, segs: u64) -> Vec<kicad_geom.clip.P> {
+    let rf = r.to_f64()
+    let out: Vec<kicad_geom.clip.P> = []
+    for j in 0..segs {
+        let t = j.to_f64() * TWO_PI / segs.to_f64()
+        out.push(kicad_geom.clip.P {
+            x: cx + std.f64.round(rf * std.f64.cos(t)).to_i64(),
+            y: cy + std.f64.round(rf * std.f64.sin(t)).to_i64(),
+        })
+    }
+    out
+}
+
+priv fn signed_area2(poly: [kicad_cli.step.Pt2]) -> f64 {
+    let a = 0.0
+    let n = poly.len()
+    for i in 0..n {
+        let p = poly[i]
+        let q = poly[(i + 1) % n]
+        a += p.x.to_f64() * q.y.to_f64() - q.x.to_f64() * p.y.to_f64()
+    }
+    a
+}
+
+/// Export board substrate + drills as an OpenCascade `CASCADE Topology V1` `.brep` string.
+pub fn export_brep(board: kicad_cli.model.BoardModel, opts: kicad_cli.step.StepOptions) -> str {
+    let w = BrepWriter {}
+    if opts.drill_origin { w.offset_x = -board.aux_x; w.offset_y = board.aux_y }
+    let z1 = kicad_cli.models3d_glb.body_nm(board)
+    let loops = if opts.infer_outline {
+        kicad_cli.step.inferred_profiles(board, opts.arc_segments)
+    } else {
+        kicad_cli.step.profiles(board, opts.arc_segments)
+    }
+    if loops.is_empty() {
+        let _ = w.add_ts("Co\n\n1100000\n*\n")
+        return w.finish()
+    }
+
+    // Gather in-board round drills and union any overlapping drills or cutouts.
+    let drills: Vec<kicad_cli.model.Pad> = []
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm > 0 && pad.drill_nm == pad.drill_y_nm {
+                if !pt_inside(loops[0], pad.x, -pad.y) { continue }
+                drills.push(pad.clone())
+            }
+        }
+    }
+    let drill_ov: Vec<bool> = []
+    for _ in 0..drills.len() { drill_ov.push(false) }
+    let cutout_ov: Vec<bool> = []
+    for _ in 0..loops.len() { cutout_ov.push(false) }
+    let any_ov = false
+    for di in 0..drills.len() {
+        let a = drills[di]
+        let ra = a.drill_nm / 2
+        for dj in (di + 1)..drills.len() {
+            let b = drills[dj]
+            let rb = b.drill_nm / 2
+            let sum = (ra + rb + 1000).to_f64()
+            let dx = (a.x - b.x).to_f64()
+            let dy = (a.y - b.y).to_f64()
+            if dx * dx + dy * dy < sum * sum {
+                drill_ov[di] = true; drill_ov[dj] = true; any_ov = true
+            }
+        }
+        for li in 1..loops.len() {
+            if ring_overlaps_circle(loops[li], a.x, -a.y, ra) {
+                drill_ov[di] = true; cutout_ov[li] = true; any_ov = true
+            }
+        }
+    }
+    let eff_loops: Vec<Vec<kicad_cli.step.Pt2>> = [loops[0].clone()]
+    for li in 1..loops.len() {
+        if !cutout_ov[li] { eff_loops.push(loops[li].clone()) }
+    }
+    if any_ov {
+        let ups = kicad_geom.clip.PolySet.new()
+        for li in 1..loops.len() {
+            if !cutout_ov[li] { continue }
+            let ring: Vec<kicad_geom.clip.P> = []
+            let n = loops[li].len()
+            for k in 0..n {
+                let pt = loops[li][n - 1 - k]
+                ring.push(kicad_geom.clip.P { x: pt.x, y: pt.y })
+            }
+            ups.add(ring)
+        }
+        for di in 0..drills.len() {
+            if !drill_ov[di] { continue }
+            ups.add(circle_clip_ring(drills[di].x, -drills[di].y, drills[di].drill_nm / 2, 96))
+        }
+        let merged = ups.simplified()
+        for poly in merged.polys {
+            if poly.is_empty() || poly[0].len() < 3 { continue }
+            let cw: Vec<kicad_cli.step.Pt2> = []
+            let n = poly[0].len()
+            for k in 0..n {
+                let pt = poly[0][n - 1 - k]
+                cw.push(kicad_cli.step.Pt2 { x: pt.x, y: pt.y })
+            }
+            if signed_area2(cw) > 0.0 {
+                let rev: Vec<kicad_cli.step.Pt2> = []
+                for k in 0..cw.len() { rev.push(cw[cw.len() - 1 - k]) }
+                eff_loops.push(move rev)
+            } else {
+                eff_loops.push(move cw)
+            }
+        }
+    }
+
+    // Bottom (z=0, normal +Z -> face reversed in shell) and Top (z=z1, normal +Z -> face forward in shell).
+    let bot_surf = w.add_surf("1 0 0 0 0 0 1 1 0 0 0 1 0 ")
+    let top_surf = w.add_surf("1 0 0 ${fmt_mm(z1)} 0 0 1 1 0 0 0 1 0 ")
+    let dz_mm = z1.to_f64() / 1_000_000.0
+
+    let face_refs: Vec<str> = []
+    let bot_wires: Vec<str> = []
+    let top_wires: Vec<str> = []
+
+    for poly in eff_loops {
+        let n = poly.len()
+        if n < 3 { continue }
+        let bvs: Vec<u64> = []
+        let tvs: Vec<u64> = []
+        for i in 0..n {
+            bvs.push(w.vertex(poly[i].x, poly[i].y, 0))
+            tvs.push(w.vertex(poly[i].x, poly[i].y, z1))
+        }
+        let bedges: Vec<u64> = []
+        let tedges: Vec<u64> = []
+        let vedges: Vec<u64> = []
+        let edxs: Vec<f64> = []
+        let edys: Vec<f64> = []
+        for i in 0..n {
+            let j = (i + 1) % n
+            let dx = (poly[j].x - poly[i].x).to_f64() / 1_000_000.0
+            let dy = (poly[j].y - poly[i].y).to_f64() / 1_000_000.0
+            let len = std.f64.sqrt(dx * dx + dy * dy)
+            let ux = if len > 0.0 { dx / len } else { 1.0 }
+            let uy = if len > 0.0 { dy / len } else { 0.0 }
+            edxs.push(ux)
+            edys.push(uy)
+            bedges.push(w.line_edge(bvs[i], bvs[j], poly[i].x, poly[i].y, 0, ux, uy, 0.0, len))
+            tedges.push(w.line_edge(tvs[i], tvs[j], poly[i].x, poly[i].y, z1, ux, uy, 0.0, len))
+            vedges.push(w.line_edge(bvs[i], tvs[i], poly[i].x, poly[i].y, 0, 0.0, 0.0, 1.0, dz_mm))
+        }
+        let bw_refs: Vec<str> = []
+        let tw_refs: Vec<str> = []
+        for i in 0..n {
+            bw_refs.push(tref("+", bedges[i]))
+            tw_refs.push(tref("+", tedges[i]))
+        }
+        bot_wires.push(tref("+", w.wire(bw_refs)))
+        top_wires.push(tref("+", w.wire(tw_refs)))
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ux = edxs[i]
+            let uy = edys[i]
+            // Outward normal (uy, -ux, 0), X-axis (ux, uy, 0), Y-axis (0, 0, 1) -> right-handed: X x Y = (uy, -ux, 0) = N.
+            let px = fmt_mm(poly[i].x + w.offset_x)
+            let py = fmt_mm(poly[i].y + w.offset_y)
+            let ssurf = w.add_surf("1 $px $py 0 ${fmt_f(uy)} ${fmt_f(-ux)} 0 ${fmt_f(ux)} ${fmt_f(uy)} 0 0 0 1 ")
+            let sw = w.wire([tref("+", bedges[i]), tref("+", vedges[j]), tref("-", tedges[i]), tref("-", vedges[i])])
+            let sf = w.face(ssurf, [tref("+", sw)])
+            face_refs.push(tref("+", sf))
+        }
+    }
+
+    // Clean isolated round drills as analytical CYLINDRICAL_SURFACE bores.
+    for di in 0..drills.len() {
+        if drill_ov[di] { continue }
+        let d = drills[di]
+        let r_nm = d.drill_nm / 2
+        let r_s = fmt_mm(r_nm)
+        let cx_s = fmt_mm(d.x + w.offset_x)
+        let cy_s = fmt_mm(-d.y + w.offset_y)
+        let z1_s = fmt_mm(z1)
+        // Cylinder surface: axis +Z, X-dir (1,0,0), Y-dir (0,1,0) -> outward normal points radially outward (into solid),
+        // so face is reversed ("-") in shell to point into the hole.
+        let cyl_surf = w.add_surf("2 $cx_s $cy_s 0 0 0 1 1 0 0 0 1 0 $r_s ")
+        // 3D circles (CW in XY so they bound holes on +Z planes, and match cylinder parameter u going 0..2pi with -Z axis -> reversed).
+        // Use standard +Z axis circles (CCW) and orient them "-" on top/bottom hole wires!
+        let c3_bot = w.add_c3d("2 $cx_s $cy_s 0 0 0 1 1 0 0 0 1 0 $r_s ")
+        let c3_top = w.add_c3d("2 $cx_s $cy_s $z1_s 0 0 1 1 0 0 0 1 0 $r_s ")
+        let c3_seam = w.add_c3d("1 ${fmt_mm(d.x + r_nm + w.offset_x)} $cy_s 0 0 0 1 ")
+        // 2D pcurves: circle on bottom/top planes, horizontal lines on cylinder, vertical seam lines on cylinder.
+        let c2_bot_pl = w.add_c2d("2 $cx_s $cy_s 1 0 0 1 $r_s ")
+        let c2_bot_cy = w.add_c2d("1 0 0 1 0 ")
+        let c2_top_pl = w.add_c2d("2 $cx_s $cy_s 1 0 0 1 $r_s ")
+        let c2_top_cy = w.add_c2d("1 0 $z1_s 1 0 ")
+        let c2_seam0 = w.add_c2d("1 0 0 0 1 ")
+        let c2_seam1 = w.add_c2d("1 6.283185307179586 0 0 1 ")
+        let vb = w.vertex(d.x + r_nm, -d.y, 0)
+        let vt = w.vertex(d.x + r_nm, -d.y, z1)
+        let eb = w.add_ts("Ed\n 1e-07 1 1 0\n1  $c3_bot 0 0 6.28318530717959\n2  $c2_bot_pl $bot_surf 0 0 6.28318530717959\n2  $c2_bot_cy $cyl_surf 0 0 6.28318530717959\n0\n\n0101100\n${tref("+", vb)} 0 ${tref("-", vb)} 0 *\n")
+        let et = w.add_ts("Ed\n 1e-07 1 1 0\n1  $c3_top 0 0 6.28318530717959\n2  $c2_top_pl $top_surf 0 0 6.28318530717959\n2  $c2_top_cy $cyl_surf 0 0 6.28318530717959\n0\n\n0101100\n${tref("+", vt)} 0 ${tref("-", vt)} 0 *\n")
+        let es = w.add_ts("Ed\n 1e-07 1 1 0\n1  $c3_seam 0 0 $z1_s\n3  $c2_seam1 ${c2_seam0}CN $cyl_surf 0 0 $z1_s\n0\n\n0101000\n${tref("+", vb)} 0 ${tref("-", vt)} 0 *\n")
+        bot_wires.push(tref("+", w.wire([tref("-", eb)])))
+        top_wires.push(tref("+", w.wire([tref("-", et)])))
+        let cw = w.wire([tref("+", eb), tref("+", es), tref("-", et), tref("-", es)])
+        let cf = w.face(cyl_surf, [tref("+", cw)])
+        face_refs.push(tref("-", cf))
+    }
+
+    let bot_face = w.face(bot_surf, bot_wires)
+    let top_face = w.face(top_surf, top_wires)
+    face_refs.push(tref("-", bot_face))
+    face_refs.push(tref("+", top_face))
+
+    let sh_s = std.bytes.Bytes.with_capacity(128)
+    sh_s.push_str("Sh\n\n0101100\n")
+    for fr in face_refs { sh_s.push_str(fr); sh_s.push_str(" 0 ") }
+    sh_s.push_str("*\n")
+    let sh = w.add_ts(sh_s.into_str_lossy())
+    let so = w.add_ts("So\n\n0100000\n${tref("+", sh)} 0 *\n")
+    let _co = w.add_ts("Co\n\n1100000\n${tref("+", so)} 0 *\n")
+    w.finish()
+}
+
+priv fn xml_escape(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { o.push_str("&amp;") }
+        else if c == '<' { o.push_str("&lt;") }
+        else if c == '>' { o.push_str("&gt;") }
+        else if c == '"' { o.push_str("&quot;") }
+        else { o.push_byte(c) }
+    }
+    o.into_str_lossy()
+}
+
+/// Export board substrate + drills as an XAO 1.0 XML file embedding the BREP shape.
+pub fn export_xao(board: kicad_cli.model.BoardModel, opts: kicad_cli.step.StepOptions, geom_name: str) -> str {
+    let brep = export_brep(board, opts)
+    let gname = xml_escape(if geom_name.is_empty() { "board" } else { geom_name })
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XAO version=\"1.0\" author=\"KiCad\">\n  <geometry name=\"$gname\">\n    <shape format=\"BREP\"><![CDATA[$brep]]></shape>\n  </geometry>\n  <groups count=\"0\">\n  </groups>\n  <fields count=\"0\"/>\n</XAO>\n"
+}
+
+test "brep and xao export valid CASCADE Topology V1 with hole and XAO XML wrapper" {
+    let src = r#"(kicad_pcb
+      (version 20261031)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "H" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1.0) (layers "*.Cu"))))"#
+    let board = kicad_cli.model.checked_board(src, "slab")?
+    let brep = export_brep(board, kicad_cli.step.StepOptions { infer_outline: true })
+    assert brep.contains("CASCADE Topology V1, (c) Matra-Datavision")
+    assert brep.contains("Surfaces 7")
+    assert brep.contains("Curve2ds 6")
+    assert brep.contains("+1 0 \n")
+    let xao = export_xao(board, kicad_cli.step.StepOptions { infer_outline: true }, "slab")
+    assert xao.contains("<XAO version=\"1.0\" author=\"KiCad\">")
+    assert xao.contains("<shape format=\"BREP\"><![CDATA[")
+}
+
+priv fn has_active_models(board: kicad_cli.model.BoardModel, no_dnp: bool, no_unspec: bool) -> bool {
+    for fp in board.footprints {
+        if no_dnp && fp.dnp { continue }
+        if fp.has_shown_model { return true }
+        let _ = no_unspec
+    }
+    false
+}
+
+/// CLI entrypoint for `pcb export brep` and `pcb export xao`.
+/// Handles `--board-only` / `--no-components` and model-less boards natively; bridges (`rc 254`) when 3D component models are requested.
+pub fn run(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let out_path = ""
+    let input_path = ""
+    let bare = false
+    let no_dnp = false
+    let no_unspec = false
+    let drill_origin = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            i += 2
+        } else if a == "--board-only" || a == "--no-components" {
+            bare = true
+            i += 1
+        } else if a == "--no-dnp" {
+            no_dnp = true
+            i += 1
+        } else if a == "--no-unspecified" {
+            no_unspec = true
+            i += 1
+        } else if a == "--drill-origin" {
+            drill_origin = true
+            i += 1
+        } else if a == "-f" || a == "--force" || a == "--subst-models" || a == "--grid-origin" || a == "--no-optimize-step" {
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            return 254
+        } else if !a.starts_with("-") {
+            input_path = kicad_cli.paths.portable(a)
+            i += 1
+        } else {
+            return 254
+        }
+    }
+    if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
+    let leaf = kicad_cli.paths.leaf(input_path)
+    let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+    let ext = if fmt == "xao" { "xao" } else { "brep" }
+    let dest = if !out_path.is_empty() { out_path } else { "$stem.$ext" }
+    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
+    let board = kicad_cli.model.checked_board(raw, stem) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    // Bridge to KiCad if 3D component models are requested and present on the board.
+    if !bare && has_active_models(board, no_dnp, no_unspec) { return 254 }
+    // Emit rigid-flex and malformed-outline warnings on stdout (matching STEP/GLB).
+    if kicad_cli.gerber.load_structure(input_path) is .Some(layout) && !pcbnew.structure.is_empty(layout) {
+        std.sys.Stdio.write_out("Warning: $input_path has rigid-flex layers that are left out of this export.\n") ?? ()
+    }
+    if kicad_cli.step.profiles(board, 32).is_empty() {
+        std.sys.Stdio.write_out("Warning: Board outline is malformed. Run DRC for a full analysis.\n") ?? ()
+    }
+    let opts = kicad_cli.step.StepOptions {
+        drill_origin,
+        arc_segments: 32,
+        infer_outline: true,
+    }
+    let out_text = if fmt == "xao" {
+        let gstem = kicad_cli.paths.leaf(dest)
+        let gname = if gstem.ends_with(".xao") { gstem[0..gstem.len() - 4].clone() } else { gstem }
+        export_xao(board, opts, gname)
+    } else {
+        export_brep(board, opts)
+    }
+    if !kicad_cli.paths.write_export(dest, out_text) { return 1 }
+    0
+}

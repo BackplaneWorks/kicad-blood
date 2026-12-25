@@ -1,0 +1,508 @@
+/// Reads JPEG pictures to the pixels libjpeg-turbo gives KiCad: its slow whole-number transform,
+/// its smooth widening of the colours, and its rounding.
+namespace kicad_plot
+
+priv const ODD_JPEG: str = "JPEG picture"
+
+/// Where the numbers of a block lie, in the order they are written.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+struct Codes {
+    /// For each length: the first code, how many there are, and where their values start.
+    first: Vec<i64>
+    count: Vec<i64>
+    from: Vec<i64>
+    values: Vec<u8>
+}
+
+struct Plane {
+    id: u8
+    h: u64
+    v: u64
+    table: u64
+    /// Samples that count, and blocks kept.
+    wide: u64
+    tall: u64
+    across: u64
+    down: u64
+    coef: Vec<i32>
+    dc: u64 = 0
+    ac: u64 = 0
+    last: i64 = 0
+    pixels: Vec<u8> = []
+}
+
+struct Bits {
+    d: Vec<u8>
+    at: u64
+    held: u64 = 0
+    left: u64 = 0
+}
+
+fn Bits.bit(mut b: Bits) -> i64 {
+    if b.left == 0 {
+        // After the end, and where a marker stands, KiCad's reader goes on with zeros.
+        b.held = 0
+        if b.at < b.d.len() {
+            let v = b.d[b.at]
+            if v != 255 {
+                b.held = v.to_u64()
+                b.at += 1
+            } else if b.at + 1 < b.d.len() && b.d[b.at + 1] == 0 {
+                b.held = 255
+                b.at += 2
+            }
+        }
+        b.left = 8
+    }
+    b.left -= 1
+    ((b.held >> b.left) & 1).to_i64()
+}
+
+fn Bits.take(mut b: Bits, n: i64) -> i64 {
+    let v: i64 = 0
+    for _ in 0..n { v = v * 2 + b.bit() }
+    v
+}
+
+/// A number of `n` bits, whose first bit says whether it is above nothing.
+fn Bits.signed(mut b: Bits, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let v = b.take(n)
+    if v < 1i64 << (n - 1) { v - (1i64 << n) + 1 } else { v }
+}
+
+fn Bits.code(mut b: Bits, c: Codes) -> i64 {
+    let v: i64 = 0
+    for n in 0..16 {
+        v = v * 2 + b.bit()
+        let k = v - c.first[n]
+        if k >= 0 && k < c.count[n] { return c.values[(c.from[n] + k).to_u64()].to_i64() }
+    }
+    0
+}
+
+/// Goes past a marker between two parts of a scan.
+fn Bits.restart(mut b: Bits) {
+    b.left = 0
+    while b.at + 1 < b.d.len() && !(b.d[b.at] == 255 && b.d[b.at + 1] >= 0xD0 && b.d[b.at + 1] <= 0xD7) {
+        if b.d[b.at] == 255 && b.d[b.at + 1] != 0 && b.d[b.at + 1] != 255 { return }
+        b.at += 1
+    }
+    b.at += 2
+}
+
+struct Scan {
+    from: u64
+    to: u64
+    high: i64
+    low: i64
+    progressive: bool
+    run: i64 = 0
+}
+
+fn block(mut b: Bits, mut s: Scan, mut p: Plane, at: u64, dcs: [Codes], acs: [Codes]) {
+    if s.from == 0 {
+        if s.high == 0 {
+            p.last += b.signed(b.code(dcs[p.dc]))
+            p.coef[at] = (p.last * (1i64 << s.low)).to_i32()
+        } else if b.bit() == 1 { p.coef[at] = p.coef[at] | (1i64 << s.low).to_i32() }
+    }
+    if s.to == 0 { return }
+    let k = if s.from == 0 { 1u64 } else { s.from }
+    if s.high != 0 {
+        finer(mut b, mut s, mut p, at, k, acs)
+        return
+    }
+    if s.run > 0 {
+        s.run -= 1
+        return
+    }
+    while k <= s.to {
+        let v = b.code(acs[p.ac])
+        let (skip, size) = (v / 16, v % 16)
+        if size == 0 {
+            if skip == 15 {
+                k += 16
+                continue
+            }
+            if s.progressive && skip > 0 { s.run = (1i64 << skip) + b.take(skip) - 1 }
+            return
+        }
+        k += skip.to_u64()
+        let got = b.signed(size)
+        if k <= 63 { p.coef[at + ZIGZAG[k].to_u64()] = (got * (1i64 << s.low)).to_i32() }
+        k += 1
+    }
+}
+
+// One more bit of numbers that are known already.
+fn finer(mut b: Bits, mut s: Scan, mut p: Plane, at: u64, start: u64, acs: [Codes]) {
+    let k = start
+    let one = (1i64 << s.low).to_i32()
+    if s.run == 0 {
+        while k <= s.to {
+            let v = b.code(acs[p.ac])
+            let (skip, size) = (v / 16, v % 16)
+            let fresh: i32 = 0
+            if size == 0 {
+                if skip < 15 {
+                    s.run = 1i64 << skip
+                    if skip > 0 { s.run += b.take(skip) }
+                    break
+                }
+            } else { fresh = if b.bit() == 1 { one } else { -one } }
+            while k <= s.to {
+                let i = at + ZIGZAG[k].to_u64()
+                if p.coef[i] != 0 { refine(mut b, mut p, i, one) } else {
+                    if skip == 0 {
+                        if fresh != 0 { p.coef[i] = fresh }
+                        k += 1
+                        break
+                    }
+                    skip -= 1
+                }
+                k += 1
+            }
+        }
+    }
+    if s.run > 0 {
+        while k <= s.to {
+            let i = at + ZIGZAG[k].to_u64()
+            if p.coef[i] != 0 { refine(mut b, mut p, i, one) }
+            k += 1
+        }
+        s.run -= 1
+    }
+}
+
+fn refine(mut b: Bits, mut p: Plane, i: u64, one: i32) {
+    if b.bit() == 0 { return }
+    let v = p.coef[i]
+    let size = if v < 0 { -v } else { v }
+    if size & one != 0 { return }
+    p.coef[i] = if v < 0 { v - one } else { v + one }
+}
+
+/// jpeg_idct_islow of eight numbers `step` apart, each put back moved down by `down` bits.
+fn eight(mut w: [i64], at: u64, step: u64, down: i64) {
+    let a = [w[at], w[at + step], w[at + 2 * step], w[at + 3 * step], w[at + 4 * step], w[at + 5 * step], w[at + 6 * step], w[at + 7 * step]]
+    let z = (a[2] + a[6]) * 4433
+    let t2 = z - a[6] * 15137
+    let t3 = z + a[2] * 6270
+    let t0 = (a[0] + a[4]) * 8192
+    let t1 = (a[0] - a[4]) * 8192
+    let (e0, e3, e1, e2) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2)
+    let five = (a[7] + a[3] + a[5] + a[1]) * 9633
+    let z1 = -(a[7] + a[1]) * 7373
+    let z2 = -(a[5] + a[3]) * 20995
+    let z3 = five - (a[7] + a[3]) * 16069
+    let z4 = five - (a[5] + a[1]) * 3196
+    let o0 = a[7] * 2446 + z1 + z3
+    let o1 = a[5] * 16819 + z2 + z4
+    let o2 = a[3] * 25172 + z2 + z3
+    let o3 = a[1] * 12299 + z1 + z4
+    let half = 1i64 << (down - 1)
+    w[at] = (e0 + o3 + half) >> down
+    w[at + 7 * step] = (e0 - o3 + half) >> down
+    w[at + step] = (e1 + o2 + half) >> down
+    w[at + 6 * step] = (e1 - o2 + half) >> down
+    w[at + 2 * step] = (e2 + o1 + half) >> down
+    w[at + 5 * step] = (e2 - o1 + half) >> down
+    w[at + 3 * step] = (e3 + o0 + half) >> down
+    w[at + 4 * step] = (e3 - o0 + half) >> down
+}
+
+fn byte_of(v: i64) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+fn Plane.settle(mut p: Plane, scale: [i64]) {
+    let line = p.across * 8
+    p.pixels = Vec.filled(line * p.down * 8, 0)
+    let w: Vec<i64> = Vec.filled(64, 0)
+    for j in 0..p.down {
+        for i in 0..p.across {
+            let at = (j * p.across + i) * 64
+            for k in 0..64 { w[k] = p.coef[at + k].to_i64() * scale[k] }
+            for k in 0..8 { eight(mut w, k, 8, 11) }
+            for k in 0..8 { eight(mut w, k * 8, 1, 18) }
+            for y in 0..8 { for x in 0..8 { p.pixels[(j * 8 + y) * line + i * 8 + x] = byte_of(w[y * 8 + x] + 128) } }
+        }
+    }
+}
+
+/// One row of a colour, widened to the whole picture.
+fn Plane.row(p: Plane, y: u64, most_h: u64, most_v: u64) -> Vec<i64> {
+    let line = p.across * 8
+    let (sx, sy) = (most_h / p.h, most_v / p.v)
+    let own = y / sy
+    let out: Vec<i64> = Vec.with_capacity(p.wide * sx)
+    // Two rows give one between them, unless the colour is too narrow for it.
+    let mixed = sy == 2 && (sx == 1 || sx == 2 && p.wide > 2)
+    let near_row = own * line
+    if mixed {
+        let beside = if y % 2 == 0 { if own == 0 { 0 } else { own - 1 } } else if own + 1 < p.tall { own + 1 } else { own }
+        let far_row = beside * line
+        let s: Vec<i64> = Vec.with_capacity(p.wide)
+        for x in 0..p.wide { s.push(p.pixels[near_row + x].to_i64() * 3 + p.pixels[far_row + x].to_i64()) }
+        if sx == 1 {
+            for v in s { out.push((v + (if y % 2 == 0 { 1 } else { 2 })) >> 2) }
+            return out
+        }
+        for x in 0..p.wide {
+            out.push(if x == 0 { (s[0] * 4 + 8) >> 4 } else { (s[x] * 3 + s[x - 1] + 8) >> 4 })
+            out.push(if x + 1 == p.wide { (s[x] * 4 + 7) >> 4 } else { (s[x] * 3 + s[x + 1] + 7) >> 4 })
+        }
+        return out
+    }
+    if sx == 2 && sy == 1 && p.wide > 2 {
+        for x in 0..p.wide {
+            let v = p.pixels[near_row + x].to_i64()
+            out.push(if x == 0 { v } else { (v * 3 + p.pixels[near_row + x - 1].to_i64() + 1) >> 2 })
+            out.push(if x + 1 == p.wide { v } else { (v * 3 + p.pixels[near_row + x + 1].to_i64() + 2) >> 2 })
+        }
+        return out
+    }
+    for x in 0..p.wide { for _ in 0..sx { out.push(p.pixels[near_row + x].to_i64()) } }
+    out
+}
+
+fn jpeg_pair(d: [u8], i: u64) -> u64 { d[i].to_u64() * 256 + d[i + 1].to_u64() }
+
+fn is_jpeg(d: [u8]) -> bool { d.len() > 3 && d[0] == 255 && d[1] == 0xD8 && d[2] == 255 }
+
+/// What a JPEG file says of itself before its picture.
+struct JpegFacts {
+    w: u64
+    h: u64
+    /// Dots across and down, for an inch (1), a centimetre (2) or nothing named (0).
+    dots: (u64, u64)
+    unit: u8
+}
+
+fn jpeg_facts(d: [u8]) -> Option<JpegFacts> {
+    let out = JpegFacts { w: 0, h: 0, dots: (0u64, 0u64), unit: 0 }
+    let i: u64 = 2
+    while i + 4 <= d.len() {
+        if d[i] != 255 || d[i + 1] == 255 {
+            i += 1
+            continue
+        }
+        let mark = d[i + 1]
+        let n = jpeg_pair(d, i + 2)
+        if n < 2 || i + 2 + n > d.len() || mark == 0xDA || mark == 0xD9 { return .None }
+        let b = d[(i + 4)..(i + 2 + n)]
+        if mark == 0xE0 && b.len() >= 14 && b[0] == 'J' && b[1] == 'F' && b[2] == 'I' && b[3] == 'F' && b[4] == 0 {
+            out.unit = b[7]
+            out.dots = (jpeg_pair(b, 8), jpeg_pair(b, 10))
+        }
+        if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC {
+            if mark > 0xC2 || b.len() < 6 || b[0] != 8 || b[5] != 1 && b[5] != 3 { return .None }
+            out.h = jpeg_pair(b, 1)
+            out.w = jpeg_pair(b, 3)
+            return if out.w == 0 || out.h == 0 { .None } else { .Some(out) }
+        }
+        i += 2 + n
+    }
+    .None
+}
+
+/// The dots per inch KiCad takes a JPEG to have.
+fn JpegFacts.ppi(f: JpegFacts) -> i64 {
+    if f.dots.0 < 2 { 300 } else if f.unit == 2 { near(f.dots.0.to_f64() * 2.54) } else { f.dots.0.to_i64() }
+}
+
+/// The pixels of a JPEG file, or with `look` only whether this can read it.
+fn read_jpeg(d: [u8], look: bool) -> Pixels fails { Unsupported } {
+    let scales: Vec<Vec<i64>> = [[], [], [], []]
+    let none = Codes { first: Vec.filled(16, 0), count: Vec.filled(16, 0), from: Vec.filled(16, 0), values: [] }
+    let dcs: Vec<Codes> = [none.clone(), none.clone(), none.clone(), none.clone()]
+    let acs: Vec<Codes> = [none.clone(), none.clone(), none.clone(), none.clone()]
+    let planes: Vec<Plane> = []
+    let (w, h, most_h, most_v) = (0u64, 0u64, 1u64, 1u64)
+    let progressive = false
+    let every: u64 = 0
+    let adobe: Option<u8> = .None
+    let jfif = false
+    let i: u64 = 2
+    while i + 4 <= d.len() {
+        if d[i] != 255 || d[i + 1] == 255 {
+            i += 1
+            continue
+        }
+        let mark = d[i + 1]
+        if mark == 0xD9 { break }
+        if mark == 0 || mark == 1 || mark >= 0xD0 && mark <= 0xD8 {
+            i += 2
+            continue
+        }
+        let n = jpeg_pair(d, i + 2)
+        let end = i + 2 + n
+        if n < 2 || end > d.len() { fail Unsupported { what: ODD_JPEG } }
+        let b = d[(i + 4)..end]
+        if mark == 0xE0 && b.len() >= 14 && b[0] == 'J' && b[1] == 'F' && b[2] == 'I' && b[3] == 'F' && b[4] == 0 {
+            jfif = true
+        } else if mark == 0xEE && b.len() >= 12 && b[0] == 'A' && b[1] == 'd' && b[2] == 'o' && b[3] == 'b' && b[4] == 'e' {
+            adobe = .Some(b[11])
+        } else if mark == 0xDB {
+            let k: u64 = 0
+            while k < b.len() {
+                let (wide, id) = (b[k] / 16 != 0, (b[k] % 16).to_u64())
+                let size: u64 = if wide { 128 } else { 64 }
+                if id > 3 || k + 1 + size > b.len() { fail Unsupported { what: ODD_JPEG } }
+                let t: Vec<i64> = Vec.filled(64, 0)
+                for q in 0..64 { t[ZIGZAG[q].to_u64()] = (if wide { jpeg_pair(b, k + 1 + q * 2) } else { b[k + 1 + q].to_u64() }).to_i64() }
+                scales[id] = t
+                k += 1 + size
+            }
+        } else if mark == 0xC4 {
+            let k: u64 = 0
+            while k + 17 <= b.len() {
+                let (kind, id) = (b[k] / 16, (b[k] % 16).to_u64())
+                let c = none.clone()
+                let (code, all) = (0i64, 0i64)
+                for q in 0..16 {
+                    c.first[q] = code
+                    c.count[q] = b[k + 1 + q].to_i64()
+                    c.from[q] = all
+                    all += c.count[q]
+                    code = (code + c.count[q]) * 2
+                }
+                let from = k + 17
+                if id > 3 || kind > 1 || from + all.to_u64() > b.len() { fail Unsupported { what: ODD_JPEG } }
+                c.values = b[from..(from + all.to_u64())].to_vec()
+                if kind == 0 { dcs[id] = c } else { acs[id] = c }
+                k = from + all.to_u64()
+            }
+        } else if mark == 0xDD && b.len() >= 2 { every = jpeg_pair(b, 0) } else if mark == 0xC0 || mark == 0xC1 || mark == 0xC2 {
+            progressive = mark == 0xC2
+            if b.len() < 6 || b[0] != 8 || !planes.is_empty() { fail Unsupported { what: ODD_JPEG } }
+            h = jpeg_pair(b, 1)
+            w = jpeg_pair(b, 3)
+            let count = b[5].to_u64()
+            if w == 0 || h == 0 || w > 32768 || h > 32768 || count != 1 && count != 3 || b.len() < 6 + count * 3 { fail Unsupported { what: ODD_JPEG } }
+            for c in 0..count {
+                let (x, y) = ((b[7 + c * 3] / 16).to_u64(), (b[7 + c * 3] % 16).to_u64())
+                if x == 0 || y == 0 || x > 4 || y > 4 || b[8 + c * 3] > 3 { fail Unsupported { what: ODD_JPEG } }
+                most_h = high(most_h.to_i64(), x.to_i64()).to_u64()
+                most_v = high(most_v.to_i64(), y.to_i64()).to_u64()
+            }
+            for c in 0..count {
+                let (x, y) = ((b[7 + c * 3] / 16).to_u64(), (b[7 + c * 3] % 16).to_u64())
+                if most_h % x != 0 || most_v % y != 0 { fail Unsupported { what: ODD_JPEG } }
+                let across = (w + 8 * most_h - 1) / (8 * most_h) * x
+                let down = (h + 8 * most_v - 1) / (8 * most_v) * y
+                planes.push(Plane {
+                    id: b[6 + c * 3], h: x, v: y, table: b[8 + c * 3].to_u64(), wide: (w * x + most_h - 1) / most_h, tall: (h * y + most_v - 1) / most_v, across, down
+                    coef: Vec.filled(if look { 0 } else { across * down * 64 }, 0)
+                })
+            }
+        } else if mark > 0xC2 && mark <= 0xCF { fail Unsupported { what: ODD_JPEG } } else if mark == 0xDA {
+            let count = b[0].to_u64()
+            if planes.is_empty() || count == 0 || count > planes.len() || b.len() < 4 + count * 2 { fail Unsupported { what: ODD_JPEG } }
+            let used: Vec<u64> = []
+            for c in 0..count {
+                for k in 0..planes.len() {
+                    if planes[k].id != b[1 + c * 2] { continue }
+                    used.push(k)
+                    planes[k].dc = (b[2 + c * 2] / 16 % 4).to_u64()
+                    planes[k].ac = (b[2 + c * 2] % 4).to_u64()
+                }
+            }
+            if used.len() != count { fail Unsupported { what: ODD_JPEG } }
+            let o = 1 + count * 2
+            let s = Scan { from: b[o].to_u64(), to: b[o + 1].to_u64(), high: (b[o + 2] / 16).to_i64(), low: (b[o + 2] % 16).to_i64(), progressive }
+            if !progressive { s = Scan { from: 0, to: 63, high: 0, low: 0, progressive } }
+            if s.to > 63 || s.from > s.to || s.low > 13 { fail Unsupported { what: ODD_JPEG } }
+            if look {
+                i = end
+                while i + 1 < d.len() && (d[i] != 255 || d[i + 1] == 0 || d[i + 1] >= 0xD0 && d[i + 1] <= 0xD7) { i += 1 }
+                continue
+            }
+            let bits = Bits { d: d[end..d.len()].to_vec(), at: 0 }
+            for k in 0..planes.len() { planes[k].last = 0 }
+            let alone = count == 1
+            let (across, down) = if alone { ((planes[used[0]].wide + 7) / 8, (planes[used[0]].tall + 7) / 8) } else {
+                ((w + 8 * most_h - 1) / (8 * most_h), (h + 8 * most_v - 1) / (8 * most_v))
+            }
+            for m in 0..across * down {
+                if every > 0 && m > 0 && m % every == 0 {
+                    bits.restart()
+                    s.run = 0
+                    for k in 0..planes.len() { planes[k].last = 0 }
+                }
+                let (x, y) = (m % across, m / across)
+                for k in used {
+                    if alone {
+                        block(mut bits, mut s, mut planes[k], (y * planes[k].across + x) * 64, dcs, acs)
+                        continue
+                    }
+                    for v in 0..planes[k].v {
+                        for u in 0..planes[k].h {
+                            let at = ((y * planes[k].v + v) * planes[k].across + x * planes[k].h + u) * 64
+                            block(mut bits, mut s, mut planes[k], at, dcs, acs)
+                        }
+                    }
+                }
+            }
+            i = end + bits.at
+            continue
+        }
+        i = end
+    }
+    if planes.is_empty() { fail Unsupported { what: ODD_JPEG } }
+    for k in 0..planes.len() {
+        if scales[planes[k].table].is_empty() { fail Unsupported { what: ODD_JPEG } }
+        if look { continue }
+        planes[k].settle(scales[planes[k].table])
+        planes[k].coef = []
+    }
+    if look { return Pixels { w, h, rgb: [], alpha: [] } }
+    // Three colours are brightness and two hues, unless the file says otherwise.
+    let plain = planes.len() == 3 && !jfif && (if adobe is .Some(k) { k == 0 } else { planes[0].id == 'R' && planes[1].id == 'G' && planes[2].id == 'B' })
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: [] }
+    for y in 0..h {
+        let a = planes[0].row(y, most_h, most_v)
+        if planes.len() == 1 {
+            for x in 0..w { for _ in 0..3 { out.rgb.push(a[x].to_u8()) } }
+            continue
+        }
+        let b = planes[1].row(y, most_h, most_v)
+        let c = planes[2].row(y, most_h, most_v)
+        for x in 0..w {
+            if plain {
+                for v in [a[x], b[x], c[x]] { out.rgb.push(v.to_u8()) }
+                continue
+            }
+            let (l, cb, cr) = (a[x], b[x] - 128, c[x] - 128)
+            out.rgb.push(byte_of(l + ((91881 * cr + 32768) >> 16)))
+            out.rgb.push(byte_of(l + ((32768 - 22554 * cb - 46802 * cr) >> 16)))
+            out.rgb.push(byte_of(l + ((116130 * cb + 32768) >> 16)))
+        }
+    }
+    out
+}
+
+// Files of every kind and the sum of the pixels libjpeg-turbo reads from them.
+test "reads the pixels of a JPEG file as libjpeg does" {
+    let all: Vec<(str, u64, u64, u64)> = [
+        ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQgJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAJAAsDASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQAC/8QAJhAAAQMCBQMFAAAAAAAAAAAAAQIEAwURABIGIiE2cyQxQYGxwf/EABUBAQEAAAAAAAAAAAAAAAAAAAEC/8QAIBEAAQIHAAMAAAAAAAAAAAAAAQIRAzEABBIhUgVhgf/aAAwDAQACEQMRAD8Am9ETpvTcyo0hLx54zcBWVQKuFKHIO1JJuPQ2xiKkVJxGFsXrqFqNkaYHKshCduYWNrG2b598M1zqCjdiH7kw9pXpen9r9OHysZ4aLkhytjvcxL5UW0QslSgCcEzHWR981//Z", 11, 9, 933219304)
+        ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQgJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAATAAoDASEAAhEBAxEB/8QAFwABAAMAAAAAAAAAAAAAAAAAAwAEBf/EABcBAAMBAAAAAAAAAAAAAAAAAAMEAQL/2gAMAwEAAhADEAAAAYRhrejeWu0f/8QAHRAAAQQCAwAAAAAAAAAAAAAAAgADAQQFERITFP/aAAgBAQABBQIWfNW7YFakB5MgqRk9kF//xAAeEQABBAEFAAAAAAAAAAAAAAADAQIhABEFEhPR8P/aAAgBAwEBPwFB8+JxFEJxSO2R7u6g9wVVBrib/8QAHREAAgEEAwAAAAAAAAAAAAAAAQIAIQMEERNB4f/aAAgBAgEBPwHITkcnepW9aRlp5SYQAUr0J//EAB8QAAEEAgIDAAAAAAAAAAAAAAEAAhESAzFBISIykf/aAAgBAQAGPwIx7v8AFqqMMgc22m2cTk4lULHyOtKchstn6v/EABwQAQABBQEBAAAAAAAAAAAAAAERADEhQWGBkf/aAAgBAQABPyEUiNhDm74VYnEB9rUaysuXj5muk1A17Q5MIAbGCxqlRgAOq//aAAwDAQACAAMAAAAQGT//xAAaEQEBAAMBAQAAAAAAAAAAAAABEQAhMUFR/9oACAEDAQE/EJPJVl9geTi9blFgIF0QA1D6cWGbNKcHP//EAB4RAAEEAQUAAAAAAAAAAAAAAAEhEQBhUTFBcYGx/9oACAECAQE/EDmVCdn0SrgTlw4FDDIxABCiDp/Z/8QAGhABAAMBAQEAAAAAAAAAAAAAAREhADFRkf/aAAgBAQABPxAQFCIDQLGxZOMYB4loCgXp73F7olHeAUako570weXtoa0Y8VlNyQ03AVKBYCXJkxAAAfd//9k=", 10, 19, 1464190035)
+        ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQgJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIABEDARIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAAQF/8QAJhAAAgEDAgQHAAAAAAAAAAAAAQIDBAARIQUGEhMxFiIkMlKi0f/EABYBAQEBAAAAAAAAAAAAAAAAAAUDBv/EACsRAAAEBAQDCQAAAAAAAAAAAAECEQMEIQASMUFhcYEFFBUWIkJRU5Kx0f/dAAQAA//aAAwDAQACEQMRAD8AU+yLw3w3M0ahays9NTgNysC2jMNQfKpJyOxxa3YhYlw7js7AUAyXXajGIpzs87gzwLp4gMo64JxXEAqeo6cO2rGtXHHC0gBQnqZhUheZNNQVEpwufcT3wbXlYuDILh18sss0nvNeAelNRLINtNwpcDGFRko22/Ynu3KVJBWf4LqPj9R+WsHvFzT3zfIf2odUev/Z", 17, 8, 3861326325)
+        ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAKAAkBAREA/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAIEBf/EACgQAAIBAgUACwAAAAAAAAAAAAECAwQABSEGERITFSIkMUFTVZGU0f/aAAgBAQAAPwAp8EXTem5mjULWVndqcBuLAtkzDMHsqSdx4Ha4+osD9zw77KftvpKonr1w6WsmkqJBJGoeZi5A4tlufLM3k9FH6a/F/wD/2Q==", 9, 10, 1372605941)
+        ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAMAAwDAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQIG/8QAJBAAAQQBBAICAwAAAAAAAAAAAgMBBAUGBxIRCBUTIgAUISP/xAAXAQEBAQEAAAAAAAAAAAAAAAAHCAUG/8QAJREAAgEDBAEFAQEAAAAAAAAAAQIDBBIRBQYHISITFCMAMQgy/9oADAMBAAIRAxEAPwCsP6wQ+k3U22mUkBJDMc9B8WxFAJTISUzlj6pM1LaoCrPHjmooJpsTgs6G5mEndnLlCpk39vJVlyaal+eU4uUiPySNsqy4kcBSGxcl+DkAfeb27uqk1HjWvnrgr0yQlGVmCiRpviSMXI6uxuaVoSAZIIZ8MtpYL6Y03VGnxcUdZtQfGf2JDF4yMSdbRjqozNETkR1o0c0hSXVjyJDAL8M65P8ALdvKK946FvGfXHOmU1/QMpJjiYSvmQq6u6sWjV0jLEdhQOsWhy462Bv6p2lTnR6P1OszEmKFxNIBKyOskiuXjR0jLEdhAPHFq5jQRbJ7jSOo1FyXPry6vaXD72ZV2uQTvILR1YEcyibSksfwTJVQmTfkHcychfn7ZOwZ01Th3S4pokCsyQERoIgYhUyQBSIggz6UUaX/AOyFBLXZJKv6AFLp0m1Nq0UEcOn1lXfNDEixq7j20dxKBWBsmkXKsMgjPapahrrY3uJ5RV4Lj91+PVUmK1Ueri+NiH6U1Iicgx3Ei5FyquqXJO7tu4b9MzMXwaXp1bJPVzR5kkllLG5xkh2QdBgB4qo6A/M/pJ+4fLXN/J3FuoafR7Yrvbx1VO1RKPTikul93VQX5lRyvxQRLapC+N1tzMT/AP/Z", 12, 12, 2293597628)
+    ]
+    for c in all {
+        let text = std.bytes.Bytes.new()
+        text.push_str(c.0)
+        let d = std.enc.base64_decode_vec(text.view_of(), std.enc.Base64.Standard)?
+        let k = read_jpeg(d, false)?
+        assert k.w == c.1 && k.h == c.2 && std.hash.crc32(k.rgb).to_u64() == c.3
+        let .Some(f) = jpeg_facts(d) else { assert false; return }
+        assert f.w == c.1 && f.h == c.2 && f.ppi() == 300
+        // A file that breaks off is refused or read, and never stops the program.
+        for n in 0..d.len() { let _ = try read_jpeg(d[0..n], false) }
+    }
+}

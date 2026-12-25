@@ -502,7 +502,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
             if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
             if pad.drill_y_nm <= 0 { return [] }
             if !inside(ordered[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
-            ordered.push(slot(pad,std.num.max(arc_steps,8)))
+            ordered.push(slot(pad,std.num.max(arc_steps * 4, 64)))
         }
     }
     ordered
@@ -538,7 +538,7 @@ pub fn inferred_profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> V
             if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
             if pad.drill_y_nm <= 0 { continue }
             if !inside(ordered[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
-            ordered.push(slot(pad, std.num.max(arc_steps, 8)))
+            ordered.push(slot(pad, std.num.max(arc_steps * 4, 64)))
         }
     }
     ordered
@@ -599,12 +599,147 @@ priv fn inside(poly: [Pt2], p: Pt2) -> bool {
     hit
 }
 
+priv fn seg_dist2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = ((px - ax) * dx + (py - ay) * dy) / l2
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let qx = ax + tc * dx - px
+    let qy = ay + tc * dy - py
+    qx * qx + qy * qy
+}
+
+priv fn ring_overlaps_circle(ring: [Pt2], cx: i64, cy: i64, r: i64) -> bool {
+    if ring.is_empty() { return false }
+    let min_x = ring[0].x
+    let max_x = ring[0].x
+    let min_y = ring[0].y
+    let max_y = ring[0].y
+    for pt in ring {
+        if pt.x < min_x { min_x = pt.x }
+        if pt.x > max_x { max_x = pt.x }
+        if pt.y < min_y { min_y = pt.y }
+        if pt.y > max_y { max_y = pt.y }
+    }
+    let pad = r + 1000
+    if cx + pad < min_x || cx - pad > max_x || cy + pad < min_y || cy - pad > max_y { return false }
+    if inside(ring, Pt2 { x: cx, y: cy }) { return true }
+    let r2 = pad.to_f64() * pad.to_f64()
+    let pxf = cx.to_f64()
+    let pyf = cy.to_f64()
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if seg_dist2(pxf, pyf, a.x.to_f64(), a.y.to_f64(), b.x.to_f64(), b.y.to_f64()) <= r2 { return true }
+    }
+    false
+}
+
+priv fn circle_clip_ring(cx: i64, cy: i64, r: i64, segs: u64) -> Vec<kicad_geom.clip.P> {
+    let rf = r.to_f64()
+    let out: Vec<kicad_geom.clip.P> = []
+    for j in 0..segs {
+        let t = j.to_f64() * 6.283185307179586 / segs.to_f64()
+        out.push(kicad_geom.clip.P {
+            x: cx + std.f64.round(rf * std.f64.cos(t)).to_i64(),
+            y: cy + std.f64.round(rf * std.f64.sin(t)).to_i64(),
+        })
+    }
+    out
+}
+
 priv fn emit_prism_solid(mut w: StepWriter, board: kicad_cli.model.BoardModel, loops: [Vec<Pt2>], z0_nm: i64, z1_nm: i64, name: str) -> u64 {
+    // Gather in-board round drills and separate clean bores from drills that overlap another drill or inner cutout.
+    let drills: Vec<kicad_cli.model.Pad> = []
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm > 0 && pad.drill_nm == pad.drill_y_nm {
+                if !loops.is_empty() && !inside(loops[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
+                drills.push(pad.clone())
+            }
+        }
+    }
+    let drill_ov: Vec<bool> = []
+    for _ in 0..drills.len() { drill_ov.push(false) }
+    let cutout_ov: Vec<bool> = []
+    for _ in 0..loops.len() { cutout_ov.push(false) }
+    let any_ov = false
+    for di in 0..drills.len() {
+        let a = drills[di]
+        let ra = a.drill_nm / 2
+        for dj in (di + 1)..drills.len() {
+            let b = drills[dj]
+            let rb = b.drill_nm / 2
+            let sum = (ra + rb + 1000).to_f64()
+            let dx = (a.x - b.x).to_f64()
+            let dy = (a.y - b.y).to_f64()
+            if dx * dx + dy * dy < sum * sum {
+                drill_ov[di] = true
+                drill_ov[dj] = true
+                any_ov = true
+            }
+        }
+        for li in 1..loops.len() {
+            if ring_overlaps_circle(loops[li], a.x, -a.y, ra) {
+                drill_ov[di] = true
+                cutout_ov[li] = true
+                any_ov = true
+            }
+        }
+    }
+    let eff_loops: Vec<Vec<Pt2>> = []
+    if !loops.is_empty() { eff_loops.push(loops[0].clone()) }
+    for li in 1..loops.len() {
+        if !cutout_ov[li] { eff_loops.push(loops[li].clone()) }
+    }
+    if any_ov {
+        let ups = kicad_geom.clip.PolySet.new()
+        for li in 1..loops.len() {
+            if !cutout_ov[li] { continue }
+            let ring: Vec<kicad_geom.clip.P> = []
+            // loops[li] is CW (negative area); reverse to positive CCW for Clipper2 union.
+            let n = loops[li].len()
+            for k in 0..n {
+                let pt = loops[li][n - 1 - k]
+                ring.push(kicad_geom.clip.P { x: pt.x, y: pt.y })
+            }
+            ups.add(ring)
+        }
+        for di in 0..drills.len() {
+            if !drill_ov[di] { continue }
+            let d = drills[di]
+            ups.add(circle_clip_ring(d.x, -d.y, d.drill_nm / 2, 96))
+        }
+        let merged = ups.simplified()
+        for poly in merged.polys {
+            if poly.is_empty() || poly[0].len() < 3 { continue }
+            let cw: Vec<Pt2> = []
+            let n = poly[0].len()
+            for k in 0..n {
+                let pt = poly[0][n - 1 - k]
+                cw.push(Pt2 { x: pt.x, y: pt.y })
+            }
+            if polygon_signed_area2(cw) > 0.0 {
+                let rev: Vec<Pt2> = []
+                for k in 0..cw.len() { rev.push(cw[cw.len() - 1 - k]) }
+                eff_loops.push(move rev)
+            } else {
+                eff_loops.push(move cw)
+            }
+        }
+    }
+
     let faces: Vec<u64> = []
     let bottom = ""
     let top = ""
     let i: u64 = 0
-    for poly in loops {
+    for poly in eff_loops {
         let n = poly.len()
         let bot_pts: Vec<u64> = []
         let top_pts: Vec<u64> = []
@@ -701,13 +836,9 @@ priv fn emit_prism_solid(mut w: StepWriter, board: kicad_cli.model.BoardModel, l
     let cap = emit_pt(mut w,0,0,z1_nm)
     let bottom_axis = emit_axis2(mut w,base,down,east)
     let top_axis = emit_axis2(mut w,cap,up,east)
-    for fp in board.footprints {
-        for pad in fp.pads {
-            if pad.drill_nm > 0 && pad.drill_nm == pad.drill_y_nm {
-                if !loops.is_empty() && !inside(loops[0], Pt2 { x: pad.x, y: -pad.y }) { continue }
-                faces.push(bore(mut w,mut bottom,mut top,pad,z0_nm,z1_nm,up,east))
-            }
-        }
+    for di in 0..drills.len() {
+        if drill_ov[di] { continue }
+        faces.push(bore(mut w, mut bottom, mut top, drills[di], z0_nm, z1_nm, up, east))
     }
     let low = emit_plane(mut w,bottom_axis)
     let high = emit_plane(mut w,top_axis)
@@ -1067,4 +1198,22 @@ test "STEP samples gr_curve Edge.Cuts cutout and rejects unclosed Edge.Cuts in p
     let b2 = kicad_cli.model.checked_board(malformed, "malformed_open")?
     assert profiles(b2, 16).is_empty()
     assert inferred_profiles(b2, 16).len() == 1
+}
+
+test "STEP unions overlapping drills and drills overlapping Edge.Cuts cutouts" {
+    let src = r#"(kicad_pcb
+        (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+        (gr_circle (center 30 10) (end 31.35 10) (layer "Edge.Cuts"))
+        (footprint "ov" (layer "F.Cu") (at 10 10)
+            (pad "1" thru_hole circle (at 0 0) (size 4 4) (drill 2.7) (layers "*.Cu"))
+            (pad "2" thru_hole circle (at 0.74 1.17) (size 0.5 0.5) (drill 0.3) (layers "*.Cu"))
+            (pad "3" thru_hole circle (at 20 0) (size 3 3) (drill 2.7) (layers "*.Cu"))
+            (pad "4" thru_hole circle (at 10 0) (size 2 2) (drill 1.0) (layers "*.Cu"))))"#
+    let board = kicad_cli.model.checked_board(src, "ov_drills")?
+    let step = export_step_default(board)
+    // Only pad 4 (isolated at x=20) should emit a CYLINDRICAL_SURFACE bore; pads 1+2 and pad 3+gr_circle union into polygonal FACE_BOUNDs.
+    let first_cyl = (try step.find("CYLINDRICAL_SURFACE")).ok()
+    assert first_cyl.is_some()
+    let rest = step[(first_cyl ?? 0) + 19..step.len()]
+    assert (try rest.find("CYLINDRICAL_SURFACE")).ok().is_none()
 }

@@ -314,3 +314,73 @@ test "ordered pour markers survive unrelated edits and expire on either contour 
         }
     }
 }
+
+test "edits of tracks are taken from the text alone and answer like a fresh check" {
+    let far = r#"(segment (start 50 5) (end 58 5) (width 0.2) (layer F.Cu) (net "B") (uuid "far"))"#
+    let line = r#"(segment (start 2 5) (end 8 5) (width 0.2) (layer F.Cu) (net "A") (uuid "line"))"#
+    let twin = line.replace("\"line\"", "\"twin\"").replace(" 5)", " 5.1)")
+    let via = r#"(via (at 58 5) (size 0.6) (drill 0.3) (layers F.Cu B.Cu) (net "B") (uuid "via"))"#
+    let text = r#"(kicad_pcb (version 20260206) (layers (0 F.Cu signal) (2 B.Cu signal))
+        (segment (start 20 5) (end 21 5) (width 0.2) (layer F.Cu) (net "A") (uuid "a"))
+        TRACKS
+        (footprint "T" (layer F.Cu) (at 50 5) (uuid "fp") (pad "1" smd circle (at 0 0) (size 0.6 0.6) (layers F.Cu) (net "B") (uuid "pad")))
+        (segment (start 20 15) (end 21 15) (width 0.2) (layer F.Cu) (net "B") (uuid "b"))
+        (table (column_count 1) (uuid "table") (layer F.SilkS) (cells (table_cell "x" (start 80 0) (end 90 5) (layer F.SilkS) (uuid "cell") (effects (font (size 1 1) (thickness 0.15))))))
+        (zone (net "G") (layer F.Cu) (uuid "zone") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 4.8) (xy 0 4.8)))
+            (filled_polygon (layer F.Cu) (pts (xy 0 0) (xy 10 0) (xy 10 4.8) (xy 0 4.8)))))"#
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let op = "StreamIncrementalDrc"
+        let q = std.json.Value.parse(r#"{"path":"/a.kicad_pcb","rules":"","project":""}"#)?
+        let cache = DrcCache.new()
+        let slid = line.replace("2 5", "2.1 5").replace("8 5", "8.1 5")
+        let bent = line.replace("8 5", "9 5.2")
+        let under = twin.replace("F.Cu", "B.Cu")
+        let other = twin.replace("\"A\"", "\"B\"")
+        let wide = line.replace("0.2)", "0.3)")
+        let fresh_net = line.replace("\"A\"", "\"C\"")
+        // What stands for TRACKS, and how the edit from the row before is taken: 0 read again, 1 patched, 2 in place.
+        let steps: [(str, u64); 15] = [
+            ("$line $far", 0), ("$slid $far", 2), ("$line $far", 2)
+            ("$bent $far", 1), ("$line $twin $far", 1), ("$via $line $twin $far", 1), ("$far $via $twin $line", 1)
+            ("$line", 1), ("", 1), ("$twin\n$line\n$via", 1), ("$under\n$line\n$via", 1)
+            ("$other\n$wide\n$via", 1)
+            // A new net, a comment and anything but a track mean reading it all.
+            ("$twin $fresh_net", 0), ("# $twin\n$line", 0), ("$line (gr_line (start 0 0) (end 1 1) (layer F.SilkS) (uuid \"l\"))", 0)
+        ]
+        for step in steps {
+            let ways = (cache.slides, cache.patches)
+            let now = text.replace("TRACKS", step.0)
+            let got = dispatch_live(mut cache, op, q, now) ?? ""
+            let fresh = DrcCache.new()
+            assert got.starts_with("{\"ok\":true")
+            assert got == (dispatch_live(mut fresh, op, q, now) ?? "none")
+            assert cache.patches - ways.1 == (if step.1 == 1 { 1u64 } else { 0u64 })
+            assert cache.slides - ways.0 == (if step.1 == 2 { 1u64 } else { 0u64 })
+            // The board is the one a full parse gives, up to where its geometry is kept.
+            let b = cache.entries[0].board
+            let want = fresh.entries[0].board
+            assert b.items.len() == want.items.len() && b.source == want.source
+            for i in 0..b.items.len() {
+                let x = b.items[i]
+                let y = want.items[i]
+                assert x.kind == y.kind && x.uuid == y.uuid && x.node == y.node && x.at == y.at && x.end == y.end && x.mid == y.mid && x.net == y.net && x.layers == y.layers
+            }
+            assert cache.entries[0].index.parts.len() == fresh.entries[0].index.parts.len()
+            for i in 0..b.fps.len() { assert b.fps[i].item == want.fps[i].item && b.fps[i].first == want.fps[i].first }
+            for k in 0..cache.entries[0].index.parts.len() {
+                let x = cache.entries[0].index.parts[k]
+                let y = fresh.entries[0].index.parts[k]
+                assert x.start == y.start && x.end == y.end && x.node == y.node && x.tokens == y.tokens && x.item == y.item && x.route == y.route
+            }
+        }
+        // One scope at a time, and the full report after it.
+        let box = std.json.Value.parse(r#"{"path":"/a.kicad_pcb","rules":"","project":"","dirty_bbox_nm":{"min_x":0,"min_y":0,"max_x":10000000,"max_y":10000000}}"#)?
+        for step in [line.clone(), line.replace("8 5", "7 5")] {
+            for ask in [box.clone(), q.clone()] {
+                let now = text.replace("TRACKS", step)
+                let fresh = DrcCache.new()
+                assert dispatch_live(mut cache, op, ask, now) == dispatch_live(mut fresh, op, ask, now)
+            }
+        }
+    }
+}

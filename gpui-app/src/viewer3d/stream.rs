@@ -47,7 +47,7 @@ pub(super) struct Panel {
     bounds: Bounds<Pixels>,
     size: (u32, u32),
     drag: Option<Point<Pixels>>,
-    copy: Option<bool>,
+    pub(super) copy: Option<bool>,
     flip: bool,
     ev: i32,
     aperture: i32,
@@ -75,6 +75,9 @@ impl Panel {
 
 impl Viewer3dView {
     pub(super) fn run_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if matches!(action, "copy" | "export") && !self.current_scene() {
+            return;
+        }
         let Some(s) = self.studio.as_ref() else {
             return;
         };
