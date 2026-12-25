@@ -190,6 +190,30 @@ fn gs_rows(s: str) -> (Vec<GsRow>, Vec<GsComp>, i64) fails { Broken } {
             attr_on_comp = true
             continue
         }
+        if k == "G" {
+            if a.len() < 8 { fail broken("") }
+            let gx = lead_int(a[1])
+            let gy = lead_int(a[2])
+            let gw = lead_int(a[3])
+            let gh = lead_int(a[4])
+            let gang = lead_int(a[5])
+            let gmir = lead_int(a[6])
+            let gemb = lead_int(a[7])
+            let fname = if i < lines.len() { let f = lines[i].trim().clone(); i += 1; f } else { "" }
+            let b64 = ""
+            if gemb != 0 {
+                while i < lines.len() {
+                    let dl = lines[i].trim()
+                    i += 1
+                    if dl == "." { break }
+                    b64.push(dl)
+                }
+            }
+            top = std.num.max(top, gy + gh)
+            rows.push(GsRow { k: "G", n: [0, gx, gy, gw, gh, gang, gmir, gemb], text: fname, extra: b64 })
+            attr_on_comp = false
+            continue
+        }
         if !attr { attr_on_comp = false }
         let min: u64 = match k {
             "N" | "L" | "B" | "P" | "U" => 6, "T" => 8, "H" => 14, "A" => 7, "V" => 5, _ => fail broken(""),
@@ -281,9 +305,10 @@ fn gs_shift(t: kicad_sexpr.Tree, delta: kicad_plot.P) -> kicad_sexpr.Tree {
 }
 
 // KiCad fits A4 or grows each axis independently, snapping translation to 100 mils.
-fn gs_fit(mut items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>) fails { Broken } {
+fn gs_fit(mut items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, img_boxes: [SchBox]) fails { Broken } {
     let ruler = SchMeasure.new()
     let box = SchBox {}
+    for ib in img_boxes { box.merge(ib) }
     for t in items {
         if t.is("symbol") {
             let lid = t.value("lib_name", 0)
@@ -582,6 +607,7 @@ fn gs_read_sheet(
     let wires: Vec<GsLine> = []
     let buses: Vec<GsLine> = []
     let pin_pts: Vec<kicad_plot.P> = []
+    let img_boxes: Vec<SchBox> = []
     let deferred: Vec<(str, str)> = [] // (source_attr, full_path)
 
     for c in comps {
@@ -786,6 +812,41 @@ fn gs_read_sheet(
         let a = pt(n[1] * 254, (top - n[2]) * 254)
         let b = pt(n[3] * 254, (top - n[4]) * 254)
         let k = row.k
+        if k == "G" {
+            if n[5] != 0 || n[6] != 0 { fail broken("") }
+            let raw: Vec<u8> = if n[7] != 0 && !row.extra.is_empty() {
+                std.enc.base64_decode_vec(row.extra, std.enc.Base64.Standard) catch { _ => continue }
+            } else if !row.text.is_empty() && !path.is_empty() {
+                let fp = if row.text.starts_with("/") { row.text.clone() } else { gs_path_join(gs_path_parent(path), row.text) }
+                std.sys.Fs.read(fp) catch { _ => continue }
+            } else { continue }
+            if raw.is_empty() { continue }
+            let f = pb_facts(raw) ?? fail broken("")
+            if f.0 <= 0 || f.1 <= 0 { continue }
+            let own_w = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
+            let own_h = nearest(f.1.to_f64() * (254000.0 / f.2.to_f64()))
+            if own_w <= 0 { continue }
+            let scale_f = (n[3] * 254).to_f64() / own_w.to_f64()
+            let scale_s = sch_mm(nearest(scale_f * 10000.0))
+            let center = pt((n[1] + n[3] / 2) * 254, (top - (n[2] + n[4] / 2)) * 254)
+            let hw = nearest(own_w.to_f64() * scale_f / 2.0)
+            let hh = nearest(own_h.to_f64() * scale_f / 2.0)
+            img_boxes.push(SchBox { set: true, x0: center.x - hw, y0: center.y - hh, x1: center.x + hw, y1: center.y + hh })
+            let out = std.bytes.Bytes.new()
+            out.push_str("(image (at ${gs_xy(center)})")
+            if scale_s != "1" { out.push_str(" (scale $scale_s)") }
+            out.push_str(" (data")
+            let code = pcbnew.embedded_codec.base64(raw.view_of())
+            let from: u64 = 0
+            while from < code.len() {
+                let end = std.num.min(from + 76, code.len())
+                out.push_str(" \"${code[from..end]}\"")
+                from = end
+            }
+            out.push_str("))")
+            items.push(gs_tree(out.into_str_lossy())?)
+            continue
+        }
         if k == "P" || k == "N" {
             let pin: i64 = if k == "N" { 0 } else if n[7] == 0 { 1 } else { 2 }
             wires.push(GsLine { a, b, pin })
@@ -872,7 +933,7 @@ fn gs_read_sheet(
         items.push(gs_tree("(wire (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
     }
 
-    gs_fit(mut items, d.looks)?
+    gs_fit(mut items, d.looks, img_boxes)?
     if sheet_file.is_empty() && !comps.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
     d.sheets.push(SchSheet { file: sheet_file.clone(), items })
 
@@ -967,6 +1028,7 @@ pub fn read_sch_geda(data: [u8]) -> SchDesign fails { Broken } {
         let a = pt(n[1] * 254, (top - n[2]) * 254)
         let b = pt(n[3] * 254, (top - n[4]) * 254)
         let k = row.k
+        if k == "G" { fail broken("") }
         if k == "P" || k == "N" {
             let pin: i64 = if k == "N" { 0 } else if n[7] == 0 { 1 } else { 2 }
             wires.push(GsLine { a, b, pin })
@@ -1040,7 +1102,7 @@ pub fn read_sch_geda(data: [u8]) -> SchDesign fails { Broken } {
         let b = gs_tip(l.b, l.a, buses, mut items)?
         items.push(gs_tree("(wire (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
     }
-    gs_fit(mut items, d.looks)?
+    gs_fit(mut items, d.looks, [])?
     if !comps.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
     d.sheets.push(SchSheet { file: "", items })
     d
