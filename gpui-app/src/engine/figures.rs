@@ -141,9 +141,25 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
 }
 
 impl Doc {
-    pub(super) fn read_dimensions(&self) -> HashMap<u64, Dimension> {
-        let all = self.items.iter().zip(&self.ids).filter(|(t, _)| self.kind == KB_DOC_BOARD && t.kind == KB_ITEM_DIMENSION);
-        all.filter_map(|(t, id)| Some((*id, Dimension::read(&self.expression(*t).ok()?)?))).collect()
+    /// By item, as those in a footprint all go by its id.
+    pub(super) fn read_dimensions(&self) -> HashMap<u32, Dimension> {
+        let mut out = HashMap::new();
+        // Those in a footprint may have no id of their own, or that of another copy, so they are counted off.
+        let mut open: Option<(u32, std::vec::IntoIter<Sexpr>)> = None;
+        for (i, t) in self.items.iter().enumerate().filter(|(_, t)| self.kind == KB_DOC_BOARD && t.kind == KB_ITEM_DIMENSION) {
+            let n = if t.parent == KB_NONE {
+                self.expression(*t).ok()
+            } else {
+                if open.as_ref().is_none_or(|(parent, _)| *parent != t.parent) {
+                    let part = self.items.get(t.parent as usize).and_then(|part| self.expression(*part).ok());
+                    let inside: Vec<Sexpr> = part.map_or(vec![], |part| part.all("dimension").cloned().collect());
+                    open = Some((t.parent, inside.into_iter()));
+                }
+                open.as_mut().and_then(|(_, inside)| inside.next())
+            };
+            out.extend(n.and_then(|n| Some((i as u32, Dimension::read(&n)?))));
+        }
+        out
     }
     /// The zones, without the teardrops, which KiCad looks after.
     pub(super) fn zones(&self) -> R<Vec<ZoneLine>> {

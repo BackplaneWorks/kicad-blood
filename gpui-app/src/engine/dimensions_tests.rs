@@ -135,3 +135,44 @@ fn dimensions_on_a_real_board() {
     }
     assert!(doc.text().unwrap() == before);
 }
+
+/// All in a part go by its id, and may have none of their own or that of another copy.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn dimensions_in_a_footprint_are_drawn_and_picked() {
+    let cross = |id: &str, x: f64, y: f64| format!(r#"(dimension (type center) (layer "F.SilkS") {id} (pts (xy {x} {y}) (xy {} {y})) (style (thickness 0.1) (arrow_length 1.27) (text_position_mode 0) (extension_offset 0)))"#, x + 1.);
+    let twice = r#"(uuid "44444444-4444-4444-8444-444444444401")"#;
+    let part = |n: u32, x: f64| {
+        let aligned = format!(r#"(dimension (type aligned) (layer "F.SilkS") (uuid "44444444-4444-4444-8444-4444444444{n}2") (pts (xy {} 10) (xy {} 10)) (height 4) (format (prefix "") (suffix "") (units 3) (units_format 0) (precision 4) (suppress_zeroes yes)) (style (thickness 0.1) (arrow_length 0.5) (text_position_mode 0) (arrow_direction outward) (extension_height 0.3) (extension_offset 0.2) (keep_text_aligned yes)) (gr_text "8" (at {x} 13 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))))"#, x - 4., x + 4.);
+        format!(
+            r#"(footprint "T:P" (layer "F.Cu") (uuid "44444444-4444-4444-8444-4444444444{n}0") (at {x} 10) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "44444444-4444-4444-8444-4444444444{n}1")) {} {aligned} {})"#,
+            cross(twice, x - 6., 5.), cross("", x + 6., 5.)
+        )
+    };
+    let path = std::env::temp_dir().join(format!("part-dimensions-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {} {} {})"#, part(1, 20.), part(2, 60.), cross(r#"(uuid "44444444-4444-4444-8444-444444444499")"#, 40., 30.))).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let look = |doc: &mut Document, x: f64, y: f64| {
+        let id = doc.hit([x, y + 10.], 0.05).unwrap().expect("the pad picks the part");
+        // Both crosses, the bar of the measuring one and its text, all of this part.
+        for at in [[x - 6., y + 5.], [x + 6., y + 5.], [x - 3., y + 14.], [x, y + 12.85]] {
+            assert_eq!(doc.hit(at, 0.05).unwrap(), Some(id), "{at:?}");
+        }
+        assert!(doc.connects([x, y + 10.]).unwrap(), "the pad is still found among them");
+        let scene = doc.scene().unwrap();
+        let near = |at: [f64; 2]| scene.items().iter().filter(|i| i.id == id).map(|i| i.bounds()).filter(|b| b[0] - 0.01 <= at[0] && at[0] <= b[2] + 0.01 && b[1] - 0.01 <= at[1] && at[1] <= b[3] + 0.01).count();
+        assert_eq!((near([x - 6., y + 5.]), near([x + 6., y + 5.])), (2, 2), "each cross is two lines, drawn once");
+        assert_eq!((near([x - 3., y + 14.]), near([x - 3., y + 10.])), (1, 0), "the bar, not what it measures");
+        id
+    };
+    let (a, b) = (look(&mut doc, 20., 0.), look(&mut doc, 60., 0.));
+    assert_ne!(a, b);
+    assert!(![Some(a), Some(b), None].contains(&doc.hit([40., 30.], 0.05).unwrap()), "a free one is itself");
+    doc.apply(&Edit::Move { ids: vec![a], delta: [3., 7.] }).unwrap();
+    assert_eq!((look(&mut doc, 23., 7.), look(&mut doc, 60., 0.)), (a, b));
+    doc.undo().unwrap();
+    assert_eq!((look(&mut doc, 20., 0.), look(&mut doc, 60., 0.)), (a, b));
+    doc.apply(&Edit::Delete { ids: vec![a] }).unwrap();
+    assert_eq!((doc.hit([14., 5.], 0.05).unwrap(), look(&mut doc, 60., 0.)), (None, b));
+}
