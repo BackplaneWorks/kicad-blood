@@ -7,8 +7,9 @@ use super::{
 };
 use crate::theme::Theme;
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    PathPromptOptions, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, PathPromptOptions, Pixels, Point, UTF16Selection,
+    UniformListScrollHandle, Window, div, prelude::*, px, size, uniform_list,
 };
 use std::{
     collections::HashSet,
@@ -247,6 +248,7 @@ pub struct Manager {
     table: Table,
     selected: usize,
     editing: Option<(usize, TextBox)>,
+    ime_marked_utf16: usize,
     message: Option<String>,
     scroll: UniformListScrollHandle,
     theme: Theme,
@@ -267,6 +269,7 @@ impl Manager {
             table,
             selected: 0,
             editing: None,
+            ime_marked_utf16: 0,
             message: None,
             scroll: Default::default(),
             theme,
@@ -467,7 +470,10 @@ impl Manager {
         self.reload.cancel(&mut self.message);
         match key {
             "s" if cmd => self.action("Save", cx),
-            "escape" | "enter" => self.editing = None,
+            "escape" | "enter" => {
+                self.editing = None;
+                self.ime_marked_utf16 = 0;
+            }
             "tab" => self.field(
                 self.editing
                     .as_ref()
@@ -502,7 +508,114 @@ impl Manager {
         }
         cx.notify();
     }
+
+    fn insert_ime_text(&mut self, raw: &str) -> bool {
+        let Some(&index) = self.table.indexes().get(self.selected) else {
+            return false;
+        };
+        let Some((i, text)) = &mut self.editing else {
+            return false;
+        };
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        self.reload.cancel(&mut self.message);
+        text.insert(&clean);
+        put(&mut self.table.root.items_mut()[index], *i, &text.text);
+        self.message = None;
+        true
+    }
 }
+
+impl EntityInputHandler for Manager {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        self.editing
+            .as_ref()
+            .map(|_| UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (self.editing.is_some() && self.ime_marked_utf16 > 0).then(|| 0..self.ime_marked_utf16)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_mark = self.ime_marked_utf16 != 0;
+        self.ime_marked_utf16 = 0;
+        if self.insert_ime_text(text) || had_mark {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_some() {
+            self.ime_marked_utf16 = text.encode_utf16().count();
+            cx.notify();
+        } else if self.ime_marked_utf16 != 0 {
+            self.ime_marked_utf16 = 0;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for Manager {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -649,9 +762,12 @@ impl Render for Manager {
                                 .gap_2()
                                 .flex_none()
                                 .child(div().w(px(84.)).child(*label))
-                                .child(
+                                .child({
+                                    let ime_focus = self.focus.clone();
+                                    let ime_entity = cx.entity();
                                     div()
                                         .id(("lib-field", i))
+                                        .relative()
                                         .flex_1()
                                         .min_w_0()
                                         .h(px(26.))
@@ -664,7 +780,22 @@ impl Render for Manager {
                                         .when_some(
                                             self.editing.as_ref().filter(|e| e.0 == i),
                                             |d, (_, text)| {
-                                                d.border_color(t.accent()).child(typed(text, &t))
+                                                d.border_color(t.accent())
+                                                    .child(typed(text, &t))
+                                                    .child(
+                                                        gpui::canvas(
+                                                            |_, _, _| {},
+                                                            move |bounds, _, window, cx| {
+                                                                window.handle_input(
+                                                                    &ime_focus,
+                                                                    ElementInputHandler::new(bounds, ime_entity.clone()),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    )
                                             },
                                         )
                                         .when(self.editing.as_ref().is_none_or(|e| e.0 != i), |d| {
@@ -673,9 +804,10 @@ impl Render for Manager {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.field(i);
+                                            this.ime_marked_utf16 = 0;
                                             cx.notify()
-                                        })),
-                                )
+                                        }))
+                                })
                         }))
                         .child(div().text_color(t.dim()).child(match preview {
                             Some(p) if p.exists() => p.display().to_string(),

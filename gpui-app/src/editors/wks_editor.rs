@@ -979,6 +979,7 @@ impl WksEditorView {
                 "escape" => {
                     self.editing = None;
                     self.ime_marked_utf16 = 0;
+                    self.message = None;
                 }
                 "enter" => {
                     self.ime_marked_utf16 = 0;
@@ -1650,7 +1651,10 @@ impl Render for WksEditorView {
                                                             .child("Del")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    this.editing = None;
+                                                                    if this.commit_edit().is_err() {
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
                                                                     if this.doc.delete_item(idx) {
                                                                         this.selected = this
                                                                             .doc
