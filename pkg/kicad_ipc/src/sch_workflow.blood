@@ -1,0 +1,641 @@
+/// Native IPC handlers for `backplane/sch_workflow.proto`:
+/// `AnnotateSchematic`, `UpdateSymbolsFromLibrary`,
+/// `GetSchematicErcRules`, `SetSchematicErcRules`, and `SyncSheetPins`.
+/// Delegates to `eeschema.workflow` and commits changed schematic sheets through
+/// `apply_edits` (open sheets) or atomic disk writes (unopened subsheets / `.kicad_pro`).
+namespace kicad_ipc
+
+priv const SW_ERC_ERROR_NAMES: [str; 65] = [
+    "ERCET_UNKNOWN",
+    "ERCET_DUPLICATE_SHEET_NAME",
+    "ERCET_ENDPOINT_OFF_GRID",
+    "ERCET_PIN_NOT_CONNECTED",
+    "ERCET_PIN_NOT_DRIVEN",
+    "ERCET_POWERPIN_NOT_DRIVEN",
+    "ERCET_HIERARCHICAL_LABEL",
+    "ERCET_NOCONNECT_CONNECTED",
+    "ERCET_NOCONNECT_NOT_CONNECTED",
+    "ERCET_LABEL_NOT_CONNECTED",
+    "ERCET_SIMILAR_LABELS",
+    "ERCET_SIMILAR_POWER",
+    "ERCET_SIMILAR_LABEL_AND_POWER",
+    "ERCET_SINGLE_GLOBAL_LABEL",
+    "ERCET_SAME_LOCAL_GLOBAL_LABEL",
+    "ERCET_SAME_LOCAL_GLOBAL_POWER",
+    "ERCET_DIFFERENT_UNIT_FP",
+    "ERCET_MISSING_POWER_INPUT_PIN",
+    "ERCET_MISSING_INPUT_PIN",
+    "ERCET_MISSING_BIDI_PIN",
+    "ERCET_MISSING_UNIT",
+    "ERCET_DIFFERENT_UNIT_NET",
+    "ERCET_BUS_ALIAS_CONFLICT",
+    "ERCET_DRIVER_CONFLICT",
+    "ERCET_BUS_ENTRY_CONFLICT",
+    "ERCET_BUS_TO_BUS_CONFLICT",
+    "ERCET_BUS_TO_NET_CONFLICT",
+    "ERCET_GROUND_PIN_NOT_GROUND",
+    "ERCET_LABEL_SINGLE_PIN",
+    "ERCET_UNRESOLVED_VARIABLE",
+    "ERCET_UNDEFINED_NETCLASS",
+    "ERCET_SIMULATION_MODEL",
+    "ERCET_WIRE_DANGLING",
+    "ERCET_LIB_SYMBOL_ISSUES",
+    "ERCET_LIB_SYMBOL_MISMATCH",
+    "ERCET_FOOTPRINT_LINK_ISSUES",
+    "ERCET_FOOTPRINT_FILTERS",
+    "ERCET_UNANNOTATED",
+    "ERCET_EXTRA_UNITS",
+    "ERCET_DIFFERENT_UNIT_VALUE",
+    "ERCET_DUPLICATE_REFERENCE",
+    "ERCET_BUS_ENTRY_NEEDED",
+    "ERCET_FOUR_WAY_JUNCTION",
+    "ERCET_LABEL_MULTIPLE_WIRES",
+    "ERCET_UNCONNECTED_WIRE_ENDPOINT",
+    "ERCET_STACKED_PIN_SYNTAX",
+    "ERCET_PIN_MAP_BAD_PAD",
+    "ERCET_PIN_MAP_UNMAPPED_PIN",
+    "ERCET_PIN_MAP_DUPLICATE_PAD",
+    "ERCET_PIN_MAP_STALE_PIN",
+    "ERCET_EMPTY_LABEL_NAME",
+    "ERCET_VARIANT_SYMBOL_INVALID",
+    "ERCET_VARIANT_SYMBOL_INCOMPATIBLE",
+    "ERCET_DUPLICATE_PIN_ERROR",
+    "ERCET_PIN_TO_PIN_WARNING",
+    "ERCET_PIN_TO_PIN_ERROR",
+    "ERCET_ANNOTATION_ACTION",
+    "ERCET_GENERIC_WARNING",
+    "ERCET_GENERIC_ERROR",
+    "ERCET_FIELD_NAME_WHITESPACE",
+    "ERCET_WIRED_IMPLICIT_POWER",
+    "ERCET_EMPTY_POWER_VALUE",
+    "ERCET_DUPLICATE_SHEET_SUFFIX",
+    "ERCET_REF_SUFFIX_MISMATCH",
+    "ERCET_LIB_PART_NOT_RELEASED",
+]
+
+priv const SW_RULE_SEV_NAMES: [str; 9] = [
+    "RS_UNKNOWN",
+    "RS_WARNING",
+    "RS_ERROR",
+    "RS_EXCLUSION",
+    "RS_IGNORE",
+    "RS_INFO",
+    "RS_ACTION",
+    "RS_DEBUG",
+    "RS_UNDEFINED",
+]
+
+priv fn sw_erc_error_code(name: str) -> u64 {
+    for i in 0..SW_ERC_ERROR_NAMES.len() {
+        if SW_ERC_ERROR_NAMES[i] == name { return i }
+    }
+    std.num.parse_u64(name) ?? 0
+}
+
+priv fn sw_erc_error_name(code: u64) -> str {
+    if code < SW_ERC_ERROR_NAMES.len() { SW_ERC_ERROR_NAMES[code].clone() } else { "$code" }
+}
+
+priv fn sw_rule_sev_code(name: str) -> u64 {
+    for i in 0..SW_RULE_SEV_NAMES.len() {
+        if SW_RULE_SEV_NAMES[i] == name { return i }
+    }
+    std.num.parse_u64(name) ?? 0
+}
+
+priv fn sw_rule_sev_name(code: u64) -> str {
+    if code < SW_RULE_SEV_NAMES.len() { SW_RULE_SEV_NAMES[code].clone() } else { "$code" }
+}
+
+priv fn sw_put_nonempty_submsg(mut out: std.bytes.Bytes, field: u64, sub: std.bytes.Bytes) {
+    push_varint(mut out, (field << 3) | 2)
+    push_varint(mut out, sub.len())
+    out.push_bytes(sub.view_of())
+}
+
+priv fn sw_put_lib_id(mut out: std.bytes.Bytes, field: u64, lib_id: str) {
+    let nick = ""
+    let entry = lib_id.clone()
+    for i in 0..lib_id.len() {
+        if lib_id.byte(i) == ':' {
+            nick = lib_id[0..i].clone()
+            entry = lib_id[i + 1..lib_id.len()].clone()
+            break
+        }
+    }
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, nick)
+    put_text(mut m, 2, entry)
+    put_message(mut out, field, m)
+}
+
+priv fn sw_sheet_path_pb_to_json(raw: [u8]) -> str {
+    let out = "{".clone()
+    let sep = false
+    let ids = every(raw, 1)
+    if !ids.is_empty() {
+        out.push("\"path\":[")
+        for i in 0..ids.len() {
+            if i > 0 { out.push(",") }
+            let val = text(raw[ids[i].from..ids[i].to], 1)
+            out.push("{\"value\":${std.json.encode(val)}}")
+        }
+        out.push("]")
+        sep = true
+    }
+    let human = text(raw, 2)
+    if !human.is_empty() {
+        if sep { out.push(",") }
+        out.push("\"path_human_readable\":${std.json.encode(human)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn sw_exclusion_pb_to_json(raw: [u8]) -> str {
+    let out = "{".clone()
+    let top_sep = false
+    if has(raw, 1) {
+        let mk = part(raw, 1)
+        out.push("\"marker\":{")
+        let sep = false
+        let et = uint(mk, 1)
+        if et != 0 {
+            out.push("\"error_type\":${std.json.encode(sw_erc_error_name(et))}")
+            sep = true
+        }
+        if has(mk, 2) {
+            let pos = part(mk, 2)
+            let x = int(pos, 1)
+            let y = int(pos, 2)
+            if sep { out.push(",") }
+            out.push("\"position\":{")
+            let psep = false
+            if x != 0 { out.push("\"x_nm\":\"$x\""); psep = true }
+            if y != 0 {
+                if psep { out.push(",") }
+                out.push("\"y_nm\":\"$y\"")
+            }
+            out.push("}")
+            sep = true
+        }
+        let items = every(mk, 3)
+        if !items.is_empty() {
+            if sep { out.push(",") }
+            out.push("\"items\":[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                let val = text(mk[items[i].from..items[i].to], 1)
+                out.push("{\"value\":${std.json.encode(val)}}")
+            }
+            out.push("]")
+            sep = true
+        }
+        for pair in [("sheet_specific_path", 4u64), ("main_item_sheet_path", 5u64), ("aux_item_sheet_path", 6u64)] {
+            if has(mk, pair.1) {
+                if sep { out.push(",") }
+                out.push("\"${pair.0}\":${sw_sheet_path_pb_to_json(part(mk, pair.1))}")
+                sep = true
+            }
+        }
+        if has(mk, 7) {
+            let ch = part(mk, 7)
+            if sep { out.push(",") }
+            out.push("\"child\":{\"text_value\":${std.json.encode(text(ch, 1))}}")
+            sep = true
+        }
+        let desc = text(mk, 8)
+        if !desc.is_empty() {
+            if sep { out.push(",") }
+            out.push("\"description\":${std.json.encode(desc)}")
+            sep = true
+        }
+        let sev = uint(mk, 9)
+        if sev != 0 {
+            if sep { out.push(",") }
+            out.push("\"severity\":${std.json.encode(sw_rule_sev_name(sev))}")
+            sep = true
+        }
+        if uint(mk, 10) != 0 {
+            if sep { out.push(",") }
+            out.push("\"excluded\":true")
+        }
+        out.push("}")
+        top_sep = true
+    }
+    let comment = text(raw, 2)
+    if !comment.is_empty() {
+        if top_sep { out.push(",") }
+        out.push("\"comment\":${std.json.encode(comment)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn sw_json_i64(v: std.json.Value, key: str) -> i64 {
+    let .Some(fv) = v.get_view(key) else { return 0 }
+    if fv.as_str() is .Some(s) { return std.num.parse_i64(s) ?? 0 }
+    if fv.as_i64() is .Some(n) { return n }
+    0
+}
+
+priv fn sw_json_str(v: std.json.Value, key: str) -> str {
+    let .Some(fv) = v.get_view(key) else { return "" }
+    if fv.as_str() is .Some(s) { return s.clone() }
+    ""
+}
+
+priv fn sw_sheet_path_json_to_pb(v: std.json.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if v.get_view("path") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let .Some(el) = arr.at_view(i) else { continue }
+            put_id(mut out, 1, sw_json_str(el, "value"))
+        }
+    }
+    let human = sw_json_str(v, "path_human_readable")
+    if !human.is_empty() { put_text(mut out, 2, human) }
+    out
+}
+
+priv fn sw_exclusion_json_to_pb(raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    if v.get_view("marker") is .Some(mv) {
+        let mk = std.bytes.Bytes.new()
+        let et_code = if mv.get_view("error_type") is .Some(etv) {
+            if etv.as_str() is .Some(s) { sw_erc_error_code(s) }
+            else if etv.as_i64() is .Some(n) && n > 0 { n.to_u64() }
+            else { 0 }
+        } else { 0 }
+        if et_code != 0 { put_uint(mut mk, 1, et_code) }
+        if mv.get_view("position") is .Some(pv) {
+            let pos = std.bytes.Bytes.new()
+            let x = sw_json_i64(pv, "x_nm")
+            let y = sw_json_i64(pv, "y_nm")
+            if x != 0 { put_int(mut pos, 1, x) }
+            if y != 0 { put_int(mut pos, 2, y) }
+            sw_put_nonempty_submsg(mut mk, 2, pos)
+        }
+        if mv.get_view("items") is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                let .Some(el) = arr.at_view(i) else { continue }
+                put_id(mut mk, 3, sw_json_str(el, "value"))
+            }
+        }
+        for pair in [("sheet_specific_path", 4u64), ("main_item_sheet_path", 5u64), ("aux_item_sheet_path", 6u64)] {
+            if mv.get_view(pair.0) is .Some(spv) {
+                sw_put_nonempty_submsg(mut mk, pair.1, sw_sheet_path_json_to_pb(spv))
+            }
+        }
+        if mv.get_view("child") is .Some(chv) {
+            let ch = std.bytes.Bytes.new()
+            put_text(mut ch, 1, sw_json_str(chv, "text_value"))
+            sw_put_nonempty_submsg(mut mk, 7, ch)
+        }
+        let desc = sw_json_str(mv, "description")
+        if !desc.is_empty() { put_text(mut mk, 8, desc) }
+        let sev_code = if mv.get_view("severity") is .Some(sv) {
+            if sv.as_str() is .Some(s) { sw_rule_sev_code(s) }
+            else if sv.as_i64() is .Some(n) && n > 0 { n.to_u64() }
+            else { 0 }
+        } else { 0 }
+        if sev_code != 0 { put_uint(mut mk, 9, sev_code) }
+        if mv.get_view("excluded") is .Some(ev) && ev.as_bool() == .Some(true) {
+            put_bool(mut mk, 10, true)
+        }
+        sw_put_nonempty_submsg(mut out, 1, mk)
+    }
+    let comment = sw_json_str(v, "comment")
+    if !comment.is_empty() { put_text(mut out, 2, comment) }
+    out
+}
+
+priv fn sw_open_sch_texts(s: Server) -> Result<Map<str, str>, Reply> {
+    let texts: Map<str, str> = Map.new()
+    for doc in s.docs {
+        if doc.kind != DOC_SCH { continue }
+        let rendered = kicad_doc.render(doc.src) catch {
+            _ => return .Err(refuse(INTERNAL, "cannot render live schematic"))
+        }
+        texts.insert(normalize_path(doc.path), move rendered)
+    }
+    .Ok(move texts)
+}
+
+priv fn sw_apply_sch_files(mut s: Server, c: Call, label: str, files: [eeschema.workflow.FileText]) -> Option<Reply> needs { std.sys.Fs } {
+    for f in files {
+        let norm = normalize_path(f.path)
+        let matched: Option<u64> = .None
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind == DOC_SCH && normalize_path(s.docs[i].path) == norm {
+                matched = .Some(i)
+                break
+            }
+        }
+        if matched is .Some(idx) {
+            let updated = kicad_doc.open(f.text) catch {
+                _ => return .Some(refuse(INTERNAL, "invalid updated schematic"))
+            }
+            let edits: Vec<kicad_doc.Edit> = []
+            for id in kicad_doc.ids(updated.doc) {
+                let .Some(item) = kicad_doc.item(updated.doc, id) else { continue }
+                let val = item.fields.lookup("sexpr") ?? ""
+                if seen_by(s.docs[idx], c.actor, id) != .Some(val.clone()) {
+                    edits.push(edit(s.docs[idx], id, .Some(val)))
+                }
+            }
+            for id in visible(s.docs[idx], c.actor) {
+                if kicad_doc.item(updated.doc, id).is_none() {
+                    edits.push(edit(s.docs[idx], id, .None))
+                }
+            }
+            if !edits.is_empty() {
+                if apply_edits(mut s.docs[idx], c, label, move edits) is .Some(err) {
+                    return .Some(err)
+                }
+            }
+        } else {
+            std.sys.Fs.write_atomic(f.path, std.bytes.of_str(f.text)) catch {
+                _ => return .Some(refuse(INTERNAL, "failed to write ${f.path}"))
+            }
+        }
+    }
+    .None
+}
+
+priv fn sw_lib_env(home: eeschema.erc.LibraryHome) -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    let stock_sym = if home.stock.is_empty() { "" } else { kicad_cli.paths.join(home.stock, "symbols") }
+    for key in ["KICAD10_SYMBOL_DIR", "KICAD9_SYMBOL_DIR", "KICAD8_SYMBOL_DIR", "KICAD7_SYMBOL_DIR", "KICAD_SYMBOL_DIR"] {
+        if std.sys.Env.var(key) is .Some(v) && !v.is_empty() {
+            env.insert(key.clone(), v)
+        } else if !stock_sym.is_empty() {
+            env.insert(key.clone(), stock_sym.clone())
+        }
+    }
+    env
+}
+
+priv fn sw_doc_sheet_path(doc_spec: [u8]) -> str {
+    let sp = part(doc_spec, 3)
+    let out = "".clone()
+    for spn in every(sp, 1) {
+        let uid = text(sp[spn.from..spn.to], 1)
+        if !uid.is_empty() { out.push("/$uid") }
+    }
+    out
+}
+
+priv fn handle_annotate_schematic(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let scope = match uint(body, 2) {
+        1 => "sheet",
+        2 => "selection",
+        _ => "all",
+    }
+    let order = match uint(body, 3) {
+        1 => "y",
+        2 => "none",
+        _ => "x",
+    }
+    let algo = match uint(body, 4) {
+        1 => "sheet_x100",
+        2 => "sheet_x1000",
+        _ => "incremental",
+    }
+    let req = eeschema.workflow.AnnotateRequest {
+        path: s.docs[idx].path.clone(),
+        texts: move texts,
+        scope,
+        order,
+        algo,
+        reset_existing: uint(body, 5) != 0,
+        start_number: int(body, 6),
+        regroup_units: uint(body, 7) != 0,
+        recursive: uint(body, 8) != 0,
+        repair_timestamps: uint(body, 9) != 0,
+        sheet: sw_doc_sheet_path(doc),
+        selection: [],
+    }
+    let res = eeschema.workflow.annotate(req)
+    if !res.error.is_empty() { return refuse(BAD, res.error) }
+    if sw_apply_sch_files(mut s, c, "AnnotateSchematic", res.files) is .Some(err) { return err }
+    let out = std.bytes.Bytes.new()
+    for ch in res.changes {
+        let m = std.bytes.Bytes.new()
+        put_id(mut m, 1, ch.symbol_id)
+        put_text(mut m, 2, ch.sheet_path)
+        put_text(mut m, 3, ch.value)
+        if ch.unit != 0 { put_int(mut m, 4, ch.unit) }
+        put_text(mut m, 5, ch.old_reference)
+        put_text(mut m, 6, ch.new_reference)
+        put_message(mut out, 1, m)
+    }
+    if res.total_symbols_checked != 0 { put_uint(mut out, 2, res.total_symbols_checked) }
+    if res.annotated_count != 0 { put_uint(mut out, 3, res.annotated_count) }
+    for w in res.warnings { put_text(mut out, 4, w) }
+    good("kiapi.backplane.AnnotateSchematicResponse", move out)
+}
+
+priv fn handle_update_symbols_from_library(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let symbol_ids: Vec<str> = []
+    for sp in every(body, 2) {
+        let uid = text(body[sp.from..sp.to], 1)
+        if !uid.is_empty() { symbol_ids.push(uid) }
+    }
+    let references: Vec<str> = []
+    for sp in every(body, 3) {
+        let r = std.text.from_utf8(body[sp.from..sp.to].to_vec()) ?? ""
+        if !r.is_empty() { references.push(r) }
+    }
+    let lib_ids: Vec<str> = []
+    for sp in every(body, 4) {
+        let sub = body[sp.from..sp.to]
+        let nick = text(sub, 1)
+        let entry = text(sub, 2)
+        if !nick.is_empty() || !entry.is_empty() { lib_ids.push("$nick:$entry") }
+    }
+    let field_names: Vec<str> = []
+    for sp in every(body, 6) {
+        let fnm = std.text.from_utf8(body[sp.from..sp.to].to_vec()) ?? ""
+        if !fnm.is_empty() { field_names.push(fnm) }
+    }
+    let home = libops_home(s)
+    let global_table = kicad_cli.erc.global_table(home, "sym-lib-table")
+    let env = sw_lib_env(home)
+    let req = eeschema.workflow.UpdateRequest {
+        path: s.docs[idx].path.clone(),
+        texts: move texts,
+        global_table,
+        env: move env,
+        symbol_ids: move symbol_ids,
+        references: move references,
+        lib_ids: move lib_ids,
+        update_fields: uint(body, 5) != 0,
+        field_names: move field_names,
+        reset_field_positions: uint(body, 7) != 0,
+        reset_field_visibilities: uint(body, 8) != 0,
+        reset_attributes: uint(body, 9) != 0,
+    }
+    let res = eeschema.workflow.update(req)
+    if !res.error.is_empty() { return refuse(BAD, res.error) }
+    if sw_apply_sch_files(mut s, c, "UpdateSymbolsFromLibrary", res.files) is .Some(err) { return err }
+    let out = std.bytes.Bytes.new()
+    for u in res.updated {
+        let m = std.bytes.Bytes.new()
+        put_id(mut m, 1, u.symbol_id)
+        put_text(mut m, 2, u.sheet_path)
+        put_text(mut m, 3, u.reference)
+        sw_put_lib_id(mut m, 4, u.lib_id)
+        put_message(mut out, 1, m)
+    }
+    for sk in res.skipped {
+        let m = std.bytes.Bytes.new()
+        put_id(mut m, 1, sk.symbol_id)
+        put_text(mut m, 2, sk.sheet_path)
+        put_text(mut m, 3, sk.reference)
+        sw_put_lib_id(mut m, 4, sk.lib_id)
+        put_text(mut m, 5, sk.reason)
+        put_message(mut out, 2, m)
+    }
+    if !res.updated.is_empty() { put_uint(mut out, 3, res.updated.len()) }
+    if !res.skipped.is_empty() { put_uint(mut out, 4, res.skipped.len()) }
+    good("kiapi.backplane.UpdateSymbolsFromLibraryResponse", move out)
+}
+
+priv fn sw_encode_erc_rules_response(res: eeschema.workflow.RulesReply) -> Reply {
+    let out = std.bytes.Bytes.new()
+    for sv in res.severities {
+        let m = std.bytes.Bytes.new()
+        if sv.rule_type != 0 { put_int(mut m, 1, sv.rule_type) }
+        if sv.severity != 0 { put_int(mut m, 2, sv.severity) }
+        put_message(mut out, 1, m)
+    }
+    for pm in res.pin_map {
+        let m = std.bytes.Bytes.new()
+        if pm.first != 0 { put_int(mut m, 1, pm.first) }
+        if pm.second != 0 { put_int(mut m, 2, pm.second) }
+        if pm.severity != 0 { put_int(mut m, 3, pm.severity) }
+        put_message(mut out, 2, m)
+    }
+    for ex in res.exclusions {
+        let m = sw_exclusion_json_to_pb(ex)
+        sw_put_nonempty_submsg(mut out, 3, m)
+    }
+    good("kiapi.backplane.SchematicErcRulesResponse", move out)
+}
+
+priv fn handle_get_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let req = eeschema.workflow.RulesRequest {
+        path: s.docs[idx].path.clone(),
+        texts: move texts,
+    }
+    let res = eeschema.workflow.get_rules(req)
+    if !res.error.is_empty() { return refuse(BAD, res.error) }
+    sw_encode_erc_rules_response(res)
+}
+
+priv fn handle_set_schematic_erc_rules(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let severities: Vec<eeschema.workflow.RuleSeverity> = []
+    for sp in every(body, 2) {
+        let sub = body[sp.from..sp.to]
+        severities.push(eeschema.workflow.RuleSeverity {
+            rule_type: int(sub, 1),
+            severity: int(sub, 2),
+        })
+    }
+    let pin_map: Vec<eeschema.workflow.PinPair> = []
+    for sp in every(body, 3) {
+        let sub = body[sp.from..sp.to]
+        pin_map.push(eeschema.workflow.PinPair {
+            first: int(sub, 1),
+            second: int(sub, 2),
+            severity: int(sub, 3),
+        })
+    }
+    let add_exclusions: Vec<str> = []
+    for sp in every(body, 5) {
+        add_exclusions.push(sw_exclusion_pb_to_json(body[sp.from..sp.to]))
+    }
+    let req = eeschema.workflow.RulesRequest {
+        path: s.docs[idx].path.clone(),
+        texts: move texts,
+        severities: move severities,
+        pin_map: move pin_map,
+        reset_pin_map: uint(body, 4) != 0,
+        add_exclusions: move add_exclusions,
+        clear_exclusions: uint(body, 6) != 0,
+    }
+    let res = eeschema.workflow.set_rules(req)
+    if !res.error.is_empty() { return refuse(BAD, res.error) }
+    for f in res.files {
+        std.sys.Fs.write_atomic(f.path, std.bytes.of_str(f.text)) catch {
+            _ => return refuse(INTERNAL, "failed to write ${f.path}")
+        }
+    }
+    sw_encode_erc_rules_response(res)
+}
+
+priv fn handle_sync_sheet_pins(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let doc = part(body, 1)
+    if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
+    let .Some(idx) = find_doc(s, DOC_SCH, text(doc, 4)) else { return unhandled(c.kind) }
+    let texts = match sw_open_sch_texts(s) { .Ok(t) => move t, .Err(e) => return e }
+    let dry_run = uint(body, 5) != 0
+    let req = eeschema.workflow.SheetPinsRequest {
+        path: s.docs[idx].path.clone(),
+        texts: move texts,
+        sheet_id: text(part(body, 2), 1),
+        remove_orphan_pins: uint(body, 3) != 0,
+        preserve_existing_shapes: uint(body, 4) != 0,
+        dry_run,
+    }
+    let res = eeschema.workflow.sync_sheet_pins(req)
+    if !res.error.is_empty() { return refuse(BAD, res.error) }
+    if !dry_run {
+        if sw_apply_sch_files(mut s, c, "SyncSheetPins", res.files) is .Some(err) { return err }
+    }
+    let out = std.bytes.Bytes.new()
+    for sh in res.sheets {
+        let m = std.bytes.Bytes.new()
+        put_id(mut m, 1, sh.sheet_id)
+        put_text(mut m, 2, sh.sheet_name)
+        put_text(mut m, 3, sh.sheet_file)
+        for p in sh.added_pins { put_text(mut m, 4, p) }
+        for p in sh.removed_pins { put_text(mut m, 5, p) }
+        for p in sh.updated_pins { put_text(mut m, 6, p) }
+        for p in sh.existing_pins { put_text(mut m, 7, p) }
+        put_message(mut out, 1, m)
+    }
+    if res.total_added != 0 { put_uint(mut out, 2, res.total_added) }
+    if res.total_removed != 0 { put_uint(mut out, 3, res.total_removed) }
+    if res.total_updated != 0 { put_uint(mut out, 4, res.total_updated) }
+    good("kiapi.backplane.SyncSheetPinsResponse", move out)
+}
+
+priv fn dispatch_sch_workflow(mut s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
+    match c.kind {
+        "kiapi.backplane.AnnotateSchematic" => .Some(handle_annotate_schematic(mut s, c, body)),
+        "kiapi.backplane.UpdateSymbolsFromLibrary" => .Some(handle_update_symbols_from_library(mut s, c, body)),
+        "kiapi.backplane.GetSchematicErcRules" => .Some(handle_get_schematic_erc_rules(s, c, body)),
+        "kiapi.backplane.SetSchematicErcRules" => .Some(handle_set_schematic_erc_rules(s, c, body)),
+        "kiapi.backplane.SyncSheetPins" => .Some(handle_sync_sheet_pins(mut s, c, body)),
+        _ => .None,
+    }
+}
