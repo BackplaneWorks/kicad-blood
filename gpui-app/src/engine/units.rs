@@ -1,6 +1,6 @@
 //! The units of a part, and placing one after the other.
 use super::*;
-use crate::editors::sexpr::{Sexpr, list, num};
+use crate::editors::sexpr::{Sexpr, atom, list, num};
 use std::collections::BTreeSet;
 
 /// What a symbol on a sheet is one of.
@@ -12,6 +12,8 @@ pub struct Unit {
     /// How many its symbol has.
     pub count: u32,
     pub angle: f64,
+    /// Turned over from left to right after that.
+    pub over: bool,
 }
 
 fn most(def: &Sexpr, back: usize) -> u32 {
@@ -50,16 +52,20 @@ impl Doc {
         let (project, here) = self.copy();
         let own = instances::reference_unit(&n, project, here);
         let (reference, unit) = own.unwrap_or_else(|| (n.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)).unwrap_or_default(), None));
+        let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+        let mirror = n.get("mirror").map(|m| m.arg(0));
         Ok(Unit {
             reference,
             lib_id: n.get("lib_id").map(|l| l.arg(0)).unwrap_or_default(),
             unit: unit.or_else(|| n.get("unit")?.arg(0).parse().ok()).unwrap_or(1),
             count: self.ways(&n).0,
-            angle: n.get("at").and_then(|a| a.num(2)).unwrap_or(0.),
+            // From top to bottom is the same and half a turn.
+            angle: if mirror.as_deref() == Some("x") { (angle + 180.).rem_euclid(360.) } else { angle },
+            over: mirror.is_some(),
         })
     }
     /// A copy of `like` with everything but its place, as another unit.
-    pub(super) fn next_unit(&mut self, like: u64, unit: u32, at: XY, angle: f64) -> R<Sexpr> {
+    pub(super) fn next_unit(&mut self, like: u64, unit: u32, at: XY, angle: f64, over: bool) -> R<Sexpr> {
         let mut n = self.expression(self.get(like)?)?;
         if n.key() != "symbol" {
             return Err("Select a symbol".into());
@@ -74,6 +80,11 @@ impl Doc {
         if let Some(a) = n.get_mut("at") {
             a.items_mut().truncate(3);
             a.items_mut().push(num(angle));
+        }
+        n.items_mut().retain(|c| c.key() != "mirror");
+        if over {
+            let i = n.items().iter().position(|c| c.key() == "at").map_or(1, |i| i + 1);
+            n.items_mut().insert(i, list("mirror", [atom("y")]));
         }
         let number = || list("unit", [num(unit as f64)]);
         n.set(number());

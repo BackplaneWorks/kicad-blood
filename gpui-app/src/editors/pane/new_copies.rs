@@ -28,8 +28,9 @@ impl KicadBloodPane {
         if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. })) {
             return self.apply_counted(edits);
         }
-        let new = matches!(first, Edit::Duplicate { .. } | Edit::Paste { .. });
+        let new = matches!(first, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. } | Edit::PlaceFootprint { .. });
         let mode = self.mode();
+        let earlier = self.sheet()?.doc.history().last();
         let (last, chosen) = (self.last_made.clone(), self.sheet()?.tools.selection.clone());
         crate::engine::steps::together(|| {
             let made = self.apply_counted(std::slice::from_ref(first))?;
@@ -40,7 +41,7 @@ impl KicadBloodPane {
                 }
                 if let Err(e) = self.apply_counted(&[edit]) {
                     // All of it or nothing, also on the sheets inside whose parts were numbered.
-                    let step = self.sheet()?.doc.history().last();
+                    let step = self.sheet()?.doc.history().last().filter(|s| Some(*s) != earlier);
                     let files: Vec<&mut Sheet> = if mode == EditorMode::Schematic { self.open_schematics().collect() } else { vec![self.sheet()?] };
                     for sheet in files {
                         let mut any = false;

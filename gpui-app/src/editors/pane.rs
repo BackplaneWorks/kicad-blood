@@ -143,7 +143,7 @@ struct Sheet {
     /// The revision and the item that the tools' figure was read from.
     figured: Option<(u64, u64)>,
     /// What the tools' ghost was drawn from.
-    ghosted: Option<Edit>,
+    ghosted: Vec<Edit>,
     /// What a new symbol's number has to fit in with, and the sheets it was read from.
     foreseen: Option<(Vec<(PathBuf, u64)>, Option<super::tools::Numbers>)>,
     aim: Option<RouteAim>,
@@ -372,7 +372,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, foreseen: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], foreseen: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;

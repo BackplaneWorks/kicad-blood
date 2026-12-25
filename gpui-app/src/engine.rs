@@ -371,7 +371,7 @@ trait Session {
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
-    fn ghost(&mut self, edit: &Edit) -> Result<Vec<Item>, String>;
+    fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
@@ -550,10 +550,10 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.child(address)
     }
-    /// What an edit that places something would place, as it looks.
-    pub fn ghost(&mut self, edit: &Edit) -> Result<Vec<Item>, String> {
+    /// What an edit that places something would place, as it looks after the flips and turns that follow it.
+    pub fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String> {
         let _turn = agents::person();
-        self.engine.ghost(edit)
+        self.engine.ghost(edits)
     }
     /// Which unit of which part a symbol is.
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {

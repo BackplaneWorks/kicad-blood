@@ -1323,8 +1323,8 @@ impl Session for Doc {
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         Doc::install_fill(self, actor, filled)
     }
-    fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
-        Doc::ghost(self, edit)
+    fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
+        Doc::ghost(self, edits)
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)

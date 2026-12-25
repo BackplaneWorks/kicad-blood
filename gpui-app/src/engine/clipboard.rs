@@ -569,15 +569,32 @@ impl Doc {
         Ok(doc)
     }
 
-    /// What an edit would add, as it looks.
-    pub(super) fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
+    /// What an edit would add, as it looks after the flips and turns that follow it.
+    pub(super) fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
+        let (edit, then) = edits.split_first().ok_or("Nothing to draw")?;
+        let mut drawn = self.apart(edit)?;
+        for edit in then {
+            let mut all: Vec<u64> = drawn.scene.as_ref().ok_or("This cannot be drawn")?.items().iter().map(|i| i.id).collect();
+            all.sort();
+            all.dedup();
+            let edit = match edit.clone() {
+                Edit::Flip { center, mirror, .. } => Edit::Flip { ids: all, center, mirror },
+                Edit::Rotate { center, degrees, .. } => Edit::Rotate { ids: all, center, degrees },
+                _ => return Err("Only a flip or a turn can follow".into()),
+            };
+            Session::apply(&mut drawn, "", &edit)?;
+        }
+        Ok(drawn.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
+    }
+    /// What an edit would add, in a document of its own.
+    fn apart(&mut self, edit: &Edit) -> R<Doc> {
         let board = self.kind == KB_DOC_BOARD;
         if let (Edit::Paste { text, numbers: Some(numbers), .. }, false) = (edit, board) {
             // As it is on the clipboard, with the numbers its parts will have.
             let mut clip = Clip::parse(text)?;
             let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
             self.renumber(&mut clip.items, numbers, &sheet)?;
-            return Ok(Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("This cannot be drawn")?.items().to_vec());
+            return Doc::drawn_from(clip.document().as_bytes());
         }
         let mut clip = Clip { board, ..Clip::default() };
         match self.rewrite(edit)? {
@@ -595,7 +612,7 @@ impl Doc {
             let used: HashSet<String> = clip.items.iter().filter_map(name_of).collect();
             clip.definitions = whole.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter(|d| used.contains(&d.arg(0))).cloned().collect();
         }
-        Ok(Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("This cannot be drawn")?.items().to_vec())
+        Doc::drawn_from(clip.document().as_bytes())
     }
 
     /// The items as KiCad copies them. `from` is the place on a board they will be held by.

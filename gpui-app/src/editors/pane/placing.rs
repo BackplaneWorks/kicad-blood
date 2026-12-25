@@ -5,13 +5,13 @@ use crate::engine::{Unit, placed_units};
 impl Sheet {
     /// Draws what the tool in hand would place, when that is not what it was.
     pub(super) fn show_ghost(&mut self) {
-        let mut now = self.tools.placing([0.; 2]);
-        if let Some(Edit::PlaceSymbol { numbers, .. }) = &mut now {
+        let mut now = self.tools.placed([0.; 2]);
+        if let Some(Edit::PlaceSymbol { numbers, .. }) = now.first_mut() {
             *numbers = self.foreseen.as_ref().and_then(|f| f.1.clone());
         }
         if self.ghosted != now {
             // One that cannot be drawn says why once it is placed.
-            self.tools.ghost = now.as_ref().and_then(|edit| self.doc.ghost(edit).ok()).unwrap_or_default();
+            self.tools.ghost = if now.is_empty() { vec![] } else { self.doc.ghost(&now).unwrap_or_default() };
             self.ghosted = now;
         }
     }
@@ -56,7 +56,7 @@ impl KicadBloodPane {
     }
     /// After a click placed a symbol: its next unit, or the symbol again.
     pub(super) fn go_on(&mut self, edits: &[Edit], made: &[u64]) -> Result<(), String> {
-        let (Some(Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. }), &[id]) = (edits.last(), made) else { return Ok(()) };
+        let (Some(Edit::PlaceSymbol { .. } | Edit::PlaceUnit { .. }), &[id]) = (edits.first(), made) else { return Ok(()) };
         let sheet = self.sheet()?;
         let then = match sheet.tools.mode() {
             Mode::PlaceSymbol(lib_id) => Some((lib_id.clone(), sheet.tools.part.clone())),
@@ -89,7 +89,7 @@ impl KicadBloodPane {
         let unit = *self.missing_units(&part).first().ok_or(format!("All units of {} are placed", part.reference))?;
         let tools = &mut self.sheet()?.tools;
         tools.set_mode(Mode::PlaceUnit { like: id, unit, then: None });
-        tools.angle = part.angle;
+        tools.lie_like(&part);
         self.message = Some(format!("Unit {} of {} is next", crate::engine::unit_letter(unit), part.reference));
         Ok(())
     }
