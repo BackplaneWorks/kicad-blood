@@ -107,7 +107,10 @@ priv fn tally(t: kicad_sexpr.Tree, parent: str, mut n: Map<str, u64>) {
     if head.ends_with("_ellipse") || head.ends_with("_ellipse_arc") { add(mut n, "Ellipse graphics") }
     if head.ends_with("_rect") && t.find("radius") is .Some(_) { add(mut n, "Rounded rectangles") }
     if shape && parent != "primitives" {
-        if t.find("start_shape") is .Some(_) || t.find("end_shape") is .Some(_) { add(mut n, "Graphic line endings") }
+        if t.find("start_shape") is .Some(_) || t.find("end_shape") is .Some(_) {
+            add(mut n, "Graphic line endings")
+            if unsafe_endings(t) { add(mut n, "Styled graphic line endings") }
+        }
         if t.value("fill", 0).ends_with("hatch") { add(mut n, if copper(t) { "Hatched copper fills" } else { "Hatched shape fills" }) }
         if head.ends_with("_text_box") && t.value("knockout", 0) == "yes" { add(mut n, "Knockout text boxes") }
     }
@@ -808,7 +811,7 @@ priv fn new_words(s: str, v9: bool) -> bool {
 pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.board < "20260101"
     if new_words(src, v9) || new_words(project, v9) { fail kicad_cli.upgrade.NoUpgrade { what: "text the older version reads differently" } }
-    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? src, true)?
+    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? src, true, v9)?
     if v9 && src.contains("(embedded_files") {
         // KiCad 9 cannot read a file without contents, so KiCad stops there.
         let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
@@ -824,6 +827,10 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         if s.find("pcbplotparams") is .Some(p) { if p.value("outputformat", 0) == "6" { losses.push(Loss { fate: .Drop, what: "PNG plot selection", note: "The unsupported plot format is reset to Gerber.", count: 1 }) } }
     }
     let blocked = false
+    if !omit && target.board < "20260818" && n.lookup("Styled graphic line endings") is .Some(count) {
+        blocked = true
+        losses.push(Loss { fate: .Block, what: "Styled graphic line endings", count, note: "Dashed, colored, or unresolved-width line endings cannot be faithfully converted. The omission policy can remove just the endpoint embellishments." })
+    }
     for r in rules() {
         if target.board >= r.since { continue }
         let count = n.lookup(r.what) ?? continue
@@ -832,8 +839,8 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         if omit && !r.left_out.is_empty() { fate = .Drop; note = r.left_out.clone() }
         if fate is .Block { blocked = true }
         // These need the outline of the thing itself.
-        if !dry && fate is .Lower && has(["Ellipse graphics", "Rounded rectangles", "Live stackup tables", "Graphic line endings"], r.what) { fail kicad_cli.upgrade.NoUpgrade { what: "${r.what} in this file" } }
-        if !dry && omit && has(["Knockout table cells", "Ellipse graphics", "Rounded rectangles"], r.what) { fail kicad_cli.upgrade.NoUpgrade { what: "leaving out ${r.what}" } }
+        if !blocked && !dry && fate is .Lower && has(["Live stackup tables", "Graphic line endings"], r.what) { fail kicad_cli.upgrade.NoUpgrade { what: "${r.what} in this file" } }
+        if omit && r.what == "Knockout table cells" { fail kicad_cli.upgrade.NoUpgrade { what: "leaving out ${r.what}" } }
         losses.push(Loss { fate: fate, what: r.what.clone(), note: move note, count: count })
     }
     if blocked || dry { return Lowered { text: "", losses: move losses } }
@@ -843,6 +850,11 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     let gone: Map<str, Vec<str>> = Map.new()
     if v9 && !omit && n.contains("Barcodes") { now.tree = flatten_codes(now.tree, project, mut gone)? }
     note_gone(now.tree, w, mut gone)
+    if n.contains("Ellipse graphics") || (v9 && n.contains("Rounded rectangles")) {
+        let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }
+        if (try std.json.Value.parse(project)).ok() is .Some(settings) { pcbnew.board.apply_project_setup(mut setup, settings) }
+        now.tree = lower_shapes(now.tree, v9, omit, setup.max_error)?
+    }
     w.gone = move gone
     let nets: Vec<str> = if v9 { used_nets(now.tree, now.nets) } else { [] }
     for i in 0..nets.len() { w.nets.insert(nets[i].clone(), i) }

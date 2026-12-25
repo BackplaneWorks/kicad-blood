@@ -64,3 +64,112 @@ priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, mut gone: Map<str, Vec<
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => fail refuse("barcode project variables") } }
     printed_codes(t, b, mut gone)?
 }
+
+priv fn polygon_points(points: [kicad_plot.P]) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for i in 0..points.len() {
+        let p = points[i]
+        if i > 0 && ((p.x == points[i - 1].x && p.y == points[i - 1].y) || (i + 1 == points.len() && p.x == points[0].x && p.y == points[0].y)) { continue }
+        pts.push(kicad_sexpr.atoms("xy", [kicad_scene.millimetres(p.x), kicad_scene.millimetres(p.y)]))
+    }
+    if pts.len() < 4 { fail refuse("a degenerate polygon") }
+    .List(move pts)
+}
+
+priv fn polygon_shape(x: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let points: Vec<kicad_plot.P> = []
+    let arc = x.head().ends_with("_ellipse_arc")
+    if x.head().ends_with("_rect") {
+        let a = pcbnew.turn.point_of(x, "start")
+        let z = pcbnew.turn.point_of(x, "end")
+        let box: Vec<pcbnew.polygon.Point> = [pcbnew.polygon.point(a.x,a.y), pcbnew.polygon.point(z.x,a.y), pcbnew.polygon.point(z.x,z.y), pcbnew.polygon.point(a.x,z.y)]
+        for ring in pcbnew.polygon.smooth_corners([box], true, nm(x.value("radius", 0)), error) {
+            for p in ring { points.push(kicad_plot.P { x: p.x, y: p.y }) }
+        }
+    } else {
+        let curve = pcbnew.ellipse.read(x).points(error.to_f64())
+        for p in curve { points.push(kicad_plot.P { x: p.x, y: p.y }) }
+        if arc {
+            // An open stroke cannot be written as a closed polygon. Trace the ink.
+            let stroke = x.find("stroke") ?? x.clone()
+            let width = std.num.max(2 * error, nm(stroke.value("width", 0)))
+            let ink = kicad_plot.PolySet.new()
+            for i in 1..points.len() { ink.oval(points[i - 1], points[i], width, error, 0) }
+            let set = (move ink).fractured()
+            if set.polys.len() != 1 || set.polys[0].len() != 1 { fail refuse("disconnected elliptical arc") }
+            points = set.polys[0][0].clone()
+        }
+    }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if x.head().starts_with("fp_") { "fp_poly" } else { "gr_poly" }), polygon_points(points)?]
+    let filled = false
+    for part in x.parts() {
+        if part is .Atom(_) { continue }
+        let key = part.head()
+        if has(["start","end","radius","center","major_radius","minor_radius","rotation_angle","start_angle","end_angle"], key) { continue }
+        if arc && key == "fill" { continue }
+        if arc && (key == "stroke" || key == "width") {
+            out.push(if key == "width" { node("width","0") } else { part.with("width", node("width","0")) })
+            out.push(yes("fill"))
+            filled = true
+        } else { out.push(part.clone()) }
+    }
+    if arc && !filled { fail refuse("elliptical arc without width") }
+    .List(move out)
+}
+
+priv fn lower_shapes(t: kicad_sexpr.Tree, v9: bool, omit: bool, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        let name = x.head()
+        if has(["gr_ellipse", "gr_ellipse_arc", "fp_ellipse", "fp_ellipse_arc"], name) || (v9 && (name == "gr_rect" || name == "fp_rect") && x.find("radius").is_some()) {
+            if !omit { out.push(polygon_shape(x, error)?) }
+        } else if has(["footprint","pad","padstack","layer","primitives"], name) { out.push(lower_shapes(x, v9, omit, error)?) }
+        else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
+test "downgrade shapes close full ellipses and preserve rounded rectangle ids" {
+    let board = kicad_sexpr.tree(r#"(kicad_pcb
+        (gr_rect (start 120.4 63.3) (end 139.4 64.3) (radius 0.5) (uuid "a"))
+        (gr_ellipse (center 28 40) (major_radius 6) (minor_radius 3) (rotation_angle 0) (fill yes))
+        (fp_ellipse_arc (center 0 0) (major_radius 6) (minor_radius 3) (start_angle 10) (end_angle 220) (stroke (width 0.2))))"#)?
+    let result = lower_shapes(board, true, false, 5000)?
+    assert result.parts()[1].value("uuid", 0) == "a"
+    assert result.parts()[1].pretty().contains("(xy 120.417037 63.67059)")
+    assert result.parts()[2].is("gr_poly") && result.parts()[2].value("fill", 0) == "yes"
+    assert result.parts()[3].is("fp_poly") && result.parts()[3].value("fill", 0) == "yes"
+    assert lower_shapes(board, true, true, 5000)?.parts().len() == 1
+}
+
+// As in KiCad, a dashed stroke or a coloured ending cannot be converted to
+// plain ink without changing what is printed.
+priv fn unsafe_endings(t: kicad_sexpr.Tree) -> bool {
+    let h = t.head()
+    if !(h.ends_with("_line") || h.ends_with("_arc") || h.ends_with("_curve") || h.ends_with("_poly")) { return false }
+    if t.find("stroke") is .Some(s) {
+        if !has(["", "solid", "default"], s.value("type", 0)) || nm(s.value("width", 0)) <= 0 { return true }
+    }
+    for name in ["start_shape", "end_shape"] {
+        let end = t.find(name) ?? continue
+        let stroke = end.find("stroke") ?? continue
+        if !has(["", "solid", "default"], stroke.value("type", 0)) || stroke.find("color").is_some() { return true }
+    }
+    false
+}
+
+test "downgrade keeps QR defaults in 10 and prints or omits the ink in 9" {
+    let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")
+        (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (setup (pad_to_mask_clearance 0))
+        (barcode (at 125 102 0) (layer "F.Cu") (size 16 16) (text "AB") (text_height 1)
+            (type qr) (ecc_level L) (uuid "800b831e-bdad-4262-a72f-2b366ec9a516")))"#
+    let v10 = Target { name: "KiCad 10.0", id: "10.0", board: "20260206", sheet: "20260306" }
+    let v9 = Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" }
+    let editable = downgrade_board(src, "", v10, false, false)?.text
+    assert editable.contains("(hide no)") && editable.contains("(knockout no)")
+    let ink = downgrade_board(src, "", v9, false, false)?.text
+    assert ink.contains("(gr_poly") && ink.contains("(fill yes)") && !ink.contains("(barcode")
+    let omitted = downgrade_board(src, "", v9, true, false)?.text
+    assert !omitted.contains("(gr_poly") && !omitted.contains("(barcode")
+}

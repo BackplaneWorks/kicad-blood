@@ -342,7 +342,7 @@ priv fn zones_on_layers(t: kicad_sexpr.Tree, copper: [str]) -> kicad_sexpr.Tree 
 
 fn is_teardrop(t: kicad_sexpr.Tree) -> bool { if t.find("attr") is .Some(a) { a.find("teardrop") is .Some(_) } else { false } }
 
-priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgrade } {
+priv fn zone(t: kicad_sexpr.Tree, nets: Nets, keep_area: bool = false) -> kicad_sexpr.Tree fails { NoUpgrade } {
     let teardrop = is_teardrop(t)
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
@@ -361,7 +361,8 @@ priv fn zone(t: kicad_sexpr.Tree, nets: Nets) -> kicad_sexpr.Tree fails { NoUpgr
         if is_list(x, "fill") {
             let mode = x.value("island_removal_mode", 0)
             let fill = x.clone()
-            if mode != "2" { fill = fill.without(["island_area_min"]) }
+            // KiCad 9 serializes an explicit minimum even for "never remove".
+            if mode != "2" && !(keep_area && mode == "1") { fill = fill.without(["island_area_min"]) }
             if mode.is_empty() && x.find("thermal_gap") is .Some(_) { fill = after(fill, ["mode", "thermal_gap", "thermal_bridge_width", "smoothing", "radius"], [node("island_removal_mode", "0")]) }
             if !teardrop && x.arg(0) == "yes" { fill = missing(fill, ["mode"], [node("thermal_gap", "0.5"), node("thermal_bridge_width", "0.5")]) }
             if teardrop { fill = fill.without(["thermal_gap", "thermal_bridge_width"]) }
@@ -779,12 +780,16 @@ priv fn corner_places(p: kicad_sexpr.Tree, closed: bool) -> Vec<str> {
     out
 }
 
-/// What KiCad sorts tables by before it looks at their cells.
+/// PCB_TABLE::Compare orders by dimensions and then the first cell shape.
 priv fn table_size(t: kicad_sexpr.Tree) -> str {
     let cells: u64 = 0
     if t.find("cells") is .Some(c) { cells = c.parts().len() - 1 }
     let out = "${layer_place(t)}${wide(cells, 9)}${wide(whole_number(t.value("column_count", 0)), 9)}"
     for name in ["column_widths", "row_heights"] { if t.find(name) is .Some(sizes) { let n = sizes.parts().len(); if name == "row_heights" { out.push(wide(n, 9)) }; for i in 1..n { out.push(place(sizes.arg(i - 1))) } } }
+    // A polygonal cell has no start or end, so both compare as the origin.
+    if t.find("cells") is .Some(c) {
+        if c.find("table_cell") is .Some(cell) { out.push("${point(cell, "start")}${point(cell, "end")}") }
+    }
     out
 }
 
@@ -1068,6 +1073,9 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     if (head == "solder_mask_margin" || head == "solder_paste_margin" || head == "clearance") && out.len() == 2 { return node(head, within_reach(out[1].raw())) }
     if head == "stroke" && out.len() > 1 && number(t.value("width", 0)) < 0.0 { return kicad_sexpr.Tree.List(move out).with("width", node("width", "0")) }
     if head == "table" { out = arranged(out, ["uuid", "layer", "column_count"], []) }
+    if head == "barcode" {
+        return missing(.List(move out), ["at", "layer", "size", "text", "text_height", "type", "ecc_level"], [node("hide", "no"), node("knockout", "no")])
+    }
     if head == "table_cell" || head == "gr_text_box" || head == "fp_text_box" { return missing(.List(move out), ["start", "end", "pts", "angle", "margins", "span", "layer", "uuid", "effects", "border", "stroke"], [node("knockout", "no")]) }
     if head == "gr_text" || head == "fp_text" || head == "property" || head == "pad" {
         for i in 0..out.len() {
@@ -1185,11 +1193,11 @@ pub fn whole_stack(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
 
 /// With `lower` the pictures have the scale that KiCad 10 and before need.
-pub fn upgraded_board(src: str, lower: bool = false) -> Upgraded fails { NoUpgrade } {
-    read_board(src, lower, false)?
+pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false) -> Upgraded fails { NoUpgrade } {
+    read_board(src, lower, false, for_v9)?
 }
 
-priv fn read_board(src: str, lower: bool, refreshed: bool) -> Upgraded fails { NoUpgrade } {
+priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = dated(read.value("version", 0))
@@ -1243,7 +1251,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool) -> Upgraded fails { N
                 // KiCad forgets a zone without an outline.
                 let outline = x.find("polygon") ?? continue
                 let corners = outline.find("pts") ?? continue
-                if corners.parts().len() > 1 { out.push(on_layers(zone(x, nets)?, copper)) }
+                if corners.parts().len() > 1 { out.push(on_layers(zone(x, nets, for_v9)?, copper)) }
             }
             "generated" => {
                 // KiCad forgets a tuning pattern without tracks.

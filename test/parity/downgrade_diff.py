@@ -5,6 +5,7 @@ usage: downgrade_diff.py OURS KICAD [--target 10.0,9.0] [--cache DIR] [--show N]
 
 Ids that are not in the source file are made up by either program and are not compared. KiCad sorts
 items by id, so where a made-up one is among them, items of that kind are compared in any order.
+Generated board barcode polygons compare by closed outline, preserving winding and multiplicity.
 Lines KiCad stamps with the time of day (fonts it had to replace) are not compared.
 A file the native command leaves to KiCad is counted as `bridged`. Exits 1 on any difference.
 """
@@ -73,6 +74,26 @@ def settled(lines):
     return out + item
 
 
+def barcode_polygons(lines):
+    """KiCad gives each new polygon a random id and sorts drawings by it."""
+    ink = []
+    def collect(match):
+        shape = match.group()
+        if '\n\t\t(uuid "NEW")' not in shape:
+            return shape
+        def ring(points):
+            xy = re.findall(r'\(xy [^()]+\)', points[0])
+            if not xy or re.sub(r'\(xy [^()]+\)', '', points[0]).strip():
+                return points[0]
+            # A cut may visit the same corner twice.
+            first = min(xy)
+            return ' '.join(min(xy[i:] + xy[:i] for i, p in enumerate(xy) if p == first))
+        ink.append(re.sub(r'(?<=\(pts\n)(?:\s*\(xy [^()]+\))+', ring, shape))
+        return ''
+    rest = re.sub(r'^\t\(gr_poly\n.*?^\t\)\n', collect, '\n'.join(lines), flags=re.M | re.S)
+    return rest.splitlines() + ''.join(sorted(ink)).splitlines()
+
+
 def run(tool, src, target, options, folder, env):
     os.makedirs(folder, exist_ok=True)
     out, rep = (os.path.join(folder, n) for n in ("out" + os.path.splitext(src)[1], "report.txt"))
@@ -122,6 +143,8 @@ def main():
             x, y = same(str(x)), same(str(y))
             if x != y and name == "file" and not src.endswith(".kicad_pcb"):
                 x, y = settled(x), settled(y)
+            if x != y and name == "file" and src.endswith(".kicad_pcb") and target == "9.0" and "(barcode" in old:
+                x, y = barcode_polygons(x), barcode_polygons(y)
             if x == y:
                 continue
             bad.append(name)
