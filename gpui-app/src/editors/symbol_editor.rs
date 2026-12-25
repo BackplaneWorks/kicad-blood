@@ -828,14 +828,25 @@ mod tests {
         let mut d = LibDoc::open(&path).unwrap();
         d.add_symbol().unwrap();
         d.undo();
-        d.save(false).unwrap();
+        let mut seen = None;
+        d.save(&mut seen).unwrap();
         assert_eq!(read(), LIB);
         d.add_symbol().unwrap();
         std::fs::write(&path, "(kicad_symbol_lib)").unwrap();
-        assert!(d.save(false).unwrap_err().contains("changed on disk"));
+        assert!(d.save(&mut seen).unwrap_err().contains("changed on disk"));
         assert_eq!(read(), "(kicad_symbol_lib)");
-        d.save(true).unwrap();
+        // Changed once more before the second save: that was not seen yet, so it is refused too.
+        std::fs::write(&path, "(kicad_symbol_lib (version 1))").unwrap();
+        assert!(d.save(&mut seen).unwrap_err().contains("changed on disk"));
+        assert_eq!(read(), "(kicad_symbol_lib (version 1))");
+        d.save(&mut seen).unwrap();
         assert!(!d.dirty() && read().contains("NewSymbol"));
+        // What was agreed to for one change does not hold for a later one.
+        assert_eq!(seen, None);
+        d.add_symbol().unwrap();
+        std::fs::write(&path, "(kicad_symbol_lib)").unwrap();
+        assert!(d.save(&mut seen).is_err());
+        assert_eq!(read(), "(kicad_symbol_lib)");
         std::fs::remove_file(&path).unwrap();
     }
 }

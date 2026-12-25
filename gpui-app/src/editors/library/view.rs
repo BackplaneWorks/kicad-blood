@@ -127,8 +127,8 @@ pub struct LibraryEditor {
     table: table::Table,
     search: String,
     message: Option<String>,
-    /// Save was refused because the file changed on disk; saving again overwrites it.
-    conflict: bool,
+    /// What the file held when Save was refused because somebody else changed it; saving again overwrites that.
+    conflict: Option<u64>,
 }
 
 impl EventEmitter<LibraryEvent> for LibraryEditor {}
@@ -183,7 +183,7 @@ impl LibraryEditor {
             table: Default::default(),
             search: String::new(),
             message: None,
-            conflict: false,
+            conflict: None,
         };
         this.show(current, cx);
         this
@@ -622,7 +622,9 @@ impl LibraryEditor {
         if self.pad.is_some() {
             self.finish_pad(cx);
         }
-        let done = self.doc.save(false).map_err(|e| named(e, &self.doc.path));
+        // The next Save asks again: nobody saw this refusal as an answer to theirs.
+        self.conflict = None;
+        let done = self.doc.save(&mut None).map_err(|e| named(e, &self.doc.path));
         self.attempt(cx, done.clone());
         done
     }
@@ -654,9 +656,8 @@ impl LibraryEditor {
         if self.pad.is_some() {
             self.finish_pad(cx);
         }
-        let r = self.doc.save(self.conflict);
-        self.conflict = r.is_err() && !self.conflict && self.doc.path.exists();
-        let r = r.map_err(|e| if self.conflict { format!("{e}. Save again to overwrite it.") } else { e });
+        let r = self.doc.save(&mut self.conflict);
+        let r = r.map_err(|e| if self.conflict.is_some() { format!("{e}. Save again to overwrite it.") } else { e });
         let ok = self.attempt(cx, r).is_some();
         if ok {
             self.message = Some(format!("Saved {}", self.doc.path.display()));

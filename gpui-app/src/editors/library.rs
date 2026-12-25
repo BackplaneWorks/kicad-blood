@@ -647,17 +647,19 @@ impl LibDoc {
         std::fs::read(&self.path).is_ok_and(|now| digest(&now) != self.on_disk)
     }
 
-    /// Refuses when someone else changed the file since it was opened, unless `overwrite`.
+    /// Refuses when someone else changed the file since it was opened, and leaves in `seen` what the file
+    /// then held. Given that again it overwrites the file, but only while it still holds the same.
     /// With nothing changed the file is left as it is, so its layout is not rewritten for no reason.
-    pub fn save(&mut self, overwrite: bool) -> Result<(), String> {
+    pub fn save(&mut self, seen: &mut Option<u64>) -> Result<(), String> {
+        let warned = seen.take();
         if !self.dirty() && self.path.exists() {
             return Ok(());
         }
-        if !overwrite {
-            let now = std::fs::read(&self.path).map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
-            if digest(&now) != self.on_disk {
-                return Err(format!("{} changed on disk since it was opened", self.path.display()));
-            }
+        let now = std::fs::read(&self.path).map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
+        let now = digest(&now);
+        if now != self.on_disk && warned != Some(now) {
+            *seen = Some(now);
+            return Err(format!("{} changed on disk since it was opened", self.path.display()));
         }
         self.save_as(&self.path.clone())
     }
