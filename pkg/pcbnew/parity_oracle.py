@@ -272,7 +272,7 @@ def project(r, text):
 
 
 def rows(path):
-    j = json.load(open(path))
+    j = json.loads(path.read_text())
     out = Counter()
     for v in j["schematic_parity"]:
         # Ids of things without one in the file are drawn at random.
@@ -281,9 +281,72 @@ def rows(path):
     return out
 
 
-def plain(net):
-    """The lines of a netlist that parity reads, without clock and libraries."""
-    return [l.strip() for l in net[:net.find("(libparts")].splitlines() + net[net.find("(nets"):].splitlines() if "(date " not in l and "(tool " not in l]
+def plain(net, variant=""):
+    """Compare the sections read by drc_parity.parse_netlist for the selected variant.
+
+    This is a structural diagnostic. Even a difference here can be immaterial
+    (for example, a base value overridden in both exports).
+    """
+    tree = Tree(net)
+    root = len(net) - len(net.lstrip())
+    if root not in tree.at or tree.head(root) != "export" or net[tree.at[root][0]:].strip():
+        raise ValueError("invalid netlist export")
+    selected = variant.lower()
+    if selected == "< default >":
+        selected = ""
+
+    def name(item):
+        return next((tree.get(k, 0) for k in tree.kids(item, "name")), "")
+
+    def tokens(item):
+        # Keep quoted spaces, parentheses and escaped quotes intact.
+        return " ".join(re.findall(r'"(?:[^"\\]|\\.)*"|[^\s()"]+|[()]', net[item:tree.at[item][0]], re.S))
+
+    def fields(item, varied=False):
+        flags = {"dnp", "exclude_from_bom", "exclude_from_sim"}
+        for k in tree.kids(item):
+            head = tree.head(k)
+            if head == "fields":
+                for field in tree.kids(k, "field"):
+                    yield tokens(field)
+            elif head == "property":
+                key = name(k)
+                if (key.lower() in flags if varied else key in flags | {"ki_fp_filters", "exclude_from_board"}):
+                    yield tokens(k)
+            elif not varied and head in ("ref", "value", "footprint"):
+                yield tokens(k)
+
+    lines = []
+    for section in tree.kids(root, "components"):
+        for comp in tree.kids(section, "comp"):
+            lines.append("comp")
+            lines.extend(fields(comp))
+            if selected:
+                matches = [v for vs in tree.kids(comp, "variants") for v in tree.kids(vs, "variant")
+                           if name(v).lower() == selected]
+                if matches:
+                    lines.extend("variant " + f for f in fields(matches[-1], True))
+    for section in tree.kids(root, "nets"):
+        for entry in tree.kids(section, "net"):
+            lines.append("net")
+            for k in tree.kids(entry, "name", "code", "node"):
+                if tree.head(k) == "node":
+                    lines.append("node " + " ".join(tokens(x) for x in tree.kids(k, "ref", "pin")))
+                else:
+                    lines.append(tokens(k))
+    return lines
+
+
+def fresh_output(cmd, out, read):
+    """A retained case may have succeeded on an earlier run."""
+    out.unlink(missing_ok=True)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120, preexec_fn=limit)
+        if p.returncode or not out.is_file():
+            return None, f"exit {p.returncode}: " + (p.stdout + p.stderr)[-200:]
+        return read(out), (p.stdout + p.stderr)[-200:]
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
 
 
 def limit():
@@ -316,22 +379,26 @@ def run(case):
     got = []
     for name, exe in (("k", KICAD), ("o", A.ours)):
         out = d / (name + ".json")
-        try:
-            p = subprocess.run([exe, "pcb", "drc", "--schematic-parity", "--severity-all", "--format", "json", *ask, "-o", str(out), str(d / src.name)],
-                               capture_output=True, text=True, timeout=120, preexec_fn=limit)
-        except subprocess.TimeoutExpired:
-            got.append((None, "timeout"))
-            continue
-        got.append((rows(out) if out.exists() else None, (p.stdout + p.stderr)[-200:]))
-    nets = []
+        got.append(fresh_output([exe, "pcb", "drc", "--schematic-parity", "--severity-all", "--format", "json",
+                                 *ask, "-o", str(out), str(d / src.name)], out, rows))
+    err = " | ".join(g[1] for g in got)
     if all(g[0] is not None for g in got) and got[0][0] != got[1][0]:
+        # Like pcb drc, export the whole netlist and select the variant when reading it.
+        nets = []
         for name, exe in (("k", KICAD), ("o", A.ours)):
             out = d / (name + ".net")
-            subprocess.run([exe, "sch", "export", "netlist", "-o", str(out), str(d / (stem + ".kicad_sch"))], capture_output=True, timeout=120, preexec_fn=limit)
-            nets.append(plain(out.read_text()) if out.exists() else [])
+            data, detail = fresh_output([exe, "sch", "export", "netlist", "-o", str(out),
+                                         str(d / (stem + ".kicad_sch"))], out,
+                                        lambda path: plain(path.read_text(), ask[-1] if ask else ""))
+            if data is None:
+                err = f"netlist diagnostic unavailable ({name}): {detail}"
+                break
+            nets.append(data)
+        if len(nets) == 2 and nets[0] != nets[1]:
+            err = nets
     if not A.keep:
         shutil.rmtree(d, ignore_errors=True)
-    return n, log, got[0][0], got[1][0], nets if nets and nets[0] != nets[1] else " | ".join(g[1] for g in got)
+    return n, log, got[0][0], got[1][0], err
 
 
 if __name__ == "__main__":
@@ -368,26 +435,29 @@ if __name__ == "__main__":
                     seen["alone"] += 1
                     print(n, log[0], "only", "ours" if k is None else "KiCad", "answers:", err.replace("\n", " "))
                 continue
+            case = log[0] + (f" --variant {log[-1]!r}" if A.variants else "")
             miss, more = k - o, o - k
             same += sum((k & o).values())
             for q_ in [x for x in k & o]:
                 why["same " + q_[0]] += (k & o)[q_]
-            if isinstance(err, list) and (miss or more):
-                # The netlists already say different things: not parity's doing.
+            bad += bool(miss or more)
+            if isinstance(err, list):
                 other += 1
                 if seen["net"] < A.show * 4:
                     seen["net"] += 1
-                    print(n, log[0], "netlist", " / ".join("%s %s" % (x[0], x[2:]) for x in difflib.ndiff(*err) if x[0] in "+-")[:300])
-                continue
-            bad += bool(miss or more)
+                    print(n, case, "netlist", " / ".join("%s %s" % (x[0], x[2:]) for x in difflib.ndiff(*err) if x[0] in "+-")[:300])
+            elif err.startswith("netlist diagnostic unavailable"):
+                why["netlist diagnostic unavailable"] += 1
+                if why["netlist diagnostic unavailable"] <= A.show:
+                    print(n, case, err)
             for w, l in (("kicad", miss), ("ours", more)):
                 for x, c in l.items():
                     diff[x[0], w] += c
                     seen[x[0], w] += 1
                     if seen[x[0], w] <= A.show:
-                        print(n, log[0], w, *x[:3], x[3], x[4])
+                        print(n, case, w, *x[:3], x[3], x[4])
     shutil.rmtree(ROOT, ignore_errors=True)
-    print(A.cases, "cases on", len(all_), "projects:", same, "findings the same;", bad, "cases differ;", other, "by their netlists;", both, "read by neither;", alone, "by one")
+    print(A.cases if A.only < 0 else 1, "cases on", len(all_), "projects:", same, "findings the same;", bad, "cases differ;", other, "of those also differ in netlist inputs;", both, "read by neither;", alone, "by one")
     print("  different:", dict(diff))
     print("  " + ", ".join("%s %d" % x for x in sorted(why.items())))
-    sys.exit(bool(bad or alone or other))
+    sys.exit(bool(bad or alone))

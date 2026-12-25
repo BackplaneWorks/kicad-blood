@@ -574,9 +574,32 @@ test "curves make room with another radius" {
             }
             let board = pcbnew.board.parse(source)?
             assert board_preview(mut board,false,input)? == .Some(reply)
-            // The engine's own commit does not write curves.
+            // Commit must preserve every existing UUID and only add the requested path.
             for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000001${10 + i}") }
-            assert plan_board_shove(mut snap,"curve",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+            let reg = pcbnew.coedit.LeaseRegistry.new()
+            let .Some(delta) = plan_board_shove(mut snap,"curve",0,std.json.encode(q),reg) else { assert false; return }
+            assert delta.deltas.len() == plan.ids_required + plan.reshaped.len()
+            // A UUID conflict after the three coordinate patches must leave
+            // the original bend and both of its adjoining tracks intact.
+            let clash = source.replace("60000000-0000-4000-8000-000000000001",q.ids[0])
+            let other = kicad_doc.open(clash)?
+            assert commit_route(mut other.doc,[],delta,1) == "UUID_CONFLICT"
+            assert kicad_doc.render(other)? == clash
+            let doc = kicad_doc.open(source)?
+            assert commit_route(mut doc.doc,[],delta,1) == "OK"
+            for shape in plan.reshaped {
+                let .Some(item) = kicad_doc.item(doc.doc,shape.uuid) else { assert false; return }
+                let raw = item.fields.lookup("sexpr") ?? ""
+                assert raw.contains("(start ${coord(shape.a)})") && raw.contains("(end ${coord(shape.b)})")
+                if shape.mid is .Some(m) { assert raw.contains("(mid ${coord(m)})") }
+            }
+            let saved = kicad_doc.render(doc)?
+            let _ = pcbnew.board.parse(saved)?
+            assert kicad_doc.undo(mut doc.doc,"curve")
+            assert kicad_doc.render(doc)? == source
+            assert reg.acquire(pcbnew.coedit.RegionLease { lease_id:"corner",actor_id:"other",kind:.ItemHold,
+                bbox:pcbnew.coedit.BBoxNm.empty_box(),held_uuids:[plan.reshaped[0].uuid.clone()] })
+            assert plan_board_shove(mut snap,"curve",0,std.json.encode(q),reg).is_none()
         }
     }
 }

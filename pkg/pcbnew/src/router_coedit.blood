@@ -115,7 +115,28 @@ priv fn protected_delta(actor_id: str,base_seq: u64,r: Request,reg: pcbnew.coedi
             let plan = if board_checked { displaced(r) } else { propagate(r.path,r.world,r.margin,r.budget) }
             let .Some(result) = plan else { return .None }
             let vias: Vec<u64> = []
+            let kept: Set<u64> = Set.new()
+            let chords: Set<u64> = Set.new()
+            for shape in split_bends(r,result,mut kept,mut chords) {
+                let span = Segment { a:shape.a,b:shape.b,trace:shape.trace }
+                let head = if shape.mid.is_some() { "arc" } else { "segment" }
+                let mid = if shape.mid is .Some(m) { " (mid ${coord(m)})" } else { "" }
+                let edit = item_delta(span,shape.uuid,"($head (start ${coord(shape.a)})$mid (end ${coord(shape.b)}))")
+                edit.kind = "reshape_track"
+                // Cover the old copper and the entire new bend for leases
+                // and stale-preview checks, including extrema off the chord.
+                for k in result.removed {
+                    if r.world_ids[k] == shape.uuid {
+                        edit.bbox = edit.bbox.union(item_delta(r.world[k],shape.uuid,"").bbox)
+                    }
+                }
+                for part in envelope(PairLeg { span,mid:shape.mid }) {
+                    edit.bbox = edit.bbox.union(item_delta(part,shape.uuid,"").bbox)
+                }
+                d.push_item(edit)
+            }
             for i in result.removed {
+                if kept.contains(i) { continue }
                 if i >= r.world_ids.len() { return .None }
                 if r.world[i].a == r.world[i].b {
                     vias.push(i)
@@ -125,7 +146,9 @@ priv fn protected_delta(actor_id: str,base_seq: u64,r: Request,reg: pcbnew.coedi
             }
             created = r.path.clone()
             let next: u64 = 0
-            for s in result.added {
+            for n in 0..result.added.len() {
+                if chords.contains(n) { continue }
+                let s = result.added[n]
                 if s.a != s.b {
                     created.push(s)
                     continue
@@ -249,6 +272,10 @@ priv fn commit_route_with_fills(mut doc: kicad_doc.Document, prior: Vec<pcbnew.c
             if nodes.len() < 3 || token(text,nodes[1]) != "via" || kicad_sexpr.child(text,nodes,0,"locked").is_some() { return "INVALID_ITEM" }
             let .Some(at) = kicad_sexpr.child(text,nodes,0,"at") else { return "INVALID_ITEM" }
             edits.push(kicad_doc.raw(item.uuid,kicad_sexpr.replace(text,nodes[at],item.sexpr)))
+        } else if item.kind == "reshape_track" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let .Some(next) = reshape_track(old.fields.lookup("sexpr") ?? "",item.sexpr) else { return "INVALID_ITEM" }
+            edits.push(kicad_doc.raw(item.uuid,next))
         } else if item.kind == "move_bridge" {
             let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""
@@ -317,4 +344,29 @@ priv fn commit_route_with_fills(mut doc: kicad_doc.Document, prior: Vec<pcbnew.c
         }
     }
     kicad_doc.atomic_at(mut doc, d.base_seq, d.actor_id, d.description, edits, boxes, now).status
+}
+
+// Replace only the coordinates, retaining the item's UUID, net, layer and attributes.
+priv fn reshape_track(text: str,patch: str) -> Option<str> {
+    let nodes = kicad_sexpr.parse(text) ?? []
+    let fields = kicad_sexpr.parse(patch) ?? []
+    if nodes.len() < 3 || fields.len() < 3 || kicad_sexpr.child(text,nodes,0,"locked").is_some() { return .None }
+    let kind = token(text,nodes[1])
+    if (kind != "arc" && kind != "segment") || token(patch,fields[1]) != kind { return .None }
+    let points: Vec<u64> = []
+    for key in ["start","mid","end"] {
+        if key == "mid" && kind == "segment" { continue }
+        let .Some(k) = kicad_sexpr.child(text,nodes,0,key) else { return .None }
+        points.push(k)
+    }
+    points.sort_by { i,j => j.cmp(i) }
+    let out = text.clone()
+    for k in points {
+        let head = token(text,nodes[k+1])
+        let .Some(j) = kicad_sexpr.child(patch,fields,0,head) else { return .None }
+        let .Some(p) = stack_point(patch,fields,j) else { return .None }
+        if !valid_point(p) || stack_point(text,nodes,k).is_none() { return .None }
+        out = kicad_sexpr.replace(out,nodes[k],"($head ${coord(p)})")
+    }
+    .Some(move out)
 }
