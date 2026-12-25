@@ -340,19 +340,53 @@ priv fn copper_length(it: pcbnew.board.Item) -> f64 {
     pcbnew.geom.norm(it.at, it.end)
 }
 
-priv fn board_has_plane_zone(b: pcbnew.board.Board, net_name: str, layer_name: str) -> bool {
+priv fn plane_outline(x: std.json.Value) -> Vec<Vec<Pos>> {
+    let out: Vec<Vec<Pos>> = []
+    let rings = json_at(x, "outline")
+    for i in 0..rings.len() {
+        let .Some(ring) = rings.at_view(i) else { continue }
+        let pts = plan_nm(ring)
+        if pts.len() > 1 && pts[pts.len() - 1].x == pts[0].x && pts[pts.len() - 1].y == pts[0].y {
+            let _ = try pts.pop()
+        }
+        out.push(move pts)
+    }
+    out
+}
+
+priv fn outline_matches(z_outline: [Vec<pcbnew.geom.P>], p_outline: [Vec<Pos>]) -> bool {
+    if p_outline.is_empty() || z_outline.len() != p_outline.len() { return false }
+    for i in 0..z_outline.len() {
+        let zr = z_outline[i]
+        let pr = p_outline[i]
+        if zr.len() != pr.len() { return false }
+        for j in 0..zr.len() {
+            if zr[j].x != pr[j].x || zr[j].y != pr[j].y { return false }
+        }
+    }
+    true
+}
+
+priv fn board_has_plane_zone(b: pcbnew.board.Board, plane: std.json.Value) -> bool {
+    let net_name = js(plane, "net")
     if net_name.is_empty() { return false }
-    let api_l = layer_number(layer_name)
+    let api_l = layer_number(js(plane, "layer"))
     if api_l == 0 { return false }
     let bl = api_layer_to_board(api_l)
     if bl == pcbnew.board.NO_LAYER { return false }
     let bit = 1u64 << bl
+    let plane_id = js(plane, "id")
+    let expected_name = "plan:$plane_id"
+    let want_outline = plane_outline(plane)
     for it in b.items {
-        if it.kind != .Zone || it.net == 0 || it.net >= b.nets.len() { continue }
+        if it.kind != .Zone || it.fp != pcbnew.board.NONE || it.net == 0 || it.net >= b.nets.len() { continue }
         if it.sub >= b.zones.len() { continue }
         let z = b.zones[it.sub]
         if z.teardrop || z.rule_area { continue }
-        if (it.layers & bit) != 0 && b.nets[it.net].name == net_name { return true }
+        if (it.layers & bit) == 0 || b.nets[it.net].name != net_name { continue }
+        if (!plane_id.is_empty() && z.name == expected_name) || outline_matches(z.outline, want_outline) {
+            return true
+        }
     }
     false
 }
@@ -435,7 +469,7 @@ priv fn verify_live_plan(d: Open, c: Call) -> Reply needs { std.sys.Fs, std.sys.
         let st = js(x, "status")
         if st != "routed" && st != "verified" { continue }
         let net = js(x, "net")
-        let ok = board_has_plane_zone(b, net, js(x, "layer")) && (marks.lookup(net) ?? 0) == 0
+        let ok = board_has_plane_zone(b, x) && (marks.lookup(net) ?? 0) == 0
         if ok {
             x = with_status(x, "verified")
             verified.push(js(x, "id"))
@@ -458,7 +492,7 @@ test "verify_live_plan rejects undone plane zones and absent group nets" {
         std.sys.Fs.make_dir_all("/p")?
         let pcb = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
   (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
-  (net 0 "") (net 1 "GND")
+  (net 0 "") (net 1 "GND") (net 2 "+3V3")
   (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
 )"#
         let plan = r#"{
@@ -466,7 +500,10 @@ test "verify_live_plan rejects undone plane zones and absent group nets" {
   "revision": 1,
   "groups": [{"id": "g_gone", "nets": ["REMOVED_NET"]}],
   "corridors": [{"id": "c_gone", "group": "g_gone", "layer": "F.Cu", "path": [[2, 2], [18, 2]], "status": "routed"}],
-  "planes": [{"id": "pl_gnd", "net": "GND", "layer": "B.Cu", "status": "routed", "outline": [[[1,1],[19,1],[19,19],[1,19]]]}]
+  "planes": [
+    {"id": "pl_gnd", "net": "GND", "layer": "B.Cu", "status": "routed", "outline": [[[1,1],[9,1],[9,19],[1,19]]]},
+    {"id": "pl_gnd_b", "net": "GND", "layer": "B.Cu", "status": "routed", "outline": [[[11,1],[19,1],[19,19],[11,19]]]}
+  ]
 }"#
         std.sys.Fs.write("/p/b.kicad_pcb", std.bytes.of_str(pcb))?
         std.sys.Fs.write("/p/b.kicad_pro", std.bytes.of_str("{}"))?
@@ -479,22 +516,22 @@ test "verify_live_plan rejects undone plane zones and absent group nets" {
         let _ = run_v1(mut s, Call { kind: "kiapi.common.commands.OpenDocument", client: "agent:test", actor: "agent:test", arrived: 1, now: 1 }, open_body.view_of())
         assert s.docs.len() == 1
 
-        // 1. Without a GND zone on B.Cu and with REMOVED_NET absent, neither pl_gnd nor c_gone verifies and g_gone.ok == false.
+        // 1. Without a GND zone on B.Cu and with REMOVED_NET absent, neither plane nor c_gone verifies and g_gone.ok == false.
         let rep = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 2, now: 2 })
         assert rep.words == "" && rep.code == OK
         assert every(rep.body.view_of(), 1).is_empty()
         let rjson = std.json.Value.parse(text(rep.body.view_of(), 2))?
         assert json_at(json_at(rjson, "g_gone"), "ok").as_bool() == .Some(false)
 
-        // 2. Add a real GND zone on B.Cu: now pl_gnd verifies, while g_gone still stays ok=false.
-        let pcb_with_zone = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+        // 2. Add ONE renamed GND zone matching pl_gnd's outline only: pl_gnd verifies, pl_gnd_b stays unverified.
+        let pcb_one_zone = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
   (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
-  (net 0 "") (net 1 "GND")
+  (net 0 "") (net 1 "GND") (net 2 "+3V3")
   (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
-  (zone (net 1) (net_name "GND") (layer "B.Cu") (uuid "00000001-0000-4000-8000-000000000077")
-    (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19))))
+  (zone (net 1) (net_name "GND") (layer "B.Cu") (name "renamed_left") (uuid "00000001-0000-4000-8000-000000000077")
+    (polygon (pts (xy 1 1) (xy 9 1) (xy 9 19) (xy 1 19))))
 )"#
-        assert replace_board_text(mut s.docs[0], pcb_with_zone).is_none()
+        assert replace_board_text(mut s.docs[0], pcb_one_zone).is_none()
         let rep2 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 3, now: 3 })
         assert rep2.code == OK
         let vids = every(rep2.body.view_of(), 1)
@@ -502,10 +539,39 @@ test "verify_live_plan rejects undone plane zones and absent group nets" {
         let rjson2 = std.json.Value.parse(text(rep2.body.view_of(), 2))?
         assert json_at(json_at(rjson2, "g_gone"), "ok").as_bool() == .Some(false)
 
-        // 3. Remove the zone again (simulating Undo pour): pl_gnd is demoted out of verified.
-        assert replace_board_text(mut s.docs[0], pcb).is_none()
+        // 3. Named plan:pl_gnd_b with wrong net or wrong layer does NOT verify pl_gnd_b.
+        let pcb_wrong_net_layer = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND") (net 2 "+3V3")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
+  (zone (net 2) (net_name "+3V3") (layer "B.Cu") (name "plan:pl_gnd_b") (uuid "00000001-0000-4000-8000-000000000078")
+    (polygon (pts (xy 11 1) (xy 19 1) (xy 19 19) (xy 11 19))))
+  (zone (net 1) (net_name "GND") (layer "F.Cu") (name "plan:pl_gnd_b") (uuid "00000001-0000-4000-8000-000000000079")
+    (polygon (pts (xy 11 1) (xy 19 1) (xy 19 19) (xy 11 19))))
+)"#
+        assert replace_board_text(mut s.docs[0], pcb_wrong_net_layer).is_none()
         let rep3 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 4, now: 4 })
         assert rep3.code == OK
         assert every(rep3.body.view_of(), 1).is_empty()
+
+        // 4. Reshaped zone named plan:pl_gnd_b on GND + B.Cu verifies pl_gnd_b only.
+        let pcb_named_reshaped = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND") (net 2 "+3V3")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "00000001-0000-4000-8000-000000000099"))
+  (zone (net 1) (net_name "GND") (layer "B.Cu") (name "plan:pl_gnd_b") (uuid "00000001-0000-4000-8000-000000000080")
+    (polygon (pts (xy 12 2) (xy 18 2) (xy 18 18) (xy 12 18))))
+)"#
+        assert replace_board_text(mut s.docs[0], pcb_named_reshaped).is_none()
+        let rep4 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 5, now: 5 })
+        assert rep4.code == OK
+        let vids4 = every(rep4.body.view_of(), 1)
+        assert vids4.len() == 1 && (std.bytes.to_str(rep4.body.view_of()[vids4[0].from..vids4[0].to]) ?? "") == "pl_gnd_b"
+
+        // 5. Remove the zone again (simulating Undo pour): pl_gnd_b is demoted out of verified.
+        assert replace_board_text(mut s.docs[0], pcb).is_none()
+        let rep5 = verify_live_plan(s.docs[0], Call { kind: "kiapi.backplane.plan.VerifyPlan", client: "agent:test", actor: "agent:test", arrived: 6, now: 6 })
+        assert rep5.code == OK
+        assert every(rep5.body.view_of(), 1).is_empty()
     }
 }
