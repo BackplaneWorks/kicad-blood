@@ -85,24 +85,23 @@ priv fn sch_deg(udeg: i64) -> str {
     kicad_scene.millimetres(udeg)
 }
 
-priv fn put_sch_text(mut o: std.bytes.Bytes, num: u64, value: str, x: i64, y: i64, deg: f64) {
+priv fn put_sch_text(mut o: std.bytes.Bytes, num: u64, value: str, x: i64, y: i64, deg: f64, style: [u8]) {
     let tm = std.bytes.Bytes.new()
     put_pos(mut tm, 2, Pos { x, y })
-    if deg != 0.0 {
+    if deg != 0.0 || !style.is_empty() {
         let am = std.bytes.Bytes.new()
-        let ang = std.bytes.Bytes.new()
-        put_double(mut ang, 1, deg)
-        put_message(mut am, 4, ang)
+        am.push_bytes(style)
+        if deg != 0.0 { put_angle(mut am, 4, deg) }
         put_message(mut tm, 3, am)
     }
     put_text(mut tm, 5, value)
     put_message(mut o, num, tm)
 }
 
-priv fn put_sch_field(mut o: std.bytes.Bytes, num: u64, name: str, value: str, x: i64, y: i64, deg: f64, visible: bool) {
+priv fn put_sch_field(mut o: std.bytes.Bytes, num: u64, name: str, value: str, x: i64, y: i64, deg: f64, visible: bool, style: [u8]) {
     let fm = std.bytes.Bytes.new()
     put_text(mut fm, 2, name)
-    put_sch_text(mut fm, 3, value, x, y, deg)
+    put_sch_text(mut fm, 3, value, x, y, deg, style)
     put_bool(mut fm, 4, visible)
     put_message(mut o, num, fm)
 }
@@ -426,10 +425,10 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
             j = nodes[j].after
         }
         if kind == KOT_SCH_TEXT {
-            put_sch_text(mut o, 2, txt, x, y, ang.to_f64())
+            put_sch_text(mut o, 2, txt, x, y, ang.to_f64(), [])
         } else {
             put_pos(mut o, 2, Pos { x, y })
-            put_sch_text(mut o, 3, txt, x, y, ang.to_f64())
+            put_sch_text(mut o, 3, txt, x, y, ang.to_f64(), [])
             put_uint(mut o, 4, angle_to_spin(ang))
             if kind != KOT_SCH_LABEL && shape > 0 { put_uint(mut o, 5, shape) }
         }
@@ -448,6 +447,8 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
             else if h == "size" && j + 3 < nodes[j].after {
                 sx = kicad_scene.nano(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
                 sy = kicad_scene.nano(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
+            } else if h == "pin" && j + 3 < nodes[j].after {
+                put_sheet_pin(mut o, item_text, nodes, j)
             } else if h == "property" && j + 3 < nodes[j].after {
                 let k = kicad_scene.unquote(item_text[nodes[j + 2].start..nodes[j + 2].end].clone())
                 let v = kicad_scene.unquote(item_text[nodes[j + 3].start..nodes[j + 3].end].clone())
@@ -457,15 +458,22 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                     if head(item_text, nodes, pk) == "at" { let p = read_at_node(item_text, nodes, pk); px = p.0; py = p.1; pa = p.2 }
                     pk = nodes[pk].after
                 }
+                let style = field_font(item_text, nodes, j)
                 let vis = !prop_hidden(item_text, nodes, j)
-                if k == "Sheetname" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis) }
-                else if k == "Sheetfile" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis) }
-                else { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis) }
+                if k == "Sheetname" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else if k == "Sheetfile" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
             }
             j = nodes[j].after
         }
         put_pos(mut o, 2, Pos { x, y })
         put_pos(mut o, 3, Pos { x: sx, y: sy })
+        let entry = symbol_use(item_text, nodes, use_path(sheet_id))
+        if entry.path != 0 { put_text(mut o, 16, shape_field(item_text, nodes, entry.path, "page")) }
+        put_bool(mut o, 11, shape_field(item_text, nodes, 0, "exclude_from_sim") == "yes")
+        put_bool(mut o, 12, shape_field(item_text, nodes, 0, "in_bom") == "no")
+        put_bool(mut o, 13, shape_field(item_text, nodes, 0, "on_board") == "no")
+        put_bool(mut o, 14, shape_field(item_text, nodes, 0, "dnp") == "yes")
         return .Some((sch_type_name(kind), move o))
     }
 
@@ -539,14 +547,15 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                     if head(item_text, nodes, pk) == "at" { let p = read_at_node(item_text, nodes, pk); px = p.0; py = p.1; pa = p.2 }
                     pk = nodes[pk].after
                 }
+                let style = field_font(item_text, nodes, j)
                 let vis = !prop_hidden(item_text, nodes, j)
                 if k == "Reference" && !own_reference.is_empty() { v = own_reference.clone() }
-                if k == "Reference" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis) }
-                else if k == "Value" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis) }
-                else if k == "Footprint" { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis) }
-                else if k == "Datasheet" { put_sch_field(mut o, 10, k, v, px, py, pa.to_f64(), vis) }
-                else if k == "Description" { put_sch_field(mut o, 11, k, v, px, py, pa.to_f64(), vis) }
-                else { put_sch_field(mut o, 19, k, v, px, py, pa.to_f64(), vis) }
+                if k == "Reference" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else if k == "Value" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else if k == "Footprint" { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else if k == "Datasheet" { put_sch_field(mut o, 10, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else if k == "Description" { put_sch_field(mut o, 11, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                else { put_sch_field(mut o, 19, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
             }
             j = nodes[j].after
         }
@@ -723,6 +732,66 @@ priv fn upsert_yes_no(src: str, tag: str, yes: bool) -> str {
     src.clone()
 }
 
+/// File sizes are (height width), whereas the API uses (x y).
+priv fn field_font(src: str, nodes: [kicad_sexpr.Node], prop: u64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    let .Some(e) = kicad_sexpr.child(src, nodes, prop, "effects") else { return move a }
+    let .Some(f) = kicad_sexpr.child(src, nodes, e, "font") else { return move a }
+    put_bool(mut a, 7, shape_field(src, nodes, f, "italic") == "yes")
+    put_bool(mut a, 8, shape_field(src, nodes, f, "bold") == "yes")
+    if kicad_sexpr.child(src, nodes, f, "size") is .Some(s) {
+        let v = read_at_node(src, nodes, s)
+        put_pos(mut a, 14, Pos { x: v.1, y: v.0 })
+    }
+    move a
+}
+
+priv fn apply_field(src: str, name: str, fb: [u8]) -> Result<str, str> {
+    let t = part(fb, 3)
+    let a = part(t, 3)
+    // References belong to a specific use of a shared sheet (set_symbol_use).
+    let out = if name == "Reference" || !has(t, 5) && !a.is_empty() { src.clone() } else { upsert_sch_property(src, name, text(t, 5)) }
+    if a.is_empty() { return .Ok(move out) }
+    if !only(a, [4, 7, 8, 14]) { return .Err("unsupported text attributes for field $name") }
+    let size = part(a, 14)
+    let width = int(size, 1)
+    let height = int(size, 2)
+    if has(a, 14) && (width <= 0 || height <= 0) { return .Err("invalid size for field $name") }
+    let nodes = kicad_sexpr.parse(out) catch { _ => return .Err("cannot parse field $name") }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(out, nodes, j) == "property" && use_value(out, nodes, j) == name {
+            if has(a, 4) {
+                let .Some(at) = kicad_sexpr.child(out, nodes, j, "at") else { return .Err("missing position for field $name") }
+                if double(part(a, 4), 1) != read_at_node(out, nodes, at).2.to_f64() {
+                    return .Err("unsupported angle change for field $name")
+                }
+            }
+            let old = field_font(out, nodes, j)
+            let prop = kicad_sexpr.build(out, nodes, j)
+            let effects = prop.find("effects") ?? kicad_sexpr.atoms("effects", [])
+            let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
+            let changed = false
+            if has(a, 14) && (int(part(old.view_of(), 14), 1) != width || int(part(old.view_of(), 14), 2) != height) {
+                font = net_set(font, "size", kicad_sexpr.atoms("size", [sch_mm(height), sch_mm(width)]))
+                changed = true
+            }
+            for num in 7..9 {
+                if (has(a, num) || has(a, 14)) && uint(a, num) != uint(old.view_of(), num) {
+                    let key = if num == 7 { "italic" } else { "bold" }
+                    font = net_set(font, key, kicad_sexpr.atoms(key, [if uint(a, num) != 0 { "yes" } else { "no" }]))
+                    changed = true
+                }
+            }
+            if !changed { return .Ok(move out) }
+            let updated = net_set(prop, "effects", net_set(effects, "font", move font)).without(["render_cache"])
+            return .Ok("${out[0..nodes[j].start]}${updated.pretty_at(2).trim()}${out[nodes[j].end..out.len()]}")
+        }
+        j = nodes[j].after
+    }
+    .Err("cannot find field $name")
+}
+
 priv fn field_text_value(fb: [u8]) -> str { text(part(fb, 3), 5) }
 
 /// Losslessly apply a `kiapi.schematic.types.*` protobuf message onto an existing schematic item S-expr.
@@ -779,8 +848,8 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
     if kind == KOT_SCH_SHEET {
         let pb = part(proto_bytes, 2)
         if pb.len() > 0 { out = replace_child_at(out, int(pb, 1), int(pb, 2), false, 0) }
-        if has(proto_bytes, 7) { out = upsert_sch_property(out, "Sheetname", field_text_value(part(proto_bytes, 7))) }
-        if has(proto_bytes, 8) { out = upsert_sch_property(out, "Sheetfile", field_text_value(part(proto_bytes, 8))) }
+        if has(proto_bytes, 7) { out = apply_field(out, "Sheetname", part(proto_bytes, 7))? }
+        if has(proto_bytes, 8) { out = apply_field(out, "Sheetfile", part(proto_bytes, 8))? }
         return .Ok(out)
     }
 
@@ -794,14 +863,15 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
         let unit = if has(proto_bytes, 13) { int(part(proto_bytes, 13), 1) } else { 0 }
         let reference = field_text_value(part(proto_bytes, 7))
         if unit > 0 || !reference.is_empty() { out = set_symbol_use(out, sheet_id, project, reference, unit) }
-        if has(proto_bytes, 8) { out = upsert_sch_property(out, "Value", field_text_value(part(proto_bytes, 8))) }
-        if has(proto_bytes, 9) { out = upsert_sch_property(out, "Footprint", field_text_value(part(proto_bytes, 9))) }
-        if has(proto_bytes, 10) { out = upsert_sch_property(out, "Datasheet", field_text_value(part(proto_bytes, 10))) }
-        if has(proto_bytes, 11) { out = upsert_sch_property(out, "Description", field_text_value(part(proto_bytes, 11))) }
+        if has(proto_bytes, 7) { out = apply_field(out, "Reference", part(proto_bytes, 7))? }
+        if has(proto_bytes, 8) { out = apply_field(out, "Value", part(proto_bytes, 8))? }
+        if has(proto_bytes, 9) { out = apply_field(out, "Footprint", part(proto_bytes, 9))? }
+        if has(proto_bytes, 10) { out = apply_field(out, "Datasheet", part(proto_bytes, 10))? }
+        if has(proto_bytes, 11) { out = apply_field(out, "Description", part(proto_bytes, 11))? }
         for f in every(proto_bytes, 19) {
             let fb = proto_bytes[f.from..f.to]
             let fn_name = text(fb, 2)
-            if !fn_name.is_empty() { out = upsert_sch_property(out, fn_name, field_text_value(fb)) }
+            if !fn_name.is_empty() { out = apply_field(out, fn_name, fb)? }
         }
         let ab = part(proto_bytes, 12)
         if ab.len() > 0 {
@@ -816,12 +886,102 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
     .Err("unsupported schematic item type: $url")
 }
 
+priv fn put_sheet_pin(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], j: u64) {
+    let .Some(at) = kicad_sexpr.child(src, nodes, j, "at") else { return }
+    let (x, y, angle) = read_at_node(src, nodes, at)
+    let pin = std.bytes.Bytes.new()
+    put_id(mut pin, 1, shape_field(src, nodes, j, "uuid"))
+    put_pos(mut pin, 2, Pos { x, y })
+    let style = field_font(src, nodes, j)
+    put_sch_text(mut pin, 3, use_value(src, nodes, j), x, y, 0.0, style.view_of())
+    put_uint(mut pin, 4, angle_to_spin(if angle == 90 || angle == 270 { 360 - angle } else { angle }))
+    put_uint(mut pin, 5, shape_to_enum(atom(src, nodes, j + 3)))
+    put_uint(mut pin, 6, match angle { 180 => 1, 0 => 2, 90 => 3, _ => 4 })
+    put_message(mut out, 10, pin)
+}
+
+priv fn sheet_font(t: [u8], name: str) -> Result<str, str> {
+    let a = part(t, 3)
+    if !only(a, [2, 3, 14]) { return .Err("unsupported text attributes for sheet field $name") }
+    let size = part(a, 14)
+    if !has(a, 14) { return .Ok("(font (size 1.27 1.27))") }
+    if int(size, 1) <= 0 || int(size, 2) <= 0 { return .Err("invalid size for sheet field $name") }
+    .Ok("(font (size ${sch_mm(int(size, 2))} ${sch_mm(int(size, 1))}))")
+}
+
+priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Vec<str>) -> Result<str, str> {
+    let p = part(b, 2)
+    let size = part(b, 3)
+    let x = int(p, 1)
+    let y = int(p, 2)
+    let w = int(size, 1)
+    let h = int(size, 2)
+    if w <= 0 || h <= 0 { return .Err("invalid SheetSymbol size") }
+    if has(b, 4) { return .Err("unsupported SheetSymbol border_stroke") }
+    if has(b, 5) { return .Err("unsupported SheetSymbol fill") }
+    if uint(b, 6) == 2 { return .Err("unsupported SheetSymbol locked") }
+    if has(b, 18) { return .Err("unsupported SheetSymbol custom_properties") }
+    let out = "(sheet (at ${sch_mm(x)} ${sch_mm(y)}) (size ${sch_mm(w)} ${sch_mm(h)})"
+    if uint(b, 17) != 0 { out.push(" (fields_autoplaced yes)") }
+    out.push(" (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid ${sch_quote(id)})")
+    for num in 7..10 {
+        if num < 9 && !has(b, num) { return .Err("SheetSymbol needs Sheetname and Sheetfile") }
+        for f in every(b, num) {
+            let field = b[f.from..f.to]
+            let key = match num { 7 => "Sheetname", 8 => "Sheetfile", _ => text(field, 2) }
+            let t = part(field, 3)
+            let value = text(t, 5)
+            if key.is_empty() || num < 9 && value.trim().is_empty() { return .Err("empty sheet field $key") }
+            if num == 7 && value.contains("/") { return .Err("invalid Sheetname") }
+            let pos = part(t, 2)
+            let px = if has(t, 2) { int(pos, 1) } else { x }
+            let py = if has(t, 2) { int(pos, 2) } else if num == 7 { y - 711600 } else { y + h + 584600 }
+            let font = sheet_font(t, key)?
+            let a = part(t, 3)
+            let ha = match uint(a, 2) { 3 => " right", 2 => "", _ => " left" }
+            let va = match uint(a, 3) { 3 => " bottom", 2 => "", 1 => " top", _ => if num == 7 { " bottom" } else { " top" } }
+            let just = if ha.is_empty() && va.is_empty() { "" } else { " (justify$ha$va)" }
+            let hide = if uint(field, 4) == 0 { " (hide yes)" } else { "" }
+            out.push(" (property ${sch_quote(key)} ${sch_quote(value)} (at ${sch_mm(px)} ${sch_mm(py)} 0) (effects $font$just$hide))")
+        }
+    }
+    let names: Set<str> = Set.new()
+    for f in every(b, 10) {
+        let pin = b[f.from..f.to]
+        let pos = part(pin, 2)
+        let t = part(pin, 3)
+        let name = text(t, 5)
+        if name.is_empty() || !names.insert(name.clone()) { return .Err("empty or duplicate sheet pin $name") }
+        let angle: i64 = match uint(pin, 6) { 1 => 180, 2 => 0, 3 => 90, 4 => 270, _ => return .Err("invalid side for sheet pin $name") }
+        let shape = uint(pin, 5)
+        if shape < 1 || shape > 5 { return .Err("invalid shape for sheet pin $name") }
+        let pin_id = text(part(pin, 1), 1)
+        if pin_id.is_empty() { pin_id = endpoint_uuid("sheet-pin/$id/$name") }
+        if !kicad_doc.valid_uuid(pin_id) { return .Err("invalid uuid for sheet pin $name") }
+        let font = sheet_font(t, name)?
+        out.push(" (pin ${sch_quote(name)} ${enum_to_shape(shape)} (at ${sch_mm(int(pos, 1))} ${sch_mm(int(pos, 2))} $angle) (uuid ${sch_quote(pin_id)}) (effects $font))")
+    }
+    let page = text(b, 16)
+    let here = use_path(sheet_id)
+    if !here.is_empty() {
+        out.push(" (instances (project ${sch_quote(project)} (path ${sch_quote(here)} (page ${sch_quote(page)}))")
+        for u in uses { if u != here { out.push(" (path ${sch_quote(u)} (page \"\"))") } }
+        out.push("))")
+    }
+    out.push(")")
+    out = upsert_yes_no(out, "exclude_from_sim", uint(b, 11) != 0)
+    out = upsert_yes_no(out, "in_bom", uint(b, 12) == 0)
+    out = upsert_yes_no(out, "on_board", uint(b, 13) == 0)
+    .Ok(upsert_yes_no(out, "dnp", uint(b, 14) != 0))
+}
+
 /// Create a new schematic item S-expression from a `kiapi.schematic.types.*` protobuf message.
 /// `uses` are the UUID paths of every use of the sheet. A new symbol takes the
 /// sent reference on `sheet_id` and an unannotated one on the others.
 pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str, sheet_id: str, project: str, uses: Vec<str>) -> Result<str, str> {
     let kind = sch_type_kind(url)
     if kind == 0 { return .Err("unsupported schematic item type: $url") }
+    if kind == KOT_SCH_SHEET { return new_sheet_symbol(proto_bytes, new_id, sheet_id, project, uses) }
     if kind == KOT_SCH_JUNCTION {
         let pb = part(proto_bytes, 2)
         let d = if has(proto_bytes, 3) { int(part(proto_bytes, 3), 1) } else { 0 }
