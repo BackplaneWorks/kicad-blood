@@ -103,3 +103,50 @@ fn both_kinds_of_footprint_files_are_drawn() {
         assert!(!a.drawn.as_ref().unwrap().1.items().is_empty());
     }
 }
+
+#[test]
+fn link_files_stage_all_units_together_and_reject_conflicts() {
+    let mut a = Assign::new(&[], vec![], vec![], pairs("'1k' 'R:Default'"));
+    let symbol = || Symbol {
+        target: None, file: "part.kicad_sch".into(), uuid: String::new(), values: HashMap::new(),
+    };
+    a.symbols = vec![symbol(), symbol()];
+    let item = |r: &str| Item {
+        reference: r.into(), value: "1k".into(), symbols: vec![0, 1], filters: vec![], pins: 2,
+    };
+    a.items = vec![item("R1"), item("R11")];
+    a.have(vec![print("R:Other", 2), print("R:Default", 2)]);
+    a.automatic(Some(&pairs("'1k' 'R:Other'"))).unwrap();
+    assert_eq!(a.of(0), "R:Other");
+    let exported = a.export_links().unwrap();
+    assert_eq!(cmp_links(&exported).unwrap()["R11"], "R:Other");
+    let clear = "BeginCmp\r\nTimeStamp = x\r\nReference = R11;\r\nIdModule  = ;\r\nEndCmp\r\n";
+    a.import_links(clear).unwrap();
+    assert!(a.to.is_empty());
+    a.automatic(None).unwrap();
+    assert_eq!(a.of(0), "R:Default");
+    let old = a.to.clone();
+    assert!(a.import_links(&exported.replacen("R:Other", "R:X", 1)).is_err());
+    assert!(a.import_links("BeginCmp\nReference = R1;\nEndCmp").is_err());
+    assert!(a.import_links("BeginCmp\nReference = R1;\nIdModule = R:X;").is_err());
+    assert_eq!(a.to, old);
+    let steps = a.past.len();
+    a.import_links(&exported).unwrap();
+    assert_eq!(a.past.len(), steps + 1);
+    assert_eq!(a.past.last(), Some(&old));
+    assert_eq!(a.to[&0], "R:Other");
+    assert_eq!(a.to[&1], "R:Other");
+}
+
+#[test]
+fn link_export_only_overwrites_the_exact_chosen_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = dir.path().join("links");
+    let cmp = name.with_extension("cmp");
+    save_links(name.clone(), "first").unwrap();
+    assert!(save_links(name, "second").is_err());
+    assert_eq!(std::fs::read_to_string(&cmp).unwrap(), "first");
+    save_links(cmp.clone(), "confirmed").unwrap();
+    assert_eq!(std::fs::read_to_string(&cmp).unwrap(), "confirmed");
+    assert!(save_links(cmp.with_extension("txt"), "wrong type").is_err());
+}

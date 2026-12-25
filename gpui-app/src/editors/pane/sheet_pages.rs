@@ -72,8 +72,8 @@ impl KicadBloodPane {
             return Ok(());
         }
         let (uuid, name) = (node.sheet_uuid.clone(), node.name.clone());
-        if instance == "/" {
-            self.on_sheets(&[tree.root_file.clone()], |_, doc| {
+        if node.depth == 0 {
+            self.on_sheets(&[node.file.clone()], |_, doc| {
                 let root = sexpr::parse(&doc.text()?).map_err(|e| e.to_string())?;
                 doc.put_sections("Sheet page number", &[top_page(&root, page)])
             })?;
@@ -115,18 +115,31 @@ impl KicadBloodPane {
         }
         Ok(())
     }
-    /// Reads the tree again when a sheet in the open file came, went or changed.
+    /// Reads the tree again when a sheet in the open file came, went or changed, and keeps
+    /// in-memory symbol/wire counts current for all open schematics before save.
     pub(super) fn follow_sheets(&mut self) {
         let Some(sheet) = self.sheets.get(&EditorMode::Schematic) else { return };
         let now = Some((sheet.doc.path().to_owned(), sheet.doc.sheets_mark()));
-        if self.seen_sheets == now {
-            return;
+        if self.seen_sheets != now {
+            let edited = self.seen_sheets.as_ref().map(|s| &s.0) == now.as_ref().map(|s| &s.0);
+            self.seen_sheets = now;
+            if edited {
+                let read = self.reread_tree();
+                self.say(read);
+            }
         }
-        let edited = self.seen_sheets.as_ref().map(|s| &s.0) == now.as_ref().map(|s| &s.0);
-        self.seen_sheets = now;
-        if edited {
-            let read = self.reread_tree();
-            self.say(read);
+        let counts: Vec<(PathBuf, usize, usize)> = self
+            .open_schematics()
+            .into_iter()
+            .map(|s| {
+                let (symbols, wires) = s.doc.symbol_and_wire_counts();
+                (s.doc.path().to_owned(), symbols, wires)
+            })
+            .collect();
+        if let Some(tree) = self.hierarchy.tree.as_mut() {
+            for (path, symbols, wires) in counts {
+                tree.update_counts(&path, symbols, wires);
+            }
         }
     }
 }
@@ -307,4 +320,21 @@ fn cross_sheet_live_fields() {
     check(&mut root, &mut parked, "Other=47k");
     parked.get_mut(&path).unwrap().doc.undo().unwrap();
     check(&mut root, &mut parked, "Other=R");
+}
+
+#[core::prelude::v1::test]
+#[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch"]
+fn separate_project_roots_resolve_cross_sheet_fields() {
+    let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
+    let tree = HierarchyTree::from_root(Path::new(&file)).unwrap();
+    let key = "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5/721e2e69-2870-4f3f-9d5a-3b28fa2c5f6b/6dcb05a7-9e4a-4970-ba31-6b35737319d7:REFERENCE";
+    let keys = [key.to_owned(), "C1:VALUE".to_owned()].into_iter().collect();
+    let mut values = HashMap::new();
+    for file in tree.unique_files() {
+        let copies: Vec<_> = tree.find_by_file(&file).into_iter().map(|n| tree.kicad_instance_path(n)).collect();
+        let root = sexpr::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        collect_fields(&root, "issue23403", &copies, &keys, &mut values);
+    }
+    assert_eq!(values[key], "C1");
+    assert_eq!(values["C1:VALUE"], "C_Small_US");
 }

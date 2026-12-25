@@ -431,6 +431,73 @@ fn copied_parts_count_on_from_their_own_number() {
     assert_eq!(run(&["R1", "#PWR01"], Numbers { taken: taken(), copies: two(), shared: true, ..Default::default() }), [["R3", "R3", "R3"], ["#PWR03", "#PWR02", "#PWR03"]]);
 }
 
+#[test]
+fn single_unit_paste_fills_incomplete_multi_unit_part() {
+    let make = |r: &str, lib: &str, val: &str, unit: u32| {
+        sexpr::parse(&format!(
+            r#"(symbol (lib_id "{lib}") (unit {unit}) (property "Reference" "{r}") (property "Value" "{val}"))"#
+        )).unwrap()
+    };
+    let one = || vec![("/a".to_string(), 0)];
+    // U1 has LM358 unit 1 placed; pasting unit 2 fills U1 instead of allocating U2.
+    let mut s = vec![make("U1", "Amp:LM358", "LM358", 2)];
+    let nums = Numbers {
+        taken: vec!["U1".into()],
+        parts: vec![("U1".into(), "Amp:LM358".into(), "LM358".into(), 1)],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("U1"));
+
+    // U1 has LM358 unit 1 and U2 has LM358 unit 2; pasting unit 1 skips U1 and fills U2.
+    let mut s = vec![make("U1", "Amp:LM358", "LM358", 1)];
+    let nums = Numbers {
+        taken: vec!["U1".into(), "U2".into()],
+        parts: vec![
+            ("U1".into(), "Amp:LM358".into(), "LM358".into(), 1),
+            ("U2".into(), "Amp:LM358".into(), "LM358".into(), 2),
+        ],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("U2"));
+
+    // Different lib_id or value does not share U1 -> allocates U2.
+    let mut s = vec![make("U1", "Amp:LM358", "LM358", 2)];
+    let nums = Numbers {
+        taken: vec!["U1".into()],
+        parts: vec![("U1".into(), "Amp:TL072".into(), "TL072".into(), 1)],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("U2"));
+
+    // Single-unit resistor R1 (unit 1) already exists -> pasting R1 (unit 1) allocates R2.
+    let mut s = vec![make("R1", "Device:R", "10k", 1)];
+    let nums = Numbers {
+        taken: vec!["R1".into()],
+        parts: vec![("R1".into(), "Device:R".into(), "10k".into(), 1)],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("R2"));
+
+    // Newly placed U? unit 1 fills an existing incomplete U1 that only has unit 2 placed.
+    let mut s = vec![make("U?", "Amp:LM358", "LM358", 1)];
+    let nums = Numbers {
+        taken: vec!["U1".into()],
+        parts: vec![("U1".into(), "Amp:LM358".into(), "LM358".into(), 2)],
+        copies: one(),
+        ..Default::default()
+    };
+    number(&mut s.iter_mut().collect::<Vec<_>>(), "p", Some("/a"), &nums);
+    assert_eq!(reference_of(&s[0]).as_deref(), Some("U1"));
+}
+
 /// Boards of KiCad 7 and older name their items otherwise.
 #[test]
 fn items_of_older_boards_are_known_by_their_older_names() {

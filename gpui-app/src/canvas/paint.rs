@@ -202,11 +202,18 @@ pub(super) struct Cache {
     failed: bool,
 }
 
-/// Vertices sent ahead in one frame, 32 MB: half of what the renderer sends in one.
+/// Vertices sent ahead in one frame, 32 MB: half of what the renderer sends in one. The Mac's GPU reads them where they
+/// are written, without a copy pass, and takes 64 MB in the same time.
 /// (Few in the tests, whose pictures are small.)
-const AHEAD: usize = if cfg!(test) { 1 << 13 } else { 1 << 21 };
+const AHEAD: usize = if cfg!(test) {
+    1 << 13
+} else if cfg!(target_os = "macos") {
+    1 << 22
+} else {
+    1 << 21
+};
 /// Vertices that go with the frame that shows them, as the renderer keeps that many at once: most pictures whole.
-const AT_ONCE: usize = if cfg!(test) { AHEAD } else { 2 * AHEAD };
+const AT_ONCE: usize = if cfg!(test) { AHEAD } else { 1 << 22 };
 
 impl Cache {
     fn matches(&self, scene: &Scene) -> bool {

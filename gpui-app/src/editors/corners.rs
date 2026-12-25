@@ -11,6 +11,8 @@ use std::f64::consts::TAU;
 pub enum Figure {
     Line(XY, XY),
     Rect(XY, XY),
+    /// A rectangle with a centre handle and an optional corner radius (0 when sharp).
+    RoundedRect(XY, XY, f64),
     /// The centre, and a point on it.
     Circle(XY, XY),
     /// Start, a point on the way, end.
@@ -22,6 +24,159 @@ pub enum Figure {
     /// Closed outlines: the first is the shape or the zone, the others its holes.
     Poly(Vec<Vec<XY>>),
     Dimension(Box<Dimension>),
+    /// A reference image resized uniformly around its opposite corner or moved by its centre.
+    Picture(Box<PictureBox>),
+    /// A table resized by dragging its column and row divider handles.
+    Table(Box<TableBox>),
+}
+
+/// A table's top-left origin, rotation in degrees, column widths and row heights in mm.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableBox {
+    pub origin: XY,
+    pub angle: f64,
+    pub widths: Vec<f64>,
+    pub heights: Vec<f64>,
+}
+impl TableBox {
+    fn to_world(&self, local: XY) -> XY {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        exact([
+            self.origin[0] + c * local[0] + s * local[1],
+            self.origin[1] + c * local[1] - s * local[0],
+        ])
+    }
+    fn to_local(&self, world: XY) -> XY {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        let [dx, dy] = sub(world, self.origin);
+        [c * dx - s * dy, s * dx + c * dy]
+    }
+    fn grips(&self) -> Vec<(Grip, XY)> {
+        let mut out = Vec::with_capacity(self.widths.len() + self.heights.len());
+        let mut x = 0.;
+        for (c, &w) in self.widths.iter().enumerate() {
+            x += w;
+            out.push((Grip::Point(c), self.to_world([x, 0.])));
+        }
+        let cols = self.widths.len();
+        let mut y = 0.;
+        for (r, &h) in self.heights.iter().enumerate() {
+            y += h;
+            out.push((Grip::Point(cols + r), self.to_world([0., y])));
+        }
+        out
+    }
+    fn moved(&mut self, grip: Grip, to: XY) {
+        let Grip::Point(i) = grip else { return };
+        let [lx, ly] = self.to_local(to);
+        if i < self.widths.len() {
+            let before: f64 = self.widths[..i].iter().sum();
+            self.widths[i] = ((lx - before).max(0.5) * 1e6).round() / 1e6;
+        } else if let Some(r) = i.checked_sub(self.widths.len()).filter(|&r| r < self.heights.len()) {
+            let before: f64 = self.heights[..r].iter().sum();
+            self.heights[r] = ((ly - before).max(0.5) * 1e6).round() / 1e6;
+        }
+    }
+    fn lines(&self) -> Vec<Vec<XY>> {
+        let total_w: f64 = self.widths.iter().sum();
+        let total_h: f64 = self.heights.iter().sum();
+        let mut out = Vec::with_capacity(self.widths.len() + self.heights.len() + 2);
+        let mut x = 0.;
+        out.push(vec![self.to_world([0., 0.]), self.to_world([0., total_h])]);
+        for &w in &self.widths {
+            x += w;
+            out.push(vec![self.to_world([x, 0.]), self.to_world([x, total_h])]);
+        }
+        let mut y = 0.;
+        out.push(vec![self.to_world([0., 0.]), self.to_world([total_w, 0.])]);
+        for &h in &self.heights {
+            y += h;
+            out.push(vec![self.to_world([0., y]), self.to_world([total_w, y])]);
+        }
+        out
+    }
+    fn flat(&self) -> bool {
+        self.widths.is_empty()
+            || self.heights.is_empty()
+            || self.widths.iter().chain(&self.heights).any(|&v| v < 1e-3)
+    }
+}
+
+/// A reference image's centre, unscaled dimensions in mm, uniform scale and rotation in degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PictureBox {
+    pub center: XY,
+    pub base_mm: XY,
+    pub scale: f64,
+    pub angle: f64,
+}
+impl PictureBox {
+    pub fn corners(&self) -> [XY; 4] {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        let [hw, hh] = [self.base_mm[0] * self.scale / 2., self.base_mm[1] * self.scale / 2.];
+        [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[kx, ky]| {
+            let [x, y] = [kx * hw, ky * hh];
+            exact([self.center[0] + x * c + y * s, self.center[1] - x * s + y * c])
+        })
+    }
+    fn moved(&mut self, grip: Grip, to: XY) {
+        match grip {
+            Grip::Point(0) => self.center = exact(to),
+            Grip::Corner(_, i) => {
+                let c = self.corners();
+                let opp = c[(i + 2) % 4];
+                let diag = sub(c[i], opp);
+                let len2 = dot(diag, diag);
+                if len2 < 1e-12 {
+                    return;
+                }
+                let proj = dot(sub(to, opp), diag) / len2;
+                let max_base = self.base_mm[0].max(self.base_mm[1]).max(1e-6);
+                let min_base = self.base_mm[0].min(self.base_mm[1]).max(1e-6);
+                let lo = (1e-3 / min_base).max(1e-4);
+                let hi = (2000. / max_base).min(1e4);
+                let new_scale = ((self.scale * proj).clamp(lo, hi) * 1e6).round() / 1e6;
+                let ratio = new_scale / self.scale;
+                self.center = exact([
+                    opp[0] + (self.center[0] - opp[0]) * ratio,
+                    opp[1] + (self.center[1] - opp[1]) * ratio,
+                ]);
+                self.scale = new_scale;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clamp_radius(a: XY, b: XY, r: f64) -> f64 {
+    let max_r = (a[0] - b[0]).abs().min((a[1] - b[1]).abs()) / 2.;
+    (r.clamp(0., max_r) * 1e6).round() / 1e6
+}
+
+fn rounded_outline(a: XY, b: XY, r: f64) -> Vec<XY> {
+    let v = square(a, b);
+    let r = clamp_radius(a, b, r);
+    if r < 1e-6 {
+        return v.iter().chain(v.first()).copied().collect();
+    }
+    let (x0, y0, x1, y1) = (v[0][0], v[0][1], v[2][0], v[2][1]);
+    let arcs = [
+        ([x1 - r, y0 + r], -TAU / 4., 0.),
+        ([x1 - r, y1 - r], 0., TAU / 4.),
+        ([x0 + r, y1 - r], TAU / 4., TAU / 2.),
+        ([x0 + r, y0 + r], TAU / 2., 3. * TAU / 4.),
+    ];
+    let mut out = Vec::with_capacity(4 * 9 + 1);
+    for (c, from, to) in arcs {
+        for k in 0..=8 {
+            let t = from + (to - from) * (k as f64 / 8.);
+            out.push([c[0] + r * t.cos(), c[1] + r * t.sin()]);
+        }
+    }
+    if let Some(&first) = out.first() {
+        out.push(first);
+    }
+    out
 }
 
 /// An ellipse, or the part of one between two angles. All angles are in degrees.
@@ -193,6 +348,22 @@ impl Figure {
             Self::Curve(v) => point(v),
             Self::Dimension(d) => point(&d.grips()),
             Self::Rect(a, b) => ring(0, &square(*a, *b)),
+            Self::RoundedRect(a, b, r) => {
+                let v = square(*a, *b);
+                let mut all = ring(0, &v);
+                let center = exact([(v[0][0] + v[2][0]) / 2., (v[0][1] + v[2][1]) / 2.]);
+                let cr = clamp_radius(*a, *b, *r);
+                let inset = ((v[2][1] - v[0][1]) * 0.15).min(0.5);
+                all.push((Grip::Point(0), center));
+                all.push((Grip::Point(1), exact([v[1][0] - cr, v[0][1] + inset])));
+                all
+            }
+            Self::Picture(p) => {
+                let mut all: Vec<_> = p.corners().into_iter().enumerate().map(|(i, pt)| (Grip::Corner(0, i), pt)).collect();
+                all.push((Grip::Point(0), p.center));
+                all
+            }
+            Self::Table(t) => t.grips(),
             Self::Oval(o) => point(&[o.center, o.at(0.), o.at(90.)].into_iter().chain(o.ends().into_iter().flatten()).collect::<Vec<_>>()),
             Self::Path(v) => {
                 let mut all = ring(0, v);
@@ -202,13 +373,28 @@ impl Figure {
             Self::Poly(all) => all.iter().enumerate().flat_map(|(c, v)| ring(c, v)).collect(),
         }
     }
-    /// The grip nearest to `at` within `reach`. A corner comes before the side beside it.
+    /// The grip nearest to `at` within `reach`. A corner comes before a side beside it,
+    /// while point grips (centre, radius, table dividers) compete with both by distance.
     pub fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
-        let near = |side: bool| {
-            let all = self.grips().into_iter().filter(|g| matches!(g.0, Grip::Side(..)) == side).map(|g| (dist(g.1, at), g.0));
-            all.filter(|g| g.0 <= reach).min_by(|a, b| a.0.total_cmp(&b.0)).map(|g| g.1)
+        let grips = self.grips();
+        let best = |pred: fn(&Grip) -> bool| {
+            grips
+                .iter()
+                .filter(|(g, _)| pred(g))
+                .map(|&(g, p)| (dist(p, at), g))
+                .filter(|&(d, _)| d <= reach)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
         };
-        near(false).or_else(|| near(true))
+        let corner = best(|g| matches!(g, Grip::Corner(..)));
+        let point = best(|g| matches!(g, Grip::Point(..)));
+        let side = best(|g| matches!(g, Grip::Side(..)));
+        let base = corner.or(side);
+        match (point, base) {
+            (Some(p), Some(b)) => Some(if p.0 < b.0 { p.1 } else { b.1 }),
+            (Some(p), None) => Some(p.1),
+            (None, Some(b)) => Some(b.1),
+            (None, None) => None,
+        }
     }
 
     /// What it becomes with that grip at `to`.
@@ -247,6 +433,36 @@ impl Figure {
                 let v = square(v[0], v[2]);
                 (*a, *b) = (v[0], v[2]);
             }
+            (Self::RoundedRect(a, b, r), Grip::Corner(_, i)) => {
+                let across = square(*a, *b)[(i + 2) % 4];
+                let v = square(across, to);
+                (*a, *b) = (v[0], v[2]);
+                *r = clamp_radius(*a, *b, *r);
+            }
+            (Self::RoundedRect(a, b, r), Grip::Side(_, i)) => {
+                let mut v = square(*a, *b);
+                match i {
+                    0 => v[0][1] = to[1],
+                    1 => v[2][0] = to[0],
+                    2 => v[2][1] = to[1],
+                    _ => v[0][0] = to[0],
+                }
+                let v = square(v[0], v[2]);
+                (*a, *b) = (v[0], v[2]);
+                *r = clamp_radius(*a, *b, *r);
+            }
+            (Self::RoundedRect(a, b, _), Grip::Point(0)) => {
+                let c = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+                let d = sub(to, c);
+                *a = exact([a[0] + d[0], a[1] + d[1]]);
+                *b = exact([b[0] + d[0], b[1] + d[1]]);
+            }
+            (Self::RoundedRect(a, b, r), Grip::Point(1)) => {
+                let v = square(*a, *b);
+                *r = clamp_radius(*a, *b, v[2][0] - to[0]);
+            }
+            (Self::Picture(p), g) => p.moved(g, to),
+            (Self::Table(t), g) => t.moved(g, to),
             (Self::Oval(o), Grip::Point(i)) => o.moved(i, to),
             (Self::Path(v), Grip::Corner(_, i)) => v[i] = to,
             (Self::Path(v), Grip::Side(_, i)) => {
@@ -338,7 +554,9 @@ impl Figure {
         match self {
             Self::Line(a, b) | Self::Circle(a, b) => dist(*a, *b) < LEAST,
             Self::Dimension(d) => d.flat(),
-            Self::Rect(a, b) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
+            Self::Rect(a, b) | Self::RoundedRect(a, b, _) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
+            Self::Picture(p) => p.scale <= 0. || p.base_mm[0] * p.scale < 1e-3 || p.base_mm[1] * p.scale < 1e-3,
+            Self::Table(t) => t.flat(),
             Self::Arc(a, m, b) => circle(*a, *m, *b).is_none(),
             Self::Curve(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
             Self::Oval(o) => o.long < LEAST || o.short < LEAST,
@@ -355,6 +573,9 @@ impl Figure {
             Self::Line(a, b) => vec![vec![*a, *b]],
             Self::Dimension(d) => d.art().lines.iter().map(|l| l.to_vec()).collect(),
             Self::Rect(a, b) => vec![closed(&square(*a, *b))],
+            Self::RoundedRect(a, b, r) => vec![rounded_outline(*a, *b, *r)],
+            Self::Picture(p) => vec![closed(&p.corners())],
+            Self::Table(t) => t.lines(),
             Self::Circle(c, e) => bent(&|t| [c[0] + dist(*c, *e) * (t * TAU).cos(), c[1] + dist(*c, *e) * (t * TAU).sin()]),
             Self::Arc(a, m, b) => match circle(*a, *m, *b) {
                 Some((c, r, from, turn)) => bent(&|t| [c[0] + r * (from + turn * t).cos(), c[1] + r * (from + turn * t).sin()]),
@@ -505,5 +726,90 @@ mod tests {
         assert!(!hole(1.).crosses() && hole(8.).crosses());
         assert!(Figure::Line([1., 1.], [1., 1.]).flat() && !ell().flat());
         assert!(Figure::Arc([0., 0.], [1., 0.], [2., 0.]).flat());
+    }
+    #[test]
+    fn rounded_rect_has_centre_and_corner_radius_handles() {
+        let r = Figure::RoundedRect([0., 0.], [10., 6.], 1.);
+        let grips = r.grips();
+        assert_eq!(grips.len(), 10); // 4 corners + 4 sides + centre + radius
+        assert_eq!(grips[8], (Grip::Point(0), [5., 3.]));
+        assert_eq!(grips[9], (Grip::Point(1), [9., 0.5]));
+        // Distinct grip_at for sharp (r=0) and max-radius square (r=5), with zero jump on grab.
+        for sq in [Figure::RoundedRect([0., 0.], [10., 10.], 0.), Figure::RoundedRect([0., 0.], [10., 10.], 5.)] {
+            let rad_pos = sq.grips()[9].1;
+            assert_eq!(sq.grip_at(rad_pos, 0.25), Some(Grip::Point(1)));
+            assert_eq!(sq.grip_at(rad_pos, 0.5), Some(Grip::Point(1)));
+            assert_eq!(sq.grip_at([10., 0.], 0.5), Some(Grip::Corner(0, 1)));
+            assert_eq!(sq.grip_at([5., 0.], 0.5), Some(Grip::Side(0, 0)));
+            assert_eq!(sq.moved(Grip::Point(1), rad_pos), sq);
+        }
+        // Dragging centre moves the whole rectangle and keeps corner radius.
+        assert_eq!(r.moved(Grip::Point(0), [8., 5.]), Figure::RoundedRect([3., 2.], [13., 8.], 1.));
+        // Dragging radius handle clamps to [0, min(w, h)/2].
+        assert_eq!(r.moved(Grip::Point(1), [8., 0.5]), Figure::RoundedRect([0., 0.], [10., 6.], 2.));
+        assert_eq!(r.moved(Grip::Point(1), [1., 0.5]), Figure::RoundedRect([0., 0.], [10., 6.], 3.));
+        assert_eq!(r.moved(Grip::Point(1), [15., 0.5]), Figure::RoundedRect([0., 0.], [10., 6.], 0.));
+        // Shrinking the rectangle clamps the existing corner radius.
+        assert_eq!(
+            Figure::RoundedRect([0., 0.], [10., 6.], 3.).moved(Grip::Side(0, 2), [5., 2.]),
+            Figure::RoundedRect([0., 0.], [10., 2.], 1.)
+        );
+        assert!(r.lines()[0].len() > 5, "rounded outline has arc segments");
+        assert_eq!(Figure::RoundedRect([0., 0.], [10., 6.], 0.).lines()[0].len(), 5);
+    }
+    #[test]
+    fn table_handles_resize_columns_and_rows() {
+        let t = Figure::Table(Box::new(TableBox {
+            origin: [10., 20.],
+            angle: 0.,
+            widths: vec![5., 5.],
+            heights: vec![5., 5.],
+        }));
+        let grips = t.grips();
+        assert_eq!(grips.len(), 4);
+        assert_eq!(grips[0], (Grip::Point(0), [15., 20.]));
+        assert_eq!(grips[1], (Grip::Point(1), [20., 20.]));
+        assert_eq!(grips[2], (Grip::Point(2), [10., 25.]));
+        assert_eq!(grips[3], (Grip::Point(3), [10., 30.]));
+        assert_eq!(t.grip_at([15., 20.], 0.5), Some(Grip::Point(0)));
+        assert_eq!(t.grip_at([10., 25.], 0.5), Some(Grip::Point(2)));
+        let Figure::Table(widen) = t.moved(Grip::Point(0), [17., 20.]) else { panic!() };
+        assert_eq!(widen.widths, vec![7., 5.]);
+        let Figure::Table(taller) = t.moved(Grip::Point(3), [10., 32.]) else { panic!() };
+        assert_eq!(taller.heights, vec![5., 7.]);
+        assert_eq!(t.lines().len(), 6);
+    }
+    #[test]
+    fn picture_handles_move_and_scale_about_opposite_corner() {
+        let pic = Figure::Picture(Box::new(PictureBox {
+            center: [10., 10.],
+            base_mm: [4., 2.],
+            scale: 1.,
+            angle: 0.,
+        }));
+        let grips = pic.grips();
+        assert_eq!(grips.len(), 5);
+        assert_eq!(grips[0], (Grip::Corner(0, 0), [8., 9.]));
+        assert_eq!(grips[2], (Grip::Corner(0, 2), [12., 11.]));
+        assert_eq!(grips[4], (Grip::Point(0), [10., 10.]));
+        // Moving centre keeps scale and shifts corners.
+        let Figure::Picture(moved) = pic.moved(Grip::Point(0), [15., 12.]) else { panic!() };
+        assert_eq!((moved.center, moved.scale), ([15., 12.], 1.));
+        // Dragging bottom-right corner to double the diagonal doubles scale and pins top-left [8, 9].
+        let Figure::Picture(scaled) = pic.moved(Grip::Corner(0, 2), [16., 13.]) else { panic!() };
+        assert_eq!(scaled.scale, 2.);
+        assert_eq!(scaled.corners()[0], [8., 9.]);
+        assert_eq!(scaled.corners()[2], [16., 13.]);
+        // Rotated 90 degrees: opposite corner stays pinned under corner drag.
+        let rot = Figure::Picture(Box::new(PictureBox {
+            center: [10., 10.],
+            base_mm: [4., 2.],
+            scale: 1.,
+            angle: 90.,
+        }));
+        let opp_before = rot.grips()[0].1;
+        let Figure::Picture(rot_scaled) = rot.moved(Grip::Corner(0, 2), [14., 2.]) else { panic!() };
+        assert!(rot_scaled.scale > 1.);
+        assert!(dist(rot_scaled.corners()[0], opp_before) < 1e-5);
     }
 }

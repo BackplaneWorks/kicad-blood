@@ -3638,9 +3638,7 @@ impl KicadBloodPane {
                 return Err("Ambiguous sheet name, specify the instance path".into());
             }
             if let Some(name) = document.as_deref()
-                && !matches!(name, "sch" | "schematic")
-                && ![&tree.root_file, &node.file].iter().any(|p| p.as_path() == Path::new(name)
-                    || p.file_name().is_some_and(|f| f == name))
+                && !sheet_document_matches(tree, node, name)
             {
                 return Err("The sheet does not match the requested document".into());
             }
@@ -4760,11 +4758,8 @@ impl KicadBloodPane {
         let names = tree.nodes.iter().map(|n| n.file.clone()).filter(|f| {
             is_file(f, &own)
         });
-        let root = tree.nodes.first().ok_or("The schematic has no root sheet")?;
-        let here = match self.hierarchy.active_path.as_str() {
-            "/" => format!("/{}", root.sheet_uuid),
-            path => format!("/{}{path}", root.sheet_uuid),
-        };
+        let current = self.hierarchy.active_node().ok_or("The active sheet is missing")?;
+        let here = tree.kicad_instance_path(current);
         Ok((tree.root_file.clone(), names.collect(), self.annotate_dialog.numbering(Some(here))))
     }
 
@@ -5026,12 +5021,39 @@ impl KicadBloodPane {
     }
 }
 
+/// The primary file addresses the project. Other roots address only their own subtree.
+fn sheet_document_matches(tree: &schematic_hierarchy::HierarchyTree, node: &schematic_hierarchy::SheetNode, name: &str) -> bool {
+    let matches_file = |file: &Path| file == Path::new(name) || file.file_name().is_some_and(|f| f == name);
+    matches!(name, "sch" | "schematic") || matches_file(&tree.root_file) || matches_file(&node.file)
+        || tree.breadcrumbs(&node.instance_path).first().is_some_and(|root| root.depth == 0 && matches_file(&root.file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::canvas::{Item, Shape};
     // gpui exports a `test` macro of its own.
     use core::prelude::v1::test;
+
+    #[test]
+    #[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch"]
+    fn separate_project_roots_scope_ipc_documents() {
+        let file = std::env::var_os("KICAD_TEST_FILE").unwrap();
+        let tree = schematic_hierarchy::HierarchyTree::from_root(Path::new(&file)).unwrap();
+        let second = tree.nodes.iter().find(|n| n.depth == 0 && n.instance_path != "/").unwrap();
+        let child = tree.children_of(&second.instance_path)[0];
+        let first_copy = tree.children_of("/")[0];
+        assert_eq!(child.file, first_copy.file);
+        let name = second.file.file_name().unwrap().to_str().unwrap();
+        for doc in [name, second.file.to_str().unwrap()] {
+            assert!(sheet_document_matches(&tree, child, doc));
+            assert!(!sheet_document_matches(&tree, first_copy, doc));
+        }
+        for doc in ["sch", "schematic", tree.root_file.to_str().unwrap(), child.file.to_str().unwrap()] {
+            assert!(sheet_document_matches(&tree, child, doc));
+        }
+        assert!(!sheet_document_matches(&tree, child, "unrelated.kicad_sch"));
+    }
 
     #[test]
     fn routing_guide_and_toggle_follow_the_same_nearest_endpoint() {

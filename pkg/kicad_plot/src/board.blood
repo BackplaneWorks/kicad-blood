@@ -34,6 +34,8 @@ pub struct BoardOptions {
     /// The variant the board was read as, and what is said about it.
     pub variant: str = ""
     pub variant_about: str = ""
+    /// The board before the variant changed its parts, where a text asks for a property of one.
+    pub plain: str = ""
     /// What expressions in texts can ask.
     pub world: World = World {}
     /// On the fabrication layers: pads of that side as outlines, with their numbers.
@@ -235,6 +237,8 @@ pub struct BoardPlot {
     version: u64
     drawings: Vec<Thing>
     parts: Vec<Part>
+    /// The board as the properties and net classes of its parts are looked up, where a text asks for one.
+    known: Option<pcbnew.board.Board>
     tracks: Vec<Thing>
     vias: Vec<Thing>
     zones: Vec<Thing>
@@ -522,6 +526,21 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
     let version = number(d.string(0, "version")).to_u64()
     let theme = board_theme(options.theme, options.config)?
     let frame = if options.frame { frame_sheet(sheet, root, dir, options.vars)? } else { kicad_sexpr.Tree.List([]) }
+    // The project's own drawing sheet can ask too.
+    let on_sheet = if options.frame && !sheet.is_empty() { frame.pretty() } else { "" }
+    world.learn(on_sheet, path)
+    world.add_words(mut vars, d.text, pro, on_sheet)?
+    let known: Option<pcbnew.board.Board> = .None
+    // What a variant changed is no longer known from its own text.
+    let lost = !options.variant.is_empty() && options.plain.is_empty()
+    if !lost && (d.text.contains("PROPERTY.") || d.text.contains("NET_CLASS(")) {
+        let asked = if options.plain.is_empty() { d.text.clone() } else { options.plain.clone() }
+        // The properties are only gathered where a text asks for one of its own part's, not of another's.
+        if !asked.contains("$${PROPERTY.") { if (try asked.find(":PROPERTY.")).ok() is .Some(k) { asked = "${asked[0..k]}$${PROPERTY.${asked[k + 10..asked.len()]}" } }
+        let all = pcbnew.board.parse(asked) catch { _ => fail Unsupported { what: "variables of parts on this board" } }
+        if !pro.is_empty() { pcbnew.board.read_project(mut all, pro) catch { _ => fail Unsupported { what: "project file" } } }
+        known = .Some(all)
+    }
     let faces: Set<str> = Set.new()
     let type_faces: Map<str, TextFont> = Map.new()
     let wanted: Set<str> = Set.new()
@@ -567,7 +586,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         i += 1
     }
     let b = BoardPlot {
-        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: []
+        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
         parts: [], tracks: [], vias: [], zones: [], maps: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
@@ -774,13 +793,17 @@ fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64)
     if key == "PROJECTNAME" { return .Some(base_name(b.file).replace(".kicad_pcb", "")) }
     if key == "VARIANT" { return .Some(b.o.variant.clone()) }
     if key == "VARIANT_DESC" { return .Some(b.o.variant_about.clone()) }
-    if key == "CURRENT_DATE" && b.o.world.now != 0 {
-        let ahead: i64 = 0
-        for z in b.o.world.zone { if b.o.world.now >= z.0 { ahead = z.1 } }
-        return .Some(show_date((b.o.world.now + ahead) / 86400, "ISO"))
+    if is_world_word(key) {
+        let .Some(v) = b.o.world.word(key) else { fail Unsupported { what: "variable $key" } }
+        return .Some(v)
     }
-    for other in ["CURRENT_DATE", "CURRENT_TIME_HH_MM_SS", "CURRENT_TIME_LOCALE", "VCSHASH", "VCSSHORTHASH", "DRILL_OPERATIONS", "DRILL_SITES", "DRILL_GROUPS"] {
-        if key == other { fail Unsupported { what: "variable $key" } }
+    if key is "DRILL_OPERATIONS" | "DRILL_SITES" | "DRILL_GROUPS" {
+        let holes = b.holes()?
+        if key == "DRILL_OPERATIONS" { return .Some("${holes.len()}") }
+        if key == "DRILL_GROUPS" { return .Some("${b.mark_rules()?.groups(holes, all_holes()).len()}") }
+        let sites: Set<(i64, i64)> = Set.new()
+        for h in holes { let _ = sites.insert((h.at.x, h.at.y)) }
+        return .Some("${sites.len()}")
     }
     if b.title.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
     if b.vars.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
@@ -805,7 +828,6 @@ fn BoardPlot.variable_of(b: BoardPlot, key: str, part: u64, layer: u64, depth: u
             ("EXCLUDE_FROM_SIM", "exclude_from_sim", "Excluded from simulation")
             ("EXCLUDE_FROM_POS_FILES", "exclude_from_pos_files", "Excluded from position files")] {
         if key != x.0 { continue }
-        if !b.o.variant.is_empty() { fail Unsupported { what: "variable $key of a variant" } }
         return .Some(if b.d.flag(b.d.kid(p.node, "attr"), x.1) { x.2.clone() } else { "" })
     }
     for ask in ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME("] {
@@ -815,7 +837,7 @@ fn BoardPlot.variable_of(b: BoardPlot, key: str, part: u64, layer: u64, depth: u
         let number = if end > ask.len() { key[ask.len()..end - 1].clone() } else { "" }
         for pad in p.pads {
             if b.d.word(pad.node, 0) != number { continue }
-            if ask == "NET_CLASS(" { fail Unsupported { what: "variable $key" } }
+            if ask == "NET_CLASS(" { return b.looked_up(key, part)? }
             if ask == "PIN_NAME(" { return .Some(b.d.string(pad.node, "pinfunction")) }
             let net = b.d.kid(pad.node, "net")
             if net == NOWHERE { return .Some("") }
@@ -827,9 +849,31 @@ fn BoardPlot.variable_of(b: BoardPlot, key: str, part: u64, layer: u64, depth: u
         return .None
     }
     for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
-    if key.starts_with("PROPERTY.") { fail Unsupported { what: "variable $key" } }
+    if key.starts_with("PROPERTY.") { return b.looked_up(key, part)? }
     .None
 }
+
+// A property of a part, or the net class of one of its pads.
+fn BoardPlot.looked_up(b: BoardPlot, key: str, part: u64) -> Option<str> fails { Unsupported } {
+    let p = b.parts[part]
+    let name = if key.starts_with("PROPERTY.") { key[9..key.len()].lower().replace("_", " ") } else { "" }
+    // Fields read as the variant has them, everything else as the design does.
+    if name == "value" { return .Some(shut_words(p.value)) }
+    if !b.o.variant.is_empty() { for f in p.fields { if f.0.lower() == name && name != "reference" { fail Unsupported { what: "variable $key of a variant" } } } }
+    let .Some(all) = b.known else { fail Unsupported { what: "variable $key" } }
+    if all.fps.len() != b.parts.len() || all.fps[part].reference != p.reference { fail Unsupported { what: "variable $key" } }
+    let asked = "$${${key}}"
+    let said = pcbnew.board.field_shown(all, part, "", asked)
+    if said == asked { .None } else { .Some(shut_words(said)) }
+}
+
+/// A field a variant sets is shown as it is written: these stand for the first characters of its variables and
+/// expressions until it is drawn, or until it comes to stand in another text.
+pub const SHUT_DOLLAR: str = "\u{2}{"
+pub const SHUT_AT: str = "\u{3}{"
+
+fn shut_words(s: str) -> str { s.replace("$${", SHUT_DOLLAR).replace("@{", SHUT_AT) }
+fn open_words(s: str) -> str { s.replace(SHUT_DOLLAR, "$${").replace(SHUT_AT, "@{") }
 
 // Something of another part, named by its id or its reference.
 fn BoardPlot.other_part(b: BoardPlot, key: str, depth: u64) -> Option<str> fails { Unsupported } {
@@ -900,12 +944,16 @@ fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -
             key = b.fill(key, part, layer, depth + 1)?
             got = .Some("$${$key}")
         }
-        if dollar { if b.variable(key, part, layer, depth)? is .Some(v) { got = .Some(v) } } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
+        if dollar {
+            if b.variable(key, part, layer, depth)? is .Some(v) {
+                got = .Some(if v.contains(SHUT_DOLLAR) || v.contains(SHUT_AT) { b.fill(open_words(v), part, layer, depth + 1)? } else { v })
+            }
+        } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
         if got is .Some(v) { out.push_str(v) } else if dollar { out.push_str("$${$key}") } else { out.push_str(s[i..e + 1]) }
         i = e + 1
     }
     let full = out.into_str_lossy()
-    if depth == 0 { b.o.world.work(full)?.replace(AS_DOLLAR, "$${").replace(AS_AT, "@{") } else { full }
+    if depth == 0 { open_words(b.o.world.work(full)?.replace(AS_DOLLAR, "$${").replace(AS_AT, "@{")) } else { full }
 }
 
 priv const AS_DOLLAR: str = "<<<ESC_DOLLAR:"
@@ -2474,7 +2522,7 @@ test "layers named after each other are found by the name that was asked for" {
     provide { std.sys.MemFs() } {
         let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (paper "A4")
             (layers (0 "F.Cu" signal) (4 "In1.Cu" signal "In2.Cu") (6 "In2.Cu" signal "In3.Cu") (2 "B.Cu" signal)))"#
-        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        let b = board_from(src.clone(), "/x.kicad_pcb", BoardOptions {})?
         assert b.layer_of("In1.Cu") == .Some(4) && b.layer_of("In2.Cu") == .Some(6)
         // What a person writes means the board's own names first, and those of a layer it lacks last.
         assert (b.pick("In2.Cu") ?? [])[0] == 4 && (b.pick("In3.Cu") ?? [])[0] == 8 && (b.pick("In1.Cu") ?? [])[0] == 4
@@ -2490,7 +2538,7 @@ test "variables of board texts, parts and old projects" {
                 (property "Reference" "R1" (at 0 0) (layer "F.Cu")) (property "Value" "10k" (at 0 0) (layer "F.Cu"))
                 (attr exclude_from_bom dnp)
                 (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/power/VCC") (pinfunction "A"))))"#
-        let b = board_from(src, "/x.kicad_pcb", BoardOptions {})?
+        let b = board_from(src.clone(), "/x.kicad_pcb", BoardOptions {})?
         for x in [
             ("$${WHERE}, $${NOT}", "here: there, $${NOT}"), ("a$${DRC_ERROR no}b$${}c", "abc"), ("\\$${TITLE} $${TITLE}", "$${TITLE} Name")
             ("$${$${TITLE}} $${open", "$${Name} $${open}"), ("$${FILENAME} $${PROJECTNAME} $${FILEPATH}", "x.kicad_pcb x /x.kicad_pcb")
@@ -2498,6 +2546,32 @@ test "variables of board texts, parts and old projects" {
             ("$${11111111-2222-3333-4444-555555555555:NET_NAME(1)} $${R1:SHORT_NET_NAME(1)} $${R1:PIN_NAME(1)}", "/power/VCC VCC A")
             ("$${R1:TITLE} $${R1:NET_NAME(2)} $${R2:VALUE}", "Name <Unresolved: R1:NET_NAME(2)> <Unresolved: R2:VALUE>")
         ] { assert b.fill(x.0, NOWHERE, F_CU, 0)? == x.1 }
-        assert (try b.fill("$${VCSHASH}", NOWHERE, F_CU, 0)).is_err()
+        // Nobody has asked version control or a clock here, and there are no holes.
+        assert (try b.fill("$${VCSHASH}", NOWHERE, F_CU, 0)).is_err() && (try b.fill("$${CURRENT_TIME_LOCALE}", NOWHERE, F_CU, 0)).is_err()
+        assert b.fill("$${DRILL_OPERATIONS} $${DRILL_SITES} $${DRILL_GROUPS}", NOWHERE, F_CU, 0)? == "0 0 0"
+    }
+}
+
+test "properties of parts, net classes, and fields a variant sets" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/x.kicad_pro", std.bytes.of_str(r#"{"net_settings": {"classes": [{"name": "Default"}, {"name": "Power", "priority": 0}], "meta": {"version": 5}, "netclass_patterns": [{"pattern": "/power/*", "netclass": "Power"}]}}"#))?
+        let src = r#"(kicad_pcb (version 20260206) (generator "pcbnew") (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (gr_text "${R1:PROPERTY.Do_not_Populate}" (at 0 0) (layer "F.Cu"))
+            (gr_text "${R1:NET_CLASS(1)}" (at 0 0) (layer "F.Cu"))
+            (footprint "Some:Part" (layer "F.Cu") (uuid "11111111-2222-3333-4444-555555555555") (at 10 10 12.345) (descr "About it")
+                (property "Reference" "R1" (at 0 0) (layer "F.Cu")) (property "Value" "VALUE HERE" (at 0 0) (layer "F.Cu")) (attr smd dnp)
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/power/VCC"))))"#
+        let b = board_from(src.clone(), "/x.kicad_pcb", BoardOptions {})?
+        for x in [
+            ("Do_not_Populate", "true"), ("orientation", "12.3°"), ("Library_Description", "About it"), ("Footprint_Type", "SMD"), ("Height", "0 mm")
+            ("Clearance_Override", "<Unresolved: R1:PROPERTY.Clearance_Override>"), ("Value", "VALUE HERE")
+        ] { assert b.fill("$${R1:PROPERTY.${x.0}}", NOWHERE, F_CU, 0)? == x.1 }
+        assert b.fill("$${R1:NET_CLASS(1)} $${R1:NET_CLASS(2)}", NOWHERE, F_CU, 0)? == "Power,Default <Unresolved: R1:NET_CLASS(2)>"
+        // Shown as written on the part, and read once more where it stands in another text.
+        let shut = board_from(src.replace("VALUE HERE", "$SHUT_DOLLAR}VARIANT} $SHUT_DOLLAR}DNP} $SHUT_AT}1+2}".replace("{}", "{")), "/x.kicad_pcb", BoardOptions { variant: "B", plain: src.clone() })?
+        assert shut.fill(shut.parts[0].value, 0, F_CU, 0)? == "$${VARIANT} $${DNP} @{1+2}"
+        assert shut.fill("$${R1:VALUE}", NOWHERE, F_CU, 0)? == "B $${DNP} 3" && shut.fill("$${R1:PROPERTY.Value}", NOWHERE, F_CU, 0)? == "B $${DNP} 3"
+        let lost = board_from(src, "/x.kicad_pcb", BoardOptions { variant: "B" })?
+        assert (try lost.fill("$${R1:PROPERTY.Do_not_Populate}", NOWHERE, F_CU, 0)).is_err()
     }
 }

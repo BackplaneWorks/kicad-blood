@@ -2990,17 +2990,17 @@ impl Window {
     }
 
     /// Backplane (PATCH.md): how many path vertices the renderer keeps between frames at most, 0 when it keeps none.
-    pub const KEPT_VERTICES: usize = if cfg!(target_os = "linux") { 1 << 25 } else { 0 };
+    pub const KEPT_VERTICES: usize = if cfg!(any(target_os = "linux", target_os = "macos")) { 1 << 25 } else { 0 };
 
     /// Backplane (PATCH.md): send the vertices of a path that a later frame paints, so that frame has nothing to send.
     /// Paints nothing, and does nothing where no vertices are kept.
     pub fn send_path_ahead(&mut self, path: &Path<Pixels>) {
         self.invalidator.debug_assert_paint();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if path.vertex_count() > 0 {
             self.next_frame.scene.ahead.push(path.vertices.clone());
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = path;
     }
 

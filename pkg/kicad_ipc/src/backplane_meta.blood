@@ -1168,239 +1168,175 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
 
 // ---- 5. multiboard.proto (kiapi.backplane.assembly.*)
 
-priv fn encode_multiboard_reply(src: str, erc: str, imp: str, push: str, net: str, bom: str, man: str) -> Reply {
+priv fn mb_response(a: pcbnew.mb.Answer) -> Reply {
     let o = std.bytes.Bytes.new()
-    put_text(mut o, 1, src)
-    put_text(mut o, 2, erc)
-    put_text(mut o, 3, imp)
-    put_text(mut o, 4, push)
-    put_text(mut o, 5, net)
-    put_text(mut o, 6, bom)
-    put_text(mut o, 7, man)
+    put_text(mut o, 1, a.source)
+    put_text(mut o, 2, a.erc_json)
+    put_text(mut o, 3, a.import_diff_json)
+    put_text(mut o, 4, a.push_diff_json)
+    put_text(mut o, 5, a.netlist_json)
+    put_text(mut o, 6, a.bom_json)
+    put_text(mut o, 7, a.manifest_json)
+    for x in a.collisions {
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, x.first_instance)
+        put_text(mut m, 2, x.first_component)
+        put_text(mut m, 3, x.second_instance)
+        put_text(mut m, 4, x.second_component)
+        put_double(mut m, 5, x.clearance_mm)
+        put_message(mut o, 8, m)
+    }
+    for x in a.alignment {
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, x.mate_id)
+        put_text(mut m, 2, x.from_pin)
+        put_text(mut m, 3, x.to_pin)
+        put_double(mut m, 4, x.lateral_error_mm)
+        put_double(mut m, 5, x.z_gap_mm)
+        put_bool(mut m, 6, x.aligned)
+        put_message(mut o, 9, m)
+    }
     good("kiapi.backplane.assembly.MultiBoardResponse", move o)
 }
 
-priv fn find_mb_record_span(src: str, kind: str, id: str) -> Option<(u64, u64)> {
-    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
-    for i in 0..nodes.len() {
-        let h = head(src, nodes, i)
-        if !kind.is_empty() && h != kind { continue }
-        let rec_slice = src[nodes[i].start..nodes[i].end]
-        if rec_slice.contains("\"$id\"") {
-            return .Some((nodes[i].start, nodes[i].end))
+priv fn mb_request(op: str, body: [u8]) -> pcbnew.mb.Request {
+    let q = pcbnew.mb.Request { op: op.clone(), path: file_path(text(body, 2)) }
+    if op != "get" { q.source = text(body, 3) }
+    if op == "edit" {
+        q.save = uint(body, 5) != 0
+        q.expected_source = text(body, 6)
+        for f in every(body, 4) {
+            let b = body[f.from..f.to]
+            q.edits.push(pcbnew.mb.Edit {
+                action: text(b, 1), kind: text(b, 2), id: text(b, 3),
+                module: text(b, 4), entry: text(b, 5), record: text(b, 6),
+                row_a: uint(b, 7), row_b: uint(b, 8)
+            })
+        }
+    } else if op == "validate" {
+        q.min_clearance_mm = double(body, 4)
+    } else if op == "push" || op == "import" {
+        q.expected_diff_json = text(body, 5)
+        for f in every(body, 6) {
+            q.action_ids.push(std.text.from_utf8_slice(body[f.from..f.to]) ?? "")
         }
     }
-    .None
+    q
 }
 
-priv fn validate_multiboard_src(src: str) -> str {
-    let trimmed = src.trim()
-    if trimmed.is_empty() { return "[{\"severity\":\"error\",\"message\":\"empty multiboard source\"}]" }
-    let nodes = kicad_sexpr.parse(trimmed) catch {
-        kicad_sexpr.Bad { at } => return "[{\"severity\":\"error\",\"message\":\"S-expression parse error at byte $at\"}]"
+priv fn mb_item_id(raw: str, nodes: [kicad_sexpr.Node], i: u64) -> str {
+    for name in ["uuid", "tstamp"] {
+        if kicad_sexpr.child(raw, nodes, i, name) is .Some(u) { return atom(raw, nodes, u+2) }
     }
-    let seen: Set<str> = Set.new()
-    let errs: Vec<str> = []
-    for i in 0..nodes.len() {
-        let h = head(trimmed, nodes, i)
-        if h == "instance" || h == "module" || h == "connection" || h == "mate" {
-            if i + 2 < nodes[i].after {
-                let id = kicad_scene.unquote(trimmed[nodes[i + 2].start..nodes[i + 2].end].clone())
-                if !id.is_empty() {
-                    if seen.contains("$h:$id") {
-                        errs.push("{\"severity\":\"error\",\"message\":\"duplicate $h id '$id'\"}")
+    ""
+}
+
+/// Prepare every footprint before publishing a single undoable edit.
+priv fn mb_pad_edits(d: Open, raw: str, mut owners: Map<str, str>, changes: Vec<(str, str)>) -> Vec<kicad_doc.Edit> fails { Failed } {
+    let targets: Map<str, str> = Map.new()
+    for pair in changes {
+        if pair.0.is_empty() || targets.contains(pair.0) { fail Failed { why: "Ambiguous pad UUID" } }
+        let token = quoted(pair.1)
+        if !d.numbered.is_empty() {
+            let .Some(code) = net_code(d.numbered, pair.1) else { fail Failed { why: "Cannot add a new net on a numbered board" } }
+            token = "$code $token"
+        }
+        targets.insert(pair.0.clone(), "(net $token)")
+    }
+    let edits: Vec<kicad_doc.Edit> = []
+    let found: Set<str> = Set.new()
+    let tree = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "Invalid board" } }
+    let (at, index) = (2u64, 0u64)
+    while at < tree[0].after {
+        let f = at
+        at = tree[f].after
+        if head(raw, tree, f) != "footprint" { continue }
+        let fp = raw[tree[f].start..tree[f].end].clone()
+        let nodes = kicad_sexpr.parse(fp) catch { _ => fail Failed { why: "Invalid footprint" } }
+        let id = mb_item_id(fp, nodes, 0)
+        let (i, start, out, pad) = (3u64, 0u64, "", 0u64)
+        while i < nodes[0].after {
+            if head(fp, nodes, i) == "pad" {
+                let key = mb_item_id(fp, nodes, i)
+                if key.is_empty() { key = "anonymous:$index:$pad" }
+                pad += 1
+                if targets.lookup(key) is .Some(value) {
+                    if !found.insert(key.clone()) { fail Failed { why: "Duplicate pad UUID" } }
+                    if kicad_sexpr.child(fp, nodes, i, "net") is .Some(n) {
+                        out.push(fp[start..nodes[n].start])
+                        start = nodes[n].end
                     } else {
-                        seen.insert("$h:$id")
+                        let end = nodes[i].end - 1
+                        out.push(fp[start..end])
+                        out.push(" ")
+                        start = end
                     }
+                    out.push(value)
                 }
             }
+            i = nodes[i].after
         }
+        if start > 0 {
+            if id.is_empty() {
+                id = endpoint_uuid("multiboard:$fp")
+                if !d.known.contains(id) { owners.insert(fp.clone(), id.clone()) }
+                else if sexpr(d, id) != .Some(fp.clone()) { fail Failed { why: "Ambiguous footprint" } }
+                out.push(fp[start..fp.len()-1])
+                out.push(" (uuid \"$id\"))")
+            } else {
+                if !d.known.contains(id) { fail Failed { why: "Unknown footprint $id" } }
+                out.push(fp[start..fp.len()])
+            }
+            edits.push(edit(d, id.clone(), .Some(move out)))
+        }
+        index += 1
     }
-    let out = "["
-    for i in 0..errs.len() {
-        if i > 0 { out.push(",") }
-        out.push(errs[i])
-    }
-    out.push("]")
-    out
+    if found.len() != changes.len() { fail Failed { why: "Missing pad UUID" } }
+    edits
 }
 
-priv fn parse_f64_or(s: str, def: f64) -> f64 {
-    std.num.parse_f64(s) ?? def
-}
-
-priv fn parse_mb_doc(src: str) -> pcbnew.multiboard.MultiBoardDoc {
-    let doc = pcbnew.multiboard.MultiBoardDoc {}
-    let nodes = kicad_sexpr.parse(src) catch { _ => return doc }
-    for i in 0..nodes.len() {
-        if !nodes[i].list { continue }
-        let h = head(src, nodes, i)
-        if h == "module" && i + 2 < nodes[i].after {
-            let id = kicad_scene.unquote(src[nodes[i + 2].start..nodes[i + 2].end].clone())
-            if !id.is_empty() {
-                doc.modules.push(pcbnew.multiboard.Module { id: id.clone(), name: id })
-            }
-        } else if h == "instance" && i + 2 < nodes[i].after {
-            let id = kicad_scene.unquote(src[nodes[i + 2].start..nodes[i + 2].end].clone())
-            if id.is_empty() { continue }
-            let pose = pcbnew.assembly.Pose {}
-            let j = i + 3
-            while j < nodes[i].after {
-                if nodes[j].list {
-                    let sh = head(src, nodes, j)
-                    if sh == "at" {
-                        let k = j + 2
-                        if k < nodes[j].after { pose.pos.x = parse_f64_or(src[nodes[k].start..nodes[k].end], 0.0) }
-                        if k + 1 < nodes[j].after { pose.pos.y = parse_f64_or(src[nodes[k + 1].start..nodes[k + 1].end], 0.0) }
-                        if k + 2 < nodes[j].after { pose.pos.z = parse_f64_or(src[nodes[k + 2].start..nodes[k + 2].end], 0.0) }
-                    } else if sh == "rot" || sh == "rotate" {
-                        let k = j + 2
-                        if k < nodes[j].after { pose.rot.x = parse_f64_or(src[nodes[k].start..nodes[k].end], 0.0) }
-                        if k + 1 < nodes[j].after { pose.rot.y = parse_f64_or(src[nodes[k + 1].start..nodes[k + 1].end], 0.0) }
-                        if k + 2 < nodes[j].after { pose.rot.z = parse_f64_or(src[nodes[k + 2].start..nodes[k + 2].end], 0.0) }
-                    }
-                }
-                j = nodes[j].after
-            }
-            doc.manifest.instances.push(pcbnew.assembly.Instance { id: move id, pose })
-        }
+priv fn mb_push(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if !d.txs.is_empty() { return refuse(BAD, "Editor is busy") }
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "Cannot render board") }
+    let b = pcbnew.board.parse(raw) catch { pcbnew.board.Bad { why } => return refuse(BAD, why) }
+    // Legacy boards can omit pad ids. Match their ordinal in this same snapshot.
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Pad { continue }
+        let f = b.items[i].fp
+        let k = counts.lookup(f) ?? 0
+        if b.items[i].uuid.is_empty() { b.items[i].uuid = "anonymous:$f:$k" }
+        counts.insert(f, k+1)
     }
-    doc
-}
-
-priv fn apply_eco_to_source(cur_src: str, des_src: str, applied_ids: [str]) -> str {
-    let out = cur_src.clone()
-    for aid in applied_ids {
-        if aid.starts_with("add_mod:") {
-            let id = aid[8..aid.len()].clone()
-            let rec = match find_mb_record_span(des_src, "module", id) {
-                .Some((s0, s1)) => des_src[s0..s1].clone(),
-                .None => "(module \"$id\")",
-            }
-            if out.ends_with(")") {
-                out = "${out[0..out.len() - 1]}\n  $rec\n)"
-            } else if out.is_empty() {
-                out = "(kicad_mbasm (version 20261031)\n  $rec\n)"
-            }
-        } else if aid.starts_with("rem_mod:") {
-            let id = aid[8..aid.len()].clone()
-            if find_mb_record_span(out, "module", id) is .Some((s0, s1)) {
-                let next = out[0..s0].clone()
-                next.push(out[s1..out.len()])
-                out = next
-            }
-        } else if aid.starts_with("pose:") {
-            let id = aid[5..aid.len()].clone()
-            if find_mb_record_span(out, "instance", id) is .Some((s0, s1)) {
-                if find_mb_record_span(des_src, "instance", id) is .Some((d0, d1)) {
-                    let next = out[0..s0].clone()
-                    next.push(des_src[d0..d1])
-                    next.push(out[s1..out.len()])
-                    out = next
-                }
-            }
-        }
+    let (source, changes) = pcbnew.mb.push_to_board(mb_request("push", body), b, d.path) catch {
+        pcbnew.mb.Bad { why } => return refuse(BAD, why)
     }
-    out
+    let owners: Map<str, str> = Map.new()
+    let edits = mb_pad_edits(d, raw, mut owners, changes) catch { Failed { why } => return refuse(BAD, why) }
+    if !kicad_doc.index_eco_footprints(mut d.src, owners) { return refuse(BAD, "Ambiguous footprint") }
+    if apply_edits(mut d, c, "Multi-board connector ECO", move edits) is .Some(err) {
+        if !owners.is_empty() { kicad_doc.cancel_eco_index(mut d.src, owners) }
+        return err
+    }
+    for id in owners.values() { if d.known.insert(id.clone()) { d.order.push(id.clone()) } }
+    for pair in changes { note_net(mut d, pair.1) }
+    mb_response(pcbnew.mb.Answer { source })
 }
 
 priv fn handle_multiboard(c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
-    match c.kind {
-        "kiapi.backplane.assembly.OpenMultiBoardEditor" => {
-            refuse(UNIMPLEMENTED, "OpenMultiBoardEditor is GUI-only and not available in headless mode")
+    let op = match cut_dots(c.kind) {
+        "GetMultiBoard" => "get",
+        "EditMultiBoard" => "edit",
+        "ValidateMultiBoard" => "validate",
+        "ApplyMultiBoardEco" => {
+            if uint(body, 4) != 0 { return refuse(BAD, "Target the open child PCB for every selected action") }
+            "import"
         }
-        "kiapi.backplane.assembly.GetMultiBoard" => {
-            let p = text(body, 2)
-            let src = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
-            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
-        }
-        "kiapi.backplane.assembly.EditMultiBoard" => {
-            let p = text(body, 2)
-            let cur = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
-            let expected = text(body, 6)
-            if !expected.is_empty() && expected != cur {
-                return refuse(MISMATCH, "multiboard source changed since expected_source")
-            }
-            let src = text(body, 3)
-            if src.is_empty() { src = cur }
-            for f in every(body, 4) {
-                let eb = body[f.from..f.to]
-                let act = text(eb, 1)
-                let kind = text(eb, 2)
-                let id = text(eb, 3)
-                let rec = text(eb, 6)
-                if act == "create" {
-                    if rec.is_empty() { return refuse(BAD, "create edit requires record") }
-                    if src.ends_with(")") {
-                        src = "${src[0..src.len() - 1]}\n  $rec\n)"
-                    } else if src.is_empty() {
-                        src = "(kicad_mbasm (version 20261031)\n  $rec\n)"
-                    }
-                } else if act == "delete" {
-                    let .Some((s0, s1)) = find_mb_record_span(src, kind, id) else {
-                        return refuse(BAD, "multiboard record '$kind:$id' not found for delete")
-                    }
-                    let next = src[0..s0].clone()
-                    next.push(src[s1..src.len()])
-                    src = next
-                } else if act == "update" {
-                    if rec.is_empty() { return refuse(BAD, "update edit requires record") }
-                    let .Some((s0, s1)) = find_mb_record_span(src, kind, id) else {
-                        return refuse(BAD, "multiboard record '$kind:$id' not found for update")
-                    }
-                    let next = src[0..s0].clone()
-                    next.push(rec)
-                    next.push(src[s1..src.len()])
-                    src = next
-                } else {
-                    return refuse(UNIMPLEMENTED, "multiboard edit action '$act' is not implemented")
-                }
-            }
-            if uint(body, 5) != 0 && !p.is_empty() {
-                std.sys.Fs.write(p, std.bytes.of_str(src)) catch { std.sys.IoError { .. } => return refuse(INTERNAL, "failed to save multiboard file") }
-            }
-            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
-        }
-        "kiapi.backplane.assembly.ValidateMultiBoard" => {
-            let p = text(body, 2)
-            let cur = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
-            let src = text(body, 3)
-            if src.is_empty() { src = cur.clone() }
-            let imp = if !cur.is_empty() && cur != src {
-                std.json.encode(pcbnew.multiboard.diff_eco(parse_mb_doc(cur), parse_mb_doc(src)))
-            } else {
-                "[]"
-            }
-            encode_multiboard_reply(src, validate_multiboard_src(src), imp, "[]", "{}", "[]", "{}")
-        }
-        "kiapi.backplane.assembly.ApplyMultiBoardEco" => {
-            let p = text(body, 2)
-            let cur_src = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
-            let des_src = text(body, 3)
-            if des_src.is_empty() { des_src = cur_src.clone() }
-            let push_to_board = uint(body, 4) != 0
-            let expected_diff = text(body, 5)
-            let action_ids: Vec<str> = []
-            for f in every(body, 6) {
-                let s_id = std.text.from_utf8_slice(body[f.from..f.to]) catch { _ => "" }
-                if !s_id.is_empty() { action_ids.push(s_id.clone()) }
-            }
-            let cur_doc = parse_mb_doc(cur_src)
-            let des_doc = parse_mb_doc(des_src)
-            let res = pcbnew.multiboard.apply_eco(cur_doc, des_doc, push_to_board, expected_diff, action_ids)
-            if !res.error.is_empty() {
-                return refuse(MISMATCH, res.error)
-            }
-            if push_to_board {
-                let push_json = std.json.encode(res.push_patches)
-                return encode_multiboard_reply(cur_src, validate_multiboard_src(cur_src), "[]", push_json, "{}", "[]", "{}")
-            }
-            let staged = apply_eco_to_source(cur_src, des_src, res.applied_ids)
-            let applied_json = std.json.encode(res.applied_ids)
-            encode_multiboard_reply(staged, validate_multiboard_src(staged), applied_json, "[]", "{}", "[]", "{}")
-        }
-        _ => unhandled(c.kind),
+        "OpenMultiBoardEditor" => return refuse(UNIMPLEMENTED, "OpenMultiBoardEditor is not available in headless mode"),
+        _ => return unhandled(c.kind),
     }
+    let a = pcbnew.mb.answer(mb_request(op, body)) catch { pcbnew.mb.Bad { why } => return refuse(BAD, why) }
+    mb_response(a)
 }
 
 /// Unified dispatcher for all 44 Backplane metadata/structure/rigid-flex/plan/assembly/multiboard RPCs.

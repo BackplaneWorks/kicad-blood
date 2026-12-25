@@ -189,6 +189,10 @@ pub enum Together {
 pub struct Numbers {
     /// The references that the project has.
     pub taken: Vec<String>,
+    /// Placed `(reference, lib_id, value, unit)` slots across the project, so a copied unit of a
+    /// multi-unit part can fill an incomplete package as KiCad does.
+    #[serde(default)]
+    pub parts: Vec<(String, String, String, u32)>,
     /// The copies of the sheet by KiCad's paths, each with the number that new ones come after.
     pub copies: Vec<(String, u64)>,
     /// Those numbers are by the page: a copied part begins there too, not at its own number.
@@ -2691,6 +2695,30 @@ mod tests {
         assert_eq!(t.add_corner(), Ok(made(&[points[0], [5., 0.], points[1], points[2], points[3]])));
         t.selection.insert(2);
         assert!(t.add_corner().is_err());
+    }
+
+    #[test]
+    fn a_selected_equal_table_exposes_distinct_column_and_row_grips_in_tools() {
+        let mut t = Tools::default();
+        let tb = crate::editors::corners::TableBox {
+            origin: [10., 20.],
+            angle: 0.,
+            widths: vec![5., 5.],
+            heights: vec![5., 5.],
+        };
+        t.set_figure(Some((7, Drawn { figure: Figure::Table(Box::new(tb)), layer: "F.SilkS".into(), width: 0.1 })));
+        t.selection = [7].into();
+        let grips = t.grips(0.5);
+        assert_eq!(grips.len(), 4);
+        assert_eq!(t.grip_at([15., 20.], 0.5), Some(Grip::Point(0)));
+        assert_eq!(t.grip_at([10., 25.], 0.5), Some(Grip::Point(2)));
+        t.down([15., 20.], [15., 20.], 1, NONE, &mut Fake);
+        t.moved([18., 20.], 0.1);
+        let edits = t.up([18., 20.], &mut Fake);
+        assert_eq!(edits.len(), 1);
+        let Edit::Redraw { id: 7, figure: Figure::Table(updated), also: None } = &edits[0] else { panic!() };
+        assert_eq!(updated.widths, vec![8., 5.]);
+        assert_eq!(updated.heights, vec![5., 5.]);
     }
 
     #[test]

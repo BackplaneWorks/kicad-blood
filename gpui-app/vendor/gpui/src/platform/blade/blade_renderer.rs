@@ -707,9 +707,9 @@ impl BladeRenderer {
             data.clear();
             data.reserve(paths.len());
             for (i, path) in paths.iter().enumerate() {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let (offset, scale) = ([path.projection.0.x.0, path.projection.0.y.0], path.projection.1);
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let (offset, scale) = ([0.; 2], 1.);
                 data.push(PathRasterizationPath {
                     color: path.color,
@@ -887,7 +887,7 @@ impl BladeRenderer {
                     // A shared clip run can overlap even at a single order.
                     // Resolve its union once to preserve transparent fills.
                     let disjoint = paths.last().unwrap().order == first_path.order;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     let disjoint = disjoint && !paths.iter().any(|path| path.shared_order);
                     let sprites = if disjoint {
                         paths

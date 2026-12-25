@@ -188,34 +188,77 @@ pub(super) fn split(name: &str) -> (&str, Option<u64>) {
 /// have a number keep it where it is free, or else count on from it. Fields say what they are `here`.
 pub(super) fn number(symbols: &mut [&mut Sexpr], project: &str, here: Option<&str>, numbers: &Numbers) {
     let mut used: HashSet<(String, u64)> = numbers.taken.iter().filter_map(|t| split(t).1.map(|n| (split(t).0.to_owned(), n))).collect();
+    let mut occupied: HashMap<(String, u64), Vec<(String, String, u32)>> = HashMap::new();
+    for (reference, lib, value, unit) in &numbers.parts {
+        let (prefix, Some(n)) = split(reference) else { continue };
+        occupied.entry((prefix.to_owned(), n)).or_default().push((lib.clone(), value.clone(), *unit));
+    }
     let names: Vec<String> = symbols.iter().map(|s| reference_of(s).unwrap_or_default()).collect();
+    let metas: Vec<(String, String, u32)> = symbols.iter().map(|s| {
+        let lib = s.get("lib_id").map(|l| l.arg(0)).unwrap_or_default();
+        let val = s.all("property").find(|p| p.arg(0) == "Value").map(|p| p.arg(1)).unwrap_or_default();
+        let unit = s.get("unit").and_then(|u| u.num(0)).unwrap_or(1.).round().max(1.) as u32;
+        (lib, val, unit)
+    }).collect();
     let mut order: Vec<usize> = (0..symbols.len()).filter(|&i| !names[i].is_empty()).collect();
     order.sort_by_key(|&i| (split(&names[i]).0, split(&names[i]).1.unwrap_or(u64::MAX)));
     let mut given: Vec<Vec<String>> = vec![vec![]; symbols.len()];
-    for (k, (_, after)) in numbers.copies.iter().enumerate() {
+    for (_, after) in &numbers.copies {
         // The units of a part stay together.
-        let mut parts: HashMap<&str, String> = HashMap::new();
+        let mut parts: HashMap<(&str, &str, &str), String> = HashMap::new();
         for &i in &order {
             let name = &*names[i];
+            let (lib, val, unit) = &metas[i];
             let (prefix, own) = split(name);
             let power = name.starts_with('#');
-            if let Some(new) = parts.get(name).filter(|_| own.is_some()) {
+            if let Some(new) = parts.get(&(name, lib.as_str(), val.as_str())).filter(|_| own.is_some()) {
+                if let Some(n) = split(new).1 {
+                    occupied.entry((prefix.to_owned(), n)).or_default().push((lib.clone(), val.clone(), *unit));
+                }
                 given[i].push(new.clone());
                 continue;
             }
+            let group_units: Vec<u32> = if own.is_some() {
+                order.iter().copied().filter(|&j| names[j] == name && metas[j].0 == *lib && metas[j].1 == *val).map(|j| metas[j].2).collect()
+            } else {
+                vec![*unit]
+            };
+            let unique_units = {
+                let mut u = group_units.clone();
+                u.sort_unstable();
+                u.dedup();
+                u.len() == group_units.len()
+            };
+            let fits = |n: u64, used: &HashSet<(String, u64)>, occupied: &HashMap<(String, u64), Vec<(String, String, u32)>>| {
+                let key = (prefix.to_owned(), n);
+                if !used.contains(&key) {
+                    return true;
+                }
+                if power || lib.is_empty() || !unique_units {
+                    return false;
+                }
+                occupied.get(&key).is_some_and(|existing| {
+                    !existing.is_empty()
+                        && existing.iter().all(|(el, ev, eu)| el == lib && ev == val && !group_units.contains(eu))
+                })
+            };
             let from = own.filter(|n| *n > 0 && !numbers.by_page).unwrap_or(after + 1);
             let new = match given[i].first() {
                 Some(first) if numbers.shared && !power => first.clone(),
                 _ => {
-                    let n = (from..).find(|n| !used.contains(&(prefix.to_owned(), *n))).expect("endless numbers");
+                    let n = (from..).find(|&n| fits(n, &used, &occupied)).expect("endless numbers");
                     match own == Some(n) {
                         true => name.to_owned(),
                         false => format!("{prefix}{}{n}", if power { "0" } else { "" }),
                     }
                 }
             };
-            used.extend(split(&new).1.map(|n| (prefix.to_owned(), n)));
-            parts.insert(name, new.clone());
+            if let Some(n) = split(&new).1 {
+                let key = (prefix.to_owned(), n);
+                used.insert(key.clone());
+                occupied.entry(key).or_default().push((lib.clone(), val.clone(), *unit));
+            }
+            parts.insert((name, lib.as_str(), val.as_str()), new.clone());
             given[i].push(new);
         }
     }
@@ -248,6 +291,28 @@ pub(crate) fn references(sheet: &Sexpr) -> Vec<String> {
         out.extend(reference_of(symbol));
         let paths = symbol.get("instances").into_iter().flat_map(|i| i.all("project")).flat_map(|p| p.all("path"));
         out.extend(paths.filter_map(|p| p.get("reference")).map(|r| r.arg(0)));
+    }
+    out
+}
+
+/// Placed `(reference, lib_id, value, unit)` slots of every symbol on `sheet`, across all copies.
+pub(crate) fn part_units(sheet: &Sexpr) -> Vec<(String, String, String, u32)> {
+    let mut out = vec![];
+    for symbol in sheet.all("symbol") {
+        let lib = symbol.get("lib_id").map(|l| l.arg(0)).unwrap_or_default();
+        let val = symbol.all("property").find(|p| p.arg(0) == "Value").map(|p| p.arg(1)).unwrap_or_default();
+        let base_unit = symbol.get("unit").and_then(|u| u.num(0)).unwrap_or(1.).round().max(1.) as u32;
+        let mut had_instance = false;
+        for path in symbol.get("instances").into_iter().flat_map(|i| i.all("project")).flat_map(|p| p.all("path")) {
+            if let Some(reference) = path.get("reference").map(|r| r.arg(0)) {
+                let unit = path.get("unit").and_then(|u| u.num(0)).map(|u| u.round().max(1.) as u32).unwrap_or(base_unit);
+                out.push((reference, lib.clone(), val.clone(), unit));
+                had_instance = true;
+            }
+        }
+        if !had_instance && let Some(reference) = reference_of(symbol) {
+            out.push((reference, lib, val, base_unit));
+        }
     }
     out
 }
