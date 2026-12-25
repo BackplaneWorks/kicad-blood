@@ -413,7 +413,27 @@ test "idf user origin scales only explicit coordinates in mils mode" {
     assert user_offset_nm(25400.0, false) == 25400
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn idf_args(input: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in input {
+        if a.starts_with("--") {
+            if (try a.find("=")).ok() is .Some(eq) {
+                let key = a[0..eq].clone()
+                if key == "--output" || key == "--units" || key == "--origin" || key == "--user-origin-x" ||
+                    key == "--user-origin-y" || key == "--part-number-field" || key == "--define-var" {
+                    out.push(key)
+                    out.push(a[eq + 1..a.len()].clone())
+                    continue
+                }
+            }
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args = idf_args(input)
     let out_path = ""
     let input_path = ""
     let opts = IdfOptions { date: stamp() }
@@ -462,7 +482,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             input_path = kicad_cli.paths.portable(a)
             i += 1
         } else {
-            return 254
+            // The common CLI parser handles help and invalid choices. A trailing
+            // option with an optional value leaves the corresponding default.
+            if a == "-o" || a == "--output" || a == "-D" || a == "--define-var" ||
+                a == "--part-number-field" || a == "--user-origin-x" || a == "--user-origin-y" { break }
+            if a == "--units" || a == "--origin" {
+                std.sys.Stdio.eprintln("Missing value for $a")
+                return 1
+            }
+            std.sys.Stdio.eprintln("Unknown argument: $a")
+            return 1
         }
     }
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
@@ -508,7 +537,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             }
         }
     }
-    let bodies = kicad_cli.step.flat_bodies(b, raw, input_path, heights) catch { kicad_cli.step.NoOutline { .. } => return 254 }
+    // Like IDF_EXPORTER, report failed extrusions individually and keep the other placements.
+    let missing: Vec<u64> = []
+    let bodies = kicad_cli.step.flat_bodies(b, raw, input_path, heights, mut missing)
+    for f in missing {
+        let fp = b.fps[f]
+        if opts.no_dnp && fp.dnp || opts.no_unspecified && !fp.attr.contains("through_hole") && !fp.attr.contains("smd") { continue }
+        std.sys.Stdio.eprintln("Could not generate extruded body for ${fp.reference}")
+    }
     let res = export_idf(b, leaf, bodies, opts, edges_box(raw, input_path))
     if !kicad_cli.paths.write_export(emn_path, res.emn) { return 1 }
     if !kicad_cli.paths.write_export(emp_path, res.emp) { return 1 }
@@ -523,7 +559,8 @@ test "pcb export idf preserves large sweeps and replaces only the last extension
 }
 
 priv fn bodies_of(b: pcbnew.board.Board, src: str, heights: Map<str, i64>) -> Map<u64, kicad_cli.step.FlatBody> {
-    provide { std.sys.MemFs(), std.sys.Env.Empty } { kicad_cli.step.flat_bodies(b, src, "/demo.kicad_pcb", heights) catch { _ => Map.new() } }
+    let missing: Vec<u64> = []
+    provide { std.sys.MemFs(), std.sys.Env.Empty } { kicad_cli.step.flat_bodies(b, src, "/demo.kicad_pcb", heights, mut missing) }
 }
 
 test "pcb export idf writes valid IDFv3 emn and emp sections with center origin" {
@@ -559,4 +596,25 @@ test "pcb export idf anonymous heights count skipped footprints and legacy modul
     assert out.emp.contains("MM 1.25000")
     assert out.emp.contains("MM 2.50000")
     assert !out.emp.contains("Skipped")
+}
+
+test "idf splits output and defines without splitting their values" {
+    assert idf_args(["--define-var=A=B", "--output=foo=bar", "--units=mils", "a=b"]) == ["--define-var", "A=B", "--output", "foo=bar", "--units", "mils", "a=b"]
+}
+
+test "idf keeps later bodies after an unmeasurable footprint" {
+    let src = r#"(kicad_pcb (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (7 "F.SilkS" user))
+      (footprint "Bad" (layer "F.Cu") (at 1 1) (height 1)
+        (property "Reference" "R1")
+        (fp_ellipse_arc (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0) (start_angle 0) (end_angle 90) (stroke (width 0.1) (type default)) (layer "F.SilkS"))
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))
+      (footprint "Good" (layer "F.Cu") (at 5 5) (height 2)
+        (property "Reference" "R2")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))"#
+    let b = pcbnew.board.parse(src)?
+    let missing: Vec<u64> = []
+    let bodies = provide { std.sys.MemFs(), std.sys.Env.Empty } { kicad_cli.step.flat_bodies(b, src, "/demo.kicad_pcb", explicit_heights(src), mut missing) }
+    assert missing.len() == 1 && missing[0] == 0
+    assert bodies.contains(1) && !bodies.contains(0)
 }
