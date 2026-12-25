@@ -276,15 +276,121 @@ pub fn append_arc_pts(mut pts: Vec<(f64, f64)>, x0: f64, y0: f64, x1: f64, y1: f
     }
 }
 
+priv fn shift_item_mm(it: DrawItem, dx: f64, dy: f64) -> DrawItem {
+    let out = it.clone()
+    out.x0 += dx; out.y0 += dy; out.x1 += dx; out.y1 += dy
+    out.cx += dx; out.cy += dy
+    if !out.pts.is_empty() {
+        let npts: Vec<(f64, f64)> = []
+        for p in out.pts { npts.push((p.0 + dx, p.1 + dy)) }
+        out.pts = move npts
+    }
+    out
+}
+
+priv fn transform_item_mm(it: DrawItem, fx: f64, fy: f64, scale: f64, mx: bool, my: bool, rot_deg: f64, flip_clear: bool) -> DrawItem {
+    let out = it.clone()
+    if flip_clear { out.clear = !out.clear }
+    if out.kind == .Region {
+        let npts: Vec<(f64, f64)> = []
+        for p in out.pts {
+            let tp = kicad_cli.gerber_info.transform_pt(p.0, p.1, scale, mx, my, rot_deg)
+            npts.push((fx + tp.0, fy + tp.1))
+        }
+        out.pts = move npts
+    } else {
+        let p0 = kicad_cli.gerber_info.transform_pt(out.x0, out.y0, scale, mx, my, rot_deg)
+        let p1 = kicad_cli.gerber_info.transform_pt(out.x1, out.y1, scale, mx, my, rot_deg)
+        out.x0 = fx + p0.0; out.y0 = fy + p0.1
+        out.x1 = fx + p1.0; out.y1 = fy + p1.1
+        if out.kind == .Arc {
+            let pc = kicad_cli.gerber_info.transform_pt(out.cx, out.cy, scale, mx, my, rot_deg)
+            out.cx = fx + pc.0; out.cy = fy + pc.1
+            if mx != my { out.ccw = !out.ccw }
+        }
+        out.ap.w *= scale; out.ap.h *= scale; out.ap.hole *= scale
+        out.ap.rot_deg += rot_deg
+    }
+    out
+}
+
+priv fn parse_sr_mm(block: str, unit_mm: f64) -> (i64, i64, f64, f64) {
+    let nx: i64 = 1
+    let ny: i64 = 1
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    let i: u64 = 2
+    while i < block.len() {
+        let ch = block.byte(i)
+        if ch == 'X' || ch == 'Y' || ch == 'I' || ch == 'J' {
+            let j = i + 1
+            if j < block.len() && (block.byte(j) == '+' || block.byte(j) == '-') { j += 1 }
+            while j < block.len() && ((block.byte(j) >= '0' && block.byte(j) <= '9') || block.byte(j) == '.') { j += 1 }
+            let tok = block[(i + 1)..j]
+            if ch == 'X' { nx = parse_i64_str(tok) ?? 1 }
+            else if ch == 'Y' { ny = parse_i64_str(tok) ?? 1 }
+            else if ch == 'I' { dx = (parse_f64_str(tok) ?? 0.0) * unit_mm }
+            else if ch == 'J' { dy = (parse_f64_str(tok) ?? 0.0) * unit_mm }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    (nx, ny, dx, dy)
+}
+
+priv fn flush_sr_mm(mut dest: Vec<DrawItem>, mut sr_items: Vec<DrawItem>, nx: i64, ny: i64, dx: f64, dy: f64) {
+    if sr_items.is_empty() { return }
+    let ix: i64 = 0
+    while ix < nx {
+        let iy: i64 = 0
+        while iy < ny {
+            let ox = ix.to_f64() * dx
+            let oy = iy.to_f64() * dy
+            for it in sr_items {
+                if ix == 0 && iy == 0 { dest.push(it.clone()) }
+                else { dest.push(shift_item_mm(it, ox, oy)) }
+            }
+            iy += 1
+        }
+        ix += 1
+    }
+    sr_items.clear()
+}
+
+priv fn emit_item_mm(item: DrawItem, mut out_res: Vec<DrawItem>, mut out_sr: Vec<DrawItem>, sr_on: bool, mut bstack: Vec<Vec<DrawItem>>) {
+    if !bstack.is_empty() {
+        let top = bstack.len() - 1
+        bstack[top].push(item.clone())
+    } else if sr_on {
+        out_sr.push(item.clone())
+    } else {
+        out_res.push(item.clone())
+    }
+}
+
 /// Parse a Gerber RS-274X file into `DrawItem`s (mm). Returns `.None` when an unsupported feature requires bridging.
 priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
     let items: Vec<DrawItem> = []
     let aps: Map<u64, Aperture> = Map.new()
+    let macro_defs: Map<str, str> = Map.new()
+    let macro_aps: Map<u64, Vec<kicad_cli.gerber_info.MacroShape>> = Map.new()
+    let block_aps: Map<u64, Vec<DrawItem>> = Map.new()
+    let block_dcodes: Vec<u64> = []
+    let block_items: Vec<Vec<DrawItem>> = []
     let cur_ap = Aperture {}
+    let cur_dcode: u64 = 0
     let unit_mm: f64 = 1.0
-    let x_dec: u64 = 6
-    let y_dec: u64 = 6
+    let x_int: i64 = 4
+    let x_dec: i64 = 6
+    let y_int: i64 = 4
+    let y_dec: i64 = 6
+    let trailing_omit = false
     let clear = false
+    let ap_scale: f64 = 1.0
+    let ap_mx = false
+    let ap_my = false
+    let ap_rot: f64 = 0.0
     let in_region = false
     let reg_pts: Vec<(f64, f64)> = []
     let interp: u64 = 1 // 1=linear, 2=CW, 3=CCW
@@ -292,6 +398,12 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
     let cur_x = 0.0
     let cur_y = 0.0
     let cur_d: u64 = 2
+    let sr_active = false
+    let sr_nx: i64 = 1
+    let sr_ny: i64 = 1
+    let sr_dx: f64 = 0.0
+    let sr_dy: f64 = 0.0
+    let sr_items: Vec<DrawItem> = []
 
     let i: u64 = 0
     let n = text.len()
@@ -301,30 +413,82 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
         if c == '%' {
             let end = i + 1
             while end < n && text.byte(end) != '%' { end += 1 }
-            let block = text[i + 1..end].trim()
+            let raw_block = text[i + 1..end].trim()
+            let block = if raw_block.ends_with("*") { raw_block[0..raw_block.len() - 1].trim() } else { raw_block.clone() }
             i = if end < n { end + 1 } else { n }
-            if block.starts_with("AM") || block.starts_with("AB") || block.starts_with("SR") || block.starts_with("LM") || block.starts_with("LR") || block.starts_with("LS") {
-                return .None
+            if block.starts_with("AM") {
+                if find_sub(raw_block, "*") is .Some(star) {
+                    let mname = raw_block[2..star].trim()
+                    let mbody = raw_block[(star + 1)..raw_block.len()].clone()
+                    if !mname.is_empty() { macro_defs.insert(mname, mbody) }
+                }
+                continue
+            }
+            if block.starts_with("AB") {
+                if block == "AB" {
+                    if !block_dcodes.is_empty() {
+                        let bd = block_dcodes.pop() ?? 0
+                        let bitems = block_items.pop() ?? []
+                        block_aps.insert(bd, move bitems)
+                    }
+                } else if block.starts_with("ABD") {
+                    if parse_i64_str(block[3..block.len()]) is .Some(bd) && bd >= 10 {
+                        block_dcodes.push(bd.to_u64())
+                        block_items.push([])
+                    }
+                }
+                continue
+            }
+            if block.starts_with("SR") {
+                if sr_active {
+                    flush_sr_mm(mut items, mut sr_items, sr_nx, sr_ny, sr_dx, sr_dy)
+                    sr_active = false
+                }
+                if block != "SR" {
+                    let srp = parse_sr_mm(block, unit_mm)
+                    sr_nx = srp.0; sr_ny = srp.1; sr_dx = srp.2; sr_dy = srp.3
+                    if sr_nx > 1 || sr_ny > 1 { sr_active = true }
+                }
+                continue
             }
             if block.starts_with("MOMM") { unit_mm = 1.0; continue }
             if block.starts_with("MOIN") { unit_mm = 25.4; continue }
             if block.starts_with("LPD") { clear = false; continue }
             if block.starts_with("LPC") { clear = true; continue }
+            if block.starts_with("LM") {
+                let mode = block[2..block.len()].trim()
+                ap_mx = mode == "X" || mode == "XY"
+                ap_my = mode == "Y" || mode == "XY"
+                continue
+            }
+            if block.starts_with("LR") {
+                ap_rot = parse_f64_str(block[2..block.len()]) ?? 0.0
+                continue
+            }
+            if block.starts_with("LS") {
+                ap_scale = parse_f64_str(block[2..block.len()]) ?? 1.0
+                continue
+            }
             if block.starts_with("FS") {
-                if block.contains("T") { return .None } // trailing zeros omitted: bridge
+                if block.len() >= 3 && block.byte(2) == 'T' { trailing_omit = true }
+                else if block.len() >= 3 && block.byte(2) == 'L' { trailing_omit = false }
                 if find_sub(block, "X") is .Some(xi) && xi + 2 < block.len() {
+                    let xic = block.byte(xi + 1)
                     let xd = block.byte(xi + 2)
-                    if xd >= '0' && xd <= '9' { x_dec = (xd - '0').to_u64() }
+                    if xic >= '0' && xic <= '9' { x_int = (xic - '0').to_i64() }
+                    if xd >= '0' && xd <= '9' { x_dec = (xd - '0').to_i64() }
                 }
                 if find_sub(block, "Y") is .Some(yi) && yi + 2 < block.len() {
+                    let yic = block.byte(yi + 1)
                     let yd = block.byte(yi + 2)
-                    if yd >= '0' && yd <= '9' { y_dec = (yd - '0').to_u64() }
+                    if yic >= '0' && yic <= '9' { y_int = (yic - '0').to_i64() }
+                    if yd >= '0' && yd <= '9' { y_dec = (yd - '0').to_i64() }
                 }
                 continue
             }
             if block.starts_with("AD") {
                 // %ADD<num><type>,<params>*%
-                let cmd = if block.ends_with("*") { block[0..block.len() - 1].clone() } else { block.clone() }
+                let cmd = block.clone()
                 if cmd.len() < 5 || cmd.byte(2) != 'D' { continue }
                 let (dnum_s, pos) = read_signed_digits(cmd, 3)
                 let .Some(dnum_i) = parse_i64_str(dnum_s) else { continue }
@@ -334,28 +498,36 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
                 let tname = if comma is .Some(ci) { rest[0..ci].clone() } else { rest.clone() }
                 let params_s = if comma is .Some(ci) { rest[ci + 1..rest.len()].clone() } else { "" }
                 let ps = split_x(params_s)
+                let du = dnum_i.to_u64()
                 if tname == "C" && ps.len() >= 1 {
                     let w = (parse_f64_str(ps[0]) ?? 0.0) * unit_mm
                     let hole = if ps.len() >= 2 { (parse_f64_str(ps[1]) ?? 0.0) * unit_mm } else { 0.0 }
-                    aps.insert(dnum_i.to_u64(), Aperture { kind: .Circle, w, h: w, hole })
+                    aps.insert(du, Aperture { kind: .Circle, w, h: w, hole })
                 } else if tname == "R" && ps.len() >= 2 {
                     let w = (parse_f64_str(ps[0]) ?? 0.0) * unit_mm
                     let h = (parse_f64_str(ps[1]) ?? 0.0) * unit_mm
                     let hole = if ps.len() >= 3 { (parse_f64_str(ps[2]) ?? 0.0) * unit_mm } else { 0.0 }
-                    aps.insert(dnum_i.to_u64(), Aperture { kind: .Rect, w, h, hole })
+                    aps.insert(du, Aperture { kind: .Rect, w, h, hole })
                 } else if tname == "O" && ps.len() >= 2 {
                     let w = (parse_f64_str(ps[0]) ?? 0.0) * unit_mm
                     let h = (parse_f64_str(ps[1]) ?? 0.0) * unit_mm
                     let hole = if ps.len() >= 3 { (parse_f64_str(ps[2]) ?? 0.0) * unit_mm } else { 0.0 }
-                    aps.insert(dnum_i.to_u64(), Aperture { kind: .Obround, w, h, hole })
+                    aps.insert(du, Aperture { kind: .Obround, w, h, hole })
                 } else if tname == "P" && ps.len() >= 2 {
                     let w = (parse_f64_str(ps[0]) ?? 0.0) * unit_mm
                     let verts = (parse_i64_str(ps[1]) ?? 4).to_u64()
                     let rot = if ps.len() >= 3 { parse_f64_str(ps[2]) ?? 0.0 } else { 0.0 }
                     let hole = if ps.len() >= 4 { (parse_f64_str(ps[3]) ?? 0.0) * unit_mm } else { 0.0 }
-                    aps.insert(dnum_i.to_u64(), Aperture { kind: .Poly, w, h: w, verts, rot_deg: rot, hole })
+                    aps.insert(du, Aperture { kind: .Poly, w, h: w, verts, rot_deg: rot, hole })
+                } else if macro_defs.lookup(tname) is .Some(mbody) {
+                    let pvals: Vec<f64> = []
+                    for tok in ps {
+                        if parse_f64_str(tok) is .Some(v) { pvals.push(v) }
+                    }
+                    let .Some(evaled) = kicad_cli.gerber_info.eval_macro_mm(mbody, pvals, unit_mm) else { return .None }
+                    macro_aps.insert(du, move evaled)
                 } else {
-                    return .None // custom macro aperture: bridge
+                    return .None
                 }
             }
             continue
@@ -388,7 +560,7 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
                 else if g == 36 { in_region = true; reg_pts = [] }
                 else if g == 37 {
                     if reg_pts.len() >= 3 {
-                        items.push(DrawItem { kind: .Region, clear, pts: reg_pts.clone() })
+                        emit_item_mm(DrawItem { kind: .Region, clear, pts: reg_pts.clone() }, mut items, mut sr_items, sr_active, mut block_items)
                     }
                     reg_pts = []
                     in_region = false
@@ -403,25 +575,25 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
             if ch == 'X' {
                 let (xs, np) = read_signed_digits(stmt, p + 1)
                 p = np
-                if parse_gerber_coord(xs, x_dec, unit_mm) is .Some(v) { nx = v; has_xy = true }
+                if kicad_cli.gerber_info.parse_coord_mm(xs, x_int, x_dec, trailing_omit, unit_mm) is .Some(v) { nx = v; has_xy = true }
                 continue
             }
             if ch == 'Y' {
                 let (ys, np) = read_signed_digits(stmt, p + 1)
                 p = np
-                if parse_gerber_coord(ys, y_dec, unit_mm) is .Some(v) { ny = v; has_xy = true }
+                if kicad_cli.gerber_info.parse_coord_mm(ys, y_int, y_dec, trailing_omit, unit_mm) is .Some(v) { ny = v; has_xy = true }
                 continue
             }
             if ch == 'I' {
                 let (is_, np) = read_signed_digits(stmt, p + 1)
                 p = np
-                if parse_gerber_coord(is_, x_dec, unit_mm) is .Some(v) { oi = v }
+                if kicad_cli.gerber_info.parse_coord_mm(is_, x_int, x_dec, trailing_omit, unit_mm) is .Some(v) { oi = v }
                 continue
             }
             if ch == 'J' {
                 let (js, np) = read_signed_digits(stmt, p + 1)
                 p = np
-                if parse_gerber_coord(js, y_dec, unit_mm) is .Some(v) { oj = v }
+                if kicad_cli.gerber_info.parse_coord_mm(js, y_int, y_dec, trailing_omit, unit_mm) is .Some(v) { oj = v }
                 continue
             }
             if ch == 'D' {
@@ -429,7 +601,8 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
                 p = np
                 let d = parse_i64_str(ds) ?? -1
                 if d >= 10 {
-                    if aps.lookup(d.to_u64()) is .Some(ap) { cur_ap = ap }
+                    cur_dcode = d.to_u64()
+                    if aps.lookup(cur_dcode) is .Some(ap) { cur_ap = ap }
                 } else if d >= 1 && d <= 3 {
                     op_d = d.to_u64()
                     cur_d = op_d
@@ -444,7 +617,7 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
         if in_region {
             if op_d == 2 {
                 if reg_pts.len() >= 3 {
-                    items.push(DrawItem { kind: .Region, clear, pts: reg_pts.clone() })
+                    emit_item_mm(DrawItem { kind: .Region, clear, pts: reg_pts.clone() }, mut items, mut sr_items, sr_active, mut block_items)
                 }
                 reg_pts = [(nx, ny)]
             } else if op_d == 1 {
@@ -452,8 +625,10 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
                 if interp == 1 {
                     reg_pts.push((nx, ny))
                 } else {
-                    if !multi_quad { return .None } // G74 single-quadrant arc: bridge
-                    append_arc_pts(mut reg_pts, cur_x, cur_y, nx, ny, cur_x + oi, cur_y + oj, interp == 3)
+                    let (cx, cy) = if multi_quad { (cur_x + oi, cur_y + oj) } else {
+                        kicad_cli.gerber_info.g74_arc_center(cur_x, cur_y, nx, ny, oi, oj, interp == 3)
+                    }
+                    append_arc_pts(mut reg_pts, cur_x, cur_y, nx, ny, cx, cy, interp == 3)
                 }
             }
             cur_x = nx; cur_y = ny
@@ -461,15 +636,54 @@ priv fn parse_gerber(text: str) -> Option<Vec<DrawItem>> {
         }
         if op_d == 1 {
             if interp == 1 {
-                items.push(DrawItem { kind: .Line, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, ap: cur_ap })
+                emit_item_mm(DrawItem { kind: .Line, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, ap: cur_ap }, mut items, mut sr_items, sr_active, mut block_items)
             } else {
-                if !multi_quad { return .None }
-                items.push(DrawItem { kind: .Arc, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, cx: cur_x + oi, cy: cur_y + oj, ccw: interp == 3, ap: cur_ap })
+                let (cx, cy) = if multi_quad { (cur_x + oi, cur_y + oj) } else {
+                    kicad_cli.gerber_info.g74_arc_center(cur_x, cur_y, nx, ny, oi, oj, interp == 3)
+                }
+                emit_item_mm(DrawItem { kind: .Arc, clear, x0: cur_x, y0: cur_y, x1: nx, y1: ny, cx, cy, ccw: interp == 3, ap: cur_ap }, mut items, mut sr_items, sr_active, mut block_items)
             }
         } else if op_d == 3 {
-            items.push(DrawItem { kind: .Flash, clear, x0: nx, y0: ny, ap: cur_ap })
+            if block_aps.lookup(cur_dcode) is .Some(bitems) {
+                for bit in bitems {
+                    let ti = transform_item_mm(bit, nx, ny, ap_scale, ap_mx, ap_my, ap_rot, clear)
+                    emit_item_mm(ti, mut items, mut sr_items, sr_active, mut block_items)
+                }
+            } else if macro_aps.lookup(cur_dcode) is .Some(mshapes) {
+                for sh in mshapes {
+                    let pts: Vec<(f64, f64)> = []
+                    for pt in sh.pts {
+                        let tp = kicad_cli.gerber_info.transform_pt(pt.0, pt.1, ap_scale, ap_mx, ap_my, ap_rot)
+                        pts.push((nx + tp.0, ny + tp.1))
+                    }
+                    if pts.len() >= 3 {
+                        let eff_clear = if clear { sh.exposed } else { !sh.exposed }
+                        emit_item_mm(DrawItem { kind: .Region, clear: eff_clear, pts }, mut items, mut sr_items, sr_active, mut block_items)
+                    }
+                }
+            } else {
+                let ap = cur_ap
+                ap.w *= ap_scale; ap.h *= ap_scale; ap.hole *= ap_scale
+                if std.f64.abs(ap_rot) > 1e-9 && ap.kind == .Rect {
+                    let hw = ap.w * 0.5
+                    let hh = ap.h * 0.5
+                    let raw_r: [(f64, f64)] = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+                    let pts: Vec<(f64, f64)> = []
+                    for pt in raw_r {
+                        let tp = kicad_cli.gerber_info.transform_pt(pt.0, pt.1, 1.0, ap_mx, ap_my, ap_rot)
+                        pts.push((nx + tp.0, ny + tp.1))
+                    }
+                    emit_item_mm(DrawItem { kind: .Region, clear, pts }, mut items, mut sr_items, sr_active, mut block_items)
+                } else {
+                    ap.rot_deg += ap_rot
+                    emit_item_mm(DrawItem { kind: .Flash, clear, x0: nx, y0: ny, ap }, mut items, mut sr_items, sr_active, mut block_items)
+                }
+            }
         }
         cur_x = nx; cur_y = ny
+    }
+    if sr_active {
+        flush_sr_mm(mut items, mut sr_items, sr_nx, sr_ny, sr_dx, sr_dy)
     }
     .Some(move items)
 }
