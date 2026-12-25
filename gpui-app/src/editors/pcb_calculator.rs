@@ -773,73 +773,82 @@ pub struct SmdResistorResult {
     pub format: &'static str,
 }
 
-/// Decodes 3-digit, 4-digit, `R`/`K`/`M` decimal, jumper (`0`/`000`/`0000`), and EIA-96 SMD codes.
-pub fn decode_smd_resistor(raw: &str) -> Option<SmdResistorResult> {
+/// Decodes all valid interpretations of an SMD resistor marking (3-digit, 4-digit, `R`/`K`/`M` decimal,
+/// `0 Ω` jumper, and EIA-96). Markings like `47R` or `68R` match both EIA-96 (`× 0.01`) and R-decimal
+/// and return both labeled readings.
+pub fn decode_smd_resistor_all(raw: &str) -> Vec<SmdResistorResult> {
     let s = raw.trim().to_ascii_uppercase();
     if s.is_empty() {
-        return None;
+        return Vec::new();
     }
     if s.chars().all(|c| c == '0') && s.len() <= 4 {
-        return Some(SmdResistorResult { ohms: 0.0, format: "0 Ω jumper" });
+        return vec![SmdResistorResult { ohms: 0.0, format: "0 Ω jumper" }];
     }
-    // Check EIA-96 first: 2 digits (01..=96) + multiplier letter (Z, Y, R, X, S, A, B, H, C, D, E, F)
+    let mut out = Vec::new();
+    // Check EIA-96: 2 digits (01..=96) + multiplier letter (Z, Y, R, X, S, A, B, H, C, D, E, F)
     let bytes = s.as_bytes();
     if bytes.len() == 3 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() && bytes[2].is_ascii_alphabetic() {
-        let code: usize = s[0..2].parse().ok()?;
-        if (1..=96).contains(&code) {
-            let mult = match bytes[2] as char {
-                'Z' => Some(0.001),
-                'Y' | 'R' => Some(0.01),
-                'X' | 'S' => Some(0.1),
-                'A' => Some(1.0),
-                'B' | 'H' => Some(10.0),
-                'C' => Some(100.0),
-                'D' => Some(1_000.0),
-                'E' => Some(10_000.0),
-                'F' => Some(100_000.0),
-                _ => None,
-            };
-            if let Some(m) = mult {
-                return Some(SmdResistorResult {
-                    ohms: EIA96_VALUES[code - 1] * m,
-                    format: "EIA-96 (1%)",
-                });
+        if let Ok(code) = s[0..2].parse::<usize>() {
+            if (1..=96).contains(&code) {
+                let mult = match bytes[2] as char {
+                    'Z' => Some(0.001),
+                    'Y' | 'R' => Some(0.01),
+                    'X' | 'S' => Some(0.1),
+                    'A' => Some(1.0),
+                    'B' | 'H' => Some(10.0),
+                    'C' => Some(100.0),
+                    'D' => Some(1_000.0),
+                    'E' => Some(10_000.0),
+                    'F' => Some(100_000.0),
+                    _ => None,
+                };
+                if let Some(m) = mult {
+                    out.push(SmdResistorResult {
+                        ohms: EIA96_VALUES[code - 1] * m,
+                        format: "EIA-96 (1%)",
+                    });
+                }
             }
         }
     }
     // Decimal letter notation: R (ohms), K (kΩ), M (MΩ)
     for (letter, scale, fmt) in [('R', 1.0, "R-decimal"), ('K', 1_000.0, "K-decimal"), ('M', 1_000_000.0, "M-decimal")] {
         if let Some(pos) = s.find(letter) {
-            if s[pos + 1..].contains(letter) {
-                return None;
+            if !s[pos + 1..].contains(letter) {
+                let left = &s[..pos];
+                let right = &s[pos + 1..];
+                if !(left.is_empty() && right.is_empty())
+                    && left.chars().all(|c| c.is_ascii_digit())
+                    && right.chars().all(|c| c.is_ascii_digit())
+                {
+                    let num_str = if left.is_empty() {
+                        format!("0.{right}")
+                    } else if right.is_empty() {
+                        left.to_owned()
+                    } else {
+                        format!("{left}.{right}")
+                    };
+                    if let Ok(v) = num_str.parse::<f64>() {
+                        out.push(SmdResistorResult { ohms: v * scale, format: fmt });
+                    }
+                }
             }
-            let left = &s[..pos];
-            let right = &s[pos + 1..];
-            if (left.is_empty() && right.is_empty())
-                || !left.chars().all(|c| c.is_ascii_digit())
-                || !right.chars().all(|c| c.is_ascii_digit())
-            {
-                return None;
-            }
-            let num_str = if left.is_empty() {
-                format!("0.{right}")
-            } else if right.is_empty() {
-                left.to_owned()
-            } else {
-                format!("{left}.{right}")
-            };
-            let v: f64 = num_str.parse().ok()?;
-            return Some(SmdResistorResult { ohms: v * scale, format: fmt });
+            break;
         }
     }
     // 3-digit or 4-digit standard SMD
-    if s.chars().all(|c| c.is_ascii_digit()) && (s.len() == 3 || s.len() == 4) {
-        let sig: f64 = s[..s.len() - 1].parse().ok()?;
-        let exp: i32 = s[s.len() - 1..].parse().ok()?;
-        let format = if s.len() == 3 { "3-digit (5%)" } else { "4-digit (1%)" };
-        return Some(SmdResistorResult { ohms: sig * 10.0_f64.powi(exp), format });
+    if out.is_empty() && s.chars().all(|c| c.is_ascii_digit()) && (s.len() == 3 || s.len() == 4) {
+        if let (Ok(sig), Ok(exp)) = (s[..s.len() - 1].parse::<f64>(), s[s.len() - 1..].parse::<i32>()) {
+            let format = if s.len() == 3 { "3-digit (5%)" } else { "4-digit (1%)" };
+            out.push(SmdResistorResult { ohms: sig * 10.0_f64.powi(exp), format });
+        }
     }
-    None
+    out
+}
+
+/// Decodes the primary interpretation of an SMD resistor code.
+pub fn decode_smd_resistor(raw: &str) -> Option<SmdResistorResult> {
+    decode_smd_resistor_all(raw).into_iter().next()
 }
 
 // ---- Board Classes & Copper Fusing Current (KiCad panel_board_class.cpp & panel_fusing_current.cpp)
@@ -1602,7 +1611,7 @@ impl Render for PcbCalculatorView {
                     self.cc_tol,
                     self.cc_tcr,
                 );
-                let smd = decode_smd_resistor(&self.smd_code);
+                let smd = decode_smd_resistor_all(&self.smd_code);
                 let band_row = |id: &'static str, label: &'static str, band: ColorBand, on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
                     div()
                         .flex()
@@ -1702,12 +1711,17 @@ impl Render for PcbCalculatorView {
                     .child(div().h(px(6.)))
                     .child(div().text_size(px(10.)).text_color(t.faint()).child("SMD RESISTOR CODE (3/4-DIGIT, R/K/M, EIA-96)"))
                     .child(input_row("smd-code", FieldId::SmdCode, "Marking", &self.smd_code, "", cx))
-                    .child(match smd {
-                        Some(r) => result_row(r.format, fmt_ohm(r.ohms)),
-                        None => div()
+                    .child(if smd.is_empty() {
+                        div()
                             .text_size(px(11.))
                             .text_color(t.warn())
-                            .child("Enter 3/4-digit (472, 1001), R/K/M (4R7), or EIA-96 (01C) code"),
+                            .child("Enter 3/4-digit (472, 1001), R/K/M (4R7), or EIA-96 (01C) code")
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(smd.into_iter().map(|r| result_row(r.format, fmt_ohm(r.ohms))))
                     })
             }
             CalcTab::BoardClass => {
@@ -2033,6 +2047,27 @@ mod tests {
         assert!((decode_smd_resistor("01Y").unwrap().ohms - 1.0).abs() < 1e-9);
         assert!(decode_smd_resistor("99C").is_none());
         assert!(decode_smd_resistor("4R7R").is_none());
+
+        // Ambiguous 01R..96R markings return both EIA-96 (×0.01) and R-decimal readings.
+        let r47 = decode_smd_resistor_all("47R");
+        assert_eq!(r47.len(), 2);
+        assert_eq!(r47[0].format, "EIA-96 (1%)");
+        assert!((r47[0].ohms - 3.01).abs() < 1e-9);
+        assert_eq!(r47[1].format, "R-decimal");
+        assert!((r47[1].ohms - 47.0).abs() < 1e-9);
+
+        let r68 = decode_smd_resistor_all("68R");
+        assert_eq!(r68.len(), 2);
+        assert!((r68[0].ohms - 4.99).abs() < 1e-9);
+        assert!((r68[1].ohms - 68.0).abs() < 1e-9);
+
+        // Single-reading controls
+        assert_eq!(decode_smd_resistor_all("4R7").len(), 1);
+        assert_eq!(decode_smd_resistor_all("47Y").len(), 1);
+        assert_eq!(decode_smd_resistor_all("68Y").len(), 1);
+        assert_eq!(decode_smd_resistor_all("68R0").len(), 1);
+        assert_eq!(decode_smd_resistor_all("97R").len(), 1);
+        assert!((decode_smd_resistor_all("97R")[0].ohms - 97.0).abs() < 1e-9);
     }
 
     #[test]
