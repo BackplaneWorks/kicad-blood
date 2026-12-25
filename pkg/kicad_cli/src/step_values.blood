@@ -1,0 +1,150 @@
+namespace kicad_cli.step
+
+/// One value of a Part 21 record. The values of a list follow it, up to `after`.
+@derive(Copy)
+struct Part { kind: u8, id: u64, num: f64, from: u64, to: u64, after: u64 }
+
+/// A record `#id=KIND(...)`, or `#id=(KIND(...)KIND(...))` with an empty kind and the kinds among its values.
+struct Record { id: u64, kind: str, from: u64, to: u64 }
+
+/// The records of a file's DATA section by number.
+struct Records { text: str, list: Vec<Record>, at: Map<u64, u64>, end: u64, last: u64 }
+
+priv fn records(src: str) -> Records {
+    let out = Records { text: src.clone(), list: [], at: Map.new(), end: src.len(), last: 0 }
+    let i = (src.find("DATA;") ?? return out) + 5
+    while i < src.len() {
+        i = past_space(src, i)
+        if i >= src.len() || src.byte(i) != '#' { break }
+        let from = i
+        let id: u64 = 0
+        i += 1
+        while i < src.len() && src.byte(i) >= '0' && src.byte(i) <= '9' { id = id * 10 + (src.byte(i) - '0').to_u64(); i += 1 }
+        i = past_space(src, i)
+        if i >= src.len() || src.byte(i) != '=' { break }
+        i = past_space(src, i + 1)
+        let named = i
+        while i < src.len() && src.byte(i) != '(' && src.byte(i) > ' ' { i += 1 }
+        let kind = src[named..i].clone()
+        while i < src.len() && src.byte(i) != ';' {
+            if src.byte(i) == 39 {
+                i += 1
+                while i < src.len() && src.byte(i) != 39 { i += 1 }
+                i += 1
+            } else if src.byte(i) == '/' && i + 1 < src.len() && src.byte(i + 1) == '*' { i = past_space(src, i) }
+            else { i += 1 }
+        }
+        i += 1
+        if id > out.last { out.last = id }
+        out.at.insert(id, out.list.len())
+        out.list.push(Record { id, kind, from, to: std.num.min(i, src.len()) })
+    }
+    out.end = std.num.min(i, src.len())
+    out
+}
+
+/// Past blanks and comments.
+priv fn past_space(src: str, from: u64) -> u64 {
+    let i = from
+    while i < src.len() {
+        if src.byte(i) <= ' ' { i += 1 }
+        else if src.byte(i) == '/' && i + 1 < src.len() && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            i += 2
+        } else { break }
+    }
+    i
+}
+
+/// Everything behind the `=` of a record: words `w`, numbers `n`, references `#`, texts `s`, enumerations `.`, lists `(`, and `$` or `*`.
+fn Records.values_of(r: Records, k: u64) -> Vec<Part> {
+    let src = r.text
+    let out: Vec<Part> = []
+    let open: Vec<u64> = []
+    let rec = r.list[k]
+    let i = rec.from
+    while i < rec.to && src.byte(i) != '=' { i += 1 }
+    i += 1
+    while true {
+        i = past_space(src, i)
+        if i >= rec.to || src.byte(i) == ';' { break }
+        let c = src.byte(i)
+        if c == ',' { i += 1; continue }
+        if c == ')' {
+            if (try open.pop()).ok() is .Some(o) { out[o].after = out.len(); out[o].to = i + 1 }
+            i += 1
+            continue
+        }
+        let from = i
+        let one = Part { kind: 'w', id: 0, num: 0.0, from, to: from, after: out.len() + 1 }
+        if c == '(' {
+            one.kind = '('
+            open.push(out.len())
+            i += 1
+        } else if c == 39 {
+            one.kind = 's'
+            i += 1
+            while i < rec.to && src.byte(i) != 39 { i += 1 }
+            i += 1
+            while i < rec.to && src.byte(i) == 39 {
+                i += 1
+                while i < rec.to && src.byte(i) != 39 { i += 1 }
+                i += 1
+            }
+        } else if c == '#' {
+            one.kind = '#'
+            i += 1
+            while i < rec.to && src.byte(i) >= '0' && src.byte(i) <= '9' { one.id = one.id * 10 + (src.byte(i) - '0').to_u64(); i += 1 }
+        } else {
+            while i < rec.to && src.byte(i) > ' ' && src.byte(i) != ',' && src.byte(i) != '(' && src.byte(i) != ')' && src.byte(i) != ';' { i += 1 }
+            if c == 36 || c == '*' || c == '.' && (i < from + 2 || src.byte(from + 1) > '9') { one.kind = c }
+            else if c == '-' || c == '+' || c == '.' || c >= '0' && c <= '9' { one.kind = 'n'; one.num = part_number(src[from..i]) }
+        }
+        one.to = i
+        out.push(one)
+    }
+    out
+}
+
+/// Part 21 writes `1.` and `1.E-3`.
+priv fn part_number(s: str) -> f64 {
+    let dot = s.find(".") ?? return std.num.parse_f64(s) ?? 0.0
+    if dot + 1 == s.len() { return std.num.parse_f64(s[0..dot]) ?? 0.0 }
+    if s.byte(dot + 1) == 'E' || s.byte(dot + 1) == 'e' { return std.num.parse_f64("${s[0..dot]}${s[dot + 1..s.len()]}") ?? 0.0 }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+/// The arguments of the part named `kind`, as places in `v`.
+fn Records.args(r: Records, v: [Part], kind: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // A plain record starts with its word, a complex one with the list of its parts.
+    let i: u64 = if v.is_empty() { return out } else if v[0].kind == '(' { 1 } else { 0 }
+    while i + 1 < v.len() {
+        if v[i].kind == 'w' && r.text[v[i].from..v[i].to] == kind && v[i + 1].kind == '(' {
+            let k = i + 2
+            while k < v[i + 1].after { out.push(k); k = v[k].after }
+            return out
+        }
+        i = v[i].after
+    }
+    out
+}
+
+fn Records.kind_of(r: Records, id: u64) -> str {
+    let k = r.at.lookup(id) ?? return ""
+    r.list[k].kind.clone()
+}
+
+test "Part 21 records and their values" {
+    let r = records("ISO-10303-21;\nDATA;\n#1=POINT('it''s; #9',(1.,-2.5E1,3.E-1));\n/* #7=X(); */ #2 = ( A() B(.T.,#1,$$) );\nENDSEC;")
+    assert r.list.len() == 2 && r.last == 2 && r.list[0].kind == "POINT" && r.list[1].kind == ""
+    let v = r.values_of(0)
+    let a = r.args(v, "POINT")
+    assert a.len() == 2 && v[a[0]].kind == 's' && v[a[1]].kind == '('
+    assert v[a[1] + 1].num == 1.0 && v[a[1] + 2].num == -25.0 && v[a[1] + 3].num == 0.3
+    let c = r.values_of(1)
+    let b = r.args(c, "B")
+    assert b.len() == 3 && c[b[0]].kind == '.' && c[b[1]].id == 1 && c[b[2]].kind == 36
+    assert r.text[r.end..r.end + 6] == "ENDSEC"
+}
