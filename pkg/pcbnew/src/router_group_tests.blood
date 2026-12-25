@@ -1,0 +1,65 @@
+namespace pcbnew.router
+
+priv fn group_owner(member: str) -> str {
+    r#"(group "plain" (uuid "30000000-0000-4000-8000-000000000001") (members "MEMBER"))"#.replace("MEMBER",member)
+}
+
+priv fn with_owner(src: str,owner: str) -> str {
+    src.replace("(layers (0","$owner (layers (0")
+}
+
+test "plain group shove previews pieces but cannot orphan the original member" {
+    let id = "10000000-0000-4000-8000-000000000000"
+    let owner = group_owner(id)
+    let snap = snapshot(pcbnew.board.parse(with_owner(crossing_fixture(),owner))?)
+    let .Some(out) = snapshot_preview(mut snap,false,crossing_query())? else { assert false; return }
+    let plan = std.json.decode<BoardShove>(out)?
+    assert plan.replaced.contains(id) && plan.displaced.len() > 1
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-00000000000$i") }
+    assert plan_board_shove(mut snap,"agent",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+}
+
+test "plain group drag respects nested locks generators and ambiguous ownership" {
+    let id = "10000000-0000-4000-8000-000000000002"
+    let owner = group_owner(id)
+    let outer = group_owner("30000000-0000-4000-8000-000000000001").replace("(uuid \"3","(uuid \"4")
+    let locked = outer.replace("(members","(locked yes) (members")
+    let gen = owner.replace("(group \"plain\"","(generated (type tuning_pattern)")
+    let duplicate = owner.replace("(uuid \"3","(uuid \"5")
+    let cases: Vec<(str,bool)> = [
+        ("$owner $outer",true), ("$owner $locked",false), ("$owner $duplicate",false),
+        (gen.clone(),false), (gen.replace("tuning_pattern","other_generator"),false),
+        (gen.replace("tuning_pattern","via_stitch"),false), (gen.replace("tuning_pattern","via_stack"),false)
+    ]
+    for c in cases {
+        let b = pcbnew.board.parse(with_owner(chain_board(),c.0))?
+        let idx = board_index(b,clearance())
+        let plan = drag_segment(mut b,idx,1,pt(9000000,4400000))
+        assert plan.is_some() == c.1
+        if plan is .Some(p) {
+            assert selection_delta(b,p,"agent",0,fresh_ids(3),pcbnew.coedit.LeaseRegistry.new()).is_none()
+        }
+    }
+}
+
+test "plain group via drag permits spokes and same UUID via commits" {
+    let via = group_owner("10000000-0000-4000-8000-000000000001")
+    let lead = group_owner("10000000-0000-4000-8000-000000000002").replace("(uuid \"3","(uuid \"4")
+    let p = pt(2000000,2000000)
+    let snap = snapshot(pcbnew.board.parse(via_fixture("$via $lead ${via_spoke_fixture()}"))?)
+    let .Some(plan) = preview_via_drag(mut snap,0,p,"","",true) else { assert false; return }
+    assert plan.tracks.removed.len() == 2
+    let locked = lead.replace("(members","(locked yes) (members")
+    let blocked = snapshot(pcbnew.board.parse(via_fixture("$via $locked ${via_spoke_fixture()}"))?)
+    assert preview_via_drag(mut blocked,0,p,"","",true).is_none()
+    let src = via_fixture(via)
+    let lone = snapshot(pcbnew.board.parse(src)?)
+    let .Some(delta) = drag_lone_via(mut lone,0,p,"","","bot",0,pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let b = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    assert b.group_of.contains(b.items[0].uuid)
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}

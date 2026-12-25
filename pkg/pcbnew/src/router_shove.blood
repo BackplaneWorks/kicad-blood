@@ -56,11 +56,25 @@ priv fn split_bends(r: Request,change: Displacement,mut kept: Set<u64>,mut chord
     move reshaped
 }
 
+// The preview client can reassign new pieces to a plain group. Walk
+// through nested groups too, refusing malformed cycles and locked owners.
+priv fn route_member_allowed(b: pcbnew.board.Board,id: str) -> bool {
+    if b.protected_members.contains(id) { return false }
+    let next = b.group_of.lookup(id)
+    let depth = 0u64
+    while next is .Some(i) {
+        if depth >= b.groups.len() || b.protected_members.contains(b.groups[i].uuid) { return false }
+        next = b.group_of.lookup(b.groups[i].uuid)
+        depth += 1
+    }
+    true
+}
+
 priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool {
     let it = b.items[i]
     let movable = it.net > 0 && !it.locked && !it.uuid.is_empty()
     for leg in r.path { if leg.trace.net == it.net.to_i64() { movable = false; break } }
-    for g in b.groups { if g.members.contains(it.uuid) { movable = false } }
+    if !route_member_allowed(b,it.uuid) { movable = false }
     let trace = track_trace(it)
     trace.clearance = gap
     trace.movable = movable
@@ -491,5 +505,11 @@ pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
     // This plan does not take the old copper away, so it cannot look past it.
     if !q.shove || !q.moving.is_empty() || !valid_query(q) { return .None }
     let .Some(r) = snapshot_shove(mut snap,q) else { return .None }
-    protected_delta(actor,base_seq,r,reg,true)
+    let .Some(d) = protected_delta(actor,base_seq,r,reg,true) else { return .None }
+    // In-place via and curve changes preserve membership. Standalone
+    // deletes cannot replace group members without a matching group edit.
+    for item in d.deltas {
+        if item.op == .Delete && snap.board.group_of.contains(item.uuid) { return .None }
+    }
+    .Some(move d)
 }
