@@ -410,7 +410,7 @@ fn a_pair_keeps_off_what_it_drew_before() {
 #[ignore = "requires the real Blood library; KICAD_TEST_OUT is a folder for the board"]
 fn holes_of_a_pair_keep_apart_on_one_net() {
     let folder = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
-    for (holes, close, enough) in [(0.25, 0.5, 0.55), (0.4, 0.699_99, 0.7)] {
+    for (holes, close, enough) in [(0.25, 0.5, 0.55), (0.4, 0.699_999, 0.7)] {
         let path = folder.join(format!("pair-holes-{holes}.kicad_pcb"));
         std::fs::write(&path, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (setup (pad_to_mask_clearance 0))
 (segment (start 5 30) (end 8 30) (width 0.2) (layer "F.Cu") (net "D+") (uuid "40000000-0000-4000-8000-000000000001"))
@@ -428,5 +428,36 @@ fn holes_of_a_pair_keep_apart_on_one_net() {
             let traces = [0, 1].map(|i| vec![was[i], to[i]]);
             assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{holes} {d}");
         }
+        // Each trace alone to where the pair begins: another path before it is another question.
+        let free = Before::default();
+        let from: Two = [[20., 30.], [20., 33.]];
+        let start = |doc: &mut Doc, before: &Before| {
+            let ask = Ask { nets: &nets, layer: "B.Cu", sizes: PairSizes { width: 0.2, gap: 0.1, via: 0.6, drill: 0.3 }, span: None, before, holes: doc.hole_rules() };
+            doc.start_alone(&ask, from, [26., 31.5]).unwrap()
+        };
+        let first = start(&mut doc, &free).unwrap();
+        let wall = [vec![[23., 20.], [23., 45.]], vec![[23.3, 20.], [23.3, 45.]]];
+        let blocked = Before { traces: vec![("B.Cu".into(), wall)], vias: vec![] };
+        assert!(start(&mut doc, &blocked).is_none());
+        assert_eq!(start(&mut doc, &free).unwrap().traces, first.traces);
+    }
+}
+
+/// Holes of a micro via and a drilled one on one net, in either order, and of two micro vias. KiCad 17.4 judges these the same.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_micro_via_keeps_off_a_drilled_hole() {
+    let mut doc = Doc::drawn_from(br#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal)) (setup (pad_to_mask_clearance 0)))"#).unwrap();
+    doc.refresh().unwrap();
+    let micro = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.2, drill: 0.1, stack: None };
+    let whole = Span { ends: ["F.Cu".into(), "B.Cu".into()], micro: false, size: 0.5, drill: 0.3, stack: None };
+    let nets = ["D+".to_owned(), "D-".to_owned()];
+    let was: Two = [[20., 30.], [20., 31.5]];
+    for (first, then, d, good) in [(&micro, &whole, 0.45, false), (&micro, &whole, 0.5, true), (&whole, &micro, 0.45, false), (&whole, &micro, 0.5, true), (&micro, &micro, 0.35, true)] {
+        let before = Before { traces: vec![], vias: vec![(was, first.clone())] };
+        let ask = Ask { nets: &nets, layer: "F.Cu", sizes: PairSizes { width: 0.2, gap: 0.1, via: then.size, drill: then.drill }, span: Some(then), before: &before, holes: [0., 0.3] };
+        let to = was.map(|p| [p[0] + d, p[1]]);
+        let traces = [0, 1].map(|i| vec![was[i], to[i]]);
+        assert_eq!(doc.keeps_off(&ask, Some(to), &traces).unwrap(), good, "{} then {} at {d}", first.drill, then.drill);
     }
 }

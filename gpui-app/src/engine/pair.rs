@@ -141,9 +141,10 @@ impl Doc {
             let Some((to, other, _)) = new.as_ref().filter(|n| n.2.iter().any(|l| on.contains(l))) else { continue };
             // The hole of either keeps off the copper of the other, and off its hole.
             let copper = (room(span) + other.size / 2.).max(room(other) + span.size / 2.);
-            let drills = if span.micro || other.micro { 0. } else { (span.drill + other.drill) / 2. + holes - 3e-6 };
+            // Only two holes that are both made by laser may be closer, as in KiCad.
+            let drills = if span.micro && other.micro { 0. } else { (span.drill + other.drill) / 2. + holes };
             for i in 0..2 {
-                if far(at[i], to[1 - i]) < copper.max(drills) || far(at[i], to[i]) < drills {
+                if far(at[i], to[1 - i]) < copper || at.iter().any(|a| nearer(*a, to[i], drills)) {
                     return Ok(false);
                 }
             }
@@ -381,7 +382,7 @@ impl Doc {
         if far(from, to) < ask.sizes.pitch() {
             return Ok(None);
         }
-        let key = format!("{} start {pads:?} {to:?} {} {:?}", self.rev, ask.layer, ask.sizes);
+        let key = format!("{} start {pads:?} {to:?} {} {:?} {:?}", self.rev, ask.layer, ask.sizes, ask.before);
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
@@ -812,6 +813,12 @@ fn ring(at: XY, r: f64) -> impl Iterator<Item = XY> {
         let angle = f64::from(i) * std::f64::consts::FRAC_PI_4;
         snapped([at[0] + r * angle.cos(), at[1] + r * angle.sin()])
     })
+}
+/// Whether two vias are nearer than this, in whole nanometres as the board has them.
+fn nearer(a: XY, b: XY, least: f64) -> bool {
+    let nm = |v: f64| (v * 1e6).round() as i128;
+    let [x, y] = [0, 1].map(|k| nm(a[k]) - nm(b[k]));
+    x * x + y * y < nm(least).pow(2)
 }
 /// On the nanometre, where vias sit.
 fn snapped(p: XY) -> XY {
