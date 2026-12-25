@@ -205,9 +205,25 @@ def isolation(call, project, client, sheet):
     print("Independent simulation results, cancellation and close/reopen passed")
 
 
+def edit_workbook(call, project):
+    # Work only on the session's disposable rectifier copy.
+    for invalid in (b"", ld(2, "bad"), number(7, 1), ld(8, "bad"), ld(2, ".op") + number(6, 999)):
+        call("SetSimulationSetup", invalid, expect="AS_BAD_REQUEST")
+    edit = (ld(2, ".ac dec 10 1 1Meg") + ld(3, number(3, 0) + number(5, 1))
+            + ld(4, "V(out)") + ld(5, ld(1, "MAX V(out)") + ld(2, "3~V")))
+    replies = []
+    for args in (edit, edit, ld(8, "pspice"), number(6, 0) + number(7, 1)):
+        ty, data = call("SetSimulationSetup", args)
+        replies.append(decode(ty, data).replace(project, "PROJECT"))
+        assert one(data, 1) == one(call("GetSimulationSetup")[1], 1)
+    return replies
+
+
 def compare(server, sheet, run_solver):
     with session([RUNTIME + "/bin/kicad-cli", "api-server"], sheet) as oracle:
         expected = read(*oracle[:2])
+        if sheet.name == "rectifier.kicad_sch":
+            saved = edit_workbook(*oracle[:2])
     with session([server], sheet) as blood:
         actual = read(*blood[:2])
         for i, (a, b) in enumerate(zip(expected, actual), 1):
@@ -217,6 +233,12 @@ def compare(server, sheet, run_solver):
         if run_solver:
             simulate(blood[0])
             isolation(*blood, sheet)
+    if sheet.name == "rectifier.kicad_sch":
+        with session([server], sheet) as fresh:
+            got = edit_workbook(*fresh[:2])
+            for a, b in zip(saved, got):
+                assert a == b, "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines()))[:1000]
+            print("Simulation setup validation, tab edits and readback match kicad-cli")
 
 
 if __name__ == "__main__":

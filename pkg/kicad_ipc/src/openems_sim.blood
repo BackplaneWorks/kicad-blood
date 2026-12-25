@@ -238,84 +238,40 @@ priv fn handle_openems(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.
 
 // ---- 2. sim.proto (kiapi.backplane.sim.*)
 
-@derive(std.Json)
-priv struct SimMeasure { expr: str = "", format: str = "" }
-
-@derive(std.Json)
-priv struct SimTrace { signal: str }
-
-@derive(std.Json)
-priv struct SimTab {
-    analysis: str = "OP"
-    command: str = ".op"
-    commands: Vec<str> = []
-    traces: Vec<SimTrace> = []
-    signals: Vec<str> = []
-    measurements: Vec<SimMeasure> = []
-}
-
-@derive(std.Json)
-priv struct SimWorkbook {
-    tabs: Vec<SimTab> = []
-    compatibility: str = "ngspice"
-}
-
-priv fn workbook_path(doc: Open) -> str { "${doc.dir}${doc.project}.wbk" }
-
-priv fn load_workbook(doc: Open) -> SimWorkbook needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(workbook_path(doc)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return SimWorkbook {} }
-    std.json.decode<SimWorkbook>(raw) catch { std.json.Bad { .. } => SimWorkbook {} }
-}
-
-priv fn save_workbook(doc: Open, wb: SimWorkbook) needs { std.sys.Fs } {
-    // Keep the fields KiCad and the native workbook reader use alongside
-    // the legacy names used by older Blood versions.
-    let out = wb.clone()
-    for i in 0..out.tabs.len() {
-        out.tabs[i].commands = [wb.tabs[i].command.clone(), ".kicad adjustpaths", ".save all", ".probe alli"]
-        out.tabs[i].traces = []
-        for sig in wb.tabs[i].signals { out.tabs[i].traces.push(SimTrace { signal: sig.clone() }) }
+// Use the same workbook model as GetSimulationSetup. Preserve untouched
+// KiCad tabs, traces, user signals and project settings.
+priv fn set_simulation_setup(s: Server, di: u64, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let base = simulation_request(s, di, "GetSimulationSetup", body) catch {
+        Failed { why } => return refuse(INTERNAL, why)
     }
-    kicad_cli.paths.put_bytes(workbook_path(doc), std.bytes.of_str(std.json.encode(out))) ?? ()
-}
-
-priv fn detect_analysis(cmd: str) -> str {
-    let t = cmd.trim()
-    let low = ""
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b >= 65 && b <= 90 { low.push_byte(b + 32) } else { low.push_byte(b) }
+    let q = eeschema.sim.SetupRequest {
+        path: base.path.clone(), texts: base.texts.clone(), vars: base.vars.clone(), share: base.share.clone(),
+        command: text(body, 2), signals: sim_strings(body, 4), remove: uint(body, 7) != 0,
     }
-    if low.starts_with(".tran") { return "TRAN" }
-    if low.starts_with(".ac") { return "AC" }
-    if low.starts_with(".dc") { return "DC" }
-    if low.starts_with(".noise") { return "NOISE" }
-    if low.starts_with(".pz") { return "PZ" }
-    if low.starts_with(".tf") { return "TF" }
-    if low.starts_with(".sp") { return "SP" }
-    if low.starts_with(".op") { return "OP" }
-    "Custom"
-}
-
-priv fn encode_setup(doc: Open, wb: SimWorkbook) -> std.bytes.Bytes {
-    let o = std.bytes.Bytes.new()
-    for t in wb.tabs {
-        let tm = std.bytes.Bytes.new()
-        put_text(mut tm, 1, t.analysis)
-        put_text(mut tm, 2, t.command)
-        for sig in t.signals { put_text(mut tm, 4, sig) }
-        for ms in t.measurements {
-            let mm = std.bytes.Bytes.new()
-            put_text(mut mm, 1, ms.expr)
-            put_text(mut mm, 2, ms.format)
-            put_message(mut tm, 5, mm)
+    if has(body, 6) { q.tab = .Some(int(body, 6)) }
+    if has(body, 8) { q.compatibility = .Some(text(body, 8)) }
+    if has(body, 3) { q.options = .Some(decode_sim_options(part(body, 3))) }
+    for f in every(body, 5) {
+        let b = body[f.from..f.to]
+        q.measurements.push(eeschema.sim.Measurement { expr: text(b, 1), format: text(b, 2) })
+    }
+    let result = eeschema.sim.set_setup(q)
+    if !result.refused.is_empty() { return refuse(BAD, result.refused) }
+    for f in result.files {
+        let workbook = f.path == result.setup.workbook_path
+        if workbook && !f.path.ends_with(".wbk") { return refuse(BAD, "expected a .wbk workbook") }
+        kicad_cli.paths.save_bytes(f.path, std.bytes.of_str(f.text)) catch {
+            _ => {
+                if workbook { return refuse(INTERNAL, "could not write the workbook ${f.path}") }
+                return refuse(INTERNAL, "could not write the project ${f.path}")
+            }
         }
-        put_message(mut o, 1, tm)
     }
-    put_text(mut o, 2, "${doc.project}.wbk")
-    put_text(mut o, 3, workbook_path(doc))
-    put_text(mut o, 7, wb.compatibility)
-    o
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, sim_setup(result.setup))
+    put_int(mut o, 2, result.tab)
+    put_bool(mut o, 3, result.changed)
+    good("kiapi.backplane.sim.SetupResponse", move o)
 }
 
 /// Min-max envelope thinning (`sim-thin-minmax`): keeps first point, last point,
@@ -375,51 +331,11 @@ priv fn resolve_sch_doc(mut s: Server, body: [u8]) -> Option<u64> needs { std.sy
 
 priv fn handle_sim(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     let .Some(di) = resolve_sch_doc(mut s, body) else { return unhandled(c.kind) }
-    let doc = s.docs[di]
     match c.kind {
         "kiapi.backplane.sim.GetSimulationSetup" | "kiapi.backplane.sim.GetSimulationModels" | "kiapi.backplane.sim.GetSimulationNetlist" => {
             read_simulation(s, di, cut_dots(c.kind), body) catch { _ => refuse(INTERNAL, "invalid simulation response") }
         }
-        "kiapi.backplane.sim.SetSimulationSetup" => {
-            let wb = load_workbook(doc)
-            let cmd = text(body, 2)
-            let remove = uint(body, 7) != 0
-            let has_tab = has(body, 6)
-            let tab_idx = int(body, 6)
-            if has(body, 8) { wb.compatibility = text(body, 8) }
-            let written: i64 = 0
-            if remove {
-                if has_tab && tab_idx >= 0 && tab_idx.to_u64() < wb.tabs.len() {
-                    let _ = wb.tabs.try_remove(tab_idx.to_u64())
-                    written = tab_idx
-                }
-            } else {
-                let sigs: Vec<str> = []
-                for f in every(body, 4) {
-                    let sv = std.bytes.to_str(body[f.from..f.to]) ?? ""
-                    if !sv.is_empty() { sigs.push(sv) }
-                }
-                let meas: Vec<SimMeasure> = []
-                for f in every(body, 5) {
-                    let mb = body[f.from..f.to]
-                    meas.push(SimMeasure { expr: text(mb, 1), format: text(mb, 2) })
-                }
-                let nt = SimTab { analysis: detect_analysis(cmd), command: cmd, signals: sigs, measurements: meas }
-                if has_tab && tab_idx >= 0 && tab_idx.to_u64() < wb.tabs.len() {
-                    wb.tabs[tab_idx.to_u64()] = nt
-                    written = tab_idx
-                } else {
-                    wb.tabs.push(nt)
-                    written = (wb.tabs.len() - 1).to_i64()
-                }
-            }
-            save_workbook(doc, wb)
-            let o = std.bytes.Bytes.new()
-            put_message(mut o, 1, encode_setup(doc, wb))
-            put_int(mut o, 2, written)
-            put_bool(mut o, 3, true)
-            good("kiapi.backplane.sim.SetupResponse", move o)
-        }
+        "kiapi.backplane.sim.SetSimulationSetup" => set_simulation_setup(s, di, body)
         _ => refuse(UNIMPLEMENTED, "no solver is connected for ${cut_dots(c.kind)}")
     }
 }
