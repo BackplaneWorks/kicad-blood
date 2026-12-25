@@ -142,7 +142,7 @@ test "plan.proto propose, human-priority update, approval gate, route, and verif
         assert rep.code == OK && text(rep.body.view_of(), 3) == "c-1"
     }
 
-    // RoutePlan returns UNIMPLEMENTED (no fake routing); UpdatePlan sets status to routed for VerifyPlan
+    // Only the mutable server can route. The read-only metadata helper must refuse.
     let rroute = dispatch_backplane_meta(s, meta_call("kiapi.backplane.plan.RoutePlan", "agent:router"), [])
     if rroute is .Some(rep) { assert rep.code == UNIMPLEMENTED }
 
@@ -345,24 +345,50 @@ test "assembly.proto and multiboard.proto real components, move, collisions, STE
     }
 }
 
+test "ApplyMultiBoardEco cannot acknowledge a push without a child PCB commit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let s = opened()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "b.kicad_pcb")
+        let body = std.bytes.Bytes.new()
+        put_message(mut body, 1, spec)
+        put_bool(mut body, 4, true)
+        let req = request("agent", "kiapi.backplane.assembly.ApplyMultiBoardEco", body)
+        let result = handle(mut s, req.view_of(), 1, 1)
+        assert uint(part(result.bytes.view_of(), 2), 1) == UNIMPLEMENTED
+    }
+}
+
 test "RoutePlan commits real copper and never returns scheduler placeholders" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Empty } {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         let .Some(d) = open_mini() else { assert(false); return }
         d.numbered.clear()
         d.path = "/mini.kicad_pcb"
         let doc = parse_plan(r#"{"groups":[{"id":"g-1","nets":["SIG1"]}],"corridors":[{"id":"c-1","group":"g-1","status":"approved","layer":"F.Cu","path":[[0,0],[1,0]]}]}"#) ?? empty_plan()
         save_plan(d.path, doc) ?? ()
-        let c = meta_call("kiapi.backplane.plan.RoutePlan", "agent:planner")
-        let result = route_live_plan(mut d, c, [])
-        assert result.code == OK
-        let wire = result.body.view_of()
+        let s = server("")
+        s.docs.push(move d)
+        let kind = "kiapi.backplane.plan.RoutePlan"
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "mini.kicad_pcb")
+        let body = std.bytes.Bytes.new()
+        put_message(mut body, 1, spec)
+        let req = request("agent:planner", kind, body)
+        let result = handle(mut s, req.view_of(), 1, 1)
+        assert uint(part(result.bytes.view_of(), 2), 1) == OK
+        let any = part(result.bytes.view_of(), 3)
+        assert text(any, 1) == "type.googleapis.com/kiapi.backplane.plan.RoutePlanResponse"
+        let wire = part(any, 2)
         assert int(wire, 4) == 1 && int(wire, 6) == 0
         let id = text(wire, 7)
         assert kicad_doc.valid_uuid(id)
-        assert (sexpr(d, id) ?? "").starts_with("(segment")
-        assert js(plan_rows(load_plan(d.path) ?? empty_plan(), "corridors")[0], "status") == "routed"
-        let last = route_live_plan(mut d, c, [])
-        assert uint(last.body.view_of(), 1) == 1
+        assert (sexpr(s.docs[0], id) ?? "").starts_with("(segment")
+        assert js(plan_rows(load_plan(s.docs[0].path) ?? empty_plan(), "corridors")[0], "status") == "routed"
+        let last = handle(mut s, req.view_of(), 2, 2)
+        assert uint(part(last.bytes.view_of(), 2), 1) == OK
+        assert uint(part(part(last.bytes.view_of(), 3), 2), 1) == 1
     }
 }
 

@@ -329,6 +329,43 @@ priv fn polygon_signed_area2(pts: [Pt2]) -> f64 {
     sum
 }
 
+// Intersecting Edge.Cuts contours invalidate the outline in KiCad. Test
+// before adding slots, since pad drills may legitimately overlap a cutout.
+priv fn contours_intersect(loops: [Vec<Pt2>]) -> bool {
+    // Bound groups of adjacent segments to skip distant edges cheaply.
+    // Check each contour against itself too: two cutouts sharing an
+    // endpoint may have been chained into a single figure eight.
+    let boxes: Vec<kicad_geom.Box> = []
+    let edges: Vec<kicad_geom.Segment> = []
+    let block: u64 = 32
+    for ring in loops {
+        let first = edges.len()
+        let last = ring[ring.len()-1]
+        let prev = kicad_geom.Point { x: last.x, y: last.y }
+        for p in ring {
+            let next = kicad_geom.Point { x: p.x, y: p.y }
+            let side = kicad_geom.Segment { a: prev, b: next }
+            let box = kicad_geom.bounds(prev, next)
+            for j in 0..boxes.len() {
+                if !kicad_geom.overlaps(boxes[j], box) { continue }
+                let end = std.num.min((j+1)*block, edges.len())
+                for k in (j*block)..end {
+                    if k >= first && (k+1 == edges.len() || (k == first && edges.len()+1 == first+ring.len())) { continue }
+                    if kicad_geom.intersects(side, edges[k]) { return true }
+                }
+            }
+            if edges.len() % block == 0 { boxes.push(box) }
+            else {
+                let j = boxes.len()-1
+                boxes[j] = kicad_geom.merge(boxes[j], box)
+            }
+            edges.push(side)
+            prev = next
+        }
+    }
+    false
+}
+
 pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt2>> {
     // Work in STEP Y-up coordinates: (x, -y)
     let segs: Vec<Seg2> = []
@@ -484,6 +521,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
         if area > size { largest = loops.len(); size = area }
         loops.push(move poly)
     }
+    if contours_intersect(loops) { return [] }
     let ordered: Vec<Vec<Pt2>> = []
     for j in 0..loops.len() {
         let idx = if j == 0 { largest } else if j == largest { 0 } else { j }
@@ -1216,4 +1254,21 @@ test "STEP unions overlapping drills and drills overlapping Edge.Cuts cutouts" {
     assert first_cyl.is_some()
     let rest = step[(first_cyl ?? 0) + 19..step.len()]
     assert (try rest.find("CYLINDRICAL_SURFACE")).ok().is_none()
+}
+
+test "STEP crossing cutouts infer a rectangle but disjoint cutouts remain" {
+    let outer = r#"(gr_rect (start 0 0) (end 20 20) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))"#
+    let hole = r#"(gr_rect (start 3 3) (end 8 8) (radius 0.35) (layer "Edge.Cuts"))"#
+    let cross = r#"(gr_rect (start 7 7) (end 12 12) (radius 0.4) (layer "Edge.Cuts"))"#
+    let clear = r#"(gr_rect (start 9 7) (end 12 12) (radius 0.4) (layer "Edge.Cuts"))"#
+    let bad = kicad_cli.model.checked_board("(kicad_pcb $outer $hole $cross)", "cross")?
+    assert profiles(bad, 32).is_empty()
+    let rings = inferred_profiles(bad, 16)
+    assert rings.len() == 1
+    assert rings[0][0].x == -25000
+    let bow = r#"(gr_poly (pts (xy 1 1) (xy 6 6) (xy 1 6) (xy 7 1)) (layer "Edge.Cuts"))"#
+    let self_cross = kicad_cli.model.checked_board("(kicad_pcb $outer $bow)", "self_cross")?
+    assert profiles(self_cross, 16).is_empty()
+    let good = kicad_cli.model.checked_board("(kicad_pcb $outer $hole $clear)", "clear")?
+    assert profiles(good, 32).len() == 3
 }

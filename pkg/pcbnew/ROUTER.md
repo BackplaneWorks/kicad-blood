@@ -391,6 +391,14 @@ refused with KiCad's message. The reply gives the layer, the start and end
 of the via, its kind and, for a microvia over several layers, the stack
 from the project to take it apart into.
 
+For an explicit via command, add `via_kind` (`through`, `blind`, `buried`
+or `micro`) with either `to` or `toggle`. This overrides `spans` and
+bypasses automatic stack selection. With `"via_kind":"micro"` and
+`"toggle":{"top":0,"bottom":2}`, a four-layer board steps from F.Cu
+to In1.Cu or from B.Cu to In2.Cu. A direct `to` selects that layer.
+Blind and buried commands use the endpoint layers to determine the type.
+Any via spanning both outer faces is through.
+
 `python3 pkg/pcbnew/region_oracle.py PROBE --boards 60 --seed 100`
 compares with KiCad, where `PROBE` is `router_probe.selection.main`. It
 has both engines straighten detours round regions and rule areas.
