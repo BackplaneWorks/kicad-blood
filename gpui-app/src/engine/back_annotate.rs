@@ -23,11 +23,14 @@ pub struct BackOptions {
     pub fields: bool,
     /// Exchange units of a part where that explains its nets, before any label is touched.
     pub units: bool,
+    /// Exchange pins of a symbol where that explains its nets, before any label is touched. The
+    /// symbol gets a drawing of its own, so this is for parts whose pins do the same.
+    pub pins: bool,
 }
 
 impl Default for BackOptions {
     fn default() -> Self {
-        Self { relink: false, references: true, footprints: true, values: true, nets: true, attributes: true, fields: true, units: true }
+        Self { relink: false, references: true, footprints: true, values: true, nets: true, attributes: true, fields: true, units: true, pins: false }
     }
 }
 
@@ -36,6 +39,7 @@ pub enum BackKind {
     Link,
     Reference,
     Unit,
+    Pin,
     Footprint,
     Value,
     Attribute,
@@ -128,6 +132,8 @@ pub(super) struct Part<'a> {
     pub(super) copies: Vec<usize>,
     /// The nets on the pads of a number, by their short names.
     pub(super) pads: BTreeMap<String, BTreeSet<String>>,
+    /// The same by their full names: `/A/D` and `/B/D` are two nets.
+    full: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The net of each pin, by the part's reference and the pin's number.
@@ -247,16 +253,17 @@ fn matched<'a>(board: &'a Sexpr, copies: &[Copy], options: BackOptions, sheets: 
             continue;
         }
         taken.extend(units.iter().map(|u| (*u, reference.clone())));
-        let mut pads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let (mut pads, mut full): (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, BTreeSet<String>>) = Default::default();
         for pad in fp.all("pad") {
             let net = word(pad, "net");
             // Before KiCad 10 the net's number comes first.
             let net = pad.get("net").filter(|n| n.items().len() > 2).map_or(net, |n| n.arg(1));
             if !pad.arg(0).is_empty() && !net.is_empty() {
                 pads.entry(pad.arg(0)).or_default().insert(short(&net).to_owned());
+                full.entry(pad.arg(0)).or_default().insert(net);
             }
         }
-        out.push(Part { fp, reference, copies: units, pads });
+        out.push(Part { fp, reference, copies: units, pads, full });
     }
     if !loose.is_empty() {
         sheets.warn(format!("Not linked to a symbol: {}", some(&loose)));
@@ -449,8 +456,8 @@ fn units(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, pro
             .iter()
             .map(|&c| {
                 let numbers = || copies[c].pins.iter().filter(|p| !p.common).flat_map(|p| &p.numbers);
-                let there = numbers().map(|n| p.pads.get(n).and_then(|s| s.first()).map(|s| bare(s)).unwrap_or_default());
-                let drawn = numbers().map(|n| nodes.get(&(copies[c].reference.clone(), n.clone())).map(|n| bare(short(n))).unwrap_or_default());
+                let there = numbers().map(|n| p.full.get(n).and_then(|s| s.first()).map(|s| bare(s)).unwrap_or_default());
+                let drawn = numbers().map(|n| nodes.get(&(copies[c].reference.clone(), n.clone())).map(|n| bare(n)).unwrap_or_default());
                 (there.collect(), drawn.collect())
             })
             .collect();
@@ -499,6 +506,98 @@ fn units(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, pro
         sheets.tell(BackKind::Unit, &copy.reference, format!("unit {} becomes unit {}", letter(copy.unit), letter(*unit)));
     }
     wanted.into_keys().collect()
+}
+
+/// Two pins of a symbol that have each other's nets on the board change places in its drawing. Gives
+/// the symbols with the numbers of those pins.
+fn pins(sheets: &mut Sheets, copies: &[Copy], parts: &[Part], nodes: &Nets, units: &BTreeSet<usize>) -> BTreeSet<(usize, String)> {
+    let mut done = BTreeSet::new();
+    for p in parts {
+        for &c in p.copies.iter().filter(|c| !units.contains(c)) {
+            let copy = &copies[c];
+            // Pins on one another, or with several numbers, would take others along.
+            let alone = |pin: &&Pin| pin.numbers.len() == 1 && !pin.power() && copy.pins.iter().filter(|o| (o.at[0] - pin.at[0]).hypot(o.at[1] - pin.at[1]) < 1e-6).count() == 1;
+            let wrong: Vec<(&str, &str, &str)> = copy.pins.iter().filter(alone).filter_map(|pin| {
+                let number = &pin.numbers[0];
+                let new = p.full.get(number).filter(|n| n.len() == 1)?.first()?;
+                let old = nodes.get(&(copy.reference.clone(), number.clone()))?.as_str();
+                (!new.is_empty() && !old.is_empty() && new != old).then_some((number.as_str(), old, new.as_str()))
+            }).collect();
+            let mut pairs: Vec<[&str; 2]> = vec![];
+            for (i, a) in wrong.iter().enumerate() {
+                let free = |n: &str| pairs.iter().flatten().all(|m| *m != n);
+                if let Some(b) = wrong[i + 1..].iter().find(|b| b.1 == a.2 && b.2 == a.1 && free(b.0) && free(a.0)) {
+                    pairs.push([a.0, b.0]);
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+            if copies.iter().filter(|o| o.at == copy.at).count() > 1 {
+                sheets.warn(format!("The pins of {} stay: its sheet is used more than once", copy.reference));
+                continue;
+            }
+            let Some(def) = with_pins_exchanged(sheets, copy, &pairs) else {
+                sheets.warn(format!("The pins of {} stay: its drawing is not on the sheet as expected", copy.reference));
+                continue;
+            };
+            let symbol = sheets.change(copy.at);
+            symbol.items_mut().retain(|n| n.key() != "lib_name");
+            symbol.items_mut().insert(1, list("lib_name", [quote(&def)]));
+            for [a, b] in pairs {
+                sheets.tell(BackKind::Pin, &copy.reference, format!("pins {a} and {b} change places"));
+                done.extend([a, b].map(|n| (c, n.to_owned())));
+            }
+        }
+    }
+    done
+}
+/// The name of a definition like that of this symbol, but with these pins in each other's place.
+fn with_pins_exchanged(sheets: &mut Sheets, copy: &Copy, pairs: &[[&str; 2]]) -> Option<String> {
+    let (file, symbol) = (copy.at.0, sheets.item(copy.at));
+    let id = word(symbol, "lib_id");
+    let kept = Some(word(symbol, "lib_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+    let style = ["body_style", "convert"].iter().find_map(|k| word(symbol, k).parse().ok()).unwrap_or(1);
+    let have = back_nets::library(&sheets.files[file].1);
+    let mut def = (*have.get(&kept)?).clone();
+    for [a, b] in pairs {
+        let find = |number: &str| {
+            let mut all = def.items().iter().enumerate().filter(|(_, body)| body.key() == "symbol").flat_map(|(i, body)| {
+                let name = body.arg(0);
+                let mut last = name.rsplit('_').map(|n| n.parse::<u32>().unwrap_or(0));
+                let (its_style, its_unit) = (last.next().unwrap_or(0), last.next().unwrap_or(0));
+                let drawn = (its_unit == 0 || its_unit == copy.unit) && (its_style == 0 || its_style == style);
+                body.items().iter().enumerate().filter(move |(_, n)| drawn && n.key() == "pin" && word(n, "number") == number).map(move |(j, _)| (i, j))
+            });
+            let one = all.next()?;
+            all.next().is_none().then_some(one)
+        };
+        let (at, other) = (find(a)?, find(b)?);
+        for key in ["at", "length"] {
+            let [one, two] = [at, other].map(|(i, j)| def.items()[i].items()[j].get(key).cloned());
+            for ((i, j), value) in [(at, two), (other, one)] {
+                if let Some(v) = value {
+                    def.items_mut()[i].items_mut()[j].set(v);
+                }
+            }
+        }
+    }
+    // One with the same drawing may be there already.
+    let base = kept.rsplit(':').next().unwrap_or(&kept).to_owned();
+    let new = |name: &str| sheets.added.iter().filter(|a| a.0 == file).map(|a| &a.1).find(|d| d.get("lib_id").is_none() && d.key() == "symbol" && d.arg(0) == name);
+    let same = |d: &Sexpr| super::change_symbol::drawing(d) == super::change_symbol::drawing(&def);
+    for name in (1..).map(|n| format!("{base}_{n}")) {
+        match have.get(&name).copied().or_else(|| new(&name)) {
+            Some(d) if same(d) => return Some(name),
+            Some(_) => {}
+            None => {
+                let def = super::clipboard::renamed(&def, &name);
+                sheets.add(file, def);
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 pub(crate) fn letter(unit: u32) -> String {
     char::from_u32(64 + unit).filter(char::is_ascii_uppercase).map_or(unit.to_string(), |c| c.to_string())
@@ -574,7 +673,8 @@ fn plan(files: Vec<(PathBuf, Sexpr)>, tree: &HierarchyTree, board: &Sexpr, nodes
     }
     let swapped = if options.units { units(&mut sheets, &copies, &parts, nodes, &name) } else { BTreeSet::new() };
     if options.nets {
-        back_nets::change(&mut sheets, tree, &copies, &parts, nodes, &swapped, project.text);
+        let pins = if options.pins { pins(&mut sheets, &copies, &parts, nodes, &swapped) } else { BTreeSet::new() };
+        back_nets::change(&mut sheets, tree, &copies, &parts, nodes, &swapped, &pins, project.text);
     }
     if options.references && !options.relink {
         references(&mut sheets, &copies, &parts, &name, project.suffixes);

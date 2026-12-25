@@ -218,7 +218,8 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                         let Some(at) = n.xy("at").map(|p| pen.flip(p)) else { continue };
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) / 10.;
                         let just: Vec<_> = just.iter().map(String::as_str).collect();
-                        pen.text(key, if hide { HIDDEN } else { BODY }, at, &n.arg(0), h, angle, &just);
+                        let own = n.at(&["effects", "font"]).and_then(crate::engine::picked);
+                        pen.text(key, if hide { HIDDEN } else { own.unwrap_or(BODY) }, at, &n.arg(0), h, angle, &just);
                     }
                     "pin" | "text" => {}
                     _ if pass == usize::from(!filled) => {
@@ -254,9 +255,13 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                                 }
                                 _ => continue,
                             };
-                            for (shape, color) in crate::engine::symbol_hatch(&kind, outline, own("fill").unwrap_or(line)) {
+                            let lines = crate::engine::symbol_hatch(&kind, outline, own("fill").unwrap_or(line));
+                            pen.dash(first, n);
+                            for (shape, color) in lines {
                                 pen.push(key, color, shape);
                             }
+                        } else {
+                            pen.dash(first, n);
                         }
                     }
                     _ => {}
@@ -365,7 +370,8 @@ impl Kind for SymbolKind {
             if !hide {
                 let angle = p.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                 let just: Vec<_> = just.iter().map(String::as_str).collect();
-                pen.text(id(0, i), FIELD, at, &p.arg(1), h, angle, &just);
+                let own = p.at(&["effects", "font"]).and_then(crate::engine::picked);
+                pen.text(id(0, i), own.unwrap_or(FIELD), at, &p.arg(1), h, angle, &just);
             }
         }
         pen.items
@@ -546,6 +552,9 @@ impl Kind for SymbolKind {
                     f("Angle", &["at"], 2, Number),
                     f("Text height", &["effects", "font", "size"], 0, Number),
                     f("Text width", &["effects", "font", "size"], 1, Number),
+                    f("Text color", &["effects", "font", "color"], 0, Color),
+                    f("Bold", &["effects", "font", "bold"], 0, Flag),
+                    f("Italic", &["effects", "font", "italic"], 0, Flag),
                     f("Hidden", &["hide"], 0, Flag),
                 ]);
             }
@@ -554,6 +563,9 @@ impl Kind for SymbolKind {
                 out.extend(xy);
                 out.push(f("Text height", &["effects", "font", "size"], 0, Number));
                 out.push(f("Text width", &["effects", "font", "size"], 1, Number));
+                out.push(f("Text color", &["effects", "font", "color"], 0, Color));
+                out.push(f("Bold", &["effects", "font", "bold"], 0, Flag));
+                out.push(f("Italic", &["effects", "font", "italic"], 0, Flag));
             }
             _ => {
                 for (l, k) in [("Start", "start"), ("Mid", "mid"), ("End", "end"), ("Centre", "center")] {
@@ -565,6 +577,10 @@ impl Kind for SymbolKind {
                     out.push(f(l, &[k], 0, Number));
                 }
                 out.push(f("Line width", &["stroke", "width"], 0, Number));
+                if n.get("stroke").is_some() {
+                    out.push(f("Line style", &["stroke", "type"], 0, super::library::LINES));
+                    out.push(f("Line color", &["stroke", "color"], 0, Color));
+                }
                 let fills: &'static [&str] = match n.key() {
                     "rectangle" | "circle" | "polyline" => &[
                         "none", "outline", "background", "color", "hatch", "reverse_hatch", "cross_hatch",
@@ -572,6 +588,7 @@ impl Kind for SymbolKind {
                     _ => &["none", "outline", "background", "color"],
                 };
                 out.push(f("Fill", &["fill", "type"], 0, Choice(fills)));
+                out.push(f("Fill color", &["fill", "color"], 0, Color));
             }
         }
         out.into_iter().flatten().collect()
@@ -621,6 +638,45 @@ mod tests {
                 matches!(i.shape, Shape::Line(_, _, w) if (w-0.127).abs()<1e-8)).count(), count);
             assert_eq!(hit(&items, [0., 0.], 0.01), Some(body.id));
         }
+    }
+
+    #[test]
+    fn shapes_have_colors_and_line_styles_of_their_own() {
+        let mut d = doc();
+        let a = d.parts()[0].0;
+        let before = d.text();
+        let body = SymbolKind.draw(&d, d.cell(a).unwrap(), UNIT).iter().find(|i| matches!(i.shape, Shape::Polygon(..))).unwrap().id;
+        let get = |d: &LibDoc, label: &str| SymbolKind.fields(d.cell(a).unwrap(), Some(body)).into_iter().find(|f| f.label == label).unwrap();
+        let set = |d: &mut LibDoc, label: &str, value: &str| {
+            let f = get(d, label);
+            d.edit(&SymbolKind, a, |c| set_field(node_mut(c, body).unwrap(), &f, value))
+        };
+        assert_eq!(["Line color", "Fill color", "Line style"].map(|l| get(&d, l).value), ["default"; 3]);
+        assert!(set(&mut d, "Fill color", "red").unwrap_err().contains("#RRGGBB"));
+        set(&mut d, "Fill color", "#C8E6C9").unwrap();
+        set(&mut d, "Line color", "#1B5E2080").unwrap();
+        set(&mut d, "Line style", "dash-dot").unwrap();
+        let text = node(d.cell(a).unwrap(), body).unwrap().compact();
+        assert!(text.contains("(stroke (width 0.254) (type dash_dot) (color 27 94 32 0.501961)) (fill (type color) (color 200 230 201 1))"), "{text}");
+        let items = SymbolKind.draw(&d, d.cell(a).unwrap(), UNIT);
+        assert!(items.iter().any(|i| i.id == body && i.color == 0xc8e6c9ff));
+        assert!(items.iter().filter(|i| i.id == body && matches!(i.shape, Shape::Line(..))).count() > 4);
+        // Between two marks it is still there to be clicked.
+        for x in 0..40 {
+            assert_eq!(hit(&items, [-5. + 0.05 * f64::from(x), 2.54], 0.01), Some(body));
+        }
+        if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+            std::fs::write(Path::new(&out).join("colors.kicad_sym"), d.text()).unwrap();
+        }
+        // Another kind of fill has no colour, but a hatch keeps it.
+        set(&mut d, "Fill", "hatch").unwrap();
+        assert_eq!(get(&d, "Fill color").value, "#C8E6C9");
+        set(&mut d, "Fill color", "#010203").unwrap();
+        assert_eq!(get(&d, "Fill").value, "hatch");
+        set(&mut d, "Fill", "background").unwrap();
+        assert_eq!(get(&d, "Fill color").value, "default");
+        while d.undo() {}
+        assert_eq!(d.text(), before);
     }
 
     #[test]

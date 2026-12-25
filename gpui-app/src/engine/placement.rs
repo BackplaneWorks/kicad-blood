@@ -228,7 +228,7 @@ impl Doc {
     pub(super) fn made(&mut self, edit: &Edit) -> R<(Vec<Sexpr>, Option<(Sexpr, (u64, u64))>)> {
         let mut definition = None;
         let nodes = match edit {
-            Edit::PlaceUnit { like, unit, at, angle } if self.kind == KB_DOC_SCHEMATIC => vec![self.next_unit(*like, *unit, *at, *angle)?],
+            Edit::PlaceUnit { like, unit, at, angle, over } if self.kind == KB_DOC_SCHEMATIC => vec![self.next_unit(*like, *unit, *at, *angle, *over)?],
             Edit::PlaceSymbol { lib_id, at, angle, numbers, part } if self.kind == KB_DOC_SCHEMATIC => {
                 let (placed, import) = self.symbol(lib_id, *at, *angle, numbers.as_ref(), part)?;
                 if let Some(def) = import {
@@ -427,6 +427,7 @@ impl Doc {
                 .ok_or("Use an existing front-side footprint ID or a .kicad_mod path")?;
             self.expression(*t)?
         };
+        board_edits::by_uuid(&mut node);
         let prev = node
             .at(&["transform", "rotate"])
             .and_then(|n| n.num(0))
@@ -658,18 +659,22 @@ fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
 pub(crate) fn library_symbols<'a>(folder: &Path, ids: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, R<Sexpr>> {
     let project = folder.ancestors().take(3).find(|dir| dir.join("sym-lib-table").is_file()).unwrap_or(folder);
     let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
-    let read = |lib: &str| -> R<Sexpr> {
+    let find = |lib: &str| -> R<PathBuf> {
         let file = listed.iter().find(|l| l.nickname == lib).map(|l| l.path.clone());
-        let file = file
-            .or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
-            .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
-        sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        file.or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
+            .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))
     };
     let mut files: BTreeMap<&str, R<Sexpr>> = BTreeMap::new();
     let one = |id: &'a str| -> R<Sexpr> {
         let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
-        let library = files.entry(lib).or_insert_with(|| read(lib)).as_ref().map_err(Clone::clone)?;
-        let mut def = resolve_symbol(library, name, 0)?;
+        let read = |path: &Path| crate::editors::symbol_browser::read_library(path, name);
+        let path = find(lib)?;
+        // Of one kept as a folder only what this symbol needs is read.
+        let mut def = if path.is_dir() {
+            resolve_symbol(&read(&path)?, name, 0)?
+        } else {
+            resolve_symbol(files.entry(lib).or_insert_with(|| read(&path)).as_ref().map_err(Clone::clone)?, name, 0)?
+        };
         def.items_mut()[1] = quote(id);
         // Older libraries number their fields. KiCad does not write that any more.
         for field in def.items_mut().iter_mut().filter(|n| n.key() == "property") {
@@ -704,7 +709,13 @@ fn resolve_symbol(library: &Sexpr, name: &str, depth: usize) -> R<Sexpr> {
     }
     for child in cell.items().iter().skip(2) {
         match child.key() {
-            "extends" => continue,
+            // Whether it goes on boards and into lists is up to the symbol that all is derived from.
+            "extends" | "exclude_from_sim" | "in_bom" | "on_board" | "in_pos_files" => continue,
+            // What it leaves empty is as in the symbol it is derived from.
+            "property"
+                if child.arg(1).is_empty()
+                    && matches!(child.arg(0).as_str(), "Reference" | "Value" | "Footprint" | "Datasheet" | "Description" | "ki_keywords" | "ki_fp_filters")
+                    && out.all("property").any(|p| p.arg(0) == child.arg(0)) => {}
             "property" | "symbol" => {
                 out.items_mut()
                     .retain(|c| c.key() != child.key() || c.arg(0) != child.arg(0));
@@ -716,6 +727,27 @@ fn resolve_symbol(library: &Sexpr, name: &str, depth: usize) -> R<Sexpr> {
     Ok(out)
 }
 
+/// Many of KiCad's own symbols on one sheet, for its ERC to compare with the library.
+#[test]
+#[ignore = "requires KICAD10_SYMBOL_DIR and KICAD_TEST_OUT; KICAD_TEST_EACH takes one of so many"]
+fn library_symbols_are_as_kicad_has_them() {
+    use crate::editors::symbol_browser::{discover_libraries, scan};
+    let each = std::env::var("KICAD_TEST_EACH").map_or(10, |v| v.parse().unwrap());
+    let mut all = scan(&discover_libraries(None));
+    all.sort_by(|a, b| a.lib_id.cmp(&b.lib_id));
+    let ids: Vec<String> = all.into_iter().step_by(each).map(|s| s.lib_id).collect();
+    let mut defs = String::new();
+    let mut placed = String::new();
+    for (i, (id, def)) in library_symbols(Path::new("/"), ids.iter().map(String::as_str)).into_iter().enumerate() {
+        defs.push_str(&def.unwrap_or_else(|e| panic!("{id}: {e}")).to_file());
+        let at = [(i % 60) as f64 * 101.6, (i / 60) as f64 * 101.6];
+        placed.push_str(&format!("(symbol (lib_id {}) (at {} {} 0) (unit 1) (uuid \"20000000-0000-4000-8000-{i:012}\") (property \"Reference\" \"X{i}\" (at 0 0 0)))\n", quote(&id).compact(), at[0], at[1]));
+    }
+    let text = format!("(kicad_sch (version 20260306) (generator \"eeschema\") (generator_version \"10.0\") (uuid \"11111111-1111-4111-8111-111111111111\") (paper \"A0\") (lib_symbols {defs}) {placed} (sheet_instances (path \"/\" (page \"1\"))))");
+    fs::write(PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("many.kicad_sch"), text).unwrap();
+    println!("{} symbols", ids.len());
+}
+
 #[test]
 fn derived_units_and_fields() {
     let lib=sexpr::parse(r#"(kicad_symbol_lib (symbol "A" (property "Value" "A") (symbol "A_1_1")) (symbol "B" (extends "A") (property "Value" "B")) (symbol "C" (extends "C")))"#).unwrap();
@@ -724,6 +756,13 @@ fn derived_units_and_fields() {
     assert_eq!(flat.get("property").unwrap().arg(1), "B");
     assert!(flat.get("extends").is_none());
     assert!(resolve_symbol(&lib, "C", 0).is_err());
+    let lib = sexpr::parse(r#"(kicad_symbol_lib
+        (symbol "A" (property "Footprint" "P:SO-8") (property "Datasheet" "a.pdf") (property "ki_fp_filters" "SO*") (property "Extra" "x"))
+        (symbol "B" (extends "A") (property "Footprint" "" (at 9 9 0)) (property "Datasheet" "b.pdf") (property "ki_fp_filters" "") (property "Extra" ""))
+        (symbol "C" (extends "B") (property "Footprint" "") (property "Datasheet" "")))"#).unwrap();
+    let flat = resolve_symbol(&lib, "C", 0).unwrap();
+    let field = |key: &str| flat.all("property").filter(|p| p.arg(0) == key).map(|p| p.arg(1)).collect::<Vec<_>>();
+    assert_eq!([field("Footprint"), field("Datasheet"), field("ki_fp_filters"), field("Extra")], [["P:SO-8"], ["b.pdf"], ["SO*"], [""]]);
 }
 
 #[test]

@@ -127,7 +127,7 @@ pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
 #[path = "sheet_settings.rs"]
-mod sheet_settings;
+pub(crate) mod sheet_settings;
 #[path = "autoplace.rs"]
 mod autoplace;
 use joints::Doing;
@@ -1117,7 +1117,7 @@ impl Doc {
     fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
         sexpr::parse(&self.source(t)?).map_err(|e| format!("Item parse: {e:?}"))
     }
-    fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
+    pub(super) fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
         let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
         let a = api();
         if let Edit::Rotate { center, degrees, .. } = edit
@@ -1323,8 +1323,8 @@ impl Session for Doc {
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         Doc::install_fill(self, actor, filled)
     }
-    fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
-        Doc::ghost(self, edit)
+    fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
+        Doc::ghost(self, edits)
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)
@@ -1748,7 +1748,23 @@ impl Session for Doc {
         Doc::new_drawing(self, kind, layer)
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
-        self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
+        // A symbol's definition goes by its name, and before what is drawn from it.
+        let (defs, items): (Vec<_>, Vec<_>) = items.into_iter().partition(|n| n.key() == "symbol" && n.get("lib_id").is_none());
+        if defs.is_empty() {
+            return self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ());
+        }
+        let mut keys = vec![];
+        for def in &defs {
+            let (name, mut hi, mut lo) = (def.arg(0), 0, 0);
+            status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
+            keys.push((hi, lo));
+        }
+        for n in &items {
+            keys.push(uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?);
+        }
+        let batch = Batch { made: (defs.len()..defs.len() + items.len()).collect(), put: defs.into_iter().chain(items).collect(), ..Default::default() };
+        let filed = |n: &crate::editors::sexpr::Sexpr| if n.key() == "symbol" { change_symbol::filed(n) } else { sections::as_filed(n) };
+        self.commit_keyed(actor, label, batch, keys, filed).map(|_| ())
     }
     fn has_redo(&self) -> bool {
         self.redo_count != 0
@@ -2054,7 +2070,8 @@ impl Session for Doc {
             return self.apply(actor, &moved);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
-            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
+            let placed = |e: &Edit| matches!(e, Edit::SetProperties { changes } if self.kind == KB_DOC_SCHEMATIC && changes.iter().any(|c| matches!(&*c.1, "X" | "Y" | "Angle")));
+            batch.join = placed(edit) || matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. } | Edit::SwapPlaces { .. } | Edit::Unfold { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;

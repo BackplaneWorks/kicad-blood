@@ -79,9 +79,73 @@ priv fn move_geometry(mut b: pcbnew.board.Board,i: u64,parts: Vec<Obstacle>,d: p
     b.items[i].hb = pcbnew.geom.add(b.items[i].hb,d)
 }
 
+// A large footprint asks for the same neighborhood hundreds of times.
+// Keep candidates in tree order, scoped to one preview (including its
+// exclusions). Oversized shapes and sparse moves use the ordinary query.
+@derive(Copy)
+priv struct MoveEntry { index: u64, bounds: pcbnew.geom.Box2 }
+
+priv struct MoveCells {
+    layers: u64 = 0,
+    keys: Map<i64,u64> = Map.new(),
+    cells: Vec<Vec<MoveEntry>> = [],
+    entries: u64 = 0,
+}
+
+priv fn nearby_moved(mut cache: MoveCells,b: pcbnew.board.Board,idx: BoardIndex,
+        a: Obstacle,skip: Set<u64>) -> Vec<u64> {
+    let bb = b.geo.prims[a.prim].bb
+    let reach = std.num.max(idx.reach,a.gap)
+    let size = 4000000i64
+    let half = 750000i64
+    if cache.layers == 0 || (a.layers & cache.layers) != a.layers || a.gap > idx.reach || bb.x1-bb.x0 > 2*half || bb.y1-bb.y0 > 2*half {
+        return live_entries(idx,rect_of(bb,reach))
+    }
+    // Bias signed board coordinates before division. Fewer than 2048
+    // cells cover either axis. Round the search margin out by one nm.
+    let x = ((bb.x0+bb.x1)/2+2147483648)/size
+    let y = ((bb.y0+bb.y1)/2+2147483648)/size
+    let key = x*2048+y
+    let at = cache.keys.lookup(key) ?? pcbnew.board.NONE
+    if at == pcbnew.board.NONE {
+        if cache.entries >= 500000 { return live_entries(idx,rect_of(bb,reach)) }
+        let x0 = x*size-2147483648
+        let y0 = y*size-2147483648
+        let cell = pcbnew.geom.Box2 { x0,y0,x1:x0+size,y1:y0+size }
+        let candidates: Vec<MoveEntry> = []
+        for k in live_entries(idx,rect_of(cell,idx.reach+half+1)) {
+            let e = idx.entries[k]
+            if (cache.layers & e.layers) == 0 || skip.contains(e.item) { continue }
+            // Same expanded obstacle bounds as pack_range.
+            let bounds = b.geo.prims[e.prim].bb
+            if e.kind == .HoleClearance && b.items[e.item].machined_hole != pcbnew.board.NONE {
+                bounds = pcbnew.geom.box_union(bounds,b.geo.prims[b.items[e.item].machined_hole].bb)
+            }
+            candidates.push(MoveEntry { index:k,bounds:pcbnew.geom.box_grow(bounds,e.gap) })
+        }
+        at = cache.cells.len()
+        cache.keys.insert(key,at)
+        cache.entries += candidates.len()
+        cache.cells.push(move candidates)
+    }
+    let out: Vec<u64> = []
+    let target = pcbnew.geom.box_grow(bb,reach)
+    for entry in cache.cells[at] {
+        if pcbnew.geom.box_hits(entry.bounds,target) { out.push(entry.index) }
+    }
+    move out
+}
+
 priv fn moved_pairs(mut b: pcbnew.board.Board,idx: BoardIndex,slots: Vec<u64>,skip: Set<u64>,
                     d: pcbnew.geom.P,slack: i64) -> str {
     let hits: Vec<MovedHit> = []
+    let cache = MoveCells {}
+    if slots.len() >= 256 {
+        for i in slots {
+            let it = b.items[i]
+            cache.layers |= if it.hr > 0 { pcbnew.board.ALL_CU } else { it.layers }
+        }
+    }
     for i in slots {
         let parts: Vec<Obstacle> = []
         obstacles_for(mut parts,b,i,idx.limits)
@@ -91,8 +155,7 @@ priv fn moved_pairs(mut b: pcbnew.board.Board,idx: BoardIndex,slots: Vec<u64>,sk
         for a in parts {
             if a.kind == .Disallow { continue }
             let prim = b.geo.prims[a.prim]
-            let target = rect_of(prim.bb,std.num.max(idx.reach,a.gap))
-            for k in live_entries(idx,target) {
+            for k in nearby_moved(mut cache,b,idx,a,skip) {
                 let e = idx.entries[k]
                 if (a.layers & e.layers) == 0 || skip.contains(e.item) || found.contains(e.item) { continue }
                 if kind == .Pad {

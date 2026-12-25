@@ -205,7 +205,9 @@ impl Kind for FootprintKind {
                             || n.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "solid")
                             || (k == "fp_poly" && n.get("fill").is_none());
                         let c = color(&layer);
+                        let first = pen.items.len();
                         pen.graphic(key, n, c, filled.then_some(c), stroke_width(n).unwrap_or(0.12));
+                        pen.dash(first, n);
                     }
                     _ => {}
                 }
@@ -439,6 +441,9 @@ impl Kind for FootprintKind {
                     out.push(f(l, &[k], 0, Number));
                 }
                 out.push(f("Line width", &["stroke", "width"], 0, Number).or_else(|| f("Line width", &["width"], 0, Number)));
+                if n.get("stroke").is_some() {
+                    out.push(f("Line style", &["stroke", "type"], 0, super::library::LINES));
+                }
                 out.push(f("Layer", &["layer"], 0, Choice(LAYERS)));
                 if matches!(n.key(), "fp_rect" | "fp_circle" | "fp_poly" | "fp_ellipse") {
                     out.push(f("Filled", &["fill"], 0, Flag));

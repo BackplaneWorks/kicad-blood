@@ -368,7 +368,11 @@ can reject a preview if those fills need updating.
 `route.board_hits` checks full clearances by default. Pass `"slack": 500`
 to allow a shortfall of up to 500 nm, KiCad's DRC epsilon. Clearances
 at or below the requested slack stay strict. The value applies only to
-this query and must be between 0 and 1,000,000,000 nm inclusive.
+this query and must be between 0 and 1,000,000,000 nm inclusive. Plain
+`route.board_hits` (without `shove`) skips `track_width` limits so
+pre-existing thin tracks can still be dragged against custom clearances,
+keepouts, and `disallow` rules; `route.board_walk`, `shove`, via size
+constraints, and `disallow` stay enforced.
 
 Call `pcbnew.router.commit_checked_refill(mut source, delta, now, project, rules)`
 under the document writer lock with a trusted route plan and a task

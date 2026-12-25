@@ -235,13 +235,15 @@ impl KicadBloodPane {
     /// or drawn is kept as it is, so that it can go down again though it was changed or deleted since.
     pub(super) fn to_repeat(sheet: &mut Sheet, edit: &Edit, made: &[u64]) -> Option<Edit> {
         match edit {
-            Edit::Paste { .. } | Edit::Duplicate { .. } | Edit::Graphic { .. } => {
-                let [id] = made[..] else { return None };
-                let text = sheet.doc.copy_out(&[id], [0.; 2]).ok()?;
-                Some(Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None })
-            }
+            Edit::Paste { .. } | Edit::Duplicate { .. } | Edit::Graphic { .. } => Self::as_it_is(sheet, made),
             _ => crate::editors::tools::repeated(edit).is_some().then(|| edit.clone()),
         }
+    }
+    /// The one item just made, to go down again as it stands now.
+    pub(super) fn as_it_is(sheet: &mut Sheet, made: &[u64]) -> Option<Edit> {
+        let [id] = made[..] else { return None };
+        let text = sheet.doc.copy_out(&[id], [0.; 2]).ok()?;
+        Some(Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None })
     }
     /// What was last drawn on a sheet again, 100 mil further down. A symbol follows the cursor.
     pub(super) fn repeat_last(&mut self) -> Result<(), String> {

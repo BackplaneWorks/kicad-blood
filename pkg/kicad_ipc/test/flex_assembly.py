@@ -103,6 +103,19 @@ def run(server, reader, *boards):
                 far = max(abs(x - y) for x, y in zip(b, c))
                 print(f"3D job{' folded' if folded else ''}{'' if bare else ' with parts'}: KiCad {v:.6f} mm3, ours {w:.6f}, box off by {far:.2e} mm")
                 assert math.isclose(v, w, rel_tol=2e-3) and far < 1e-4, (b, c)
+            # Only some parts, and another origin.
+            on = b"".join(varint(n << 3) + b"\x01" for n in (3, 8, 13, 14, 15, 19, 20))
+            far_off = b"\x30\x01" + ld(7, b"\x08" + varint(3250000) + b"\x10" + varint(1500000))
+            for name, more in (("filter", ld(5, "P1")), ("origin", far_off), ("grid", b"\x48\x01"), ("both", ld(5, "P?") + far_off), ("nobody", ld(5, "X*") + b"\x98\x01\x00")):
+                got = []
+                for side in (oracle, native):
+                    out = Path(root) / f"some{side is native}{name}.step"
+                    reply = side.ask(BP + "RunBoardStructureExport3D", ld(1, ld(1, ld(1, b"\x08\x03" + ld(4, side.file)) + ld(2, str(out))) + on + more))
+                    got.append((reply[0], out.exists() and [len(solids(reader, out)), *whole(solids(reader, out))]))
+                print(f"3D job {name}: KiCad {got[0]}, ours {got[1]}")
+                assert bool(got[0][1]) == bool(got[1][1])
+                if got[0][1]:
+                    assert got[0][1][0] == got[1][1][0] and max(abs(x - y) for x, y in zip(got[0][1][2], got[1][1][2])) < 1e-4
             # In other formats too: BREP, XAO, GLB, PLY and STL, as the job numbers them.
             formats.build(Path(root) / "verify")
             for number, form in ((3, "brep"), (4, "xao"), (5, "glb"), (7, "ply"), (8, "stl")):

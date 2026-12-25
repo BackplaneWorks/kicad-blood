@@ -81,7 +81,12 @@ pub(crate) fn clip_angle(text: &str) -> Option<f64> {
     let own = |n: &Sexpr| n.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| n.get("at")?.num(2)).unwrap_or(0.);
     let one = |n: &Sexpr| if n.key() == "footprint" { Some(own(n)) } else { points_to(n) };
     let all = || std::iter::once(&clip).chain(clip.items());
-    all().find(|n| n.key() == "footprint").and_then(one).or_else(|| all().find_map(one))
+    let between = || {
+        let mut places = all().filter(|n| n.key() == "via").filter_map(|n| n.xy("at"));
+        let first = places.next()?;
+        places.find(|p| *p != first).map(|p| direction(first, p))
+    };
+    all().find(|n| n.key() == "footprint").and_then(one).or_else(|| all().find_map(one)).or_else(between)
 }
 
 impl Doc {
@@ -181,6 +186,7 @@ mod tests {
             (r#"(footprint "a" (transform (translate 1 1) (rotate 15) (scale 1 1)))"#, Some(15.)),
             ("(kicad_pcb (via (at 1 1)) (segment (start 1 1) (end 5 -3)))", Some(45.)),
             ("(kicad_pcb (via (at 1 1)))", None),
+            ("(kicad_pcb (via (at 1 1)) (via (at 1 1)) (via (at 5 -3)))", Some(45.)),
             ("no clip", None),
         ] {
             assert_eq!(clip_angle(text), angle, "{text}");

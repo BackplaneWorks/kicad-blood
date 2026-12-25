@@ -1,0 +1,260 @@
+/// `--no-optimize-step`: the edges of a STEP file with their pictures on the surfaces they bound, as OpenCASCADE writes them
+/// with `write.surfacecurve.mode` on. Planes and cylinders have them; an edge of any other surface stays as it is.
+namespace kicad_cli.step
+
+/// A face at an edge: its surface, and whether the edge runs along with the outline of that surface.
+@derive(Copy)
+struct Side { face: u64, surface: u64, along: bool }
+
+/// A straight line or an arc on a cylinder: its angle at the start, how fast that grows, and the height with its growth.
+@derive(Copy)
+struct Unrolled { u: f64, du: f64, v: f64, dv: f64 }
+
+struct Pictures { r: Records, next: u64, extra: std.bytes.Bytes, space: u64 }
+
+fn Pictures.add(mut p: Pictures, body: str) -> u64 {
+    let id = p.next
+    p.next += 1
+    p.extra.push_str("#$id=$body;\n")
+    id
+}
+
+fn Pictures.flat_point(mut p: Pictures, x: f64, y: f64) -> u64 { p.add("CARTESIAN_POINT('',${reals([x, y])})") }
+
+fn Pictures.straight(mut p: Pictures, x: f64, y: f64, dx: f64, dy: f64) -> u64 {
+    let size = std.f64.sqrt(dx * dx + dy * dy)
+    let at = p.flat_point(x, y)
+    let to = p.add("DIRECTION('',${reals([dx / size, dy / size])})")
+    let way = p.add("VECTOR('',#$to,${real21(size)})")
+    p.add("LINE('',#$at,#$way)")
+}
+
+/// A curve on a surface as `PCURVE` has it.
+fn Pictures.on(mut p: Pictures, surface: u64, curve: u64) -> u64 {
+    if p.space == 0 { p.space = p.add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))") }
+    let shown = p.add("DEFINITIONAL_REPRESENTATION('',(#$curve),#${p.space})")
+    p.add("PCURVE('',#$surface,#$shown)")
+}
+
+fn Pictures.flat_spline(mut p: Pictures, c: Spline, f: Frame) -> u64 {
+    let ids: Vec<str> = []
+    for q in c.points {
+        let d = plus(q, f.at, -1.0)
+        ids.push("#${p.flat_point(dot3(d, f.x), dot3(d, f.y))}")
+    }
+    p.add(spline_text(c, std.text.join(ids, ",")))
+}
+
+priv fn spline_text(c: Spline, points: str) -> str {
+    let mults: Vec<str> = []
+    for m in c.mults { mults.push("$m") }
+    let even = true
+    for w in c.weights { if w != c.weights[0] { even = false } }
+    let curve = "(${c.degree},($points),.UNSPECIFIED.,.F.,.F.)"
+    let knots = "((${std.text.join(mults, ",")}),${reals(c.knots)},.UNSPECIFIED.)"
+    if even { return "(BOUNDED_CURVE()B_SPLINE_CURVE${curve}B_SPLINE_CURVE_WITH_KNOTS${knots}CURVE()GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM(''))" }
+    "(BOUNDED_CURVE()B_SPLINE_CURVE${curve}B_SPLINE_CURVE_WITH_KNOTS${knots}CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(${reals(c.weights)})REPRESENTATION_ITEM(''))"
+}
+
+/// A line, circle or spline of space as seen from above the plane `f`.
+priv fn on_plane(mut p: Pictures, f: Frame, curve: u64) -> Option<u64> {
+    let kind = p.r.kind_of(curve)
+    if kind == "LINE" {
+        let (at, way) = p.r.line(curve) ?? return .None
+        let d = plus(at, f.at, -1.0)
+        return Option.Some(p.straight(dot3(d, f.x), dot3(d, f.y), dot3(way, f.x), dot3(way, f.y)))
+    }
+    if kind == "CIRCLE" || kind == "ELLIPSE" {
+        let (c, a, b) = p.r.conic(curve) ?? return .None
+        let up = dot3(c.z, f.z)
+        if std.f64.abs(up) < 1.0 - 1e-9 { return .None }
+        let d = plus(c.at, f.at, -1.0)
+        let (x, y) = (dot3(d, f.x), dot3(d, f.y))
+        if up > 0.0 {
+            let at = p.flat_point(x, y)
+            let to = p.add("DIRECTION('',${reals([dot3(c.x, f.x), dot3(c.x, f.y)])})")
+            let frame = p.add("AXIS2_PLACEMENT_2D('',#$at,#$to)")
+            return Option.Some(p.add(if kind == "CIRCLE" { "CIRCLE('',#$frame,${real21(a)})" } else { "ELLIPSE('',#$frame,${real21(a)},${real21(b)})" }))
+        }
+        // Part 21 has no circle that runs the other way on a plane.
+        return Option.Some(p.flat_spline(round_about(c, a, b), f))
+    }
+    let c = p.r.spline(curve) ?? return .None
+    Option.Some(p.flat_spline(c, f))
+}
+
+/// A whole circle or ellipse in three pieces. Its knots are its angles.
+priv fn round_about(c: Frame, a: f64, b: f64) -> Spline {
+    let out = Spline { degree: 2, points: [], weights: [], mults: [3, 2, 2, 3], knots: [0.0, TURN / 3.0, TURN / 1.5, TURN] }
+    for k in 0..7 {
+        let t = TURN / 6.0 * k.to_f64()
+        let far = if k % 2 == 1 { 2.0 } else { 1.0 }
+        out.points.push(plus(plus(c.at, c.x, a * far * std.f64.cos(t)), c.y, b * far * std.f64.sin(t)))
+        out.weights.push(if k % 2 == 1 { 0.5 } else { 1.0 })
+    }
+    out
+}
+
+fn Records.line(r: Records, id: u64) -> Option<([f64; 3], [f64; 3])> {
+    let (v, a) = r.arguments(id, "LINE") ?? return .None
+    if a.len() != 3 { return .None }
+    Option.Some((r.point(v[a[1]].id) ?? return .None, r.vector(v[a[2]].id) ?? return .None))
+}
+
+/// A line along a cylinder or a circle around it, with angles from 0 to a turn at the start.
+priv fn unrolled(r: Records, f: Frame, curve: u64) -> Option<Unrolled> {
+    if r.line(curve) is .Some((at, way)) {
+        let up = dot3(way, f.z)
+        if long(plus(way, f.z, -up)) > 1e-9 * long(way) { return .None }
+        let d = plus(at, f.at, -1.0)
+        return Option.Some(Unrolled { u: turn_of(dot3(d, f.y), dot3(d, f.x)), du: 0.0, v: dot3(d, f.z), dv: up })
+    }
+    if r.kind_of(curve) != "CIRCLE" { return .None }
+    let (c, size, _) = r.conic(curve) ?? return .None
+    let up = dot3(c.z, f.z)
+    let d = plus(c.at, f.at, -1.0)
+    let high = dot3(d, f.z)
+    if std.f64.abs(up) < 1.0 - 1e-9 || long(plus(d, f.z, -high)) > 1e-6 * (1.0 + size) { return .None }
+    Option.Some(Unrolled { u: turn_of(dot3(c.x, f.y), dot3(c.x, f.x)), du: if up > 0.0 { 1.0 } else { -1.0 }, v: high, dv: 0.0 })
+}
+
+priv fn turn_of(y: f64, x: f64) -> f64 {
+    let t = std.f64.atan2(y, x)
+    if t < -1e-12 { t + TURN } else if t < 0.0 { 0.0 } else { t }
+}
+
+struct Edge { id: u64, from: u64, to: u64, curve: u64, forward: bool, place: u64 }
+
+/// Which part of its curve an edge uses, by angle.
+priv fn stretch(r: Records, e: Edge, c: Frame) -> (f64, f64) {
+    if e.from == e.to { return (0.0, TURN) }
+    let (a, b) = if e.forward { (e.from, e.to) } else { (e.to, e.from) }
+    let p = plus(r.vertex(a) ?? c.at, c.at, -1.0)
+    let q = plus(r.vertex(b) ?? c.at, c.at, -1.0)
+    let s = turn_of(dot3(p, c.y), dot3(p, c.x))
+    let t = turn_of(dot3(q, c.y), dot3(q, c.x))
+    (s, if t <= s + 1e-9 { t + TURN } else { t })
+}
+
+/// The middle angle of the first arc of each face on a cylinder, near which the others of the face are put.
+priv fn middle(r: Records, e: Edge, w: Unrolled) -> f64 {
+    let (c, _, _) = r.conic(e.curve) ?? return w.u
+    let (s, t) = stretch(r, e, c)
+    w.u + w.du * 0.5 * (s + t)
+}
+
+pub fn with_pcurves(text: str) -> str {
+    let r = records(text)
+    // Angles in degrees belong to some parts only, so cylinders are left alone.
+    let round = !text.upper().contains("CONVERSION_BASED_UNIT('DEGREE")
+    let sides: Map<u64, Vec<Side>> = Map.new()
+    let seams: Set<u64> = Set.new()
+    let edges_of: Map<u64, Vec<u64>> = Map.new()
+    for rec in r.list {
+        if rec.kind != "ADVANCED_FACE" { continue }
+        let Option.Some((v, a)) = r.arguments(rec.id, "ADVANCED_FACE") else { continue }
+        if a.len() != 4 { continue }
+        let surface = v[a[2]].id
+        let same = r.text[v[a[3]].from..v[a[3]].to] == ".T."
+        let own: Vec<u64> = []
+        for b in a[1] + 1..v[a[1]].after {
+            let bound = v[b].id
+            let Option.Some((w, k)) = r.arguments(bound, r.kind_of(bound)) else { continue }
+            if k.len() != 3 { continue }
+            let kept = r.text[w[k[2]].from..w[k[2]].to] == ".T."
+            let Option.Some((l, m)) = r.arguments(w[k[1]].id, "EDGE_LOOP") else { continue }
+            for i in m[1] + 1..l[m[1]].after {
+                let Option.Some((o, n)) = r.arguments(l[i].id, "ORIENTED_EDGE") else { continue }
+                let ahead = r.text[o[n[4]].from..o[n[4]].to] == ".T."
+                let edge = o[n[3]].id
+                let list = sides.lookup(edge) ?? []
+                for was in list { if was.face == rec.id { let _ = seams.insert(edge) } }
+                list.push(Side { face: rec.id, surface, along: (ahead == kept) == same })
+                sides.insert(edge, move list)
+                own.push(edge)
+            }
+        }
+        edges_of.insert(rec.id, move own)
+    }
+    let edges: Map<u64, Edge> = Map.new()
+    for rec in r.list {
+        if rec.kind != "EDGE_CURVE" { continue }
+        let Option.Some((v, a)) = r.arguments(rec.id, "EDGE_CURVE") else { continue }
+        if a.len() != 5 { continue }
+        edges.insert(rec.id, Edge { id: rec.id, from: v[a[1]].id, to: v[a[2]].id, curve: v[a[3]].id, forward: r.text[v[a[4]].from..v[a[4]].to] == ".T.", place: v[a[3]].from })
+    }
+    let p = Pictures { next: r.last + 1, r: r.clone(), extra: std.bytes.Bytes.new(), space: 0 }
+    let instead: Map<u64, (u64, u64)> = Map.new()
+    let about: Map<u64, f64> = Map.new()
+    for rec in r.list {
+        if rec.kind != "EDGE_CURVE" { continue }
+        let .Some(e) = edges.get_view(rec.id) else { continue }
+        let kind = r.kind_of(e.curve)
+        if kind == "SURFACE_CURVE" || kind == "SEAM_CURVE" { continue }
+        let made: Vec<str> = []
+        let seam = seams.contains(e.id)
+        let on = sides.lookup(e.id) ?? []
+        if on.len() != 2 { continue }
+        // The first picture of a seam is that of the edge as it runs.
+        if seam && !on[0].along { on = [on[1], on[0]] }
+        for s in on {
+            let shape = r.kind_of(s.surface)
+            let Option.Some((v, a)) = r.arguments(s.surface, shape) else { continue }
+            if shape == "PLANE" {
+                let f = r.frame(v[a[1]].id) ?? continue
+                if on_plane(mut p, f, e.curve) is .Some(c) { made.push("#${p.on(s.surface, c)}") }
+            } else if shape == "CYLINDRICAL_SURFACE" && round {
+                let f = r.frame(v[a[1]].id) ?? continue
+                let w = unrolled(r, f, e.curve) ?? continue
+                if seam {
+                    // Up on the right, down on the left.
+                    if (w.dv > 0.0) == s.along { w.u += TURN }
+                } else {
+                    let whole = w.du != 0.0 && e.from == e.to
+                    if whole { if w.du < 0.0 { w.u += TURN } } else {
+                        let centre = about.lookup(s.face) ?? {
+                            let found = middle(r, e.to_owned(), w)
+                            for other in edges_of.lookup(s.face) ?? [] {
+                                let .Some(o) = edges.get_view(other) else { continue }
+                                let turned = unrolled(r, f, o.curve) ?? continue
+                                if turned.du != 0.0 { found = middle(r, o.to_owned(), turned); break }
+                            }
+                            about.insert(s.face, found)
+                            found
+                        }
+                        let own = if w.du == 0.0 { w.u } else { middle(r, e.to_owned(), w) }
+                        w.u += TURN * std.f64.round((centre - own) / TURN)
+                    }
+                }
+                let c = p.straight(w.u, w.v, w.du, w.dv)
+                made.push("#${p.on(s.surface, c)}")
+            }
+        }
+        if made.is_empty() || (seam && made.len() != 2) { continue }
+        let id = p.add("${if seam { "SEAM_CURVE" } else { "SURFACE_CURVE" }}('',#${e.curve},(${std.text.join(made, ",")}),.PCURVE_S1.)")
+        instead.insert(e.id, (e.place, id))
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + p.extra.len())
+    let at: u64 = 0
+    for rec in r.list {
+        let .Some(spot) = instead.lookup(rec.id) else { continue }
+        out.push_str(text[at..spot.0])
+        out.push_str("#${spot.1}")
+        at = spot.0 + 1
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    }
+    out.push_str(text[at..r.end])
+    out.push_bytes(p.extra.view_of())
+    out.push_str(text[r.end..text.len()])
+    out.to_str() ?? text.clone()
+}
+
+test "edges of a drilled board get their pictures on both faces" {
+    let src = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "H" (layer "F.Cu") (at 10 5) (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1.0) (layers "*.Cu"))))"#
+    let plain = export_step(kicad_cli.model.checked_board(src, "slab")?, StepOptions { infer_outline: true })
+    let full = with_pcurves(plain)
+    assert full.split("=SURFACE_CURVE(").len() == 15 && full.split("=SEAM_CURVE(").len() == 2 && full.split("=PCURVE(").len() == 31
+    assert full.split("2D SPACE").len() == 2 && with_pcurves(full) == full
+}

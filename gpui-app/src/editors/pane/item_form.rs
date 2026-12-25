@@ -114,10 +114,6 @@ impl Form {
             if let ([id], [(key, value)]) = (own.ids.as_slice(), own.given.as_slice()) {
                 return Ok((Edit::SetProperty { id: *id, key: key.clone(), value: value.clone() }, format!("Changes {key}")));
             }
-            // Moving and turning go through put_at, outside the batch field setter.
-            if own.given.iter().any(|(key, _)| matches!(key.as_str(), "X" | "Y" | "Angle")) {
-                return Err("Apply X, Y or Angle one at a time, separately from other changes".into());
-            }
         }
         let changes = own.ids.iter().flat_map(|&id| own.given.iter().map(move |(k, v)| (id, k.clone(), v.clone()))).collect();
         let names: Vec<&str> = own.given.iter().map(|g| g.0.as_str()).collect();
@@ -227,7 +223,7 @@ impl KicadBloodPane {
             for order in orders(given) {
                 match own.ids.iter().map(|&id| sheet.doc.tried(id, &order)).collect::<Result<Vec<_>, _>>() {
                     Ok(all) => {
-                        let rows = several::common(all.into_iter().map(Ok), false)?;
+                        let rows = several::common(all.into_iter().map(Ok))?;
                         return Ok((rows.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect(), order));
                     }
                     Err(e) => first = first.or(Some(e)),
@@ -309,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn schematic_fields_share_an_edit_but_position_uses_its_own_path() {
+    fn schematic_fields_and_position_share_an_edit() {
         let mut f = blank(Kind::Own);
         let base = rows(&[("Value", "yes"), ("Do not populate", "no")]);
         f.own = Own { ids: vec![4, 5], schematic: true, base: base.clone(), ..Own::default() };
@@ -325,7 +321,7 @@ mod tests {
         assert_eq!(changes[3], (5, "Do not populate".into(), "yes".into()));
         f.own.ids.truncate(1);
         f.own.given.push(("X".into(), "10".into()));
-        assert!(f.own_edit().unwrap_err().contains("separately"));
+        assert!(matches!(f.own_edit().unwrap().0, Edit::SetProperties { changes } if changes.len() == 3));
         f.own.given = rows(&[("X", "10")]);
         assert!(matches!(f.own_edit().unwrap().0, Edit::SetProperty { id: 4, key, .. } if key == "X"));
     }
