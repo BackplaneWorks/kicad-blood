@@ -31,16 +31,19 @@ def opened(side, reference, payload):
 def check_locks(server, board):
     manifest = json.loads(subprocess.check_output([server, "--describe"]))
     caps = set(manifest["capabilities"])
-    assert {
-        "headless-pcb", "headless-sch", "headless-no-lock", "no-load-migration",
-        "drc-zone-guard", "global-tables-seeded", "routing-plan", "plan-keys",
-        "plan-view-api", "replicate-layout", "footprint-library", "library-authoring",
-        "sch-workflow", "board-structure", "rigid-flex", "assembly", "multiboard", "openems",
-    } <= caps
-    assert caps.isdisjoint({
+    reference = json.loads(subprocess.check_output([RUNTIME + "/bin/kicad-cli", "api-server", "--describe"]))
+    # The standalone server has no editor frames. The 3D sync family also
+    # includes UpdateFootprintsFromLibrary, still refused by sync_ready.
+    unavailable = {
         "embed-autopanels", "embed-gl-fallback", "comment-key-63", "runaction-frame",
         "sim-frame", "em-sim-frame", "plan-select", "pcb-sync-3d",
-    })
+    }
+    assert not (caps & unavailable), sorted(caps & unavailable)
+    # Symbol creation from a library ID needs a separate placement check.
+    ref_caps = set(reference["capabilities"])
+    required = ref_caps - unavailable
+    assert required <= caps, sorted(required - caps)
+    print(f"All {len(required)} required reference capabilities advertised")
     owner = b'{"username":"Alex","hostname":"workstation","token":"private"}'
     for kind, suffix, content, held in [
         (3, ".kicad_pcb", owner, True), (6, ".kicad_pro", owner, False),
@@ -60,9 +63,10 @@ def check_locks(server, board):
                 lock = path.with_name("~" + src.stem + ".kicad_pro.lck")
                 handle = None
                 try:
-                    if tag == "local":
-                        wire = side.ask(BP + "GetCapabilities", b"")[3]
-                        assert {v.decode() for n, _, v in fields(wire) if n == 5} == caps
+                    wire = side.ask(BP + "GetCapabilities", b"")[3]
+                    advertised = {v.decode() for n, _, v in fields(wire) if n == 5}
+                    expected = ref_caps if tag == "ref" else caps
+                    assert advertised == expected, (tag, sorted(advertised ^ expected))
                     if content is not None:
                         lock.write_bytes(content)
                         original = snapshot(lock)

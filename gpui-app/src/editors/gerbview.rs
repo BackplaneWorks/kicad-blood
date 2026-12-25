@@ -65,19 +65,19 @@ pub fn is_gerber_file(path: &Path) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Aperture {
-    Circle(f64),
-    Rect(f64, f64),
-    Obround(f64, f64),
-    Polygon(f64, usize, f64),
+    Circle(f64, f64),
+    Rect(f64, f64, f64),
+    Obround(f64, f64, f64),
+    Polygon(f64, usize, f64, f64),
     Macro(Vec<GerbPrimitive>),
 }
 
 impl Aperture {
     fn stroke_width(&self) -> f64 {
         match self {
-            Self::Circle(d) => d.max(0.05),
-            Self::Rect(w, h) | Self::Obround(w, h) => w.min(*h).max(0.05),
-            Self::Polygon(d, _, _) => d.max(0.05),
+            Self::Circle(d, _) => d.max(0.0),
+            Self::Rect(w, h, _) | Self::Obround(w, h, _) => w.min(*h).max(0.0),
+            Self::Polygon(d, _, _, _) => d.max(0.0),
             Self::Macro(_) => 0.2,
         }
     }
@@ -540,7 +540,7 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
                 let c = rotate_pt_ccw([val(3) * unit_scale, val(4) * unit_scale], val(5));
                 out.push(GerbPrimitive::Circle {
                     center: [c[0], -c[1]],
-                    radius: (dia * 0.5).max(0.025),
+                    radius: (dia * 0.5).max(0.0),
                     clear,
                 });
             }
@@ -567,7 +567,7 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
                 let n = (val(2).round() as usize).max(3);
                 let cx = val(3) * unit_scale;
                 let cy = val(4) * unit_scale;
-                let r = (val(5) * unit_scale * 0.5).max(0.025);
+                let r = (val(5) * unit_scale * 0.5).max(0.0);
                 let rot_deg = val(6);
                 let pts = (0..n)
                     .map(|k| {
@@ -581,7 +581,7 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
             // 20: Vector line (exposure, width, sx, sy, ex, ey, rot) — flat-ended rectangle
             20 => {
                 let clear = val(1) < 0.5;
-                let half_w = (val(2) * unit_scale * 0.5).max(0.025);
+                let half_w = (val(2) * unit_scale * 0.5).max(0.0);
                 let sx = val(3) * unit_scale;
                 let sy = val(4) * unit_scale;
                 let ex = val(5) * unit_scale;
@@ -662,6 +662,43 @@ fn instantiate_macro(lines: &[String], raw_params: &[f64], unit_scale: f64) -> V
     out
 }
 
+fn carve_aperture_hole(
+    outer: GerbPrimitive,
+    center: XY,
+    hole_dia: f64,
+    clear: bool,
+) -> Vec<GerbPrimitive> {
+    if hole_dia <= 0.0 {
+        return vec![outer];
+    }
+    let Some(outer_c) = prim_to_contour(&outer) else {
+        return Vec::new();
+    };
+    let hole_prim = GerbPrimitive::Circle {
+        center,
+        radius: hole_dia * 0.5,
+        clear: false,
+    };
+    let Some(hole_c) = prim_to_contour(&hole_prim) else {
+        return vec![outer];
+    };
+    let diff = Overlay::from_subj_and_clip(&[vec![outer_c]], &[vec![hole_c]])
+        .overlay(OverlayRule::Difference, FillRule::NonZero);
+    let mut out = Vec::with_capacity(diff.len());
+    for mut shape in diff {
+        if shape.is_empty() {
+            continue;
+        }
+        let ring = shape.remove(0);
+        let bridged = bridge_holes(ring, shape);
+        let pts: Vec<XY> = bridged.into_iter().map(from_ip).collect();
+        if pts.len() >= 3 {
+            out.push(GerbPrimitive::Polygon { pts, clear });
+        }
+    }
+    out
+}
+
 fn push_flash(
     prims: &mut Vec<GerbPrimitive>,
     metas: &mut Vec<GerbMeta>,
@@ -673,40 +710,47 @@ fn push_flash(
     let c = [pos[0], -pos[1]];
     let before = prims.len();
     match ap {
-        Aperture::Circle(d) => prims.push(GerbPrimitive::Circle {
-            center: c,
-            radius: (d * 0.5).max(0.025),
-            clear,
-        }),
-        Aperture::Rect(w, h) => prims.push(GerbPrimitive::Rect { center: c, w: *w, h: *h, clear }),
-        Aperture::Obround(w, h) => {
-            if (w - h).abs() < 1e-6 {
-                prims.push(GerbPrimitive::Circle {
+        Aperture::Circle(d, hole) => {
+            let outer = GerbPrimitive::Circle {
+                center: c,
+                radius: (d * 0.5).max(0.0),
+                clear,
+            };
+            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+        }
+        Aperture::Rect(w, h, hole) => {
+            let outer = GerbPrimitive::Rect { center: c, w: *w, h: *h, clear };
+            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
+        }
+        Aperture::Obround(w, h, hole) => {
+            let outer = if (w - h).abs() < 1e-6 {
+                GerbPrimitive::Circle {
                     center: c,
-                    radius: (w * 0.5).max(0.025),
+                    radius: (w * 0.5).max(0.0),
                     clear,
-                });
+                }
             } else if w > h {
                 let half = (w - h) * 0.5;
-                prims.push(GerbPrimitive::Stroke {
+                GerbPrimitive::Stroke {
                     a: [c[0] - half, c[1]],
                     b: [c[0] + half, c[1]],
-                    width: h.max(0.05),
+                    width: h.max(0.0),
                     clear,
-                });
+                }
             } else {
                 let half = (h - w) * 0.5;
-                prims.push(GerbPrimitive::Stroke {
+                GerbPrimitive::Stroke {
                     a: [c[0], c[1] - half],
                     b: [c[0], c[1] + half],
-                    width: w.max(0.05),
+                    width: w.max(0.0),
                     clear,
-                });
-            }
+                }
+            };
+            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
         }
-        Aperture::Polygon(od, sides, rot_deg) => {
+        Aperture::Polygon(od, sides, rot_deg, hole) => {
             let n = (*sides).max(3);
-            let r = (od * 0.5).max(0.025);
+            let r = (od * 0.5).max(0.0);
             let base = rot_deg.to_radians();
             let pts = (0..n)
                 .map(|i| {
@@ -714,7 +758,8 @@ fn push_flash(
                     [pos[0] + r * a.cos(), -(pos[1] + r * a.sin())]
                 })
                 .collect();
-            prims.push(GerbPrimitive::Polygon { pts, clear });
+            let outer = GerbPrimitive::Polygon { pts, clear };
+            prims.extend(carve_aperture_hole(outer, c, *hole, clear));
         }
         Aperture::Macro(sub) => {
             for p in sub {
@@ -905,16 +950,21 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                             .collect();
                         let params: Vec<f64> = raw_params.iter().map(|v| v * unit_scale).collect();
                         let ap = match kind {
-                            "C" => Aperture::Circle(params.first().copied().unwrap_or(0.2)),
+                            "C" => Aperture::Circle(
+                                params.first().copied().unwrap_or(0.2),
+                                params.get(1).copied().unwrap_or(0.0).max(0.0),
+                            ),
                             "R" => {
                                 let w = params.first().copied().unwrap_or(0.5);
                                 let h = params.get(1).copied().unwrap_or(w);
-                                Aperture::Rect(w, h)
+                                let hole = params.get(2).copied().unwrap_or(0.0).max(0.0);
+                                Aperture::Rect(w, h, hole)
                             }
                             "O" => {
                                 let w = params.first().copied().unwrap_or(0.5);
                                 let h = params.get(1).copied().unwrap_or(w);
-                                Aperture::Obround(w, h)
+                                let hole = params.get(2).copied().unwrap_or(0.0).max(0.0);
+                                Aperture::Obround(w, h, hole)
                             }
                             "P" => {
                                 let od = params.first().copied().unwrap_or(0.5);
@@ -928,13 +978,14 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                                     .nth(2)
                                     .and_then(|s| s.trim().parse::<f64>().ok())
                                     .unwrap_or(0.0);
-                                Aperture::Polygon(od, raw_sides, rot)
+                                let hole = params.get(3).copied().unwrap_or(0.0).max(0.0);
+                                Aperture::Polygon(od, raw_sides, rot, hole)
                             }
                             other => {
                                 if let Some(body) = macros.get(other) {
                                     Aperture::Macro(instantiate_macro(body, &raw_params, unit_scale))
                                 } else {
-                                    Aperture::Circle(params.first().copied().unwrap_or(0.4))
+                                    Aperture::Circle(params.first().copied().unwrap_or(0.4), 0.0)
                                 }
                             }
                         };
@@ -1183,6 +1234,9 @@ fn ensure_ccw(mut ring: Vec<IntPoint<i32>>) -> Option<Vec<IntPoint<i32>>> {
 fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
     match prim {
         GerbPrimitive::Circle { center, radius, .. } => {
+            if *radius <= 0.0 {
+                return None;
+            }
             let n = 24usize;
             let pts: Vec<_> = (0..n)
                 .map(|i| {
@@ -1193,6 +1247,9 @@ fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
             ensure_ccw(pts)
         }
         GerbPrimitive::Rect { center, w, h, .. } => {
+            if *w <= 0.0 || *h <= 0.0 {
+                return None;
+            }
             let hw = w * 0.5;
             let hh = h * 0.5;
             ensure_ccw(vec![
@@ -1204,7 +1261,10 @@ fn prim_to_contour(prim: &GerbPrimitive) -> Option<Vec<IntPoint<i32>>> {
         }
         GerbPrimitive::Polygon { pts, .. } => ensure_ccw(pts.iter().copied().map(to_ip).collect()),
         GerbPrimitive::Stroke { a, b, width, .. } => {
-            let r = (width * 0.5).max(0.025);
+            let r = (width * 0.5).max(0.0);
+            if r <= 0.0 {
+                return None;
+            }
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
@@ -1656,12 +1716,7 @@ pub fn build_scene_highlighted(
                 ),
                 GerbPrimitive::Rect { center, w, h, clear } => (
                     if *clear { clear_color } else { fg },
-                    Shape::Rect(
-                        [center[0] - w * 0.5, center[1] - h * 0.5],
-                        [center[0] + w * 0.5, center[1] + h * 0.5],
-                        0.0,
-                        0.0,
-                    ),
+                    Shape::Rect(*center, [*w, *h], 0.0, 0.0),
                 ),
                 GerbPrimitive::Polygon { pts, clear } => (
                     if *clear { clear_color } else { fg },
@@ -2359,6 +2414,33 @@ M30
         assert!(b[3] - b[1] >= 10.0);
     }
 
+    /// Far from the origin, as boards lie on their sheet.
+    #[test]
+    fn shapes_are_drawn_where_and_as_large_as_the_file_says() {
+        let p = [150.0, -100.0];
+        let primitives = vec![
+            GerbPrimitive::Rect { center: p, w: 3.0, h: 2.0, clear: false },
+            GerbPrimitive::Circle { center: p, radius: 1.0, clear: false },
+            GerbPrimitive::Stroke { a: p, b: [152.0, -100.0], width: 0.5, clear: false },
+        ];
+        for prim in primitives {
+            let want = prim_bounds(&prim).unwrap();
+            let layer = GerbLayer {
+                path: PathBuf::from("a.gtl"),
+                name: "a".into(),
+                function: String::new(),
+                color_rgb: 0xc83434,
+                visible: true,
+                bounds: Some(want),
+                meta: vec![],
+                resolved_lpc: None,
+                primitives: vec![prim],
+            };
+            let got = build_scene(&[layer], true, 0).bounds();
+            assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-6), "{want:?} drawn as {got:?}");
+        }
+    }
+
     #[test]
     fn parses_excellon_drills_and_routed_slots() {
         let layer = parse_excellon(PathBuf::from("board-PTH.drl"), SAMPLE_EXCELLON).unwrap();
@@ -2645,5 +2727,55 @@ M02*
         assert!(load_gerber_path(&job).unwrap().is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fine_apertures_preserve_exact_mm_bounds_and_gaps() {
+        // Single 0.020 mm circle flash at X=100 mm: exact bounds 99.990..=100.010 mm.
+        let fine_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.020*%\nD10*\nX100000000Y0D03*\nM02*\n";
+        let fine = parse_gerber(PathBuf::from("fine.gbr"), fine_gbr).unwrap();
+        let b = fine.bounds.unwrap();
+        assert!((b[0] - 99.990).abs() < 1e-6, "min x = {}", b[0]);
+        assert!((b[2] - 100.010).abs() < 1e-6, "max x = {}", b[2]);
+
+        // Two 0.030 mm flashes 0.040 mm apart keep a 0.010 mm gap (not merged by a 0.05 mm floor).
+        let gap_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.030*%\n%LPD*%\nD10*\nX0Y0D03*\nX40000Y0D03*\n%LPC*%\nD10*\nX1000000Y0D03*\nM02*\n";
+        let gap = parse_gerber(PathBuf::from("gap.gbr"), gap_gbr).unwrap();
+        let polys = gap.resolved_lpc.as_ref().unwrap();
+        assert!(polys.iter().any(|p| point_in_poly([0.0, 0.0], p)));
+        assert!(polys.iter().any(|p| point_in_poly([0.040, 0.0], p)));
+        assert!(
+            !polys.iter().any(|p| point_in_poly([0.020, 0.0], p)),
+            "midpoint of 0.010 mm gap must stay clear"
+        );
+
+        // 0.020 mm clear flash removes only r=0.010 mm, leaving copper at 0.015 mm intact.
+        let clear_gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\n%ADD11C,0.020*%\n%LPD*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX0Y0D03*\nM02*\n";
+        let cleared = parse_gerber(PathBuf::from("clear.gbr"), clear_gbr).unwrap();
+        let cpolys = cleared.resolved_lpc.as_ref().unwrap();
+        assert!(!cpolys.iter().any(|p| point_in_poly([0.0, 0.0], p)));
+        assert!(
+            cpolys.iter().any(|p| point_in_poly([0.015, 0.0], p)),
+            "0.020 mm clear flash must not carve out to 0.025 mm"
+        );
+    }
+
+    #[test]
+    fn aperture_hole_carves_local_ring_leaving_earlier_copper_visible() {
+        // Draw a 0.1 mm horizontal track through (0,0), then flash a C,1.000X0.500 ring at (0,0).
+        let gbr = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.100*%\n%ADD11C,1.000X0.500*%\nG01*\nD10*\nX-1000000Y0D02*\nX1000000Y0D01*\nD11*\nX0Y0D03*\nM02*\n";
+        let layer = parse_gerber(PathBuf::from("ring_over_track.gbr"), gbr).unwrap();
+        assert_eq!(layer.primitives.len(), 2);
+        // Primitive 0 is the earlier track (still intact through (0,0)).
+        assert!(matches!(layer.primitives[0], GerbPrimitive::Stroke { width, .. } if (width - 0.1).abs() < 1e-6));
+        // Primitive 1 is the locally pierced ring polygon: solid at (0.35, 0), open at (0, 0).
+        match &layer.primitives[1] {
+            GerbPrimitive::Polygon { pts, clear } => {
+                assert!(!clear);
+                assert!(point_in_poly([0.35, 0.0], pts));
+                assert!(!point_in_poly([0.0, 0.0], pts), "ring hole must not overpaint earlier track");
+            }
+            other => panic!("expected pierced ring polygon, got {other:?}"),
+        }
     }
 }
