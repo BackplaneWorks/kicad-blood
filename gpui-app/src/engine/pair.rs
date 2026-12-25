@@ -129,7 +129,7 @@ impl Doc {
                 paths[i].push(self.via(at[i], ask.sizes.via)?);
             }
         }
-        self.push_aside(&[(&ask.nets[0], &paths[0]), (&ask.nets[1], &paths[1])], ask.sizes.drill)
+        self.push_aside(&[(&ask.nets[0], &paths[0]), (&ask.nets[1], &paths[1])], ask.sizes.drill, &[])
     }
 
     /// The nearest clear way off two pads in each of the eight directions.
@@ -702,7 +702,7 @@ impl Doc {
         }
         let mut batch = if shove {
             let both: Vec<_> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
-            self.shove(&both, sizes.drill, put)?
+            self.shove(&both, sizes.drill, &[], put)?
         } else {
             Batch { made: (0..put.len()).collect(), put, ..Batch::default() }
         };

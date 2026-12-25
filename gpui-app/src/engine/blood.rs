@@ -1830,7 +1830,7 @@ impl Session for Doc {
         if let (Edit::Route { legs, vias, spans, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
             let (net, path, nodes) = self.route(legs, vias, spans, *width, *via_size, *via_drill, !shove)?;
             let mut batch = if *shove {
-                self.shove(&[(&net, &path)], *via_drill, nodes)?
+                self.shove(&[(&net, &path)], *via_drill, &[], nodes)?
             } else {
                 Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
             };

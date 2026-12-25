@@ -318,6 +318,10 @@ impl Held {
     pub(super) fn seed(&self) -> &str {
         self.own.last().map_or("", String::as_str)
     }
+    /// The tracks whose old copper is out of the way when several move at once.
+    fn going(&self) -> &[String] {
+        if self.runs.len() > 1 && matches!(self.grip, Grip::Many(_) | Grip::Ends) { &self.own } else { &[] }
+    }
     /// Where the segment of run `k` goes when that of the first run goes to `to`.
     fn target(&self, k: usize, to: XY) -> XY {
         let Grip::Many(at) = &self.grip else { return to };
@@ -683,7 +687,8 @@ impl Doc {
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         if let Some(runs) = self.loose_ends(&known, &found, at) {
-            let held = found.iter().rev().map(|f| f.1).collect();
+            // One that ends another way stays, and is in the way like any other.
+            let held = found.iter().rev().map(|f| f.1).filter(|id| runs.iter().any(|r| r.from.contains(id))).collect();
             return self.held_together(runs, held, Grip::Ends).map(Some);
         }
         let Some([a, b]) = found.first().map(|f| f.4) else { return Ok(None) };
@@ -772,14 +777,28 @@ impl Doc {
         }
         Ok((path, drill))
     }
-    /// The new copper of each net, when there are few enough to push for: one, or two at once.
+    /// The new copper to push for: of each net, or of each track where several are dragged at once.
     fn pushing(&mut self, held: &Held, lines: &[Vec<XY>], to: XY) -> R<Option<(Vec<(String, Vec<Value>)>, f64)>> {
+        if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_) | Grip::Ends) {
+            if !held.apart(lines) {
+                return Ok(None);
+            }
+            let mut out: Vec<(String, Vec<Value>)> = vec![];
+            // All of them, also what stays: their old copper does not count, and nothing may be pushed there.
+            for (run, line) in held.runs.iter().zip(lines) {
+                let mask = self.mask(&run.layer)?;
+                for line in std::iter::once(plain(line.iter().copied())).chain(run.rest.iter().map(|r| r.1.to_vec())) {
+                    let path = self.legs(&line, run.width, mask)?;
+                    if !path.is_empty() {
+                        out.push((run.net.clone(), path));
+                    }
+                }
+            }
+            return Ok((!out.is_empty()).then_some((out, 0.)));
+        }
         let mut nets: Vec<String> = held.runs.iter().map(|r| r.net.clone()).chain([held.net.clone()]).collect();
         nets.sort_unstable();
         nets.dedup();
-        if nets.len() > 2 || nets.len() == 2 && !held.apart(lines) {
-            return Ok(None);
-        }
         let (mut out, mut bore) = (vec![], 0.);
         for net in nets {
             let (path, drill) = self.dragged_copper(held, &net, lines, to)?;
@@ -933,7 +952,7 @@ impl Doc {
             if !out.clear && way == Way::Shove {
                 if let Some((paths, drill)) = self.pushing(held, &lines, out.to)? {
                     let halves: Vec<super::routing::Path> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
-                    if let Some(pushed) = self.push_aside(&halves, drill)? {
+                    if let Some(pushed) = self.push_aside(&halves, drill, held.going())? {
                         (out.clear, out.pushed) = (true, pushed);
                     }
                 }
@@ -1087,7 +1106,7 @@ impl Doc {
             let lines: Vec<Vec<XY>> = lead.runs.iter().map(|r| r.2.clone()).collect();
             let (paths, drill) = self.pushing(&held, &lines, lead.to)?.ok_or("Nothing here can be pushed out of the way")?;
             let halves: Vec<super::routing::Path> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
-            self.shove(&halves, drill, put)?
+            self.shove(&halves, drill, held.going(), put)?
         };
         let mut own = vec![];
         for id in ids {

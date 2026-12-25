@@ -305,6 +305,41 @@ fn drags_on_a_real_board() {
     }
 }
 
+/// Three tracks dragged together, by their middles and by their open ends, push a fourth one aside.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn three_tracks_push_a_fourth() {
+    let track = |i: usize, y: f64, from: f64, end: f64| format!(r#"(segment (start {from} {y}) (end {end} {y}) (width 0.2) (layer "F.Cu") (net "N{i}") (uuid "22222222-2222-4222-8222-22222222220{i}"))"#);
+    let edge = r#"(gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+    let items = (0..4).map(|i| if i < 3 { track(i, 20. + 0.5 * i as f64, 10., 30.) } else { track(i, 21.5, 5., 40.) }).collect::<String>();
+    let path = std::env::temp_dir().join(format!("three-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {edge} {items})"#)).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let ids: Vec<u64> = (0..3).map(|i| doc.find(&format!("22222222-2222-4222-8222-22222222220{i}")).unwrap()).collect();
+    for (from, to, grip) in [([20., 21.], [20., 21.3], "middle"), ([30., 21.], [32., 21.3], "end")] {
+        let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
+        assert_eq!((held.runs.len(), held.grip == Grip::Ends), (3, grip == "end"));
+        let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+        assert!(lead.clear && !lead.round && !lead.pushed.is_empty(), "{grip}: {lead:?}");
+        doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let tracks: Vec<_> = tree.all("segment").map(|n| (n.get("net").unwrap().arg(0), [n.xy("start").unwrap(), n.xy("end").unwrap()])).collect();
+        for (i, a) in tracks.iter().enumerate() {
+            for b in tracks[..i].iter().filter(|b| b.0 != a.0) {
+                assert!(between(a.1, b.1) > 0.4 - 1e-3, "{grip}: {a:?} {b:?}");
+            }
+        }
+        // The fourth one still ends where it did.
+        for end in [[5., 21.5], [40., 21.5]] {
+            assert!(tracks.iter().any(|t| t.0 == "N3" && t.1.iter().any(|p| away(*p, end) < 1e-6)), "{grip}: {tracks:?}");
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "{grip}: one step takes it back");
+    }
+}
+
 /// Tracks side by side, two to four at a time, each of another net.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
