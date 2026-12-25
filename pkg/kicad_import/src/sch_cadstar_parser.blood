@@ -1,0 +1,757 @@
+namespace kicad_import
+
+// Parser for CADSTAR Schematic Archive (`.csa`) files: `(CADSTARSCM ...)`.
+// Reuses `Cadstar`, `CadNode`, `strict_western`, `quoted_word`, and `cad_long`
+// from `cadstar_reader.blood`.
+
+const CAD_UNDEF: i64 = -1
+
+/// Read a `(CADSTARSCM ...)` archive into a `Cadstar` node tree.
+pub fn read_cadstar_scm_lists(d: [u8]) -> Cadstar fails { Broken } {
+    let c = Cadstar { nodes: [] }
+    let open: Vec<u64> = []
+    let (at, fresh, done, named) = (0u64, true, false, true)
+    while at < d.len() {
+        let b = d[at]
+        if b == '\n' { fresh = true; at += 1; continue }
+        if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
+        if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
+        fresh = false
+        if b == '(' {
+            if done || !named { fail broken("") }
+            named = false
+            at += 1
+            continue
+        }
+        if b == ')' {
+            if open.is_empty() || !named { fail broken("") }
+            open.truncate(open.len() - 1)
+            if open.is_empty() { done = true }
+            at += 1
+            continue
+        }
+        let word = ""
+        if b == '"' {
+            let (w, next) = quoted_word(d, at)?
+            word = w; at = next
+        } else {
+            let from = at
+            while at < d.len() && d[at] != ' ' && d[at] != '\n' && d[at] != '\r' && d[at] != '\t' && d[at] != 0 && d[at] != '(' && d[at] != ')' { at += 1 }
+            word = strict_western(d[from..at])?
+        }
+        if done { fail broken("") }
+        if !named {
+            let k = c.nodes.len()
+            if !open.is_empty() {
+                let up = open[open.len() - 1]
+                c.nodes[up].words.push(word.clone())
+                c.nodes[up].kids.push(k)
+            }
+            c.nodes.push(CadNode { name: word, words: [], kids: [] })
+            open.push(k)
+            named = true
+            if open.len() > 200 { fail broken("") }
+            continue
+        }
+        if open.is_empty() { fail broken("") }
+        c.nodes[open[open.len() - 1]].words.push(word)
+    }
+    if !done || !named || c.nodes.is_empty() || c.nodes[0].name != "CADSTARSCM" { fail broken("") }
+    c
+}
+
+struct CadSchLineCode { width: i64 = CAD_UNDEF, style: str = "SOLID" }
+
+struct CadSchTextCode {
+    line_width: i64 = CAD_UNDEF
+    height: i64 = CAD_UNDEF
+    width: i64 = CAD_UNDEF
+    bold: bool = false
+    italic: bool = false
+}
+
+struct CadSchAttrLoc {
+    text_code: str = ""
+    pos: kicad_plot.P = kicad_plot.P { x: CAD_UNDEF, y: CAD_UNDEF }
+    orient: i64 = 0
+    mirror: bool = false
+    align: str = "NO_ALIGNMENT"
+    justify: str = "LEFT"
+}
+
+struct CadSchShape {
+    kind: str = "OPENSHAPE" // OPENSHAPE | OUTLINE | SOLID | HATCHED
+    vertices: Vec<CadCorner> = []
+    cutouts: Vec<Vec<CadCorner>> = []
+}
+
+struct CadSchFigure {
+    id: str
+    line_code: str
+    layer: str
+    shape: CadSchShape
+}
+
+struct CadSchText {
+    id: str
+    text: str
+    text_code: str
+    layer: str
+    pos: kicad_plot.P
+    orient: i64 = 0
+    mirror: bool = false
+    align: str = "NO_ALIGNMENT"
+    justify: str = "LEFT"
+}
+
+struct CadSchTerminal {
+    id: i64
+    term_code: str
+    pos: kicad_plot.P
+    orient: i64 = 0
+}
+
+struct CadSchAttrVal {
+    attr_id: str
+    value: str
+    has_loc: bool = false
+    loc: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchSymDef {
+    id: str
+    ref_name: str
+    alternate: str
+    origin: kicad_plot.P
+    stub: bool = false
+    figures: Vec<CadSchFigure> = []
+    terminals: Map<i64, CadSchTerminal>
+    terminal_order: Vec<i64> = []
+    pin_label_locs: Map<i64, CadSchAttrLoc>
+    pin_num_locs: Map<i64, CadSchAttrLoc>
+    texts: Vec<CadSchText> = []
+    text_locs: Map<str, CadSchAttrLoc>
+    text_loc_order: Vec<str> = []
+    attrs: Vec<CadSchAttrVal> = []
+}
+
+struct CadSchPartGate {
+    gate_id: str
+    sym_name: str
+    alternate: str
+    pin_count: i64 = 0
+}
+
+struct CadSchPartPin {
+    id: i64 = CAD_UNDEF
+    gate: str = ""
+    term_pin: i64 = CAD_UNDEF
+    name: str = ""
+    label: str = ""
+    identifier: str = ""
+    pin_type: str = "UNCOMMITTED"
+}
+
+struct CadSchPart {
+    id: str
+    name: str
+    gates: Vec<CadSchPartGate> = []
+    pins: Vec<CadSchPartPin> = []
+    def_attrs: Vec<CadSchAttrVal> = []
+    attrs: Vec<CadSchAttrVal> = []
+    hide_pin_names: bool = false
+}
+
+struct CadSchPinOverride {
+    term_id: i64
+    text: str
+}
+
+struct CadSchSymbol {
+    id: str
+    symdef_id: str
+    layer: str
+    origin: kicad_plot.P
+    orient: i64 = 0
+    mirror: bool = false
+    scale_num: i64 = 1
+    scale_den: i64 = 1
+    is_component: bool = false
+    designator: str = ""
+    has_comp_loc: bool = false
+    comp_loc: CadSchAttrLoc = CadSchAttrLoc {}
+    has_part_ref: bool = false
+    part_ref: str = ""
+    has_part_loc: bool = false
+    part_loc: CadSchAttrLoc = CadSchAttrLoc {}
+    gate_id: str = ""
+    is_variant: bool = false
+    variant_type: str = "" // GLOBALSIGNAL | SIGNALREF | TESTPOINT
+    variant_ref: str = ""
+    variant_parent_id: str = ""
+    variant_id: str = ""
+    pin_numbers: Vec<CadSchPinOverride> = []
+    pin_names: Vec<CadSchPinOverride> = []
+    attrs: Vec<CadSchAttrVal> = []
+}
+
+struct CadSchBus {
+    id: str
+    line_code: str
+    layer: str
+    name: str = ""
+    shape: CadSchShape
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchBlock {
+    id: str
+    kind: str = "" // CLONE | PARENT | CHILD
+    layer: str = ""
+    assoc_layer: str = ""
+    name: str = ""
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+    terminals: Map<i64, CadSchTerminal>
+    terminal_order: Vec<i64> = []
+    figures: Vec<CadSchFigure> = []
+}
+
+struct CadSchJpt {
+    id: str
+    layer: str
+    pos: kicad_plot.P
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchSymTerm {
+    id: str
+    sym_id: str
+    term_id: i64
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchBusTerm {
+    id: str
+    bus_id: str
+    p1: kicad_plot.P
+    p2: kicad_plot.P
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchBlockTerm {
+    id: str
+    block_id: str
+    term_id: i64
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchDangler {
+    id: str
+    layer: str
+    pos: kicad_plot.P
+    has_label: bool = false
+    label: CadSchAttrLoc = CadSchAttrLoc {}
+}
+
+struct CadSchConn {
+    start_node: str
+    end_node: str
+    route_code: str
+    layer: str
+    line_code: str = ""
+    path: Vec<CadCorner> = []
+}
+
+struct CadSchNet {
+    id: str
+    name: str = ""
+    sig_num: i64 = 0
+    junctions: Map<str, CadSchJpt>
+    jpt_order: Vec<str> = []
+    terminals: Map<str, CadSchSymTerm>
+    term_order: Vec<str> = []
+    bus_terms: Map<str, CadSchBusTerm>
+    bus_term_order: Vec<str> = []
+    block_terms: Map<str, CadSchBlockTerm>
+    block_term_order: Vec<str> = []
+    danglers: Map<str, CadSchDangler>
+    dangler_order: Vec<str> = []
+    conns: Vec<CadSchConn> = []
+}
+
+struct CadSchDocSym {
+    id: str
+    symdef_id: str
+    layer: str
+    origin: kicad_plot.P
+    orient: i64 = 0
+    mirror: bool = false
+    scale_num: i64 = 1
+    scale_den: i64 = 1
+}
+
+struct CadSchArchive {
+    format_type: str = ""
+    format_version: i64 = 19
+    job_title: str = ""
+    unit_divider: i64 = 10
+    design_limit: kicad_plot.P = kicad_plot.P { x: 0, y: 0 }
+    screen_grid_type: str = ""
+    screen_grid_p1: i64 = CAD_UNDEF
+    screen_grid_p2: i64 = CAD_UNDEF
+    line_codes: Map<str, CadSchLineCode>
+    text_codes: Map<str, CadSchTextCode>
+    attr_names: Map<str, str>
+    attr_visible: Map<str, bool>
+    part_name_visible: bool = true
+    symdefs: Map<str, CadSchSymDef>
+    symdef_order: Vec<str> = []
+    parts: Map<str, CadSchPart>
+    part_order: Vec<str> = []
+    sheet_names: Map<str, str>
+    sheet_order: Vec<str> = []
+    symbols: Map<str, CadSchSymbol>
+    symbol_order: Vec<str> = []
+    buses: Map<str, CadSchBus>
+    bus_order: Vec<str> = []
+    blocks: Map<str, CadSchBlock>
+    block_order: Vec<str> = []
+    nets: Map<str, CadSchNet>
+    net_order: Vec<str> = []
+    figures: Vec<CadSchFigure> = []
+    texts: Vec<CadSchText> = []
+    doc_syms: Vec<CadSchDocSym> = []
+    has_variants: bool = false
+    master_variant_name: str = ""
+    has_groups: bool = false
+    has_reuse_blocks: bool = false
+}
+
+fn parse_attr_loc(c: Cadstar, k: u64, tc_idx: u64) -> CadSchAttrLoc {
+    let loc = CadSchAttrLoc { text_code: c.s(k, tc_idx) }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "PT" { loc.pos = c.place(ch) }
+        else if nm == "ORIENT" { loc.orient = c.n(ch, 0) }
+        else if nm == "MIRROR" { loc.mirror = true }
+        else if nm == "ALIGN" { loc.align = c.s(ch, 0) }
+        else if nm == "JUSTIFICATION" { loc.justify = c.s(ch, 0) }
+    }
+    loc
+}
+
+fn parse_attr_val(c: Cadstar, k: u64) -> CadSchAttrVal {
+    let v = CadSchAttrVal { attr_id: c.s(k, 0), value: c.s(k, 1) }
+    if c.first(k, "ATTRLOC") is .Some(al) {
+        v.has_loc = true
+        v.loc = parse_attr_loc(c, al, 0)
+    }
+    v
+}
+
+fn parse_sch_shape(c: Cadstar, k: u64) -> CadSchShape fails { Broken } {
+    let s = CadSchShape { kind: c.nodes[k].name.clone(), vertices: c.corners(k)? }
+    for h in c.holes(k) { s.cutouts.push(c.corners(h)?) }
+    s
+}
+
+fn parse_sch_figure(c: Cadstar, k: u64) -> CadSchFigure fails { Broken } {
+    let sh = c.shape_in(k) ?? fail broken("")
+    CadSchFigure {
+        id: c.s(k, 0), line_code: c.s(k, 1), layer: c.s(k, 2),
+        shape: parse_sch_shape(c, sh)?,
+    }
+}
+
+fn parse_sch_text(c: Cadstar, k: u64) -> CadSchText {
+    let t = CadSchText {
+        id: c.s(k, 0), text: c.s(k, 1), text_code: c.s(k, 2), layer: c.s(k, 3),
+        pos: kicad_plot.P { x: 0, y: 0 },
+    }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "PT" { t.pos = c.place(ch) }
+        else if nm == "ORIENT" { t.orient = c.n(ch, 0) }
+        else if nm == "MIRROR" { t.mirror = true }
+        else if nm == "ALIGN" { t.align = c.s(ch, 0) }
+        else if nm == "JUSTIFICATION" { t.justify = c.s(ch, 0) }
+    }
+    t
+}
+
+fn parse_sch_terminal(c: Cadstar, k: u64) -> CadSchTerminal {
+    let t = CadSchTerminal { id: c.n(k, 0), term_code: c.s(k, 1), pos: kicad_plot.P { x: 0, y: 0 } }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "PT" { t.pos = c.place(ch) }
+        else if nm == "ORIENT" { t.orient = c.n(ch, 0) }
+    }
+    t
+}
+
+fn parse_sch_symdef(c: Cadstar, k: u64) -> CadSchSymDef fails { Broken } {
+    let sd = CadSchSymDef {
+        id: c.s(k, 0), ref_name: c.s(k, 1), alternate: c.s(k, 2),
+        origin: kicad_plot.P { x: 0, y: 0 },
+        terminals: Map.new(), pin_label_locs: Map.new(), pin_num_locs: Map.new(), text_locs: Map.new(),
+    }
+    let got_origin = false
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "PT" && !got_origin { sd.origin = c.place(ch); got_origin = true }
+        else if nm == "STUB" { sd.stub = true }
+        else if nm == "FIGURE" { sd.figures.push(parse_sch_figure(c, ch)?) }
+        else if nm == "TEXT" { sd.texts.push(parse_sch_text(c, ch)) }
+        else if nm == "TERMINAL" {
+            let term = parse_sch_terminal(c, ch)
+            let tid = term.id
+            if !sd.terminals.contains(tid) { sd.terminal_order.push(tid) }
+            sd.terminals.insert(tid, move term)
+        } else if nm == "PINLABELLOC" {
+            sd.pin_label_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1))
+        } else if nm == "PINNUMNAMELOC" {
+            sd.pin_num_locs.insert(c.n(ch, 0), parse_attr_loc(c, ch, 1))
+        } else if nm == "TEXTLOC" {
+            let raw_id = c.s(ch, 0)
+            let key = if raw_id == "PART_NAME" { "__PART_NAME__" }
+                      else if raw_id == "SYMBOL_NAME" { "__SYMBOL_NAME__" }
+                      else if raw_id == "LINK_ORIGIN" { "__LINK_ORIGIN__" }
+                      else if raw_id == "SIGNALNAME_ORIGIN" { "__SIGNALNAME_ORIGIN__" }
+                      else { raw_id }
+            if !sd.text_locs.contains(key) { sd.text_loc_order.push(key.clone()) }
+            sd.text_locs.insert(move key, parse_attr_loc(c, ch, 1))
+        } else if nm == "ATTR" {
+            sd.attrs.push(parse_attr_val(c, ch))
+        }
+    }
+    sd
+}
+
+fn parse_sch_part(c: Cadstar, k: u64) -> CadSchPart {
+    let p = CadSchPart { id: c.s(k, 0), name: c.s(k, 1) }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "ATTR" { p.attrs.push(parse_attr_val(c, ch)) }
+        else if nm == "PARTDEFINITION" {
+            for dc in c.nodes[ch].kids {
+                let dnm = c.nodes[dc].name.clone()
+                if dnm == "GATEDEFINITION" {
+                    p.gates.push(CadSchPartGate {
+                        gate_id: c.s(dc, 0), sym_name: c.s(dc, 1), alternate: c.s(dc, 2), pin_count: c.n(dc, 3),
+                    })
+                } else if dnm == "PARTDEFINITIONPIN" {
+                    let pin = CadSchPartPin { id: c.n(dc, 0) }
+                    for pc in c.nodes[dc].kids {
+                        let pnm = c.nodes[pc].name.clone()
+                        if pnm == "PINTERM" { pin.gate = c.s(pc, 0); pin.term_pin = c.n(pc, 1) }
+                        else if pnm == "PINNAME" { pin.name = c.s(pc, 0) }
+                        else if pnm == "PINLABEL" { pin.label = c.s(pc, 0) }
+                        else if pnm == "PINIDENTIFIER" { pin.identifier = c.s(pc, 0) }
+                        else if pnm == "PINTYPE" { pin.pin_type = c.s(pc, 0) }
+                    }
+                    p.pins.push(move pin)
+                } else if dnm == "ATTR" {
+                    p.def_attrs.push(parse_attr_val(c, dc))
+                } else if dnm == "HIDEPINNAMES" {
+                    p.hide_pin_names = true
+                }
+            }
+        }
+    }
+    p
+}
+
+fn parse_sch_symbol(c: Cadstar, k: u64) -> CadSchSymbol {
+    let s = CadSchSymbol {
+        id: c.s(k, 0), symdef_id: c.s(k, 1), layer: c.s(k, 2),
+        origin: kicad_plot.P { x: 0, y: 0 },
+    }
+    let got_origin = false
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "PT" && !got_origin { s.origin = c.place(ch); got_origin = true }
+        else if nm == "ORIENT" { s.orient = c.n(ch, 0) }
+        else if nm == "MIRROR" { s.mirror = true }
+        else if nm == "SCALE" { s.scale_num = c.n(ch, 0); s.scale_den = c.n(ch, 1) }
+        else if nm == "GATE" { s.gate_id = c.s(ch, 0) }
+        else if nm == "VSYMMASTER" { s.variant_parent_id = c.s(ch, 0); s.variant_id = c.s(ch, 1) }
+        else if nm == "COMP" {
+            s.is_component = true
+            s.designator = c.s(ch, 0)
+            if c.first(ch, "ATTRLOC") is .Some(al) {
+                s.has_comp_loc = true
+                s.comp_loc = parse_attr_loc(c, al, 0)
+            }
+        } else if nm == "PARTREF" {
+            s.has_part_ref = true
+            s.part_ref = c.s(ch, 0)
+            if c.first(ch, "ATTRLOC") is .Some(al) {
+                s.has_part_loc = true
+                s.part_loc = parse_attr_loc(c, al, 0)
+            }
+        } else if nm == "SYMBOLVARIANT" {
+            s.is_variant = true
+            for vc in c.nodes[ch].kids {
+                let vnm = c.nodes[vc].name.clone()
+                if vnm == "GLOBALSIGNAL" { s.variant_type = "GLOBALSIGNAL"; s.variant_ref = c.s(vc, 0) }
+                else if vnm == "SIGNALREF" { s.variant_type = "SIGNALREF" }
+                else if vnm == "TESTPOINT" { s.variant_type = "TESTPOINT" }
+            }
+        } else if nm == "PINNUM" {
+            s.pin_numbers.push(CadSchPinOverride { term_id: c.n(ch, 0), text: "${c.n(ch, 1)}" })
+        } else if nm == "SYMPINNAME" {
+            s.pin_names.push(CadSchPinOverride { term_id: c.n(ch, 0), text: c.s(ch, 1) })
+        } else if nm == "ATTR" {
+            s.attrs.push(parse_attr_val(c, ch))
+        }
+    }
+    s
+}
+
+fn parse_sch_bus(c: Cadstar, k: u64) -> CadSchBus fails { Broken } {
+    let sh = c.shape_in(k) ?? fail broken("")
+    let b = CadSchBus { id: c.s(k, 0), line_code: c.s(k, 1), layer: c.s(k, 2), shape: parse_sch_shape(c, sh)? }
+    if c.first(k, "BUSNAME") is .Some(bn) {
+        b.name = c.s(bn, 0)
+        if c.first(bn, "SIGLOC") is .Some(sl) {
+            b.has_label = true
+            b.label = parse_attr_loc(c, sl, 0)
+        }
+    }
+    b
+}
+
+fn parse_sch_block(c: Cadstar, k: u64) -> CadSchBlock fails { Broken } {
+    let b = CadSchBlock { id: c.s(k, 0), layer: c.s(k, 2), terminals: Map.new() }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "CLONE" { b.kind = "CLONE" }
+        else if nm == "PARENT" { b.kind = "PARENT"; b.assoc_layer = c.s(ch, 0) }
+        else if nm == "CHILD" { b.kind = "CHILD"; b.assoc_layer = c.s(ch, 0) }
+        else if nm == "BLOCKNAME" {
+            b.name = c.s(ch, 0)
+            if c.first(ch, "ATTRLOC") is .Some(al) {
+                b.has_label = true
+                b.label = parse_attr_loc(c, al, 0)
+            }
+        } else if nm == "TERMINAL" {
+            let term = parse_sch_terminal(c, ch)
+            let tid = term.id
+            if !b.terminals.contains(tid) { b.terminal_order.push(tid) }
+            b.terminals.insert(tid, move term)
+        } else if nm == "FIGURE" {
+            b.figures.push(parse_sch_figure(c, ch)?)
+        }
+    }
+    b
+}
+
+fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
+    let n = CadSchNet {
+        id: c.s(k, 0),
+        junctions: Map.new(), terminals: Map.new(), bus_terms: Map.new(),
+        block_terms: Map.new(), danglers: Map.new(),
+    }
+    for ch in c.nodes[k].kids {
+        let nm = c.nodes[ch].name.clone()
+        if nm == "SIGNAME" { n.name = c.s(ch, 0) }
+        else if nm == "SIGNUM" { n.sig_num = c.n(ch, 0) }
+        else if nm == "JPT" {
+            let j = CadSchJpt { id: c.s(ch, 0), layer: c.s(ch, 2), pos: kicad_plot.P { x: 0, y: 0 } }
+            if c.first(ch, "PT") is .Some(p) { j.pos = c.place(p) }
+            if c.first(ch, "SIGLOC") is .Some(sl) { j.has_label = true; j.label = parse_attr_loc(c, sl, 0) }
+            let id = j.id.clone()
+            if !n.junctions.contains(id) { n.jpt_order.push(id.clone()) }
+            n.junctions.insert(move id, move j)
+        } else if nm == "TERM" {
+            let t = CadSchSymTerm { id: c.s(ch, 0), sym_id: c.s(ch, 1), term_id: c.n(ch, 2) }
+            if c.first(ch, "SIGLOC") is .Some(sl) { t.has_label = true; t.label = parse_attr_loc(c, sl, 0) }
+            let id = t.id.clone()
+            if !n.terminals.contains(id) { n.term_order.push(id.clone()) }
+            n.terminals.insert(move id, move t)
+        } else if nm == "BUSTERM" {
+            let pts = c.all(ch, "PT")
+            if pts.len() < 2 { fail broken("") }
+            let bt = CadSchBusTerm { id: c.s(ch, 0), bus_id: c.s(ch, 1), p1: c.place(pts[0]), p2: c.place(pts[1]) }
+            if c.first(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
+            let id = bt.id.clone()
+            if !n.bus_terms.contains(id) { n.bus_term_order.push(id.clone()) }
+            n.bus_terms.insert(move id, move bt)
+        } else if nm == "BLOCKTERM" {
+            let bt = CadSchBlockTerm { id: c.s(ch, 0), block_id: c.s(ch, 1), term_id: c.n(ch, 2) }
+            if c.first(ch, "SIGLOC") is .Some(sl) { bt.has_label = true; bt.label = parse_attr_loc(c, sl, 0) }
+            let id = bt.id.clone()
+            if !n.block_terms.contains(id) { n.block_term_order.push(id.clone()) }
+            n.block_terms.insert(move id, move bt)
+        } else if nm == "DANGLER" {
+            let d = CadSchDangler { id: c.s(ch, 0), layer: c.s(ch, 2), pos: kicad_plot.P { x: 0, y: 0 } }
+            if c.first(ch, "PT") is .Some(p) { d.pos = c.place(p) }
+            if c.first(ch, "SIGLOC") is .Some(sl) { d.has_label = true; d.label = parse_attr_loc(c, sl, 0) }
+            let id = d.id.clone()
+            if !n.danglers.contains(id) { n.dangler_order.push(id.clone()) }
+            n.danglers.insert(move id, move d)
+        } else if nm == "CONN" {
+            let conn = CadSchConn { start_node: c.s(ch, 0), end_node: c.s(ch, 1), route_code: c.s(ch, 2), layer: c.s(ch, 3) }
+            if c.first(ch, "PATH") is .Some(pa) { conn.path = c.corners(pa)? }
+            if c.first(ch, "CONLINECODE") is .Some(lc) { conn.line_code = c.s(lc, 0) }
+            n.conns.push(move conn)
+        }
+    }
+    n
+}
+
+fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
+    let c = read_cadstar_scm_lists(d)?
+    let a = CadSchArchive {
+        line_codes: Map.new(), text_codes: Map.new(), attr_names: Map.new(), attr_visible: Map.new(),
+        symdefs: Map.new(), parts: Map.new(), sheet_names: Map.new(),
+        symbols: Map.new(), buses: Map.new(), blocks: Map.new(), nets: Map.new(),
+    }
+    for k in c.nodes[0].kids {
+        let nm = c.nodes[k].name.clone()
+        if nm == "HEADER" {
+            if c.last(k, "FORMAT") is .Some(f) {
+                a.format_type = c.s(f, 0)
+                a.format_version = c.n(f, 2)
+            }
+            a.job_title = c.said(k, "JOBTITLE")
+            a.unit_divider = 10
+        } else if nm == "ASSIGNMENTS" {
+            for ak in c.nodes[k].kids {
+                let anm = c.nodes[ak].name.clone()
+                if anm == "CODEDEFS" {
+                    for ck in c.nodes[ak].kids {
+                        let cnm = c.nodes[ck].name.clone()
+                        if cnm == "LINECODE" {
+                            let lc = CadSchLineCode { width: c.n(ck, 2), style: c.said(ck, "STYLE") }
+                            if lc.style.is_empty() { lc.style = "SOLID" }
+                            a.line_codes.insert(c.s(ck, 0), move lc)
+                        } else if cnm == "TEXTCODE" {
+                            let tc = CadSchTextCode { line_width: c.n(ck, 2), height: c.n(ck, 3), width: c.n(ck, 4) }
+                            if c.first(ck, "FONT") is .Some(fn_k) {
+                                // (FONT "name" modifier1 modifier2 [ITALIC])
+                                if c.n(fn_k, 1) == 700 { tc.bold = true }
+                                for fch in c.nodes[fn_k].kids { if c.nodes[fch].name == "ITALIC" { tc.italic = true } }
+                            }
+                            a.text_codes.insert(c.s(ck, 0), move tc)
+                        } else if cnm == "ATTRNAME" {
+                            a.attr_names.insert(c.s(ck, 0), c.s(ck, 1))
+                        }
+                    }
+                } else if anm == "GRIDS" {
+                    if c.first(ak, "SCREENGRID") is .Some(sg) {
+                        for gk in c.nodes[sg].kids {
+                            let gnm = c.nodes[gk].name.clone()
+                            if gnm == "STEPGRID" || gnm == "FRACTIONALGRID" {
+                                a.screen_grid_type = gnm
+                                a.screen_grid_p1 = c.n(gk, 1)
+                                a.screen_grid_p2 = c.n(gk, 2)
+                            }
+                        }
+                    }
+                } else if anm == "SETTINGS" {
+                    if c.first(ak, "DESIGNLIMIT") is .Some(dl) {
+                        if c.first(dl, "PT") is .Some(p) { a.design_limit = c.place(p) }
+                    }
+                }
+            }
+        } else if nm == "LIBRARY" {
+            for lk in c.nodes[k].kids {
+                if c.nodes[lk].name == "SYMDEF" {
+                    let sd = parse_sch_symdef(c, lk)?
+                    let id = sd.id.clone()
+                    if !a.symdefs.contains(id) { a.symdef_order.push(id.clone()) }
+                    a.symdefs.insert(move id, move sd)
+                }
+            }
+        } else if nm == "PARTS" {
+            for pk in c.nodes[k].kids {
+                if c.nodes[pk].name == "PART" {
+                    let pt_def = parse_sch_part(c, pk)
+                    let id = pt_def.id.clone()
+                    if !a.parts.contains(id) { a.part_order.push(id.clone()) }
+                    a.parts.insert(move id, move pt_def)
+                }
+            }
+        } else if nm == "SHEETS" {
+            for sk in c.nodes[k].kids {
+                if c.nodes[sk].name == "SHEET" {
+                    let id = c.s(sk, 0)
+                    let name = c.s(sk, 1)
+                    if !a.sheet_names.contains(id) { a.sheet_order.push(id.clone()) }
+                    a.sheet_names.insert(move id, move name)
+                }
+            }
+        } else if nm == "SCHEMATIC" {
+            for sk in c.nodes[k].kids {
+                let snm = c.nodes[sk].name.clone()
+                if snm == "GROUP" { a.has_groups = true }
+                else if snm == "REUSEBLOCK" { a.has_reuse_blocks = true }
+                else if snm == "VHIERARCHY" {
+                    for vk in c.nodes[sk].kids {
+                        if c.nodes[vk].name == "VARIANT" || c.nodes[vk].name == "VMASTER" {
+                            a.has_variants = true
+                            if c.s(vk, 0) == "V0" || a.master_variant_name.is_empty() { a.master_variant_name = c.s(vk, 1) }
+                        }
+                    }
+                } else if snm == "FIGURE" { a.figures.push(parse_sch_figure(c, sk)?) }
+                else if snm == "TEXT" { a.texts.push(parse_sch_text(c, sk)) }
+                else if snm == "DOCSYMBOL" {
+                    let ds = CadSchDocSym { id: c.s(sk, 0), symdef_id: c.s(sk, 1), layer: c.s(sk, 2), origin: kicad_plot.P { x: 0, y: 0 } }
+                    for dk in c.nodes[sk].kids {
+                        let dnm = c.nodes[dk].name.clone()
+                        if dnm == "PT" { ds.origin = c.place(dk) }
+                        else if dnm == "ORIENT" { ds.orient = c.n(dk, 0) }
+                        else if dnm == "MIRROR" { ds.mirror = true }
+                        else if dnm == "SCALE" { ds.scale_num = c.n(dk, 0); ds.scale_den = c.n(dk, 1) }
+                    }
+                    a.doc_syms.push(move ds)
+                } else if snm == "SYMBOL" {
+                    let sym = parse_sch_symbol(c, sk)
+                    let id = sym.id.clone()
+                    if !a.symbols.contains(id) { a.symbol_order.push(id.clone()) }
+                    a.symbols.insert(move id, move sym)
+                } else if snm == "BUS" {
+                    let b = parse_sch_bus(c, sk)?
+                    let id = b.id.clone()
+                    if !a.buses.contains(id) { a.bus_order.push(id.clone()) }
+                    a.buses.insert(move id, move b)
+                } else if snm == "BLOCK" {
+                    let b = parse_sch_block(c, sk)?
+                    let id = b.id.clone()
+                    if !a.blocks.contains(id) { a.block_order.push(id.clone()) }
+                    a.blocks.insert(move id, move b)
+                } else if snm == "NET" {
+                    let n = parse_sch_net(c, sk)?
+                    let id = n.id.clone()
+                    if !a.nets.contains(id) { a.net_order.push(id.clone()) }
+                    a.nets.insert(move id, move n)
+                }
+            }
+        } else if nm == "DISPLAY" {
+            for dk in c.nodes[k].kids {
+                let dnm = c.nodes[dk].name.clone()
+                if dnm == "ATTRCOLORS" {
+                    for ac in c.nodes[dk].kids {
+                        if c.nodes[ac].name == "ATTRCOL" {
+                            a.attr_visible.insert(c.s(ac, 0), !c.has(ac, "INVISIBLE"))
+                        }
+                    }
+                } else if dnm == "SCMITEMCOLORS" {
+                    if c.first(dk, "SYMCOL") is .Some(sc) {
+                        if c.first(sc, "PARTNAMECOL") is .Some(pc) {
+                            a.part_name_visible = !c.has(pc, "INVISIBLE")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    a
+}
