@@ -1,4 +1,4 @@
-use super::metal_atlas::MetalAtlas;
+use super::{kept_vertices::KeptVertices, metal_atlas::MetalAtlas};
 use crate::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
     Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
@@ -90,7 +90,8 @@ impl InstanceBufferPool {
     }
 
     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
+        // Backplane (PATCH.md): no more spare ones than a window has drawables, or a burst of frames holds on to them all.
+        if buffer.size == self.buffer_size && self.buffers.len() < 3 {
             self.buffers.push(buffer.metal_buffer)
         }
     }
@@ -117,14 +118,26 @@ pub(crate) struct MetalRenderer {
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
     path_sample_count: u32,
+    /// Backplane (PATCH.md): path vertices that stay on the GPU between frames.
+    kept_vertices: KeptVertices,
 }
 
+/// The shader's name for a `PathVertex` (build.rs exports it).
+#[allow(dead_code)]
 #[repr(C)]
 pub struct PathRasterizationVertex {
-    pub xy_position: Point<ScaledPixels>,
+    pub xy_position: Point<f32>,
     pub st_position: Point<f32>,
+}
+
+/// Backplane (PATCH.md): what every vertex of a path shares, held once a path and named by the draw's instance.
+/// The vertex shader places a vertex at `(position + offset) * scale`.
+#[repr(C)]
+pub struct PathRasterizationPath {
     pub color: Background,
     pub bounds: Bounds<ScaledPixels>,
+    pub offset: Point<f32>,
+    pub scale: f32,
 }
 
 impl MetalRenderer {
@@ -274,6 +287,7 @@ impl MetalRenderer {
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
+            kept_vertices: KeptVertices::default(),
         }
     }
 
@@ -366,6 +380,7 @@ impl MetalRenderer {
             );
             return;
         };
+        self.kept_vertices.prepare(&self.device, &scene.paths, &scene.ahead);
 
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
@@ -427,6 +442,7 @@ impl MetalRenderer {
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.layer.is_opaque() { 1. } else { 0. };
         let mut instance_offset = 0;
+        let mut first = 0; // of a batch's paths, in `scene.paths`
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
@@ -459,11 +475,14 @@ impl MetalRenderer {
 
                     let did_draw = self.draw_paths_to_intermediate(
                         paths,
+                        first,
                         instance_buffer,
                         &mut instance_offset,
                         viewport_size,
                         command_buffer,
                     );
+
+                    first += paths.len();
 
                     command_encoder = new_command_encoder(
                         command_buffer,
@@ -550,6 +569,7 @@ impl MetalRenderer {
     fn draw_paths_to_intermediate(
         &self,
         paths: &[Path<ScaledPixels>],
+        first: usize,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
@@ -582,52 +602,76 @@ impl MetalRenderer {
         let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
         command_encoder.set_render_pipeline_state(&self.paths_rasterization_pipeline_state);
 
-        align_offset(instance_offset);
-        let mut vertices = Vec::new();
-        for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
+        // Backplane (PATCH.md): only what a path's vertices share goes into the instance buffer, which is limited to
+        // 256 MB a frame. The vertices are on the GPU already (`KeptVertices`), or go in a buffer of their own.
+        let data: Vec<_> = paths
+            .iter()
+            .map(|path| PathRasterizationPath {
                 color: path.color,
-                bounds: path.bounds.intersect(&path.content_mask.bounds),
-            }));
-        }
-        let vertices_bytes_len = mem::size_of_val(vertices.as_slice());
-        let next_offset = *instance_offset + vertices_bytes_len;
+                bounds: path.clipped_bounds(),
+                offset: path.projection.0.map(|p| p.0),
+                scale: path.projection.1,
+            })
+            .collect();
+        align_offset(instance_offset);
+        let data_bytes_len = mem::size_of_val(data.as_slice());
+        let next_offset = *instance_offset + data_bytes_len;
         if next_offset > instance_buffer.size {
             command_encoder.end_encoding();
             return false;
         }
-        command_encoder.set_vertex_buffer(
-            PathRasterizationInputIndex::Vertices as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
+        unsafe {
+            ptr::copy_nonoverlapping(
+                data.as_ptr() as *const u8,
+                (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset),
+                data_bytes_len,
+            );
+        }
+        let paths_index = PathRasterizationInputIndex::Paths as u64;
+        let instances = Some(&*instance_buffer.metal_buffer);
+        command_encoder.set_vertex_buffer(paths_index, instances, *instance_offset as u64);
+        command_encoder.set_fragment_buffer(paths_index, instances, *instance_offset as u64);
+        *instance_offset = next_offset;
         command_encoder.set_vertex_bytes(
             PathRasterizationInputIndex::ViewportSize as u64,
             mem::size_of_val(&viewport_size) as u64,
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
-        command_encoder.set_fragment_buffer(
-            PathRasterizationInputIndex::Vertices as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
-        unsafe {
-            ptr::copy_nonoverlapping(
-                vertices.as_ptr() as *const u8,
-                buffer_contents,
-                vertices_bytes_len,
+
+        let (fresh, places) = self.kept_vertices.fresh(&self.device, paths, first);
+        // (the buffer bound now, and whether it is a page of kept vertices)
+        let mut bound = None;
+        for (i, path) in paths.iter().enumerate() {
+            let count = path.vertices.len() as u64;
+            if count == 0 {
+                continue;
+            }
+            let kept = self.kept_vertices.place(first + i);
+            let Some((buffer, start)) = kept.or(places[i]) else {
+                continue;
+            };
+            if bound != Some((kept.is_some(), buffer)) {
+                bound = Some((kept.is_some(), buffer));
+                let buffer = if kept.is_some() {
+                    self.kept_vertices.page(buffer)
+                } else {
+                    Some(&*fresh[buffer])
+                };
+                command_encoder.set_vertex_buffer(
+                    PathRasterizationInputIndex::Vertices as u64,
+                    buffer,
+                    0,
+                );
+            }
+            // Its own draw, in order. The instance names the path.
+            command_encoder.draw_primitives_instanced_base_instance(
+                metal::MTLPrimitiveType::Triangle,
+                start,
+                count,
+                1,
+                i as u64,
             );
         }
-        command_encoder.draw_primitives(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            vertices.len() as u64,
-        );
-        *instance_offset = next_offset;
 
         command_encoder.end_encoding();
         true
@@ -795,8 +839,9 @@ impl MetalRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
+        // A shared clip run can overlap even at a single order (`Path::shared_order`).
         let sprites;
-        if paths.last().unwrap().order == first_path.order {
+        if paths.last().unwrap().order == first_path.order && !paths.iter().any(|path| path.shared_order) {
             sprites = paths
                 .iter()
                 .map(|path| PathSprite {
@@ -1339,6 +1384,7 @@ enum SurfaceInputIndex {
 enum PathRasterizationInputIndex {
     Vertices = 0,
     ViewportSize = 1,
+    Paths = 2,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
