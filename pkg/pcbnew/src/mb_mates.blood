@@ -1,0 +1,351 @@
+/// Boards put together by their connectors, what then touches, and the api's commands on
+/// multi-board files (`mb_assembly_solver.cpp`, `api_pcb_multiboard.cpp`).
+namespace pcbnew.mb
+
+/// Each instance's board as the file has it now.
+priv fn boards_of(a: Assembly) -> Map<str, Module> needs { std.sys.Fs } fails { Bad } {
+    let out: Map<str, Module> = Map.new()
+    for x in a.instances {
+        let pcb = resolved(a.base, x.pcb)
+        if there(pcb) { out.insert(x.id.clone(), discover(pcb, a.base, x.id)?) }
+    }
+    out
+}
+
+priv fn pose(x: Instance) -> pcbnew.assembly.Pose {
+    pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(x.at[0], x.at[1], x.at[2]), rot: pcbnew.assembly.vec3(x.deg[0], x.deg[1], x.deg[2]) }
+}
+
+/// ResolveConnectorMates: every board from the fixed ones outward. Returns what went wrong;
+/// the boards that could be placed are.
+pub fn resolve(mut a: Assembly) -> Vec<str> needs { std.sys.Fs } fails { Bad } {
+    let wrong: Vec<str> = []
+    let boards = boards_of(a)?
+    let known: Set<str> = Set.new()
+    for x in a.instances { if x.fixed { let _ = known.insert(x.id.clone()) } }
+    if known.is_empty() && !a.instances.is_empty() { let _ = known.insert(a.instances[0].id.clone()) }
+    let done: Vec<bool> = Vec.filled(a.mates.len(), false)
+    let more = true
+    while more {
+        more = false
+        for i in 0..a.mates.len() {
+            if done[i] { continue }
+            let m = a.mates[i].clone()
+            let (from, to) = (a.instance(m.from_instance), a.instance(m.to_instance))
+            if from.is_none() || to.is_none() {
+                wrong.push("Mate '${m.id}' references unknown board instance.")
+                done[i] = true
+                continue
+            }
+            if !known.contains(m.from_instance) { continue }
+            done[i] = true
+            let one = connector(boards, m.from_instance, m.from_connector)
+            let two = connector(boards, m.to_instance, m.to_connector)
+            if one.is_none() || two.is_none() {
+                wrong.push("Mate '${m.id}' could not find connectors ${m.from_instance}:${m.from_connector} / ${m.to_instance}:${m.to_connector}.")
+                continue
+            }
+            let .Some((f, thick_f)) = one else { continue }
+            let .Some((t, thick_t)) = two else { continue }
+            let parent = pose(a.instances[from ?? 0])
+            // Boards reach from 0 up to their thickness; y points up here and down on the board.
+            let z = if f.side == "bottom" { -m.standoff } else { thick_f + m.standoff }
+            let goal = pcbnew.assembly.transform_point(parent, pcbnew.assembly.vec3(f.x + m.offset[0], -f.y + m.offset[1], z))
+            let turn = pcbnew.assembly.vec3(0.0, if m.flip { 180.0 } else { 0.0 }, f.deg - t.deg + m.deg)
+            let rot = pcbnew.assembly.compose_pose(pcbnew.assembly.Pose { rot: parent.rot }, pcbnew.assembly.Pose { rot: turn }).rot
+            let own = pcbnew.assembly.rotate_vec(pcbnew.assembly.vec3(t.x, -t.y, if t.side == "bottom" { 0.0 } else { thick_t }), rot)
+            let k = to ?? 0
+            a.instances[k].deg = [rot.x, rot.y, rot.z]
+            a.instances[k].at = [goal.x - own.x, goal.y - own.y, goal.z - own.z]
+            let _ = known.insert(m.to_instance.clone())
+            more = true
+        }
+    }
+    for i in 0..a.mates.len() { if !done[i] { wrong.push("Mate '${a.mates[i].id}' could not be resolved (cyclic or disconnected anchor).") } }
+    wrong
+}
+
+/// A connector and the thickness of its board.
+priv fn connector(boards: Map<str, Module>, instance: str, reference: str) -> Option<(Entry, f64)> {
+    let .Some(m) = boards.lookup(instance) else { return .None }
+    let .Some(e) = m.entry(reference) else { return .None }
+    .Some((m.entries[e].clone(), m.board[2]))
+}
+
+@derive(std.Json)
+pub struct Collision {
+    pub first_instance: str
+    pub first_component: str
+    pub second_instance: str
+    pub second_component: str
+    /// Below 0 it is how deep they are in each other.
+    pub clearance_mm: f64
+}
+
+priv struct Block { instance: str, part: str, connector: bool, bb: pcbnew.assembly.Box3 }
+
+/// CheckAssemblyInterferences: boards and parts as boxes, nearer than `least` mm. Two
+/// connectors that are mated may touch.
+pub fn collisions(a: Assembly, least: f64) -> Vec<Collision> needs { std.sys.Fs } fails { Bad } {
+    let mated: Set<str> = Set.new()
+    for m in a.mates {
+        let (x, y) = ("${m.from_instance}:${m.from_connector}", "${m.to_instance}:${m.to_connector}")
+        let _ = mated.insert("$x\n$y")
+        let _ = mated.insert("$y\n$x")
+    }
+    let blocks: Vec<Block> = []
+    for x in a.instances {
+        let g = geometry(contents(resolved(a.base, x.pcb)))?
+        if !g.valid { continue }
+        let at = pose(x)
+        blocks.push(Block { instance: x.id.clone(), part: "BOARD", connector: false, bb: placed_box(at, g.x0, -g.y1, 0.0, g.x1, -g.y0, g.thickness) })
+        for p in g.parts {
+            let (w, d) = (p.width * 0.5, p.depth * 0.5)
+            let low = p.side == "bottom"
+            let bb = placed_box(at, p.x - w, -p.y - d, if low { -p.height } else { g.thickness }, p.x + w, -p.y + d, if low { 0.0 } else { g.thickness + p.height })
+            blocks.push(Block { instance: x.id.clone(), part: p.reference.clone(), connector: p.connector, bb })
+        }
+    }
+    let out: Vec<Collision> = []
+    for i in 0..blocks.len() {
+        for j in i + 1..blocks.len() {
+            let p = blocks[i]
+            let q = blocks[j]
+            if p.instance == q.instance { continue }
+            let gap = apart(p.bb, q.bb)
+            if gap >= least - 1.0e-4 { continue }
+            if p.connector && q.connector && mated.contains("${p.instance}:${p.part}\n${q.instance}:${q.part}") { continue }
+            out.push(Collision { first_instance: p.instance.clone(), first_component: p.part.clone(), second_instance: q.instance.clone(), second_component: q.part.clone(), clearance_mm: gap })
+        }
+    }
+    out
+}
+
+priv fn placed_box(at: pcbnew.assembly.Pose, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> pcbnew.assembly.Box3 {
+    pcbnew.assembly.world_box(at, pcbnew.assembly.Box3 { min: pcbnew.assembly.vec3(x0, y0, z0), max: pcbnew.assembly.vec3(x1, y1, z1) })
+}
+
+/// The largest gap along one axis, or minus the smallest overlap when they overlap on all.
+priv fn apart(a: pcbnew.assembly.Box3, b: pcbnew.assembly.Box3) -> f64 {
+    let x = std.f64.max(a.min.x, b.min.x) - std.f64.min(a.max.x, b.max.x)
+    let y = std.f64.max(a.min.y, b.min.y) - std.f64.min(a.max.y, b.max.y)
+    let z = std.f64.max(a.min.z, b.min.z) - std.f64.min(a.max.z, b.max.z)
+    std.f64.max(x, std.f64.max(y, z))
+}
+
+@derive(std.Json)
+pub struct Alignment {
+    pub mate_id: str
+    pub from_pin: str
+    pub to_pin: str
+    pub lateral_error_mm: f64
+    pub z_gap_mm: f64
+    pub aligned: bool
+}
+
+/// VerifyMatedPinAlignment: how far the pads of mated pins are from each other. Pins pair up
+/// as the schematic's connection maps them, else by number.
+pub fn alignment(s: Schematic, a: Assembly, tolerance: f64) -> Vec<Alignment> needs { std.sys.Fs } fails { Bad } {
+    let boards = boards_of(a)?
+    let out: Vec<Alignment> = []
+    for m in a.mates {
+        let .Some(i) = a.instance(m.from_instance) else { continue }
+        let .Some(j) = a.instance(m.to_instance) else { continue }
+        let .Some((f, thick_f)) = connector(boards, m.from_instance, m.from_connector) else { continue }
+        let .Some((t, thick_t)) = connector(boards, m.to_instance, m.to_connector) else { continue }
+        let (one, two) = (a.instances[i].module.clone(), a.instances[j].module.clone())
+        let pairs: Vec<(str, str)> = []
+        if s.connections.find_index({ c => c.from_module == one && c.from_entry == m.from_connector && c.to_module == two && c.to_entry == m.to_connector }) is .Some(k) {
+            for p in s.connections[k].pins { pairs.push((p.from_pin.clone(), p.to_pin.clone())) }
+        } else { for p in f.pins { pairs.push((p.number.clone(), p.number.clone())) } }
+        for (x, y) in pairs {
+            let .Some(p) = f.pin(x) else { continue }
+            let .Some(q) = t.pin(y) else { continue }
+            let u = pad_at(f, p, thick_f, pose(a.instances[i]))
+            let v = pad_at(t, q, thick_t, pose(a.instances[j]))
+            let side = std.f64.hypot(u.x - v.x, u.y - v.y)
+            out.push(Alignment { mate_id: m.id.clone(), from_pin: x.clone(), to_pin: y.clone(), lateral_error_mm: side, z_gap_mm: (v.z - u.z).abs(), aligned: side <= tolerance })
+        }
+    }
+    out
+}
+
+priv fn pad_at(e: Entry, k: u64, thick: f64, at: pcbnew.assembly.Pose) -> pcbnew.assembly.Vec3 {
+    let turn = e.deg * 0.017453292519943295
+    let (c, s) = (std.f64.cos(turn), std.f64.sin(turn))
+    let (x, y) = (e.pins[k].x, e.pins[k].y)
+    pcbnew.assembly.transform_point(at, pcbnew.assembly.vec3(e.x + (c * x - s * y), -(e.y + (s * x + c * y)), if e.side == "bottom" { 0.0 } else { thick }))
+}
+
+/// ToAssemblyManifestJson: the assembly for the exporter of 3D models.
+pub fn manifest(a: Assembly) -> str {
+    let anchor = ""
+    let rows: Vec<std.json.Value> = []
+    for x in a.instances {
+        if x.fixed && anchor.is_empty() { anchor = x.id.clone() }
+        rows.push(row([
+            ("id", js(x.id)), ("source", js(resolved(a.base, x.pcb))), ("kind", js("board")),
+            ("transform", row([("translation", triple(x.at)), ("rotation", triple(x.deg))]))
+        ]))
+    }
+    if anchor.is_empty() && !a.instances.is_empty() { anchor = a.instances[0].id.clone() }
+    report(row([
+        ("schema", ji(1)), ("name", js(if a.name.is_empty() { "multiboard_assembly" } else { a.name })), ("anchor", js(anchor)),
+        ("instances", jlist(rows)), ("mates", jlist([]))
+    ]))
+}
+
+priv fn triple(v: [f64; 3]) -> std.json.Value {
+    jlist([std.json.Value.from_f64(v[0]), std.json.Value.from_f64(v[1]), std.json.Value.from_f64(v[2])])
+}
+
+pub fn edit_assembly(mut a: Assembly, e: Edit) needs { std.sys.Fs } fails { Bad } {
+    if e.action == "resolve" {
+        verify_assembly(a)?
+        let wrong = resolve(mut a)?
+        if !wrong.is_empty() { fail Bad { why: wrong[0].clone() } }
+        return
+    }
+    let sent = read_assembly("(kicad_mbasm ${e.record})")?
+    let ids: Vec<str> = []
+    if e.kind == "instance" {
+        for x in sent.instances { ids.push(x.id.clone()) }
+        change(mut a.instances, e, a.instance(e.id), sent.instances, ids)?
+    } else if e.kind == "mate" {
+        for x in sent.mates { ids.push(x.id.clone()) }
+        let id = e.id.clone()
+        change(mut a.mates, e, a.mates.find_index({ x => x.id == id }), sent.mates, ids)?
+    } else { fail Bad { why: "Unknown assembly record" } }
+}
+
+pub fn verify_assembly(a: Assembly) fails { Bad } {
+    let ids: Vec<str> = []
+    for x in a.instances { ids.push(x.id.clone()) }
+    once(ids)?
+    let mates: Vec<str> = []
+    for x in a.mates { mates.push(x.id.clone()) }
+    once(mates)?
+    for x in a.mates { if a.instance(x.from_instance).is_none() || a.instance(x.to_instance).is_none() { fail Bad { why: "Dangling mate: ${x.id}" } } }
+}
+
+// ---- GetMultiBoard, EditMultiBoard, ValidateMultiBoard and ApplyMultiBoardEco
+
+/// `op` is get, edit, validate, import or push.
+@derive(std.Json)
+pub struct Request {
+    pub op: str
+    /// The absolute path of a `.kicad_mbsch` or `.kicad_mbasm`.
+    pub path: str
+    /// Stands in for the file when it is not empty.
+    pub source: str = ""
+    pub edits: Vec<Edit> = []
+    pub save: bool = false
+    pub expected_source: str = ""
+    pub min_clearance_mm: f64 = 0.0
+    pub expected_diff_json: str = ""
+    pub action_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Answer {
+    pub source: str = ""
+    pub erc_json: str = ""
+    pub import_diff_json: str = ""
+    pub push_diff_json: str = ""
+    pub netlist_json: str = ""
+    pub bom_json: str = ""
+    pub manifest_json: str = ""
+    pub collisions: Vec<Collision> = []
+    pub alignment: Vec<Alignment> = []
+}
+
+priv fn folder(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+pub fn load_schematic(path: str) -> Schematic needs { std.sys.Fs } fails { Bad } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Bad { why: "Cannot open multi-board schematic: $path" } }
+    let s = read_schematic(text)?
+    s.base = folder(path)
+    s
+}
+
+pub fn load_assembly(path: str) -> Assembly needs { std.sys.Fs } fails { Bad } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Bad { why: "Cannot open multi-board assembly: $path" } }
+    let a = read_assembly(text)?
+    a.base = folder(path)
+    a
+}
+
+priv fn store(path: str, text: str, what: str) needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => fail Bad { why: "Cannot write multi-board $what: $path" } }
+}
+
+/// Answers one of the api's commands, "push" apart: see `push_to_board`.
+pub fn answer(q: Request) -> Answer needs { std.sys.Fs } fails { Bad } {
+    if q.path.ends_with(".kicad_mbasm") {
+        if q.op == "import" || q.op == "push" { fail Bad { why: "ECO requires a multi-board schematic" } }
+        return answer_assembly(q)?
+    }
+    if !q.path.ends_with(".kicad_mbsch") { fail Bad { why: "Expected .kicad_mbsch or .kicad_mbasm" } }
+    let s = asked_schematic(q)?
+    let out = Answer {}
+    if q.op == "import" { import_selected(mut s, q.expected_diff_json, q.action_ids)? }
+    if q.op == "edit" {
+        if !q.expected_source.is_empty() && q.expected_source != load_schematic(q.path)?.text() { fail Bad { why: "Multi-board document has changed" } }
+        for e in q.edits { edit_schematic(mut s, e)? }
+        verify_schematic(s)?
+        if q.save { store(q.path, s.text(), "schematic")? }
+    }
+    if q.op == "validate" {
+        let c = validate_schematic(mut s)?
+        out.erc_json = c.erc.clone()
+        out.import_diff_json = c.import.clone()
+        out.push_diff_json = c.push.clone()
+        out.netlist_json = c.netlist.clone()
+        out.bom_json = c.bom.clone()
+    }
+    out.source = s.text()
+    out
+}
+
+priv fn asked_schematic(q: Request) -> Schematic needs { std.sys.Fs } fails { Bad } {
+    if q.source.is_empty() { return load_schematic(q.path)? }
+    let s = read_schematic(q.source)?
+    s.base = folder(q.path)
+    s
+}
+
+priv fn answer_assembly(q: Request) -> Answer needs { std.sys.Fs } fails { Bad } {
+    let a = if q.source.is_empty() { load_assembly(q.path)? } else { read_assembly(q.source)? }
+    a.base = folder(q.path)
+    let out = Answer {}
+    if q.op == "edit" {
+        if !q.expected_source.is_empty() && q.expected_source != load_assembly(q.path)?.text() { fail Bad { why: "Multi-board document has changed" } }
+        for e in q.edits { edit_assembly(mut a, e)? }
+        verify_assembly(a)?
+        if q.save { store(q.path, a.text(), "assembly")? }
+    }
+    if q.op == "validate" {
+        if !std.f64.is_finite(q.min_clearance_mm) || q.min_clearance_mm < 0.0 { fail Bad { why: "Invalid clearance" } }
+        for x in a.instances { if !geometry(contents(resolved(a.base, x.pcb)))?.valid { fail Bad { why: "Collision check incomplete for ${x.id}" } } }
+        // KiCad compares the parts' exact solids here; boxes would answer another question.
+        if q.min_clearance_mm == 0.0 { fail Bad { why: "Contact between exact solids is not checked here; give a clearance above 0 for the check of boxes" } }
+        out.collisions = collisions(a, q.min_clearance_mm)?
+        if !a.schematic.is_empty() { out.alignment = alignment(load_schematic(resolved(a.base, a.schematic))?, a, TOLERANCE)? }
+    }
+    out.source = a.text()
+    out.manifest_json = manifest(a)
+    out
+}
+
+const TOLERANCE: f64 = 0.25
+
+/// The selected pushes for the open board `b` of the file `board_path`: the pads to change,
+/// by uuid, and their new nets.
+pub fn push_to_board(q: Request, b: pcbnew.board.Board, board_path: str) -> (str, Vec<(str, str)>) needs { std.sys.Fs } fails { Bad } {
+    if !q.path.ends_with(".kicad_mbsch") { fail Bad { why: "ECO requires a multi-board schematic" } }
+    let s = asked_schematic(q)?
+    let list = selected(s, true, q.expected_diff_json, q.action_ids)?
+    verify_schematic(s)?
+    let pads = pad_changes(b, board_path, s, list)?
+    (s.text(), pads)
+}
