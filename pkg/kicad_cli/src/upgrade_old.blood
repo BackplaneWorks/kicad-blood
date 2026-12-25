@@ -127,7 +127,6 @@ priv fn renewed(era: Era, t: kicad_sexpr.Tree, inside: str) -> kicad_sexpr.Tree 
     if head == "layers" && list { return if whole { named_layers(era, t) } else { t.clone() } }
     if whole && head == "setup" { return .List(kept_setup(t)) }
     if whole && head == "dimension" && t.find("feature1") is .Some(_) { return old_dimension(era, t)? }
-    if whole && head == "fill_segments" { fail NoUpgrade { what: "zones filled with lines" } }
     let from = names_from(head)
     let out: Vec<kicad_sexpr.Tree> = []
     let items = t.items()
@@ -313,26 +312,43 @@ priv fn mounted(era: Era, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     out
 }
 
+priv fn filled_ring(layer: str, ring: [kicad_plot.P]) -> kicad_sexpr.Tree {
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for p in ring { pts.push(point_row("xy", Whole { x: p.x, y: p.y })) }
+    .List([kicad_sexpr.atom("filled_polygon"), kicad_sexpr.strings("layer", [layer.clone()]), .List(move pts)])
+}
+
 /// Whether the fill of zone `t`, from before `FILLED_WITHOUT_PEN`, has its edge drawn with a pen.
 priv fn penned(t: kicad_sexpr.Tree) -> bool { t.find("filled_polygon") is .Some(_) && t.value("filled_areas_thickness", 0) != "no" && t.find("keepout") is .None }
 
-/// What KiCad says on reading a board with fills it has to widen.
+/// Whether zone `t` is filled with nothing but lines.
+priv fn lined(t: kicad_sexpr.Tree) -> bool { t.find("filled_polygon") is .None && (t.find("fill_segments") ?? .List([])).find("pts") is .Some(_) }
+
+/// What KiCad says on reading a board with fills it has to widen or put together, each kind once, with an empty line between.
 pub fn fill_warning(src: str) -> Option<str> {
-    if !src.contains("(filled_polygon") { return .None }
+    if !src.contains("(filled_polygon") && !src.contains("(fill_segments") { return .None }
     let read = kicad_sexpr.tree(src) catch { _ => return .None }
     if dated(read.value("version", 0)) >= FILLED_WITHOUT_PEN { return .None }
+    let said = ""
+    let told = (false, false)
     for x in read.parts() {
-        if (x.is("zone") && penned(x)) || ((x.is("footprint") || x.is("module")) && x.parts().any({ y => y.is("zone") && penned(y) })) {
-            return .Some("Warning: Legacy zone fill strategy is not supported anymore.\nZone fills will be converted on best-effort basis.")
+        for y in if x.is("footprint") || x.is("module") { x.items() } else { let alone: Vec<kicad_sexpr.Tree> = [x.clone()]; alone } {
+            if !y.is("zone") { continue }
+            let words = ""
+            if penned(y) && !told.0 { told.0 = true; words = "Warning: Legacy zone fill strategy is not supported anymore.\nZone fills will be converted on best-effort basis." }
+            if lined(y) && !told.1 { told.1 = true; words = "Warning: The legacy segment zone fill mode is no longer supported.\nZone fills will be converted on a best-effort basis." }
+            if words.is_empty() { continue }
+            if !said.is_empty() { said.push("\n\n") }
+            said.push(words)
         }
     }
-    .None
+    if said.is_empty() { .None } else { .Some(move said) }
 }
 
 /// Says so, with the time of day as KiCad does.
 pub fn say_fills(warning: Option<str>, times: u64) needs { std.sys.Clock, std.sys.Stdio } {
     let said = warning ?? return
-    for _ in 0..times { std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: $said") }
+    for _ in 0..times { for one in said.split("\n\n") { std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: $one") } }
 }
 
 /// A rule area that says what it does about pads and footprints, and keeps no clearance.
@@ -352,6 +368,20 @@ priv fn poured(era: Era, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let sets: Vec<(str, kicad_plot.PolySet)> = []
     let at: Option<u64> = .None
     for x in t.parts() {
+        if x.is("fill_segments") {
+            // Nothing but lines, side by side: KiCad joins them one by one.
+            let lines = kicad_plot.PolySet.new()
+            for pts in x.parts() {
+                let ends: Vec<kicad_plot.P> = []
+                for p in pts.parts() { if p.is("xy") { ends.push(kicad_plot.P { x: nanometres(p.arg(0)), y: nanometres(p.arg(1)) }) } }
+                if ends.len() != 2 { continue }
+                let one = kicad_plot.PolySet.new()
+                one.oval(ends[0], ends[1], nanometres(t.value("min_thickness", 0)), 5000, 0, true)
+                lines = lines.with(.Union, one)
+            }
+            for poly in lines.polys { out.push(filled_ring(layer, poly[0])) }
+            continue
+        }
         if !x.is("filled_polygon") { out.push(x.clone()); continue }
         let on = if x.find("layer") is .Some(l) { l.arg(0) } else { layer.clone() }
         if pen == 0 { out.push(if x.find("layer") is .Some(_) { x.clone() } else { after(x, [], [kicad_sexpr.strings("layer", [on])]) }); continue }
@@ -369,11 +399,7 @@ priv fn poured(era: Era, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let .Some(place) = at else { return .List(move out) }
     let grown: Vec<kicad_sexpr.Tree> = []
     for s in sets {
-        for poly in s.1.penned(pen).polys {
-            let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
-            for p in poly[0] { pts.push(point_row("xy", Whole { x: p.x, y: p.y })) }
-            grown.push(.List([kicad_sexpr.atom("filled_polygon"), kicad_sexpr.strings("layer", [s.0.clone()]), .List(move pts)]))
-        }
+        for poly in s.1.penned(pen).polys { grown.push(filled_ring(s.0, poly[0])) }
     }
     let whole: Vec<kicad_sexpr.Tree> = []
     for i in 0..out.len() + 1 {
@@ -472,8 +498,14 @@ test "a fill whose edge was drawn with a pen grows by half of it, and KiCad says
     assert renewed_text(filled_board("")).contains("(xy 8.1 ") && !renewed_text(filled_board("(filled_areas_thickness no)")).contains("(xy 8.1 ")
 }
 
-test "zones filled with nothing but lines are refused" {
-    let refused = false
-    let _ = upgrade_board("(kicad_pcb (version 4) (host pcbnew 4) (layers (0 F.Cu signal) (31 B.Cu signal)) (net 0 \"\") (zone (net 0) (net_name \"\") (layer F.Cu) (tstamp 0) (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (mode segment)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))) (fill_segments (pts (xy 0 0) (xy 1 0)))))") catch { _ => { refused = true; "" } }
-    assert refused
+test "zones filled with nothing but lines become one shape as wide as the lines" {
+    let board = filled_board("").replace("(filled_polygon (pts (xy 1 1) (xy 8 1) (xy 8 8) (xy 1 8)))", "(fill_segments (pts (xy 1 1) (xy 8 1)) (pts (xy 1 1.1) (xy 8 1.1)))")
+    let t = kicad_sexpr.tree(renewed_text(board)) catch { _ => .List([]) }
+    let z = t.find("zone") ?? .List([])
+    let fills: u64 = 0
+    for x in z.parts() { if x.is("filled_polygon") { fills += 1 } }
+    let text = z.pretty()
+    assert fills == 1 && z.find("fill_segments") is .None
+    assert text.contains(" 0.9)") && text.contains(" 1.2)")
+    assert (fill_warning(board) ?? "").contains("legacy segment zone fill mode")
 }
