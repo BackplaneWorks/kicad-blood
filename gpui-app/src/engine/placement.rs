@@ -411,7 +411,9 @@ impl Doc {
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.strip_suffix(".pretty"))
             {
-                let id = format!("{name}:{}", n.arg(0));
+                // Called like its file, whatever it says in there.
+                let own = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| n.arg(0));
+                let id = format!("{name}:{own}");
                 n.items_mut()[1] = quote(&id);
             }
             n
@@ -428,6 +430,12 @@ impl Doc {
             self.expression(*t)?
         };
         board_edits::by_uuid(&mut node);
+        // Up to KiCad 7 this stood in a text's place.
+        for t in node.items_mut().iter_mut().filter(|t| matches!(t.key(), "property" | "fp_text")) {
+            let Some(i) = t.items().iter().position(|c| c.key() == "at" && c.flag("unlocked")) else { continue };
+            t.items_mut()[i].items_mut().retain(|w| w.text() != "unlocked");
+            t.items_mut().insert(i + 1, list("unlocked", [atom("yes")]));
+        }
         let prev = node
             .at(&["transform", "rotate"])
             .and_then(|n| n.num(0))

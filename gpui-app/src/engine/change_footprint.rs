@@ -11,8 +11,38 @@ const OWN: [&str; 14] = [
     "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap", "thermal_width",
     "tenting", "covering", "plugging", "filling", "capping",
 ];
+/// What comes from the library with the pads and the drawing: KiCad's choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Taking {
+    /// The part goes to where its pads stay in place.
+    pub in_place: bool,
+    /// Texts and fields that the library does not have go away.
+    pub extra: bool,
+    /// Layers of texts, and which are shown.
+    pub layers: bool,
+    /// Sizes and styles of texts.
+    pub looks: bool,
+    pub places: bool,
+    pub words: bool,
+    pub attributes: bool,
+    pub clearances: bool,
+    pub models: bool,
+    pub scale: bool,
+}
+impl Taking {
+    /// As KiCad has them at first, to update parts or to give them another footprint.
+    pub fn usual(another: bool) -> Self {
+        Self {
+            in_place: true, extra: false, clearances: true, models: true,
+            layers: another, looks: another, places: another, words: another, attributes: another, scale: another,
+        }
+    }
+}
+
 /// A pad's ties to the board.
 const TIES: [&str; 4] = ["uuid", "net", "pinfunction", "pintype"];
+/// The fields that every part has.
+const BOUND: [&str; 4] = ["Reference", "Value", "Datasheet", "Description"];
 /// What a part has from its library besides drawing and pads.
 const TAKEN: [&str; 7] = [
     "descr", "tags", "private_layers", "net_tie_pad_groups", "duplicate_pad_numbers_are_jumpers", "stackup", "embedded_fonts",
@@ -152,13 +182,11 @@ fn turn(fp: &Sexpr) -> f64 {
 }
 
 /// For each new pad the old one whose place it takes: of the same number, the nearest first.
-fn matched(old: &[Sexpr], new: &[Sexpr]) -> Vec<Option<usize>> {
+fn matched(old: &[(String, XY)], new: &[(String, XY)]) -> Vec<Option<usize>> {
     let mut near = vec![];
     for (j, n) in new.iter().enumerate() {
-        for (i, o) in old.iter().enumerate().filter(|(_, o)| o.arg(0) == n.arg(0)) {
-            if let (Some(a), Some(b)) = (o.xy("at"), n.xy("at")) {
-                near.push(((a[0] - b[0]).hypot(a[1] - b[1]), i, j));
-            }
+        for (i, o) in old.iter().enumerate().filter(|(_, o)| o.0 == n.0) {
+            near.push(((o.1[0] - n.1[0]).hypot(o.1[1] - n.1[1]), i, j));
         }
     }
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -171,8 +199,15 @@ fn matched(old: &[Sexpr], new: &[Sexpr]) -> Vec<Option<usize>> {
     out
 }
 
-/// How far the library moved its origin, when all pads with a number of their own moved alike.
-fn origin_moved(old: &[Sexpr], new: &[Sexpr]) -> Option<XY> {
+fn turned_back([x, y]: XY, degrees: f64) -> XY {
+    let (s, c) = degrees.to_radians().sin_cos();
+    [x * c + y * s, y * c - x * s]
+}
+
+/// How the new pads lie in the frame of the old ones: turned by so many quarters, then moved. As KiCad
+/// has it: where more than half of the pads with a number of their own agree, or on average.
+fn frame(old: &[Sexpr], new: &[Sexpr]) -> Option<(XY, f64)> {
+    const NEAR: f64 = 1e-5;
     let single = |pads: &[Sexpr]| {
         let mut at: BTreeMap<String, Option<XY>> = BTreeMap::new();
         for p in pads {
@@ -181,30 +216,52 @@ fn origin_moved(old: &[Sexpr], new: &[Sexpr]) -> Option<XY> {
         at
     };
     let new = single(new);
-    let moves: Vec<XY> = single(old)
-        .into_iter()
-        .filter_map(|(n, a)| Some((a?, (*new.get(&n)?)?)))
-        .map(|(a, b)| [a[0] - b[0], a[1] - b[1]])
-        .collect();
-    let &[x, y] = moves.first()?;
-    let alike = moves.iter().all(|m| (m[0] - x).abs() < 0.001 && (m[1] - y).abs() < 0.001);
-    (moves.len() > 1 && alike && x.hypot(y) > 0.001).then_some([x, y])
+    let pairs: Vec<(XY, XY)> = single(old).into_iter().filter_map(|(n, a)| Some((a?, (*new.get(&n)?)?))).collect();
+    let apart = |a: XY, b: XY| [b[0] - a[0], b[1] - a[1]];
+    let long = |v: XY| v[0].hypot(v[1]) >= NEAR;
+    let far = |i: usize| {
+        let (a, b) = pairs[i];
+        pairs[i + 1..].iter().map(|p| (apart(a, p.0), apart(b, p.1))).find(|(a, b)| long(*a) && long(*b))
+    };
+    let (a, b) = (0..pairs.len()).find_map(far)?;
+    let angle = (b[1].atan2(b[0]) - a[1].atan2(a[0])).to_degrees();
+    let angle = ((angle / 90.).round() * 90.).rem_euclid(360.);
+    let moves: Vec<XY> = pairs.iter().map(|(a, b)| apart(turned_back(*b, angle), *a)).collect();
+    let with = |m: XY| moves.iter().filter(|n| !long(apart(m, **n))).count();
+    let best = moves.iter().copied().max_by_key(|m| with(*m))?;
+    let by = if with(best) > moves.len() / 2 {
+        best
+    } else {
+        [0, 1].map(|i| moves.iter().map(|m| m[i]).sum::<f64>() / moves.len() as f64)
+    };
+    let by = by.map(|v| if v.abs() < NEAR { 0. } else { (v * 1e6).round() / 1e6 });
+    (by != [0.; 2] || angle != 0.).then_some((by, angle))
 }
 
-/// Move the part's origin by `by`, given in its own frame, and what it keeps the other way.
-fn move_origin(fp: &mut Sexpr, by: XY) {
-    let (s, c) = turn(fp).to_radians().sin_cos();
-    let on_board = [by[0] * c + by[1] * s, by[1] * c - by[0] * s];
+/// Give the part another frame, `by` and `degrees` in its own, with its texts where they are.
+fn reframe(fp: &mut Sexpr, by: XY, degrees: f64) {
+    let angle = turn(fp);
+    let on_board = turned_back(by, angle);
     let new_form = fp.get("transform").is_some();
     let place = if new_form { fp.get_mut("transform").and_then(|t| t.get_mut("translate")) } else { fp.get_mut("at") };
     if let Some(p) = place {
         for i in 0..2 {
-            let v = p.num(i).unwrap_or(0.) + on_board[i];
+            let v = ((p.num(i).unwrap_or(0.) + on_board[i]) * 1e6).round() / 1e6;
             p.items_mut()[i + 1] = num(v);
         }
     }
+    let now = (angle + degrees).rem_euclid(360.);
+    let now = if now > 180. { now - 360. } else { now };
+    if degrees != 0. {
+        if let Some(t) = fp.get_mut("transform") {
+            t.set(list("rotate", [num(now)]));
+        } else if let Some(at) = fp.get_mut("at") {
+            at.items_mut().truncate(3);
+            at.items_mut().push(num(now));
+        }
+    }
     for text in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
-        crate::editors::library::transform(text, &|p| [p[0] - by[0], p[1] - by[1]], 0.);
+        crate::editors::library::transform(text, &|p| turned_back([p[0] - by[0], p[1] - by[1]], -degrees), 0.);
         text.items_mut().retain(|c| c.key() != "render_cache");
     }
 }
@@ -231,26 +288,176 @@ pub struct PadChanges {
     pub removed: usize,
 }
 
-/// Give new pads the ties of the old ones they follow. `by` is how far the origin moved between them.
-fn tie_pads(old: &[Sexpr], new: &mut [Sexpr], by: Option<XY>) -> PadChanges {
-    let from = matched(old, new);
+/// Give new pads the ties of the old ones they follow. `by` is how the new frame lies in the old one.
+fn tie_pads(old: &[Sexpr], new: &mut [Sexpr], by: Option<(XY, f64)>) -> PadChanges {
+    let (by, degrees) = by.unwrap_or_default();
+    let at = |p: &Sexpr| p.xy("at").unwrap_or([0.; 2]);
+    let were: Vec<_> = old.iter().map(|p| (p.arg(0), at(p))).map(|(n, p)| (n, turned_back([p[0] - by[0], p[1] - by[1]], -degrees))).collect();
+    let are: Vec<_> = new.iter().map(|p| (p.arg(0), at(p))).collect();
+    let from = matched(&were, &are);
     let mut told = PadChanges { removed: old.len() - from.iter().flatten().count(), ..Default::default() };
-    for (pad, from) in new.iter_mut().zip(from) {
+    for (j, (pad, from)) in new.iter_mut().zip(from).enumerate() {
         pad.items_mut().retain(|c| !matches!(c.key(), "net" | "pinfunction" | "pintype"));
-        let Some(was) = from.map(|i| &old[i]) else {
+        let Some(i) = from else {
             told.added += 1;
             continue;
         };
-        let at = |p: &Sexpr| p.xy("at").unwrap_or([0.; 2]);
-        let (a, b, by) = (at(was), at(pad), by.unwrap_or_default());
-        told.moved += usize::from((a[0] - b[0] - by[0]).hypot(a[1] - b[1] - by[1]) > 0.001);
-        for key in TIES {
-            if let Some(v) = was.get(key) {
+        let (a, b) = (were[i].1, are[j].1);
+        told.moved += usize::from((a[0] - b[0]).hypot(a[1] - b[1]) > 0.001);
+        let copper = pad.get("layers").is_none_or(|l| l.items().iter().any(|l| l.text().ends_with(".Cu")));
+        for key in TIES.into_iter().filter(|k| *k != "net" || copper) {
+            if let Some(v) = old[i].get(key) {
                 pad.set(v.clone());
             }
         }
     }
     told
+}
+
+/// A pad's or part's clearances, however the file writes them.
+fn own(n: &Sexpr) -> Vec<Sexpr> {
+    let round = match n.arg(2).as_str() {
+        "custom" => n.at(&["options", "anchor"]).is_some_and(|a| a.arg(0) == "circle"),
+        shape => shape == "circle",
+    };
+    let usual = if round { 45. } else { 90. };
+    let mut out: Vec<Sexpr> = n.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect();
+    for c in &mut out {
+        if c.key() == "thermal_width" {
+            c.items_mut()[0] = Sexpr::Atom("thermal_bridge_width".into());
+        }
+    }
+    out.retain(|c| match c.key() {
+        "thermal_bridge_angle" => c.num(0) != Some(usual),
+        _ => c.items().len() > 1 && c.arg(0) != "none",
+    });
+    out.sort_by(|a, b| a.key().cmp(b.key()));
+    out
+}
+fn all_alike(a: &[Sexpr], b: &[Sexpr]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b))
+}
+
+/// What a text of a part is called. Texts without a name are only drawn.
+fn name_of(text: &Sexpr) -> Option<String> {
+    match (text.key(), text.arg(0).as_str()) {
+        ("property", name) => Some(name.to_owned()),
+        ("fp_text", "reference") => Some("Reference".into()),
+        ("fp_text", "value") => Some("Value".into()),
+        _ => None,
+    }
+}
+/// Notes in the file that KiCad reads as no field.
+fn no_field(name: &str) -> bool {
+    matches!(name, "Footprint" | "Sheetname" | "Sheetfile" | "Sheet name" | "Sheet file") || name.starts_with("ki_")
+}
+fn is_drawn_text(n: &Sexpr) -> bool {
+    n.key() == "fp_text" && name_of(n).is_none()
+}
+fn hidden(text: &Sexpr) -> bool {
+    text.flag("hide") || text.get("effects").is_some_and(|e| e.flag("hide"))
+}
+/// Size, style and alignment, in the order they are compared.
+fn looks(text: &Sexpr) -> Sexpr {
+    let mut e = text.get("effects").cloned().unwrap_or(list("effects", []));
+    e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+    if let Some(j) = e.get_mut("justify") {
+        j.items_mut()[1..].sort_by_key(Sexpr::text);
+    }
+    e
+}
+/// KiCad's measure of how much two texts are the same one.
+fn likeness(a: &Sexpr, b: &Sexpr) -> f64 {
+    let (x, y): (Vec<char>, Vec<char>) = (a.arg(1).chars().collect(), b.arg(1).chars().collect());
+    if x.is_empty() || y.is_empty() {
+        return 0.;
+    }
+    let mut row: Vec<usize> = (0..=y.len()).collect();
+    for (i, c) in x.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, d) in y.iter().enumerate() {
+            let next = if c == d { corner } else { corner.min(row[j]).min(row[j + 1]) + 1 };
+            corner = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    let mut out = 1. - row[y.len()] as f64 / x.len().max(y.len()) as f64;
+    let (p, q) = (a.xy("at").unwrap_or_default(), b.xy("at").unwrap_or_default());
+    if (p[0] - q[0]).hypot(p[1] - q[1]) > 1e-6 {
+        out *= 0.9;
+    }
+    if !alike(&looks(a), &looks(b)) {
+        out *= 0.9;
+    }
+    out
+}
+
+/// A text of the board with what is taken of the library's.
+fn retold(old: &Sexpr, lib: &Sexpr, how: &Taking, words: bool, what: &mut BTreeSet<&'static str>) -> Sexpr {
+    let mut out = old.clone();
+    let spot = |t: &Sexpr| t.get("at").map_or([0.; 3], |a| [0, 1, 2].map(|i| a.num(i).unwrap_or(0.)));
+    let elsewhere = |a: &Sexpr, b: &Sexpr| {
+        let (a, b) = (spot(a), spot(b));
+        let turn = (a[2] - b[2]).rem_euclid(360.);
+        (a[0] - b[0]).hypot(a[1] - b[1]) > 1.5e-6 || turn.min(360. - turn) > 1e-3
+    };
+    let knockout = |t: &Sexpr| t.get("layer").is_some_and(|l| l.items().iter().any(|w| w.text() == "knockout"));
+    let unlike = |a: &Sexpr, b: &Sexpr| !alike(&looks(a), &looks(b)) || knockout(a) != knockout(b) || a.flag("unlocked") != b.flag("unlocked");
+    let mut lib = list("footprint", [lib.clone()]);
+    let own = lib.items()[1].get("effects").cloned();
+    if how.looks || how.places {
+        board_edits::settle_texts(&mut lib);
+    }
+    let lib = &mut lib.items_mut()[1];
+    // Without its looks it is turned, but not aligned anew.
+    if let Some(own) = own.filter(|_| !how.looks) {
+        lib.set(own);
+    }
+    let lib = &*lib;
+    if words && old.arg(1) != lib.arg(1) {
+        out.items_mut()[2] = crate::editors::sexpr::quote(&lib.arg(1));
+        what.insert("words of texts");
+    }
+    let layer = |t: &Sexpr| t.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+    let on = |name: &str, out: bool| {
+        let mut l = vec![crate::editors::sexpr::quote(name)];
+        l.extend(out.then(|| Sexpr::Atom("knockout".into())));
+        list("layer", l)
+    };
+    if how.layers && (layer(old) != layer(lib) || hidden(old) != hidden(lib)) {
+        out.set(on(&layer(lib), knockout(old)));
+        out.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+        if let Some(e) = out.get_mut("effects") {
+            e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+        }
+        if hidden(lib) {
+            let at = out.items().iter().position(|c| c.key() == "layer").map_or(out.items().len(), |i| i + 1);
+            out.items_mut().insert(at, list("hide", [Sexpr::Atom("yes".into())]));
+        }
+        what.insert("layers of texts");
+    }
+    if how.looks && unlike(old, lib) {
+        let mut e = lib.get("effects").cloned().unwrap_or(list("effects", []));
+        e.items_mut().retain(|c| c.key() != "hide" && c.text() != "hide");
+        if old.get("effects").is_some_and(|e| e.flag("hide")) && !how.layers {
+            e.items_mut().push(list("hide", [Sexpr::Atom("yes".into())]));
+        }
+        out.set(e);
+        out.set(on(&layer(&out), knockout(lib)));
+        out.items_mut().retain(|c| c.key() != "unlocked" && c.text() != "unlocked");
+        if lib.flag("unlocked") {
+            let at = out.items().iter().position(|c| c.key() == "at").map_or(out.items().len(), |i| i + 1);
+            out.items_mut().insert(at, list("unlocked", [Sexpr::Atom("yes".into())]));
+        }
+        what.insert("looks of texts");
+    }
+    if how.places && elsewhere(old, lib) && let Some(at) = lib.get("at") {
+        out.set(at.clone());
+        what.insert("places of texts");
+    }
+    if out != *old {
+        out.items_mut().retain(|c| c.key() != "render_cache");
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -259,24 +466,33 @@ struct Updated {
     part: Option<Sexpr>,
     pads: PadChanges,
     what: Vec<&'static str>,
-    own_model: bool,
 }
 
-/// `old` with the pads and drawing of `new`, which stands at the same angle and side. Its 3D models
-/// only when `chosen`: a board may show the same part in several colours.
-fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
+/// `old` with the pads and drawing of `new`, which stands at the same angle and side, and what else is
+/// taken. It is another footprint when their names differ.
+fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
     if old.get("transform").is_none() && [old, new].iter().any(|f| f.get("zone").is_some()) {
         return Err("The board is in an older file format. Save it first".into());
     }
-    let turn = turn(old);
+    let mut what: BTreeSet<&'static str> = BTreeSet::new();
     let pads = |fp: &Sexpr| fp.all("pad").cloned().collect::<Vec<_>>();
-    let (old_pads, mut new_pads) = (pads(old), pads(new));
+    let old_pads = pads(old);
     let mut out = old.clone();
-    let origin = origin_moved(&old_pads, &new_pads);
-    if let Some(by) = origin {
-        move_origin(&mut out, by);
+    let moved = how.in_place.then(|| frame(&old_pads, &pads(new))).flatten();
+    let mut turned = None;
+    if let Some((by, degrees)) = moved {
+        reframe(&mut out, by, degrees);
+        what.insert("place");
+        if degrees != 0. {
+            let mut n = new.clone();
+            board_edits::set_footprint_angle(&mut n, turn(&out))?;
+            turned = Some(n);
+        }
     }
-    let pad_changes = tie_pads(&old_pads, &mut new_pads, origin);
+    let new = turned.as_ref().unwrap_or(new);
+    let turn = turn(&out);
+    let mut new_pads = pads(new);
+    let pad_changes = tie_pads(&old_pads, &mut new_pads, moved);
     // What each thing of the library's is called on the board, for its groups.
     let mut names: HashMap<String, String> = new.all("group").map(|g| (word(g, "uuid"), word(g, "uuid"))).collect();
 
@@ -285,9 +501,12 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
     let there = out.at(&["transform", "translate"]).or_else(|| out.get("at"));
     let there = there.map_or([0.; 2], |p| [p.num(0).unwrap_or(0.), p.num(1).unwrap_or(0.)]);
 
-    // What is the same stays as the board has it, and where it is in the file.
+    // What is the same stays as the board has it, and where it is in the file. Pads have their angle on
+    // the board, so none stays when the part turns.
+    let still = turned.is_none();
     let evens: Vec<(usize, Sexpr)> = out.items().iter().enumerate().filter(|(_, c)| is_drawing(c)).map(|(i, c)| (i, even(c, turn))).collect();
     let mut stays = vec![false; out.items().len()];
+    let mut others: Vec<(usize, Vec<Sexpr>)> = vec![];
     let (mut fresh, mut origins) = (vec![], vec![]);
     let mut taken = new_pads.into_iter();
     for c in new.items().iter().filter(|c| is_drawing(c)) {
@@ -298,12 +517,15 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
         let shape = even(if on_board(c) { &tied } else { c }, turn);
         // Turned and rounded once here and once by KiCad.
         let by = if on_board(c) { 2.1e-6 } else { 0.9e-6 };
-        let free = |i: &usize| !stays[*i];
+        let free = |i: &usize| still && !stays[*i];
         // Two pads that look alike keep apart by their place, which is part of the look.
         match evens.iter().filter(|(i, _)| free(i)).find(|(_, e)| within(e, &shape, by)) {
             Some(&(i, _)) => {
                 stays[i] = true;
                 names.insert(word(c, "uuid"), word(&out.items()[i], "uuid"));
+                if how.clearances && c.key() == "pad" && !all_alike(&own(&out.items()[i]), &own(c)) {
+                    others.push((i, c.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect()));
+                }
             }
             None => {
                 origins.push(word(c, "uuid"));
@@ -311,36 +533,55 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
             }
         }
     }
+    for (i, own) in others {
+        let pad = out.items_mut()[i].items_mut();
+        pad.retain(|c| !OWN.contains(&c.key()));
+        let at = pad.iter().position(|c| c.key() == "uuid").unwrap_or(pad.len());
+        pad.splice(at..at, own);
+        what.insert("clearances");
+    }
     let mut changed: BTreeSet<&'static str> = BTreeSet::new();
     let part = |c: &Sexpr| if c.key() == "pad" { "pads" } else { "drawing" };
-    let mut gone: Vec<&Sexpr> = evens.iter().filter(|(i, _)| !stays[*i]).map(|e| &e.1).collect();
-    for c in &fresh {
+    let mut gone: Vec<(usize, &Sexpr)> = evens.iter().filter(|(i, _)| !stays[*i]).map(|e| (e.0, &e.1)).collect();
+    let mut ids: Vec<Option<Sexpr>> = vec![None; fresh.len()];
+    for (c, id) in fresh.iter().zip(&mut ids) {
         // Within what KiCad itself lets pass, though its library check may still trip over it.
-        match gone.iter().position(|g| within(g, &even(c, turn), 1.1e-5)) {
+        match gone.iter().position(|(_, g)| within(g, &even(c, turn), 1.1e-5)) {
             Some(i) => {
-                gone.remove(i);
+                *id = out.items()[gone.remove(i).0].get("uuid").cloned();
                 changed.insert("rounding");
             }
             None => _ = changed.insert(part(c)),
         }
     }
-    changed.extend(gone.into_iter().map(part));
+    // What takes the place of another of its sort goes by its id.
+    for (c, id) in fresh.iter().zip(&mut ids).filter(|(c, id)| id.is_none() && c.key() != "pad") {
+        if let Some(i) = gone.iter().position(|(_, g)| g.key() == c.key() && g.get("layer").map(|l| l.arg(0)) == c.get("layer").map(|l| l.arg(0))) {
+            *id = out.items()[gone.remove(i).0].get("uuid").cloned();
+        }
+    }
+    changed.extend(gone.into_iter().map(|g| part(g.1)));
     if changed.len() > 1 {
         changed.remove("rounding");
     }
     // An id that is still in use is not given out twice.
     let kept: std::collections::HashSet<String> =
         evens.iter().filter(|(i, _)| stays[*i]).filter_map(|(i, _)| Some(out.items()[*i].get("uuid")?.arg(0))).collect();
-    // A pad that changed keeps the clearances it was given here.
-    for pad in fresh.iter_mut().filter(|c| c.key() == "pad") {
-        let id = word(pad, "uuid");
-        if let Some(was) = old_pads.iter().find(|p| word(p, "uuid") == id) {
-            pad.items_mut().retain(|c| !OWN.contains(&c.key()));
+    for (c, id) in fresh.iter_mut().zip(ids) {
+        if c.key() != "pad" {
+            if let Some(id) = id {
+                c.set(id);
+            }
+            continue;
+        }
+        let id = word(c, "uuid");
+        if let Some(was) = old_pads.iter().find(|p| word(p, "uuid") == id).filter(|_| !how.clearances) {
+            c.items_mut().retain(|c| !OWN.contains(&c.key()));
             let own: Vec<_> = was.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect();
-            pad.items_mut().extend(own);
+            c.items_mut().extend(own);
         }
         if kept.contains(&id) {
-            pad.set(placement::fresh());
+            c.set(placement::fresh());
         }
     }
     names.extend(origins.into_iter().zip(fresh.iter().map(|c| word(c, "uuid"))));
@@ -349,38 +590,72 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
         i += 1;
         !is_drawing(c) || stays[i - 1]
     });
-
     let end = |out: &Sexpr| out.items().iter().position(|c| matches!(c.key(), "embedded_fonts" | "embedded_files" | "model")).unwrap_or(out.items().len());
-    // Texts the library has got since, which are no reason to touch a part. Its fields may name another part to order; those come from the schematic.
-    let texts = |fp: &Sexpr| fp.all("fp_text").filter(|t| t.arg(0) == "user").cloned().collect::<Vec<_>>();
-    let (had, has) = (texts(old), texts(new));
-    let more = has.len().saturating_sub(had.len());
-    for t in has.into_iter().filter(|t| had.iter().all(|h| h.arg(1) != t.arg(1))).take(more) {
-        let at = end(&out);
-        out.items_mut().insert(at, t);
-    }
     let at = end(&out);
     out.items_mut().splice(at..at, fresh);
+    what.extend(changed);
 
-    // Fields go by their name and other texts by their words, the nearest first where several say the same.
-    for t in new.all("property") {
-        if let Some(o) = property(&out, &t.arg(0)) {
-            names.insert(word(t, "uuid"), word(o, "uuid"));
-        }
-    }
+    // Fields go by their name and other texts by their words, the most alike first.
+    let mut pairs: Vec<(usize, &Sexpr)> = vec![];
     let mut near = vec![];
-    for t in new.all("fp_text") {
-        for o in out.all("fp_text").filter(|o| o.arg(0) == t.arg(0) && o.arg(1) == t.arg(1)) {
-            let (a, b) = (t.xy("at").unwrap_or_default(), o.xy("at").unwrap_or_default());
-            near.push(((a[0] - b[0]).hypot(a[1] - b[1]), word(t, "uuid"), word(o, "uuid")));
+    for (i, o) in out.items().iter().enumerate().filter(|(_, o)| matches!(o.key(), "property" | "fp_text")) {
+        for (j, n) in new.items().iter().enumerate().filter(|(_, n)| matches!(n.key(), "property" | "fp_text")) {
+            match (name_of(o), name_of(n)) {
+                (Some(a), Some(b)) if a == b => near.push((2., i, j)),
+                (None, None) => near.push((likeness(o, n), i, j)),
+                _ => {}
+            }
         }
     }
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut used = BTreeSet::new();
-    for (_, t, o) in near {
-        if !names.contains_key(&t) && used.insert(o.clone()) {
-            names.insert(t, o);
+    near.retain(|n| n.0 > 0.);
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut had, mut has) = (BTreeSet::new(), BTreeSet::new());
+    for (_, i, j) in near {
+        if !had.contains(&i) && !has.contains(&j) {
+            had.insert(i);
+            has.insert(j);
+            pairs.push((i, &new.items()[j]));
         }
+    }
+    let stands_for = said(old, "Value") == old.arg(0).rsplit(':').next().unwrap_or_default();
+    for (i, n) in pairs {
+        let o = &out.items()[i];
+        let words = match name_of(n).as_deref() {
+            Some("Reference") => false,
+            // A value that is the footprint's name goes with it.
+            Some("Value") => stands_for,
+            Some(name) if no_field(name) => continue,
+            _ => how.words,
+        };
+        let now = retold(o, n, how, words, &mut what);
+        names.insert(word(n, "uuid"), word(o, "uuid"));
+        out.items_mut()[i] = now;
+    }
+    let mut i = 0;
+    out.items_mut().retain(|c| {
+        i += 1;
+        let spare = matches!(c.key(), "property" | "fp_text") && !had.contains(&(i - 1)) && how.extra
+            && name_of(c).is_none_or(|n| !no_field(&n) && !BOUND.contains(&n.as_str()));
+        if spare {
+            what.insert("texts that go away");
+        }
+        !spare
+    });
+    for (_, n) in new.items().iter().enumerate().filter(|(j, n)| !has.contains(j) && matches!(n.key(), "property" | "fp_text")) {
+        let at = match name_of(n) {
+            // Every part has these, though a file may leave them out while they are empty.
+            Some(name) if no_field(&name) || BOUND.contains(&name.as_str()) && n.arg(1).is_empty() => continue,
+            Some(_) => out.items().iter().rposition(|c| c.key() == "property").map_or_else(|| end(&out), |i| i + 1),
+            None => end(&out),
+        };
+        names.insert(word(n, "uuid"), word(n, "uuid"));
+        let mut n = list("footprint", [n.clone()]);
+        // KiCad does this when it finds the text there the next time. Then a second update would change it.
+        if how.looks {
+            board_edits::settle_texts(&mut n);
+        }
+        out.items_mut().insert(at, n.items_mut().remove(1));
+        what.insert("new texts");
     }
     names.retain(|_, v| !v.is_empty());
     let mut grouped = list("footprint", new.all("group").cloned());
@@ -389,48 +664,72 @@ fn updated(old: &Sexpr, new: &Sexpr, chosen: bool) -> R<Updated> {
         out.items_mut().retain(|c| c.key() != "group");
         let at = end(&out);
         out.items_mut().splice(at..at, grouped.all("group").cloned());
-        changed.insert("groups");
+        what.insert("groups");
     }
 
     for key in TAKEN {
         let plain = |fp: &Sexpr| fp.all(key).filter(|c| c.arg(0) != "no" && c.items().len() > 1).cloned().collect::<Vec<_>>();
         let (a, b) = (plain(old), plain(new));
-        if a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| alike(a, b)) {
+        if all_alike(&a, &b) {
             continue;
         }
         replace(&mut out, key, b);
         // Words alone are no reason to touch a part.
         if !matches!(key, "descr" | "tags") {
-            changed.insert("settings");
+            what.insert("settings");
         }
     }
-    // A model that only the board has was put there by hand.
-    let (a, b): (Vec<_>, Vec<_>) = (old.all("model").cloned().collect(), new.all("model").cloned().collect());
-    let own_model = !b.is_empty() && (a.len() != b.len() || a.iter().zip(&b).any(|(a, b)| !alike(a, b)));
-    if own_model && chosen {
-        replace(&mut out, "model", b);
-        // The files a library carries for its models.
-        let files: Vec<_> = new.all("embedded_files").cloned().collect();
-        if !files.is_empty() {
-            replace(&mut out, "embedded_files", files);
+    if how.models {
+        let models = |fp: &Sexpr| fp.all("model").cloned().collect::<Vec<_>>();
+        if !all_alike(&models(old), &models(new)) {
+            replace(&mut out, "model", models(new));
+            // The files a library carries for its models.
+            let files: Vec<_> = new.all("embedded_files").cloned().collect();
+            if !files.is_empty() {
+                replace(&mut out, "embedded_files", files);
+            }
+            what.insert("3D models");
         }
-        changed.insert("3D model");
     }
-    let kind = |fp: &Sexpr| ["smd", "through_hole"].into_iter().find(|k| fp.get("attr").is_some_and(|a| a.items().iter().any(|w| w.text() == *k)));
-    if kind(old) != kind(new) {
-        let mut words: Vec<Sexpr> = out.get("attr").map(|a| a.items()[1..].to_vec()).unwrap_or_default();
-        words.retain(|w| !matches!(w.text().as_str(), "smd" | "through_hole"));
-        words.splice(0..0, kind(new).map(|k| Sexpr::Atom(k.into())));
-        replace(&mut out, "attr", if words.is_empty() { vec![] } else { vec![list("attr", words)] });
-        changed.insert("mounting type");
+    const BRIDGES: &str = "allow_soldermask_bridges";
+    // Of the drawing rather than of the part: KiCad takes it along each time.
+    const BARE: &str = "allow_missing_courtyard";
+    if update_pcb::has(old, BARE) != update_pcb::has(new, BARE) {
+        update_pcb::set_flag(&mut out, BARE, update_pcb::has(new, BARE));
+        what.insert("settings");
     }
-    // Set on boards too, where pads are close.
-    let bridges = "allow_soldermask_bridges";
-    if chosen && update_pcb::has(old, bridges) != update_pcb::has(new, bridges) {
-        update_pcb::set_flag(&mut out, bridges, update_pcb::has(new, bridges));
-        changed.insert("mask bridges");
+    if how.attributes {
+        let marks = |fp: &Sexpr| fp.get("attr").map(|a| a.items()[1..].iter().map(Sexpr::text).filter(|w| w != BRIDGES && w != BARE).collect::<BTreeSet<_>>()).unwrap_or_default();
+        if marks(old) != marks(new) {
+            let mut words: Vec<Sexpr> = marks(new).into_iter().map(Sexpr::Atom).collect();
+            // As KiCad files them, how it is mounted first.
+            words.sort_by_key(|w| !matches!(w.text().as_str(), "smd" | "through_hole"));
+            words.extend([BARE, BRIDGES].into_iter().filter(|w| update_pcb::has(&out, w)).map(|w| Sexpr::Atom(w.into())));
+            replace(&mut out, "attr", if words.is_empty() { vec![] } else { vec![list("attr", words)] });
+            what.insert("attributes");
+        }
     }
-    Ok(Updated { part: (!changed.is_empty()).then_some(out), pads: pad_changes, what: changed.into_iter().collect(), own_model })
+    if how.clearances {
+        if update_pcb::has(old, BRIDGES) != update_pcb::has(new, BRIDGES) {
+            update_pcb::set_flag(&mut out, BRIDGES, update_pcb::has(new, BRIDGES));
+            what.insert("clearances");
+        }
+        if !all_alike(&own(old), &own(new)) {
+            out.items_mut().retain(|c| !OWN.contains(&c.key()));
+            let at = out.items().iter().position(|c| c.key() == "attr" || c.key() == "embedded_fonts" || is_drawing(c)).unwrap_or(out.items().len());
+            out.items_mut().splice(at..at, new.items().iter().filter(|c| OWN.contains(&c.key())).cloned());
+            what.insert("clearances");
+        }
+    }
+    if how.scale && let Some(t) = out.get_mut("transform") && t.get("scale").is_some_and(|s| [0, 1].iter().any(|&i| s.num(i) != Some(1.))) {
+        t.set(list("scale", [num(1.), num(1.)]));
+        what.insert("scale");
+    }
+    if old.arg(0) != new.arg(0) {
+        out.items_mut()[1] = new.items()[1].clone();
+        what.insert("footprint");
+    }
+    Ok(Updated { part: (!what.is_empty()).then_some(out), pads: pad_changes, what: what.into_iter().collect() })
 }
 
 /// The first thing two files of one footprint do not agree on.
@@ -476,48 +775,88 @@ pub struct FootprintPlan {
     pub parts: usize,
     /// Parts by the reason they could not be compared.
     pub skipped: BTreeMap<String, Vec<String>>,
-    /// Parts that keep a 3D model unlike the library's.
-    pub own_models: usize,
     pub(super) put: Vec<Sexpr>,
 }
 
-impl Doc {
-    /// What updating these parts, or all, from their libraries changes. Models only for chosen ones.
-    pub(super) fn plan_footprints(&mut self, ids: &[u64]) -> R<FootprintPlan> {
-        if self.kind != KB_DOC_BOARD {
-            return Err("Only a board has footprints".into());
-        }
-        let chosen = ids.iter().map(|&id| self.get(id).map(|t| (t.uuid_hi, t.uuid_lo))).collect::<R<Vec<_>>>()?;
+/// A part as it is on the board now.
+pub struct Placed {
+    pub id: u64,
+    node: Sexpr,
+}
+impl Placed {
+    pub fn reference(&self) -> String {
+        said(&self.node, "Reference")
+    }
+    pub fn value(&self) -> String {
+        said(&self.node, "Value")
+    }
+    pub fn footprint(&self) -> String {
+        self.node.arg(0)
+    }
+}
+
+type Stand = (String, u64, bool);
+/// Parts of a board beside what their libraries have now, or beside the footprint they are to get.
+#[derive(Default)]
+pub struct Shelf {
+    pub parts: Vec<Placed>,
+    library: HashMap<Stand, R<Sexpr>>,
+    to: Option<String>,
+}
+impl Shelf {
+    fn stand(&self, part: &Sexpr) -> Stand {
+        (self.to.clone().unwrap_or_else(|| part.arg(0)), turn(part).to_bits(), on_back(part))
+    }
+    /// What becomes of the parts meant.
+    pub fn plan(&self, meant: &dyn Fn(&Placed) -> bool, how: &Taking) -> FootprintPlan {
         let mut out = FootprintPlan::default();
-        let mut library: HashMap<(String, u64, bool), R<Sexpr>> = HashMap::new();
-        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
-            if !chosen.is_empty() && !chosen.contains(&(t.uuid_hi, t.uuid_lo)) {
-                continue;
-            }
-            let mut old = self.expression(*t)?;
-            board_edits::by_uuid(&mut old);
-            let (lib, reference) = (old.arg(0), said(&old, "Reference"));
+        for p in self.parts.iter().filter(|p| meant(p)) {
             out.parts += 1;
-            let new = library.entry((lib.clone(), turn(&old).to_bits(), on_back(&old))).or_insert_with(|| self.stands(&lib, &old));
-            let made = new.as_ref().map_err(String::clone).and_then(|new| match updated(&old, new, !ids.is_empty())? {
+            let key = self.stand(&p.node);
+            let new = self.library.get(&key).cloned().unwrap_or_else(|| Err("not looked up".into()));
+            let made = new.and_then(|mut new| match updated(&p.node, &new, how)? {
                 // What is new in it gets ids of its own in each part.
                 Updated { part: Some(_), .. } => {
-                    let mut own = new.clone();
-                    placement::renew(&mut own);
-                    updated(&old, &own, !ids.is_empty())
+                    placement::renew(&mut new);
+                    updated(&p.node, &new, how)
                 }
                 same => Ok(same),
             });
             match made {
-                Ok(Updated { part: None, own_model, .. }) => out.own_models += usize::from(own_model),
-                Ok(Updated { part: Some(fp), pads, what, own_model }) => {
-                    let id = *self.stable.get(&(t.uuid_hi, t.uuid_lo)).ok_or("The part has no id")?;
-                    out.own_models += usize::from(own_model && !what.contains(&"3D model"));
-                    out.lines.push(FootprintLine { id, reference, footprint: lib, pads, what });
+                Ok(Updated { part: None, .. }) => {}
+                Ok(Updated { part: Some(fp), pads, what }) => {
+                    out.lines.push(FootprintLine { id: p.id, reference: p.reference(), footprint: key.0, pads, what });
                     out.put.push(fp);
                 }
-                Err(e) => out.skipped.entry(format!("{lib}: {e}")).or_default().push(reference),
+                Err(e) => out.skipped.entry(format!("{}: {e}", key.0)).or_default().push(p.reference()),
             }
+        }
+        out
+    }
+}
+
+impl Doc {
+    /// These parts, or all, and what their libraries have. `to`: beside this footprint instead.
+    pub(super) fn shelf(&mut self, ids: &[u64], to: Option<&str>) -> R<Shelf> {
+        if self.kind != KB_DOC_BOARD {
+            return Err("Only a board has footprints".into());
+        }
+        let chosen = ids.iter().map(|&id| self.get(id).map(|t| (t.uuid_hi, t.uuid_lo))).collect::<R<BTreeSet<_>>>()?;
+        let mut out = Shelf { to: to.map(str::to_owned), ..Default::default() };
+        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_FOOTPRINT) {
+            let key = (t.uuid_hi, t.uuid_lo);
+            if !chosen.is_empty() && !chosen.contains(&key) {
+                continue;
+            }
+            let mut node = self.expression(*t)?;
+            board_edits::by_uuid(&mut node);
+            let id = *self.stable.get(&key).ok_or("The part has no id")?;
+            let stand = out.stand(&node);
+            if !out.library.contains_key(&stand) {
+                let new = self.stands(&stand.0, &node);
+                out.library.insert(stand, new);
+            }
+            out.parts.push(Placed { id, node });
         }
         Ok(out)
     }
@@ -528,7 +867,24 @@ impl Doc {
             return Err("not in any library".into());
         }
         let (angle, back) = (turn(part), on_back(part));
-        let mut fp = self.footprint(lib, [0.; 2], if back { 180. - angle } else { angle })?;
+        let start = if back { 180. - angle } else { angle };
+        let mut fp = self.footprint(lib, [0.; 2], start)?;
+        for t in fp.items_mut().iter_mut().filter(|t| t.key() == "fp_text") {
+            if let Some(name) = name_of(t) {
+                t.items_mut().splice(0..2, [Sexpr::Atom("property".into()), crate::editors::sexpr::quote(&name)]);
+            }
+        }
+        for p in fp.items_mut().iter_mut().filter(|p| p.key() == "property" && p.get("effects").is_none() && !no_field(&p.arg(0))) {
+            p.items_mut().push(list("effects", [list("font", [list("size", [num(1.27), num(1.27)])])]));
+        }
+        for name in ["Datasheet", "Description"] {
+            if property(&fp, name).is_none() {
+                let blank = sexpr::parse(&format!(r#"(property "{name}" "" (at 0 0 {start}) (layer "F.Fab") (hide yes) (uuid "") (effects (font (size 1.27 1.27))))"#));
+                let mut blank = blank.map_err(|e| format!("{e:?}"))?;
+                blank.set(placement::fresh());
+                fp.items_mut().push(blank);
+            }
+        }
         if back {
             board_edits::flip_footprint(&mut fp, 0., self.copper())?;
         }
@@ -547,37 +903,13 @@ impl Doc {
         Ok(fp)
     }
 
-    pub(super) fn update_footprints(&mut self, actor: &str, ids: &[u64]) -> R<Vec<u64>> {
-        let plan = self.plan_footprints(ids)?;
+    /// One undo step. Pads take the nets of those with their number.
+    pub(super) fn renew_footprints(&mut self, actor: &str, ids: &[u64], to: Option<&str>, how: &Taking) -> R<Vec<u64>> {
+        let plan = self.shelf(ids, to)?.plan(&|_| true, how);
         if plan.put.is_empty() {
             return Err(plan.skipped.keys().next().cloned().unwrap_or("Up to date with the libraries".into()));
         }
-        self.commit_parts(actor, "Update footprints", plan.put)
-    }
-
-    /// One undo step. Pads take the nets of those with their number.
-    pub(super) fn change_footprints(&mut self, actor: &str, ids: &[u64], lib: &str) -> R<Vec<u64>> {
-        if self.kind != KB_DOC_BOARD {
-            return Err("Only a board has footprints".into());
-        }
-        let mut put = vec![];
-        let mut parts = 0;
-        for t in ids.iter().map(|&id| self.get(id)).collect::<R<Vec<_>>>()? {
-            if t.kind != KB_ITEM_FOOTPRINT {
-                continue;
-            }
-            parts += 1;
-            let mut old = self.expression(t)?;
-            board_edits::by_uuid(&mut old);
-            if old.arg(0) != lib {
-                put.push(self.changed_footprint(&old, lib)?);
-            }
-        }
-        match (parts, put.len()) {
-            (0, _) => Err("Select a footprint first".into()),
-            (_, 0) => Err(format!("Already {lib}")),
-            _ => self.commit_parts(actor, "Change footprint", put),
-        }
+        self.commit_parts(actor, if to.is_some() { "Change footprint" } else { "Update footprints" }, plan.put)
     }
 
     /// Laid out as KiCad files them, so that a diff shows what changed.
@@ -590,49 +922,13 @@ impl Doc {
         let keys = put.iter().map(key).collect::<Result<Vec<_>, _>>()?;
         self.commit_keyed(actor, label, Batch { put, ..Default::default() }, keys, filed)
     }
-
-    fn changed_footprint(&self, old: &Sexpr, lib: &str) -> R<Sexpr> {
-        let mut new = self.exchanged(old, lib)?;
-        let old_pads: Vec<Sexpr> = old.all("pad").cloned().collect();
-        let mut pads: Vec<Sexpr> = new.all("pad").cloned().collect();
-        let origin = origin_moved(&old_pads, &pads);
-        let were: Vec<String> = pads.iter().map(|p| word(p, "uuid")).collect();
-        tie_pads(&old_pads, &mut pads, origin);
-        let names: HashMap<String, String> = were.into_iter().zip(pads.iter().map(|p| word(p, "uuid"))).collect();
-        placement::name_members(&mut new, &|m| Some(names.get(m).cloned().unwrap_or(m.to_owned())));
-        let mut pads = pads.into_iter();
-        for slot in new.items_mut().iter_mut().filter(|c| c.key() == "pad") {
-            *slot = pads.next().ok_or("Lost a pad")?;
-        }
-        if let Some(by) = origin {
-            // The new texts belong to the new origin already.
-            let mut place = new.clone();
-            move_origin(&mut place, by);
-            for key in ["transform", "at"] {
-                place.get(key).into_iter().for_each(|p| new.set(p.clone()));
-            }
-        }
-        // Where it belongs in the schematic, and whether it is fitted.
-        for key in ["path", "sheetname", "sheetfile", "units", "component_classes"] {
-            if let Some(v) = old.get(key) {
-                let after = new.items().iter().rposition(|c| matches!(c.key(), "property" | "path" | "sheetname" | "sheetfile" | "units"));
-                new.items_mut().retain(|c| c.key() != key);
-                let at = after.map_or(new.items().len(), |i| i + 1).min(new.items().len());
-                new.items_mut().insert(at, v.clone());
-            }
-        }
-        for flag in ["dnp", "exclude_from_bom", "exclude_from_pos_files", "board_only"] {
-            update_pcb::set_flag(&mut new, flag, update_pcb::has(old, flag));
-        }
-        Ok(new)
-    }
 }
 
 impl Document {
-    /// What updating these parts, or all, from their libraries changes.
-    pub fn plan_footprints(&mut self, ids: &[u64]) -> R<FootprintPlan> {
+    /// These parts, or all, beside what their libraries have now, or beside another footprint.
+    pub fn footprint_shelf(&mut self, ids: &[u64], to: Option<&str>) -> R<Shelf> {
         let _turn = self.turn()?;
-        self.engine.plan_footprints(ids)
+        self.engine.footprint_shelf(ids, to)
     }
 }
 

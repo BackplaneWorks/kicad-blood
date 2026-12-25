@@ -15,7 +15,17 @@ fn part(pads: &str, more: &str) -> Sexpr {
     ))
     .unwrap()
 }
+/// Pads and drawing alone.
+const GENTLE: Taking = Taking {
+    in_place: true, extra: false, layers: false, looks: false, places: false, words: false,
+    attributes: false, clearances: false, models: false, scale: false,
+};
+const MODELS: Taking = Taking { models: true, ..GENTLE };
 const SAME: &str = r#"(fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer "F.SilkS") (uuid "o1"))"#;
+
+fn planned(doc: &mut Document, ids: &[u64]) -> FootprintPlan {
+    doc.footprint_shelf(ids, None).unwrap().plan(&|_| true, &Taking::usual(false))
+}
 
 #[test]
 fn an_update_keeps_what_the_board_says() {
@@ -24,10 +34,10 @@ fn an_update_keeps_what_the_board_says() {
            (pad "2" smd rect (at 0.5 0 90) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (pintype "passive") (clearance 0.3) (uuid "o4"))"#,
         SAME,
     );
-    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), &GENTLE).unwrap() else { panic!() };
     assert_eq!(pads, PadChanges::default());
     assert_eq!((said(&new, "Reference"), said(&new, "Value")), ("R7".into(), "10k".into()));
-    assert!(property(&new, "Height").is_none(), "fields come from the schematic");
+    assert_eq!(said(&new, "Height"), "1", "a field that only the library has");
     assert_eq!((word(&new, "descr"), word(&new, "path")), ("new".into(), "/s/u".into()));
     assert!(super::update_pcb::has(&new, "dnp"));
     // The line runs the other way round but is the same one. The outline is new.
@@ -37,7 +47,7 @@ fn an_update_keeps_what_the_board_says() {
     let pads: Vec<_> = new.all("pad").collect();
     assert_eq!(pads.iter().map(|p| (word(p, "uuid"), word(p, "net"))).collect::<Vec<_>>(), [("o3".into(), "A".into()), ("o4".into(), "B".into())]);
     assert_eq!((pads[1].xy("size"), word(pads[1], "clearance"), word(pads[1], "pintype")), (Some([0.5, 0.5]), "0.3".into(), "passive".into()));
-    assert!(updated(&new, &parse(LIB).unwrap(), false).unwrap().part.is_none(), "a second update finds nothing");
+    assert!(updated(&new, &parse(LIB).unwrap(), &GENTLE).unwrap().part.is_none(), "a second update finds nothing");
 }
 
 #[test]
@@ -47,13 +57,83 @@ fn copper_stays_when_the_library_moves_its_origin() {
            (pad "2" smd rect (at 1 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#,
         "",
     );
-    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), &GENTLE).unwrap() else { panic!() };
     // Along the part's own x, which at 90 degrees points up on the board.
     let at = new.at(&["transform", "translate"]).unwrap();
     assert!((at.num(0).unwrap() - 10.).abs() < 1e-9 && (at.num(1).unwrap() - 19.5).abs() < 1e-9, "{}", at.compact());
     assert_eq!(property(&new, "Reference").unwrap().xy("at"), Some([-0.5, 1.]));
     assert_eq!(new.all("pad").map(|p| word(p, "net")).collect::<Vec<_>>(), ["A", "B"]);
     assert_eq!(pads, PadChanges::default());
+}
+
+/// The library's part now lies a quarter further round, and elsewhere. The part turns instead of its copper.
+#[test]
+fn copper_stays_when_the_library_turns() {
+    let lib = LIB.replace("(at -0.5 0 90)", "(at 3 1.5 180)").replace("(at 0.5 0 90)", "(at 3 0.5 180)");
+    let mut lib = parse(&lib).unwrap();
+    lib.items_mut().insert(2, parse("(transform (translate 0 0) (rotate 90) (scale 1 1))").unwrap());
+    let old = part(
+        r#"(pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "o3"))
+           (pad "2" smd rect (at 0.5 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#,
+        "",
+    );
+    let board = |fp: &Sexpr| {
+        let at = fp.at(&["transform", "translate"]).unwrap();
+        let spot = |p: XY| turned_back(p, turn(fp));
+        let mut out: Vec<_> = fp.all("pad").chain(fp.all("property")).filter_map(|p| Some((p.arg(0), spot(p.xy("at")?)))).collect();
+        out.iter_mut().for_each(|p| p.1 = [0, 1].map(|i| ((p.1[i] + at.num(i).unwrap()) * 1e4).round() / 1e4));
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let Updated { part: Some(new), pads, what } = updated(&old, &lib, &GENTLE).unwrap() else { panic!() };
+    assert!(what.contains(&"place"));
+    assert_eq!(pads, PadChanges::default());
+    assert_eq!(turn(&new), 0., "{}", new.compact());
+    assert_eq!(board(&new), board(&old));
+    assert_eq!(new.all("pad").map(|p| word(p, "net")).collect::<Vec<_>>(), ["A", "B"]);
+    // Otherwise the origin stays and the copper moves.
+    let Updated { part: Some(new), pads, .. } = updated(&old, &lib, &Taking { in_place: false, ..GENTLE }).unwrap() else { panic!() };
+    assert_eq!((turn(&new), pads.moved), (90., 2));
+}
+
+#[test]
+fn each_choice_takes_its_own() {
+    let text = |t: &str, at: &str, layer: &str, more: &str| parse(&format!(r#"(fp_text user "{t}" (at {at}) (layer {layer}) {more})"#)).unwrap();
+    let old = text("mine", "1 2 0", r#""F.SilkS""#, "(hide yes) (effects (font (size 1 1) (thickness 0.1)))");
+    let lib = text("yours", "3 4 180", r#""F.Fab" knockout"#, "(effects (font (size 2 2) (thickness 0.2)) (justify left))");
+    let take = |how: Taking| {
+        let mut what = BTreeSet::new();
+        let new = retold(&old, &lib, &how, how.words, &mut what);
+        (new.compact(), what.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(take(GENTLE), (old.compact(), vec![]));
+    assert_eq!(take(Taking { words: true, ..GENTLE }), (old.compact().replace("mine", "yours"), vec!["words of texts"]));
+    let (new, what) = take(Taking { layers: true, ..GENTLE });
+    assert!(new.contains(r#"(layer "F.Fab")"#) && !new.contains("hide") && what == ["layers of texts"], "{new}");
+    // Texts that stand on their head are turned, and aligned the other way when their looks come too.
+    let (new, what) = take(Taking { looks: true, ..GENTLE });
+    assert!(new.contains(r#"(at 1 2 0) (layer "F.SilkS" knockout) (hide yes)"#) && new.contains("(size 2 2)") && new.contains("(justify right)") && what == ["looks of texts"], "{new}");
+    let (new, what) = take(Taking { places: true, ..GENTLE });
+    assert!(new.contains("(at 3 4 0)") && new.contains("(size 1 1)") && what == ["places of texts"], "{new}");
+}
+
+#[test]
+fn clearances_attributes_and_spare_texts() {
+    let pad = |more: &str| format!(r#"(pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") {more})"#);
+    let old = part(&pad(r#"(net "A") (clearance 0.3) (thermal_bridge_angle 90) (uuid "o3")"#), r#"(property "MPN" "X" (at 0 0 0)) (fp_text user "note" (at 0 0 0) (layer "F.Fab"))"#);
+    let lib = parse(&format!(r#"(footprint "R:R_0402" (layer "F.Cu") (descr "old") (attr smd) {})"#, pad(r#"(uuid "n3")"#))).unwrap();
+    let take = |how: Taking| updated(&old, &lib, &how).unwrap();
+    assert!(take(GENTLE).part.is_none());
+    let new = take(Taking { clearances: true, ..GENTLE });
+    assert_eq!(new.what, ["clearances"]);
+    let new = new.part.unwrap();
+    assert!(new.get("pad").unwrap().get("clearance").is_none() && word(new.get("pad").unwrap(), "net") == "A");
+    let new = take(Taking { attributes: true, ..GENTLE });
+    assert!(new.what == ["attributes"] && !super::update_pcb::has(&new.part.unwrap(), "dnp"));
+    let new = take(Taking { extra: true, ..GENTLE });
+    assert_eq!(new.what, ["texts that go away"]);
+    let new = new.part.unwrap();
+    assert_eq!((new.all("property").count(), new.all("fp_text").count()), (2, 0));
 }
 
 /// They are in board coordinates in both files, and the library's origin is 0, 0.
@@ -67,8 +147,8 @@ fn dimensions_and_barcodes_are_compared_where_the_part_is() {
         board_edits::carry(&mut new, [0.; 2], 90., [0.; 2]).unwrap();
         new
     };
-    assert!(updated(&old, &library(2.), false).unwrap().part.is_none());
-    let new = updated(&old, &library(3.), false).unwrap().part.unwrap();
+    assert!(updated(&old, &library(2.), &GENTLE).unwrap().part.is_none());
+    let new = updated(&old, &library(3.), &GENTLE).unwrap().part.unwrap();
     assert_eq!((new.get("barcode").unwrap().xy("at"), word(new.get("dimension").unwrap(), "uuid")), (Some([11., 17.]), "d1".into()));
 }
 
@@ -79,7 +159,7 @@ fn pads_come_and_go() {
            (pad "3" smd rect (at 0.5 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#,
         SAME,
     );
-    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), &GENTLE).unwrap() else { panic!() };
     assert_eq!(pads, PadChanges { moved: 0, added: 1, removed: 1 });
     assert_eq!(new.all("pad").map(|p| (p.arg(0), word(p, "net"))).collect::<Vec<_>>(), [("1".into(), "A".into()), ("2".into(), String::new())]);
 }
@@ -93,10 +173,12 @@ fn a_turned_rectangle_is_still_one_and_a_model_is_only_changed_when_asked() {
         &format!(r#"{SAME} (fp_poly (pts {corners}) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd") (uuid "o2"))"#),
     );
     let lib = parse(LIB).unwrap();
-    let all = updated(&old, &lib, false).unwrap();
-    assert!(all.part.is_none() && all.own_model, "{all:?}");
-    let chosen = updated(&old, &lib, true).unwrap();
-    assert_eq!((chosen.what, word(&chosen.part.unwrap(), "model")), (vec!["3D model"], "a.step".into()));
+    let old = updated(&old, &lib, &GENTLE).unwrap();
+    assert_eq!(old.what, ["new texts"]);
+    let old = old.part.unwrap();
+    assert!(updated(&old, &lib, &GENTLE).unwrap().part.is_none());
+    let chosen = updated(&old, &lib, &MODELS).unwrap();
+    assert_eq!((chosen.what, word(&chosen.part.unwrap(), "model")), (vec!["3D models"], "a.step".into()));
 }
 
 /// The board's things keep their ids, so the library's groups come to name those.
@@ -108,16 +190,16 @@ fn groups_come_from_the_library() {
     let of = |fp: &Sexpr| fp.all("group").map(|g| (g.arg(0), g.get("members").unwrap().items()[1..].iter().map(Sexpr::text).collect::<Vec<_>>())).collect::<Vec<_>>();
     let new = lib(r#"(group "in" (uuid "g1") (members "n1" "n3")) (group "out" (uuid "g2") (members "g1" "n2" "n4" "nowhere"))"#);
     // A line that stays, a pad that stays, one that grows on its net, and an outline that is new.
-    let Updated { part: Some(first), what, .. } = updated(&part(pads, SAME), &new, false).unwrap() else { panic!() };
+    let Updated { part: Some(first), what, .. } = updated(&part(pads, SAME), &new, &GENTLE).unwrap() else { panic!() };
     assert_eq!(of(&first), [("in".into(), vec!["o1".to_owned(), "o3".into()]), ("out".into(), vec!["g1".into(), "n2".into(), "o4".into()])]);
     assert!(what.contains(&"groups"));
     // The same groups under other ids are the same.
     let again = lib(r#"(group "out" (uuid "h2") (members "h1" "n2" "n4")) (group "in" (uuid "h1") (members "n1" "n3"))"#);
-    assert!(updated(&first, &again, false).unwrap().part.is_none());
+    assert!(updated(&first, &again, &GENTLE).unwrap().part.is_none());
     // A member less, then none at all.
-    let Updated { part: Some(less), what, .. } = updated(&first, &lib(r#"(group "in" (uuid "k1") (members "n1"))"#), false).unwrap() else { panic!() };
+    let Updated { part: Some(less), what, .. } = updated(&first, &lib(r#"(group "in" (uuid "k1") (members "n1"))"#), &GENTLE).unwrap() else { panic!() };
     assert_eq!((of(&less), what), (vec![("in".into(), vec!["o1".to_owned()])], vec!["groups"]));
-    let Updated { part: Some(none), .. } = updated(&less, &lib(""), false).unwrap() else { panic!() };
+    let Updated { part: Some(none), .. } = updated(&less, &lib(""), &GENTLE).unwrap() else { panic!() };
     assert!(of(&none).is_empty());
 }
 
@@ -146,12 +228,12 @@ fn a_part_with_groups_is_placed_and_updated() {
     let ids = doc.apply(&Edit::PlaceFootprint { lib_id: lib.into(), at: [100., 100.], angle: 90. }).unwrap();
     let sizes = check(&part(&mut doc), None);
     println!("note: members {sizes:?}");
-    let plan = doc.plan_footprints(&ids).unwrap();
+    let plan = planned(&mut doc, &ids);
     assert!(plan.lines.is_empty() && plan.skipped.is_empty(), "{:?} {:?}", plan.lines, plan.skipped);
     // To another and back, with its groups.
-    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: "Resistor_SMD:R_0603_1608Metric".into() }).unwrap();
+    doc.apply(&Edit::RenewFootprints { ids: ids.clone(), to: Some("Resistor_SMD:R_0603_1608Metric".into()), how: Taking::usual(true) }).unwrap();
     assert!(part(&mut doc).get("group").is_none());
-    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: lib.into() }).unwrap();
+    doc.apply(&Edit::RenewFootprints { ids: ids.clone(), to: Some(lib.into()), how: Taking::usual(true) }).unwrap();
     check(&part(&mut doc), Some(sizes));
     doc.save().unwrap();
 }
@@ -175,8 +257,8 @@ fn copies_share_no_ids() {
     let ones = ["10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-000000000002"];
     let pads = r#""00000001-0000-4000-8000-000000000000" "00000002-0000-4000-8000-000000000000""#;
     lib(&(pad(2, 2) + &group(ones[0], "in", pads) + &group(ones[1], "out", &format!("\"{}\"", ones[0]))));
-    assert_eq!(doc.plan_footprints(&[]).unwrap().lines.len(), 4);
-    doc.apply(&Edit::UpdateFootprints { ids: vec![] }).unwrap();
+    assert_eq!(planned(&mut doc, &[]).lines.len(), 4);
+    doc.apply(&Edit::RenewFootprints { ids: vec![], to: None, how: Taking::usual(false) }).unwrap();
     // One more, straight from the library.
     doc.apply(&Edit::PlaceFootprint { lib_id: "T:P".into(), at: [60., 10.], angle: 0. }).unwrap();
     let board = parse(&doc.text().unwrap()).unwrap();
@@ -190,21 +272,27 @@ fn copies_share_no_ids() {
         assert!(own.iter().all(|u| seen.insert(u.clone())), "an id twice");
     }
     assert_eq!(board.all("footprint").count(), 5);
-    assert!(doc.plan_footprints(&[]).unwrap().lines.is_empty());
+    assert!(planned(&mut doc, &[]).lines.is_empty());
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// `edits:` lines for what KiCad would call out of date. With KICAD_TEST_OUT the updated board is saved.
+/// `edits:` lines for what differs. The updated board is saved, for KiCad to judge. KICAD_TEST_ALL ticks everything.
+/// With KICAD_TEST_FROM and KICAD_TEST_TO the parts of one footprint get another.
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD beside its libraries, and the real Blood library"]
 fn a_board_follows_its_libraries() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let all = std::env::var_os("KICAD_TEST_ALL").is_some();
+    let (from, to) = (std::env::var("KICAD_TEST_FROM").ok(), std::env::var("KICAD_TEST_TO").ok());
+    let how = Taking { extra: all, ..Taking::usual(all || to.is_some()) };
+    let meant = |p: &Placed| from.as_ref().is_none_or(|f| *f == p.footprint());
     let mut doc = Document::open(&board).unwrap();
     let before = doc.text().unwrap();
     let began = std::time::Instant::now();
-    let plan = doc.plan_footprints(&[]).unwrap();
-    println!("note: {} of {} parts in {:?}", plan.lines.len(), plan.parts, began.elapsed());
-    println!("note: {} keep their own 3D model", plan.own_models);
+    let shelf = doc.footprint_shelf(&[], to.as_deref()).unwrap();
+    let read = began.elapsed();
+    let plan = shelf.plan(&meant, &how);
+    println!("note: {} of {} parts, read in {read:?}, compared in {:?}", plan.lines.len(), plan.parts, began.elapsed() - read);
     for l in &plan.lines {
         println!("edits: {} {} {:?} {:?}", l.reference, l.footprint, l.what, l.pads);
     }
@@ -214,9 +302,9 @@ fn a_board_follows_its_libraries() {
     if plan.lines.is_empty() {
         return;
     }
-    doc.apply(&Edit::UpdateFootprints { ids: vec![] }).unwrap();
+    doc.apply(&Edit::RenewFootprints { ids: plan.lines.iter().map(|l| l.id).collect(), to: to.clone(), how }).unwrap();
     let after = doc.text().unwrap();
-    let again = doc.plan_footprints(&[]).unwrap().lines;
+    let again = doc.footprint_shelf(&[], to.as_deref()).unwrap().plan(&meant, &how).lines;
     assert!(again.is_empty(), "a second update finds nothing, not {again:?}");
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before, "undo gives the board back");
@@ -240,7 +328,7 @@ fn parts_take_another_footprint() {
         }
     }
     let lib = "Resistor_SMD:R_0603_1608Metric";
-    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: lib.into() }).unwrap();
+    doc.apply(&Edit::RenewFootprints { ids: ids.clone(), to: Some(lib.into()), how: Taking::usual(true) }).unwrap();
     let after = doc.text().unwrap();
     let now = parse(&after).unwrap();
     let ties = |f: &Sexpr| {
@@ -259,7 +347,7 @@ fn parts_take_another_footprint() {
         }
     }
     assert_eq!(seen, ids.len());
-    assert!(doc.apply(&Edit::ChangeFootprint { ids, lib_id: lib.into() }).unwrap_err().starts_with("Already"));
+    assert!(doc.apply(&Edit::RenewFootprints { ids, to: Some(lib.into()), how: Taking::usual(true) }).unwrap_err().starts_with("Already"));
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
     doc.redo().unwrap();

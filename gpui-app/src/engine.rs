@@ -438,7 +438,7 @@ trait Session {
         replacements: &[Value],
     ) -> Result<(), String>;
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
-    fn plan_footprints(&mut self, ids: &[u64]) -> Result<FootprintPlan, String>;
+    fn footprint_shelf(&mut self, ids: &[u64], to: Option<&str>) -> Result<Shelf, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
@@ -1248,7 +1248,7 @@ pub mod agents;
 mod annotate;
 pub mod steps;
 mod blood;
-pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
+pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};

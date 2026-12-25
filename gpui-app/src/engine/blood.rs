@@ -139,7 +139,7 @@ pub(crate) mod text_vars;
 mod old_footprint;
 #[path = "change_footprint.rs"]
 mod change_footprint;
-pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
+pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges, Placed, Shelf, Taking};
 #[path = "update_pcb.rs"]
 mod update_pcb;
 #[path = "back_annotate.rs"]
@@ -1737,8 +1737,8 @@ impl Session for Doc {
     fn plan_update(&mut self, parts: &sexpr::Sexpr, sheets: update_pcb::Sheets, options: UpdateOptions) -> R<BoardUpdate> {
         self.plan_board_update(parts, sheets, options)
     }
-    fn plan_footprints(&mut self, ids: &[u64]) -> R<FootprintPlan> {
-        Doc::plan_footprints(self, ids)
+    fn footprint_shelf(&mut self, ids: &[u64], to: Option<&str>) -> R<Shelf> {
+        self.shelf(ids, to)
     }
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> R<Vec<u64>> {
         if update.revision != self.rev {
@@ -2048,11 +2048,8 @@ impl Session for Doc {
         if let Edit::Paste { text, from, to, numbers } = edit {
             return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
         }
-        if let Edit::ChangeFootprint { ids, lib_id } = edit {
-            return self.change_footprints(actor, ids, lib_id);
-        }
-        if let Edit::UpdateFootprints { ids } = edit {
-            return self.update_footprints(actor, ids);
+        if let Edit::RenewFootprints { ids, to, how } = edit {
+            return self.renew_footprints(actor, ids, to.as_deref(), how);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;

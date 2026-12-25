@@ -282,10 +282,9 @@ pub enum Edit {
     DropPins { id: u64, names: Vec<String> },
     /// Pins for these labels and shapes, lined up on a sheet's sides.
     SheetPins { id: u64, labels: Vec<(String, String)> },
-    /// Another footprint for these parts, on the nets their pads have.
-    ChangeFootprint { ids: Vec<u64>, lib_id: String },
-    /// Pads, drawing and models of these parts, or of all, as in their libraries now.
-    UpdateFootprints { ids: Vec<u64> },
+    /// Pads, drawing and what else is taken of these parts, or of all, as in their libraries now. `to`: as in
+    /// this other footprint, on the nets their pads have.
+    RenewFootprints { ids: Vec<u64>, to: Option<String>, how: crate::engine::Taking },
     PlaceFootprint { lib_id: String, at: XY, angle: f64 },
     Wire { points: Vec<XY>, bus: bool },
     Junction { at: XY },
