@@ -63,7 +63,17 @@ pub fn hint(b: pcbnew.board.Board, v: Violation) -> str {
     }
 }
 
-priv struct Sent { key: str, rev: str, bad: bool, excluded: bool, text: str }
+priv struct Sent {
+    key: str
+    rev: str
+    bad: bool
+    excluded: bool
+    text: str
+    /// The key without the number that tells equal ones apart.
+    base: u64 = 0
+    /// What the row says, for the check after the next edit.
+    said: Option<Violation> = .None
+}
 
 /// FNV-1a, enough to notice that a row changed.
 priv fn digest(s: str) -> str {
@@ -72,7 +82,8 @@ priv fn digest(s: str) -> str {
     "$h"
 }
 
-priv fn row(b: pcbnew.board.Board, s: State, v: Violation, key: str) -> Sent {
+/// All of a row but its key.
+priv fn told(b: pcbnew.board.Board, s: State, v: Violation) -> str {
     let o = "\"code\":${std.json.encode(v.kind)},\"severity\":${std.json.encode(v.severity)}"
     if v.excluded { o.push(",\"excluded\":true") }
     let message = words(b, s, v)
@@ -87,28 +98,116 @@ priv fn row(b: pcbnew.board.Board, s: State, v: Violation, key: str) -> Sent {
     o.push(",\"actual_nm\":${if v.actual < 0 { "null" } else { "${v.actual}" }},\"required_nm\":${if v.limit < 0 { "null" } else { "${v.limit}" }}")
     let h = hint(b, v)
     o.push(",\"fix_hint\":${if h.is_empty() { "null" } else { std.json.encode(h) }}")
-    let rev = digest(o)
-    Sent { key: key.clone(), rev: rev.clone(), bad: v.severity == "error", excluded: v.excluded, text: "{\"key\":${std.json.encode(key)},\"rev\":\"$rev\",$o}" }
+    o
+}
+
+priv struct Line { base: str, body: str, v: Violation }
+
+priv fn line_of(b: pcbnew.board.Board, s: State, move v: Violation) -> Line {
+    let ids: Vec<str> = []
+    for i in v.items { ids.push(b.items[i].uuid.clone()) }
+    ids.sort()
+    let key = v.kind.clone()
+    if !v.description.is_empty() { key.push(" ${digest(v.description)}") }
+    if v.layer < 64 { key.push(" ${pcbnew.board.layer_name(v.layer)}") }
+    for x in ids { key.push(" $x") }
+    let body = told(b, s, v)
+    Line { base: move key, body: move body, v: move v }
+}
+
+/// Violations that share a type, layer and items are told apart by number, in the order of what they say.
+priv fn numbered_rows(move lines: Vec<Line>) -> Vec<Sent> {
+    lines.sort_by { x, y => match x.base.cmp(y.base) { .Equal => x.body.cmp(y.body), other => other } }
+    let out: Vec<Sent> = Vec.with_capacity(lines.len())
+    let n: u64 = 0
+    let ordered = true
+    for l in move lines {
+        let Line { base, body, v } = move l
+        let k = out.len()
+        n = if k > 0 && out[k - 1].base == base.len() && out[k - 1].key[0..base.len()] == base { n + 1 } else { 1 }
+        let size = base.len()
+        let key = if n == 1 { move base } else { "$base #$n" }
+        if k > 0 && key < out[k - 1].key { ordered = false }
+        let rev = digest(body)
+        let text = "{\"key\":${std.json.encode(key)},\"rev\":\"$rev\",$body}"
+        out.push(Sent { key: move key, rev: move rev, bad: v.severity == "error", excluded: v.excluded, text: move text, base: size, said: .Some(move v) })
+    }
+    if !ordered { out.sort_by { x, y => x.key.cmp(y.key) } }
+    out
 }
 
 /// Rows with keys of their own, sorted by key so that equal boards give equal replies.
-priv fn rows(b: pcbnew.board.Board, s: State, r: Report) -> Vec<Sent> {
-    let out: Vec<Sent> = []
-    let seen: Map<str, u64> = Map.new()
-    for v in r.found {
-        let ids: Vec<str> = []
-        for i in v.items { ids.push(b.items[i].uuid.clone()) }
-        ids.sort()
-        let key = v.kind.clone()
-        if !v.description.is_empty() { key.push(" ${digest(v.description)}") }
-        if v.layer < 64 { key.push(" ${pcbnew.board.layer_name(v.layer)}") }
-        for x in ids { key.push(" $x") }
-        let n = (if seen.get_view(key) is .Some(k) { k.to_owned() } else { 0 }) + 1
-        seen.insert(key.clone(), n)
-        // Violations that share a type, layer and items are told apart by number.
-        out.push(row(b, s, v, if n == 1 { key } else { "$key #$n" }))
+priv fn rows(b: pcbnew.board.Board, s: State, move found: Vec<Violation>) -> Vec<Sent> {
+    let lines: Vec<Line> = Vec.with_capacity(found.len())
+    for v in move found { lines.push(line_of(b, s, move v)) }
+    numbered_rows(move lines)
+}
+
+priv fn place_of(all: [Sent], key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if all[m].key < key { lo = m + 1 } else { hi = m }
     }
-    out.sort_by { x, y => x.key.cmp(y.key) }
+    lo
+}
+
+/// Gives the items of a row their new numbers. False when one is gone.
+priv fn carried(mut r: Sent, to: [u64]) -> bool {
+    let .Some(v) = r.said.take() else { return false }
+    let whole = true
+    for k in 0..v.items.len() {
+        v.items[k] = to[v.items[k]]
+        if v.items[k] == NONE { whole = false }
+    }
+    if v.track_query != NONE { v.track_query = to[v.track_query] }
+    r.said = .Some(move v)
+    whole
+}
+
+/// The rows after an edit: those it cannot have touched, and new ones for what the check of it found. `to` gives the
+/// new numbers of the items when they have moved, `NONE` for one that is gone.
+priv fn merged(b: pcbnew.board.Board, s: State, run: Run, move old: Vec<Sent>, move found: Vec<Violation>, to: [u64]) -> Vec<Sent> {
+    let drop: Vec<bool> = Vec.with_capacity(old.len())
+    let bases: Map<str, bool> = Map.new()
+    for i in 0..old.len() {
+        let out = !to.is_empty() && !carried(mut old[i], to)
+        if !out { out = if old[i].said is .Some(v) { stale(run, s, b, v) } else { true } }
+        if out { bases.insert(old[i].key[0..old[i].base].clone(), true) }
+        drop.push(out)
+    }
+    let lines: Vec<Line> = Vec.with_capacity(found.len())
+    for v in move found {
+        let l = line_of(b, s, move v)
+        bases.insert(l.base.clone(), true)
+        lines.push(move l)
+    }
+    // Rows that share their key with one that came or went get their numbers anew.
+    for base in bases.keys() {
+        let n: u64 = 1
+        loop {
+            let key = if n == 1 { base.clone() } else { "$base #$n" }
+            let i = place_of(old, key)
+            if i == old.len() || old[i].key != key { break }
+            if !drop[i] {
+                drop[i] = true
+                if old[i].said is .Some(v) { lines.push(line_of(b, s, v.clone())) }
+            }
+            n += 1
+        }
+    }
+    let fresh = numbered_rows(move lines)
+    let out: Vec<Sent> = Vec.with_capacity(old.len() + fresh.len())
+    fresh.reverse()
+    let i: u64 = 0
+    for r in move old {
+        i += 1
+        if drop[i - 1] { continue }
+        while !fresh.is_empty() && fresh[fresh.len() - 1].key < r.key { if (try fresh.pop()).ok() is .Some(f) { out.push(move f) } }
+        out.push(move r)
+    }
+    while (try fresh.pop()).ok() is .Some(f) { out.push(move f) }
     out
 }
 
@@ -123,14 +222,17 @@ priv fn number(v: std.json.Value, name: str) -> i64 {
 // data in the snapshot. Exact input comparison avoids hash collisions.
 priv struct PreparedDrc {
     path: str
-    text: str
     project: str
     legacy: str
     rules: str
     /// The rigid-flex build, when the rules ask for regions.
     build: str
     sheet: Option<str>
+    /// It holds the text it was read from.
     board: pcbnew.board.Board
+    index: pcbnew.board.Index
+    /// The geometry it was read with, ahead of what the preparation added.
+    base: pcbnew.board.Extent
     state: State
     reports: Vec<ScopeRows>
 }
@@ -148,6 +250,9 @@ pub struct DrcCache {
     pub preparations: u64 = 0
     pub state_hits: u64 = 0
     pub report_hits: u64 = 0
+    /// Edits of tracks that were taken from the text alone, and those of them that moved one in place.
+    pub patches: u64 = 0
+    pub slides: u64 = 0
 }
 
 pub fn DrcCache.new() -> DrcCache { DrcCache {} }
@@ -274,13 +379,14 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let variant = field(v,"variant") ?? ""
     if !cache.entries.is_empty() {
         let prior = cache.entries[0]
-        if prior.path == path && prior.board.variant.lower() == variant.lower() && prior.text == text && prior.project == project && prior.legacy == legacy && prior.rules == rules && prior.build == build &&
+        if prior.path == path && prior.board.variant.lower() == variant.lower() && prior.project == project && prior.legacy == legacy && prior.rules == rules && prior.build == build &&
             prior.sheet == drawing_sheet_source(prior.board, path) {
-            return reuse_scope(mut cache, name, v, area)
+            if prior.board.source == text { return reuse_scope(mut cache, name, v, area) }
+            if follow_edit(mut cache, area, text) { return reply(name, v, mut cache.entries[0], cache.entries[0].reports.len() - 1) }
         }
     }
     // Keep the preceding good snapshot intact if a partial edit fails to parse.
-    let b = pcbnew.board.parse_variant(text,variant) catch {
+    let (b, index) = pcbnew.board.parse_indexed(text,variant) catch {
         pcbnew.board.Bad { why } => return .Some("{\"ok\":false,\"error\":${std.json.encode(why)},\"file\":${std.json.encode(path)}}")
     }
     if !project.is_empty() {
@@ -290,17 +396,119 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     } else if !legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, legacy) }
     let sheet = load_drawing_sheet(mut b, text, path)
     if !build.is_empty() { load_structure(mut b, build) }
+    let base = pcbnew.board.extent(b)
     let s = if !cache.entries.is_empty() && cache.entries[0].path == path && cache.entries[0].board.variant == b.variant {
         prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
     } else { prepare(mut b, project, rules) }
     let report = scoped_check(s, b, area)
     let _ = keep_cuts(mut s, mut report)
-    let core = rows(b, s, report)
+    let Report { found, skipped, .. } = move report
+    let core = rows(b, s, move found)
     cache.entries.clear()
-    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, legacy: move legacy, rules: move rules, build: move build,
-        sheet: move sheet, board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
+    cache.entries.push(PreparedDrc { path: move path, project: move project, legacy: move legacy, rules: move rules, build: move build,
+        sheet: move sheet, board: move b, index: move index, base, state: move s, reports: [ScopeRows { area, core: move core, skipped: move skipped }] })
     cache.preparations += 1
     reply(name, v, mut cache.entries[0], 0)
+}
+
+/// Brings the open document to `text` when all that changed is tracks, arcs and vias: nothing else is read again, and
+/// of the full report only what the edit can have changed. The report asked for is the last one then. False leaves
+/// the document as it was.
+priv fn follow_edit(mut cache: DrcCache, area: Option<pcbnew.geom.Box2>, text: str) -> bool needs { std.tasks.Tasks } {
+    let prior = (try cache.entries.pop()).ok() ?? return false
+    let .Some(e) = pcbnew.board.route_edit(prior.board, prior.index, text) else {
+        cache.entries.push(move prior)
+        return false
+    }
+    let to: Vec<u64> = []
+    let slide = pcbnew.board.slid(prior.board, prior.index, e)
+    let change: Option<Change> = .None
+    if slide is .Some(move_by) {
+        prior.state.reassigned.clear()
+        change = translate_route_parallel(mut prior.state, mut prior.board, move_by.0, move_by.1)
+    }
+    if change.is_some() {
+        let i = e.changed[0].0
+        if prior.board.items[i].kind == .Track { prior.board.items[i].mid = pcbnew.geom.mid(prior.board.items[i].at, prior.board.items[i].end) }
+        pcbnew.board.follow_text(mut prior.board, mut prior.index, e, text)
+        cache.slides += 1
+    } else {
+        let seen = pcbnew.geom.box_empty()
+        let nets: Vec<str> = []
+        let items: Vec<u64> = e.added.clone()
+        let old: Vec<u64> = e.gone.clone()
+        for c in e.changed {
+            old.push(c.0)
+            items.push(c.1)
+        }
+        items.sort()
+        for i in old {
+            seen = pcbnew.geom.box_union(seen, prior.board.items[i].bb)
+            nets.push(prior.board.nets[prior.board.items[i].net].name.clone())
+            if prior.state.authored.get_view(i) is .Some(net) { nets.push(prior.board.nets[net.to_owned()].name.clone()) }
+        }
+        if !e.gone.is_empty() || !e.added.is_empty() { to = new_numbers(prior.board.items.len(), e.gone, e.added) }
+        let b = prior.board.clone()
+        pcbnew.board.cut_back(mut b, prior.base)
+        b.ruled_masks.clear()
+        for i in prior.state.authored.keys() { if prior.state.authored.get_view(i) is .Some(net) { b.items[i].net = net.to_owned() } }
+        let index = prior.index.clone()
+        if !pcbnew.board.patch_routes(mut b, mut index, move e, text) {
+            cache.entries.push(move prior)
+            return false
+        }
+        prior.base = pcbnew.board.extent(b)
+        prior.index = move index
+        for i in items { seen = pcbnew.geom.box_union(seen, b.items[i].bb) }
+        let s = prepare_reusing(mut b, prior.project, prior.rules, prior.state, prior.board)
+        prior.board = move b
+        prior.state = move s
+        change = .Some(Change { items: move items, area: seen, prior_nets: .Some(move nets), translation_only: slide.is_some() })
+        cache.patches += 1
+    }
+    let reports: Vec<ScopeRows> = []
+    let past: Vec<ScopeRows> = []
+    std.mem.swap(mut past, mut prior.reports)
+    for r in move past {
+        if r.area.is_some() { continue }
+        let (report, run) = checked_scope(prior.state, prior.board, change.clone(), false)
+        let _ = keep_cuts(mut prior.state, mut report)
+        let Report { found, skipped, .. } = move report
+        let ScopeRows { core, .. } = move r
+        reports.push(ScopeRows { area: .None, core: merged(prior.board, prior.state, run, move core, move found, to), skipped: move skipped })
+    }
+    if area.is_some() || reports.is_empty() {
+        let report = scoped_check(prior.state, prior.board, area)
+        let _ = keep_cuts(mut prior.state, mut report)
+        let Report { found, skipped, .. } = move report
+        reports.push(ScopeRows { area, core: rows(prior.board, prior.state, move found), skipped: move skipped })
+    }
+    prior.reports = move reports
+    cache.entries.push(move prior)
+    cache.preparations += 1
+    true
+}
+
+/// The new number of every item, `NONE` for one that is gone.
+priv fn new_numbers(n: u64, gone: [u64], added: [u64]) -> Vec<u64> {
+    let to: Vec<u64> = Vec.with_capacity(n)
+    let next: u64 = 0
+    let g: u64 = 0
+    let a: u64 = 0
+    for i in 0..n {
+        while a < added.len() && added[a] == next {
+            a += 1
+            next += 1
+        }
+        if g < gone.len() && gone[g] == i {
+            g += 1
+            to.push(NONE)
+            continue
+        }
+        to.push(next)
+        next += 1
+    }
+    to
 }
 
 /// Query a specific successful preparation of this open document. The owner
@@ -333,9 +541,10 @@ priv fn reuse_scope(mut cache: DrcCache, name: str, v: std.json.Value, area: Opt
         if area.is_some() && prior.reports[i].area.is_some() { slot = i }
     }
     let report = scoped_check(prior.state, prior.board, area)
-    let result = ScopeRows { area, core: rows(prior.board, prior.state, report), skipped: report.skipped.clone() }
     let added = slot == prior.reports.len()
     let _ = keep_cuts(mut cache.entries[0].state, mut report)
+    let Report { found, skipped, .. } = move report
+    let result = ScopeRows { area, core: rows(cache.entries[0].board, cache.entries[0].state, move found), skipped: move skipped }
     if added {
         cache.entries[0].reports.push(move result)
     } else {
@@ -350,7 +559,7 @@ priv fn reply(name: str, v: std.json.Value, mut entry: PreparedDrc, slot: u64) -
     let b = entry.board
     let s = entry.state
     let path: view str = entry.path
-    let text: view str = entry.text
+    let text: view str = b.source
     let report = Report { found: [], skipped: scope.skipped.clone() }
     let structure: Option<std.json.Value> = .None
     if v.get_view("board_structure") is .Some(data) { structure = .Some(data.to_owned()) }
@@ -386,7 +595,7 @@ priv fn reply(name: str, v: std.json.Value, mut entry: PreparedDrc, slot: u64) -
     // Library and rigid-flex providers have distinct violation codes.
     // Materialize a combined list only when they append findings.
     let all = scope.core.clone()
-    for r in rows(b, s, report) { all.push(r.clone()) }
+    for r in rows(b, s, report.found.clone()) { all.push(r.clone()) }
     all.sort_by { x, y => x.key.cmp(y.key) }
     encode_drc(name, v, all, report.skipped)
 }

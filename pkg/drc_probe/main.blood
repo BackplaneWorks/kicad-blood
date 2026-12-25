@@ -69,6 +69,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
+        if args.len() == 4 && args[1] == "edit-fuzz" { return drc_probe.dirty.edit_fuzz(args[0], args[2], args[3]) }
         if args.len() == 3 && args[1] == "edits" { return drc_probe.dirty.edits(args[0], args[2]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         let selected = args.len() == 3 && args[1] == "--variant"
@@ -560,6 +561,132 @@ pub fn edits(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks 
     out.push_str("#edits match $same\n")
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     if same { 0 } else { 1 }
+}
+
+priv fn draw(mut seed: u64, n: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % n
+}
+
+priv struct Route { start: u64, end: u64, first: u64, after: u64 }
+
+/// Where the value of the child `name` of a list is, as places in the text.
+priv fn value_of(text: str, nodes: [kicad_sexpr.Node], r: Route, name: str, k: u64) -> Option<(u64, u64)> {
+    let j = r.first + 2
+    while j < r.after {
+        let n = nodes[j]
+        if n.list && text[nodes[j + 1].start..nodes[j + 1].end] == name && j + 2 + k < n.after { return .Some((nodes[j + 2 + k].start, nodes[j + 2 + k].end)) }
+        j = n.after
+    }
+    .None
+}
+
+priv fn put_text(text: str, at: (u64, u64), new: str) -> str { "${text[0..at.0]}$new${text[at.1..text.len()]}" }
+
+priv fn shifted(text: str, at: (u64, u64), by: i64) -> str {
+    let v = pcbnew.board.nm(text[at.0..at.1]) + by
+    put_text(text, at, std.text.fmt_f64_fixed_ties_even(v.to_f64() / 1.0e6, 6))
+}
+
+/// PROBE BOARD edit-fuzz COUNT SEED makes COUNT random edits of tracks and vias, one after another, and compares every
+/// answer from the open document with a fresh check.
+pub fn edit_fuzz(path: str, count: str, from: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cache = pcbnew.drc.DrcCache.new()
+    let op = "StreamIncrementalDrc"
+    let text = std.sys.Fs.read_text(path) ?? return 4
+    let options = std.json.Value.parse("{\"path\":${std.json.encode(path)}}") catch { std.json.Bad { .. } => { return 4 } }
+    let _ = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+    let seed = std.num.parse_u64(from) ?? 1
+    let out = std.bytes.Bytes.new()
+    let bad: u64 = 0
+    let kinds = ["slide", "stretch", "width", "delete", "insert", "net", "layer", "slides", "rename"]
+    for step in 0..std.num.parse_u64(count) ?? 10 {
+        let kind = draw(mut seed, kinds.len())
+        let what = kinds[kind].clone()
+        for _ in 0..if what == "slides" { 3u64 } else { 1u64 } {
+            let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => { return 4 } }
+            let routes: Vec<Route> = []
+            let j: u64 = 2
+            while j < nodes[0].after {
+                let n = nodes[j]
+                if n.list {
+                    let h: view str = text[nodes[j + 1].start..nodes[j + 1].end]
+                    if h == "segment" || h == "via" || h == "arc" { routes.push(Route { start: n.start, end: n.end, first: j, after: n.after }) }
+                }
+                j = n.after
+            }
+            if routes.is_empty() { return 0 }
+            let pick = draw(mut seed, routes.len())
+            let r = routes[pick]
+            let dx = (draw(mut seed, 41).to_i64() - 20) * 25000
+            let dy = (draw(mut seed, 41).to_i64() - 20) * 25000
+            if what == "slide" || what == "slides" {
+                for name in ["end", "mid", "start", "at"] {
+                    if value_of(text, nodes, r, name, 1) is .Some(at) { text = shifted(text, at, dy) }
+                    if value_of(text, nodes, r, name, 0) is .Some(at) { text = shifted(text, at, dx) }
+                }
+                // From the back, so that the places ahead still hold.
+            } else if what == "stretch" {
+                if value_of(text, nodes, r, "end", 0) is .Some(at) { text = shifted(text, at, dx) }
+            } else if what == "width" {
+                if value_of(text, nodes, r, "width", 0) is .Some(at) { text = shifted(text, at, 50000) }
+                else if value_of(text, nodes, r, "size", 0) is .Some(at) { text = shifted(text, at, 50000) }
+            } else if what == "delete" {
+                text = put_text(text, (r.start, r.end), "")
+            } else if what == "insert" {
+                let copy = text[r.start..r.end].clone()
+                if value_of(text, nodes, r, "uuid", 0) is .Some(at) {
+                    let id = "\"00000000-0000-4000-8000-${100000000000 + step}\""
+                    copy = "${text[r.start..at.0]}$id${text[at.1..r.end]}"
+                    if value_of(text, nodes, r, "start", 0) is .Some(x) { copy = "${copy[0..x.0 - r.start]}${std.text.fmt_f64_fixed_ties_even((pcbnew.board.nm(text[x.0..x.1]) + dx).to_f64() / 1.0e6, 6)}${copy[x.1 - r.start..copy.len()]}" }
+                }
+                let other = routes[draw(mut seed, routes.len())]
+                text = "${text[0..other.start]}$copy\n\t${text[other.start..text.len()]}"
+            } else if what == "net" {
+                let other = routes[draw(mut seed, routes.len())]
+                if value_of(text, nodes, r, "net", 0) is .Some(at) {
+                    if value_of(text, nodes, other, "net", 0) is .Some(new) { text = put_text(text, at, text[new.0..new.1].clone()) }
+                }
+            } else if what == "layer" {
+                if value_of(text, nodes, r, "layer", 0) is .Some(at) { text = put_text(text, at, if text[at.0..at.1] == "\"F.Cu\"" { "\"B.Cu\"" } else { "\"F.Cu\"" }) }
+            } else if value_of(text, nodes, r, "uuid", 0) is .Some(at) {
+                text = put_text(text, at, "\"00000000-0000-4000-9000-${100000000000 + step}\"")
+            }
+        }
+        let slides = cache.slides
+        let patches = cache.patches
+        let start = std.sys.Clock.now()
+        let got = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+        let took = std.sys.Clock.now() - start
+        let way = if cache.slides > slides { "in place" } else if cache.patches > patches { "patched" } else { "read again" }
+        let clean = pcbnew.drc.DrcCache.new()
+        let want = pcbnew.drc.dispatch_live(mut clean, op, options, text)
+        let same = got == want
+        if !same { bad += 1 }
+        out.push_str("#fuzz $step $what $way ns $took same $same\n")
+        if !same {
+            let a = std.json.Value.parse(got ?? "") catch { std.json.Bad { .. } => { return 4 } }
+            let z = std.json.Value.parse(want ?? "") catch { std.json.Bad { .. } => { return 4 } }
+            differ(mut out, "+", a, z)
+            differ(mut out, "-", z, a)
+        }
+    }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// Rows of `a` that `b` does not have.
+priv fn differ(mut out: std.bytes.Bytes, sign: str, a: std.json.Value, b: std.json.Value) {
+    let there: Map<str, bool> = Map.new()
+    if b.get_view("changed") is .Some(rows) { for i in 0..rows.len() { if rows.at_view(i) is .Some(r) { there.insert(r.encode(), true) } } }
+    if a.get_view("changed") is .Some(rows) {
+        for i in 0..rows.len() {
+            if rows.at_view(i) is .Some(r) {
+                let t = r.encode()
+                if !there.contains(t) { out.push_str("$sign $t\n") }
+            }
+        }
+    }
 }
 
 pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
