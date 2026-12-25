@@ -2,6 +2,7 @@
 //! documents, tabs and a view of its own, and views of other kinds of files.
 use super::assembly_view::{AssemblyEvent, AssemblyView};
 use super::multiboard::MbAssemblyEditor;
+use super::multiboard_view::{MultiBoardEvent, MultiBoardView};
 use super::pane::KicadBloodPane;
 use crate::theme::Theme;
 use crate::ui::icons::{self, Icon};
@@ -48,15 +49,56 @@ impl Guest for Entity<AssemblyView> {
         self.update(cx, |v, cx| v.hide(cx));
     }
 }
+impl Guest for Entity<MultiBoardView> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, cx: &App) -> PathBuf {
+        self.read(cx).path().to_owned()
+    }
+    fn unsaved(&self, cx: &App) -> bool {
+        self.read(cx).is_unsaved()
+    }
+    fn save(&self, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |v, cx| v.save(cx))
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    fn hide(&self, _: &mut App) {}
+}
 
 /// Whether a file is shown by a guest and not by an editor of ours.
 pub fn for_guest(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "kicad_mbasm")
+    path.extension().is_some_and(|e| e == "kicad_mbasm" || e == "kicad_mbsch")
 }
 /// `None` for a file that no guest shows.
 pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>) -> Option<Result<Rc<dyn Guest>, String>> {
     if !for_guest(path) {
         return None;
+    }
+    if path.extension().is_some_and(|e| e == "kicad_mbsch") {
+        let view = match MultiBoardView::open(path, cx) {
+            Ok(view) => view,
+            Err(e) => return Some(Err(e)),
+        };
+        view.update(cx, |v, cx| {
+            v.set_theme(theme, cx);
+            v.set_unsaved(Rc::new(|_| crate::engine::unsaved_files()));
+        });
+        let id = view.entity_id();
+        cx.subscribe(&view, move |this, _, event: &MultiBoardEvent, cx| match event {
+            MultiBoardEvent::Open { path, beside } => this.open_from(id, path.clone(), *beside, cx),
+            MultiBoardEvent::Changed => cx.notify(),
+        })
+        .detach();
+        return Some(Ok(Rc::new(view)));
     }
     let editor = match MbAssemblyEditor::open(path.to_owned()) {
         Ok(editor) => editor,
@@ -183,6 +225,14 @@ impl Group {
     }
     /// Puts a pane beside or below another, or at the far side of all.
     pub fn put(&self, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
+        // Two guests on one file would not see each other's changes.
+        if let Leaf::Guest(new) = &new {
+            let path = new.path(cx);
+            if let Some(old) = self.guests().iter().find(|g| g.path(cx) == path) {
+                self.active.set(old.id());
+                return cx.notify(self.main.entity_id());
+            }
+        }
         if let Leaf::Editor(pane) = &new {
             self.editors.borrow_mut().push(pane.downgrade());
         }

@@ -382,7 +382,7 @@ impl MultiBoardView {
         let head = |text: String| div().flex_none().text_size(px(13.)).font_weight(FontWeight::BOLD).child(text);
         let side = div()
             .id("mb-side")
-            .w(px(330.))
+            .w(gpui::relative(0.3)).min_w(px(230.)).max_w(px(330.))
             .flex_none()
             .h_full()
             .p_3()
@@ -416,7 +416,7 @@ impl MultiBoardView {
                     .child(self.line("Project", said(m.project.clone())))
                     .child(self.line("Board", said(m.pcb.clone())))
                     .child(self.line("Size", said(format!("{} × {} × {} mm", trim(m.board[0]), trim(m.board[1]), trim(m.board[2])))))
-                    .child(div().flex().flex_none().gap_2()
+                    .child(div().flex().flex_none().flex_wrap().gap_2()
                         .child(open("mb-open-sch", Icon::Schematic, "Open schematic", m.schematic.clone(), "schematic", cx))
                         .child(open("mb-open-pcb", Icon::Pcb, "Open board", m.pcb.clone(), "board", cx)))
                     .child(div().flex_none().text_color(t.dim()).child(format!("{} connectors", m.entries.len())))
