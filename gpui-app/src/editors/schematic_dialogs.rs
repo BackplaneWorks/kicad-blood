@@ -5,13 +5,14 @@
 //! - SPICE Simulation Runner & GPUI Waveform Viewer (`ngspice -b` integration)
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ContentMask, MouseButton, PathBuilder, Pixels, SharedString, Window, canvas, div,
-    point, prelude::*, px, rgb, rgba,
+    App, Bounds, ContentMask, MouseButton, PathBuilder, Pixels, ScrollDelta, ScrollWheelEvent,
+    SharedString, Window, canvas, div, point, prelude::*, px, rgb, rgba,
 };
 
 use super::schematic_hierarchy::HierarchyTree;
@@ -777,6 +778,11 @@ struct SpicePlotUi {
     tuner_overrides: Vec<(String, f64)>,
     custom_probes: Vec<String>,
     plot_x_range: Option<(f64, f64)>,
+    /// Normalized display-X zoom window `[0.0, 1.0]` (linear for TRAN/DC, log10 for AC Bode).
+    view_x0: f64,
+    view_x1: f64,
+    /// Last CSV export status `(is_ok, message)`.
+    export_notice: Option<(bool, String)>,
 }
 
 impl Default for SpicePlotUi {
@@ -792,6 +798,9 @@ impl Default for SpicePlotUi {
             tuner_overrides: Vec::new(),
             custom_probes: Vec::new(),
             plot_x_range: None,
+            view_x0: 0.0,
+            view_x1: 1.0,
+            export_notice: None,
         }
     }
 }
@@ -2123,29 +2132,236 @@ pub struct CursorReadout {
     pub signals: Vec<CursorSignalReadout>,
 }
 
+/// Zoom a normalized display-X window `[x0, x1]` around `anchor_frac ∈ [0, 1]` by `factor`
+/// (`factor < 1.0` zooms in, `factor > 1.0` zooms out), keeping the anchored point fixed.
+pub fn zoom_x_window(x0: f64, x1: f64, anchor_frac: f64, factor: f64) -> (f64, f64) {
+    const MIN_SPAN: f64 = 1e-4;
+    let cur0 = x0.clamp(0.0, 1.0 - MIN_SPAN);
+    let cur1 = x1.clamp(cur0 + MIN_SPAN, 1.0);
+    let cur_span = (cur1 - cur0).max(MIN_SPAN);
+    let a = anchor_frac.clamp(0.0, 1.0);
+    let anchor_u = cur0 + a * cur_span;
+    let new_span = (cur_span * factor).clamp(MIN_SPAN, 1.0);
+    let new0 = (anchor_u - a * new_span).clamp(0.0, 1.0 - new_span);
+    (new0, (new0 + new_span).min(1.0))
+}
+
+/// Compute the visible `(min_x, max_x, is_bode)` range for the normalized X zoom window `[view_x0, view_x1]`.
+pub fn visible_x_bounds(
+    waveforms: &[SpiceWaveform],
+    view_x0: f64,
+    view_x1: f64,
+) -> Option<(f64, f64, bool)> {
+    let mut full_min = f64::INFINITY;
+    let mut full_max = f64::NEG_INFINITY;
+    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
+        for &xv in &wf.x {
+            full_min = full_min.min(xv);
+            full_max = full_max.max(xv);
+        }
+    }
+    if !full_min.is_finite() || !full_max.is_finite() {
+        return None;
+    }
+    let bode = is_bode_plot(waveforms);
+    let v0 = view_x0.clamp(0.0, 1.0);
+    let v1 = view_x1.clamp(v0, 1.0);
+    if v0 <= 1e-9 && v1 >= 1.0 - 1e-9 {
+        return Some((full_min, full_max, bode));
+    }
+    if bode && full_min > 0.0 && full_max > full_min {
+        let lmin = full_min.log10();
+        let lspan = full_max.log10() - lmin;
+        return Some((
+            10.0_f64.powf(lmin + v0 * lspan),
+            10.0_f64.powf(lmin + v1 * lspan),
+            true,
+        ));
+    }
+    let span = full_max - full_min;
+    Some((full_min + v0 * span, full_min + v1 * span, bode))
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Format visible SPICE waveforms (or `.op` node operating points) as RFC 4180 CSV.
+pub fn format_spice_csv(result: &SpiceRunResult) -> Result<String, String> {
+    let visible: Vec<&SpiceWaveform> = result
+        .waveforms
+        .iter()
+        .filter(|w| w.visible && !w.x.is_empty())
+        .collect();
+    if !visible.is_empty() {
+        let bode = is_bode_plot(&result.waveforms);
+        let x_label = visible
+            .iter()
+            .find(|w| !w.x_label.is_empty())
+            .map(|w| w.x_label.as_str())
+            .unwrap_or("x");
+
+        // Use exact X grid when all visible waveforms share the same X points; otherwise merge.
+        let shared_grid = visible.iter().all(|w| w.x == visible[0].x);
+        let grid: Vec<f64> = if shared_grid {
+            visible[0].x.clone()
+        } else {
+            let mut all_x: Vec<f64> = visible
+                .iter()
+                .flat_map(|w| w.x.iter().copied())
+                .filter(|x| x.is_finite())
+                .collect();
+            all_x.sort_by(|a, b| a.total_cmp(b));
+            let mut dedup: Vec<f64> = Vec::with_capacity(all_x.len());
+            for x in all_x {
+                if dedup
+                    .last()
+                    .is_none_or(|&prev| (x - prev).abs() > 1e-15 * prev.abs().max(1.0))
+                {
+                    dedup.push(x);
+                }
+            }
+            dedup
+        };
+
+        let mut out = String::new();
+        out.push_str(&csv_escape(x_label));
+        for wf in &visible {
+            if bode && wf.is_complex() {
+                out.push(',');
+                out.push_str(&csv_escape(&format!("{}_mag_db", wf.name)));
+                out.push(',');
+                out.push_str(&csv_escape(&format!("{}_phase_deg", wf.name)));
+            } else {
+                out.push(',');
+                out.push_str(&csv_escape(&wf.name));
+            }
+        }
+        out.push('\n');
+
+        for (row_idx, &xv) in grid.iter().enumerate() {
+            out.push_str(&format!("{xv:.12e}"));
+            for wf in &visible {
+                if bode && wf.is_complex() {
+                    let db = if shared_grid {
+                        Some(SpiceWaveform::mag_db(wf.y[row_idx]))
+                    } else {
+                        sample_bode_db_at(&wf.x, &wf.y, xv)
+                    };
+                    let ph = if shared_grid {
+                        wf.phase_deg.get(row_idx).copied()
+                    } else {
+                        sample_bode_phase_at(&wf.x, &wf.phase_deg, xv)
+                    };
+                    out.push(',');
+                    if let Some(v) = db {
+                        out.push_str(&format!("{v:.6}"));
+                    }
+                    out.push(',');
+                    if let Some(p) = ph {
+                        out.push_str(&format!("{p:.4}"));
+                    }
+                } else {
+                    let val = if shared_grid {
+                        wf.y.get(row_idx).copied()
+                    } else {
+                        sample_waveform_at(&wf.x, &wf.y, xv)
+                    };
+                    out.push(',');
+                    if let Some(v) = val {
+                        out.push_str(&format!("{v:.12e}"));
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        return Ok(out);
+    }
+
+    if !result.op_values.is_empty() {
+        let mut out = String::from("node,value\n");
+        for (k, v) in &result.op_values {
+            out.push_str(&csv_escape(k));
+            out.push(',');
+            out.push_str(&format!("{v:.12e}\n"));
+        }
+        return Ok(out);
+    }
+
+    Err("No visible waveforms or operating-point values to export.".into())
+}
+
+/// Write visible SPICE waveforms (or `.op` values) to a non-clobbering CSV file in `dir`.
+pub fn write_spice_csv(
+    dir: &Path,
+    stem: &str,
+    analysis: SpiceAnalysis,
+    result: &SpiceRunResult,
+) -> Result<PathBuf, String> {
+    let csv = format_spice_csv(result)?;
+    let mode = match analysis {
+        SpiceAnalysis::OperatingPoint => "op",
+        SpiceAnalysis::Transient => "tran",
+        SpiceAnalysis::AcSweep => "ac",
+        SpiceAnalysis::DcSweep => "dc",
+    };
+    let clean_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let base_stem = if clean_stem.is_empty() { "spice" } else { clean_stem.as_str() };
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Cannot create export directory {}: {e}", dir.display()))?;
+
+    for idx in 1..=9999u32 {
+        let name = if idx == 1 {
+            format!("{base_stem}_spice_{mode}.csv")
+        } else {
+            format!("{base_stem}_spice_{mode}_{idx}.csv")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(csv.as_bytes())
+                    .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create {}: {e}", path.display())),
+        }
+    }
+    Err("Too many existing SPICE CSV exports in destination folder.".into())
+}
+
 /// Compute `C1`/`C2` cursor coordinates, `ΔX`, `1/|ΔX|`, and interpolated per-signal `Y1`/`Y2`/`ΔY`
-/// (with dB magnitude and phase degrees for AC Bode plots).
+/// (with dB magnitude and phase degrees for AC Bode plots) across the full X range.
 pub fn compute_cursor_readout(
     waveforms: &[SpiceWaveform],
     c1_frac: f64,
     c2_frac: f64,
 ) -> Option<CursorReadout> {
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut x_label = "x".to_string();
-    for wf in waveforms.iter().filter(|w| w.visible && !w.x.is_empty()) {
-        if !wf.x_label.is_empty() {
-            x_label = wf.x_label.clone();
-        }
-        for &xv in &wf.x {
-            min_x = min_x.min(xv);
-            max_x = max_x.max(xv);
-        }
-    }
-    if !min_x.is_finite() || !max_x.is_finite() {
-        return None;
-    }
-    let bode = is_bode_plot(waveforms);
+    compute_cursor_readout_in_view(waveforms, c1_frac, c2_frac, 0.0, 1.0)
+}
+
+/// Compute `C1`/`C2` cursor coordinates and interpolated values over the active zoomed X window.
+pub fn compute_cursor_readout_in_view(
+    waveforms: &[SpiceWaveform],
+    c1_frac: f64,
+    c2_frac: f64,
+    view_x0: f64,
+    view_x1: f64,
+) -> Option<CursorReadout> {
+    let (min_x, max_x, bode) = visible_x_bounds(waveforms, view_x0, view_x1)?;
+    let x_label = waveforms
+        .iter()
+        .filter(|w| w.visible && !w.x.is_empty() && !w.x_label.is_empty())
+        .map(|w| w.x_label.clone())
+        .next()
+        .unwrap_or_else(|| "x".to_string());
     let f1 = c1_frac.clamp(0.0, 1.0);
     let f2 = c2_frac.clamp(0.0, 1.0);
     let (x1, x2) = if bode {
@@ -2202,46 +2418,62 @@ pub fn compute_cursor_readout(
     Some(CursorReadout { x_label, is_bode: bode, x1, x2, dx, inv_dx, signals })
 }
 
-fn waveform_range_summary(waveforms: &[SpiceWaveform], show_phase: bool) -> Option<String> {
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
+fn waveform_range_summary(
+    waveforms: &[SpiceWaveform],
+    show_phase: bool,
+    view_x0: f64,
+    view_x1: f64,
+) -> Option<String> {
+    let (min_x, max_x, bode) = visible_x_bounds(waveforms, view_x0, view_x1)?;
+    let zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut min_ph = f64::INFINITY;
     let mut max_ph = f64::NEG_INFINITY;
     let mut x_label = "x";
-    let bode = is_bode_plot(waveforms);
     for wf in waveforms.iter().filter(|w| w.visible) {
         if !wf.x_label.is_empty() {
             x_label = &wf.x_label;
         }
-        for &xv in &wf.x {
-            min_x = min_x.min(xv);
-            max_x = max_x.max(xv);
-        }
         if bode && wf.is_complex() {
-            for &yv in &wf.y {
-                let db = SpiceWaveform::mag_db(yv);
-                min_y = min_y.min(db);
-                max_y = max_y.max(db);
+            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
+                if !zoomed || (xv >= min_x && xv <= max_x) {
+                    let db = SpiceWaveform::mag_db(yv);
+                    min_y = min_y.min(db);
+                    max_y = max_y.max(db);
+                }
             }
-            for &pv in &wf.phase_deg {
-                min_ph = min_ph.min(pv);
-                max_ph = max_ph.max(pv);
+            for (&xv, &pv) in wf.x.iter().zip(wf.phase_deg.iter()) {
+                if !zoomed || (xv >= min_x && xv <= max_x) {
+                    min_ph = min_ph.min(pv);
+                    max_ph = max_ph.max(pv);
+                }
             }
         } else {
-            for &yv in &wf.y {
-                min_y = min_y.min(yv);
-                max_y = max_y.max(yv);
+            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
+                if !zoomed || (xv >= min_x && xv <= max_x) {
+                    min_y = min_y.min(yv);
+                    max_y = max_y.max(yv);
+                }
             }
         }
     }
-    if !min_x.is_finite() || !min_y.is_finite() {
+    if !min_y.is_finite() {
+        for wf in waveforms.iter().filter(|w| w.visible) {
+            for &yv in &wf.y {
+                let v = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                min_y = min_y.min(v);
+                max_y = max_y.max(v);
+            }
+        }
+    }
+    if !min_y.is_finite() {
         return None;
     }
+    let ztag = if zoomed { " (zoomed)" } else { "" };
     if bode {
         let mut s = format!(
-            "{x_label} (log): [{} Hz .. {} Hz]   Mag: [{:.1} .. {:.1} dB]",
+            "{x_label} (log){ztag}: [{} Hz .. {} Hz]   Mag: [{:.1} .. {:.1} dB]",
             fmt_eng(min_x),
             fmt_eng(max_x),
             min_y,
@@ -2253,7 +2485,7 @@ fn waveform_range_summary(waveforms: &[SpiceWaveform], show_phase: bool) -> Opti
         return Some(s);
     }
     Some(format!(
-        "{x_label}: [{} .. {}]   Y: [{} .. {}]",
+        "{x_label}{ztag}: [{} .. {}]   Y: [{} .. {}]",
         fmt_eng(min_x),
         fmt_eng(max_x),
         fmt_eng(min_y),
@@ -2476,12 +2708,32 @@ fn render_waveform_plot(
     let c2_color = theme.warn();
     let ui_paint = ui.clone();
     let ui_left = ui.clone();
-    let ui_right = ui;
+    let ui_right = ui.clone();
+    let ui_wheel = ui;
 
     div()
         .w_full()
         .h(px(240.0))
         .cursor_crosshair()
+        .on_scroll_wheel(move |ev: &ScrollWheelEvent, window, _| {
+            let mut st = ui_wheel.borrow_mut();
+            let dy = match ev.delta {
+                ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                ScrollDelta::Lines(l) => (l.y as f64) * 24.0,
+            };
+            if dy.abs() < 1e-6 {
+                return;
+            }
+            let anchor = st
+                .plot_x_range
+                .map(|(x0, pw)| ((f32::from(ev.position.x) as f64 - x0) / pw.max(1.0)).clamp(0.0, 1.0))
+                .unwrap_or(0.5);
+            let factor = if dy > 0.0 { 0.75 } else { 1.0 / 0.75 };
+            let (nx0, nx1) = zoom_x_window(st.view_x0, st.view_x1, anchor, factor);
+            st.view_x0 = nx0;
+            st.view_x1 = nx1;
+            window.refresh();
+        })
         .on_mouse_down(MouseButton::Left, move |ev, window, _| {
             let mut st = ui_left.borrow_mut();
             if let Some((x0, pw)) = st.plot_x_range {
@@ -2524,32 +2776,34 @@ fn render_waveform_plot(
                         let pw = (bw - pad_l - pad_r).max(1.0);
                         let ph = (bh - pad_t - pad_b).max(1.0);
 
-                        let (cursors_enabled, c1_frac, c2_frac, show_phase) = {
+                        let (cursors_enabled, c1_frac, c2_frac, show_phase, view_x0, view_x1) = {
                             let mut st = ui_paint.borrow_mut();
                             st.plot_x_range = Some((bx + pad_l, pw));
-                            (st.cursors_enabled, st.c1_frac, st.c2_frac, st.show_phase)
+                            (st.cursors_enabled, st.c1_frac, st.c2_frac, st.show_phase, st.view_x0, st.view_x1)
                         };
 
-                        let bode = is_bode_plot(&waveforms);
-                        let mut min_x = f64::INFINITY;
-                        let mut max_x = f64::NEG_INFINITY;
+                        let zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
+                        let (min_x, max_x, bode) = visible_x_bounds(&waveforms, view_x0, view_x1)
+                            .unwrap_or((f64::INFINITY, f64::NEG_INFINITY, false));
                         let mut min_y = f64::INFINITY;
                         let mut max_y = f64::NEG_INFINITY;
+                        let mut in_window_pts = 0usize;
                         for wf in waveforms.iter().filter(|w| w.visible) {
-                            for &xv in &wf.x {
-                                min_x = min_x.min(xv);
-                                max_x = max_x.max(xv);
-                            }
-                            if bode && wf.is_complex() {
-                                for &yv in &wf.y {
-                                    let db = SpiceWaveform::mag_db(yv);
-                                    min_y = min_y.min(db);
-                                    max_y = max_y.max(db);
+                            for (&xv, &yv) in wf.x.iter().zip(wf.y.iter()) {
+                                if !zoomed || (xv >= min_x && xv <= max_x) {
+                                    let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                                    min_y = min_y.min(val);
+                                    max_y = max_y.max(val);
+                                    in_window_pts += 1;
                                 }
-                            } else {
+                            }
+                        }
+                        if in_window_pts < 2 {
+                            for wf in waveforms.iter().filter(|w| w.visible) {
                                 for &yv in &wf.y {
-                                    min_y = min_y.min(yv);
-                                    max_y = max_y.max(yv);
+                                    let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
+                                    min_y = min_y.min(val);
+                                    max_y = max_y.max(val);
                                 }
                             }
                         }
@@ -2607,51 +2861,57 @@ fn render_waveform_plot(
                             } else {
                                 (xv - min_x) / span_x
                             };
-                            bx + pad_l + u.clamp(0.0, 1.0) * pw
+                            bx + pad_l + u * pw
                         };
 
-                        for wf in waveforms.iter().filter(|w| w.visible && w.x.len() >= 2) {
-                            // Primary trace: linear Y (TRAN/DC) or Magnitude dB (AC Bode, left axis)
-                            let mut trace = PathBuilder::stroke(px(1.8));
-                            for (idx, (&xv, &yv)) in wf.x.iter().zip(wf.y.iter()).enumerate() {
-                                let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
-                                let sx = x_to_px(xv);
-                                let sy = by + pad_t + (1.0 - (val - min_y) / span_y) * ph;
-                                let pt = point(px(sx as f32), px(sy as f32));
-                                if idx == 0 {
-                                    trace.move_to(pt);
-                                } else {
-                                    trace.line_to(pt);
-                                }
-                            }
-                            if let Ok(path) = trace.build() {
-                                w.paint_path(path, rgb(wf.color));
-                            }
-
-                            // Secondary Bode trace: Phase degrees (right axis, -180°..+180°, dashed)
-                            if bode && show_phase && wf.is_complex() {
-                                let mut ptrace = PathBuilder::stroke(px(1.2));
-                                let mut prev: Option<(f64, f64, f64)> = None;
-                                for (&xv, &deg) in wf.x.iter().zip(wf.phase_deg.iter()) {
+                        let plot_bounds = Bounds::new(
+                            point(px((bx + pad_l) as f32), px((by + pad_t) as f32)),
+                            gpui::size(px(pw as f32), px(ph as f32)),
+                        );
+                        w.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |w| {
+                            for wf in waveforms.iter().filter(|w| w.visible && w.x.len() >= 2) {
+                                // Primary trace: linear Y (TRAN/DC) or Magnitude dB (AC Bode, left axis)
+                                let mut trace = PathBuilder::stroke(px(1.8));
+                                for (idx, (&xv, &yv)) in wf.x.iter().zip(wf.y.iter()).enumerate() {
+                                    let val = if bode && wf.is_complex() { SpiceWaveform::mag_db(yv) } else { yv };
                                     let sx = x_to_px(xv);
-                                    let sy = by + pad_t + (1.0 - (deg + 180.0) / 360.0) * ph;
-                                    if let Some((px0, py0, prev_deg)) = prev {
-                                        // Skip drawing across ±180° phase wrap discontinuities
-                                        if (deg - prev_deg).abs() <= 180.0 {
-                                            let mx = px0 + (sx - px0) * 0.6;
-                                            let my = py0 + (sy - py0) * 0.6;
-                                            ptrace.move_to(point(px(px0 as f32), px(py0 as f32)));
-                                            ptrace.line_to(point(px(mx as f32), px(my as f32)));
-                                        }
+                                    let sy = by + pad_t + (1.0 - (val - min_y) / span_y) * ph;
+                                    let pt = point(px(sx as f32), px(sy as f32));
+                                    if idx == 0 {
+                                        trace.move_to(pt);
+                                    } else {
+                                        trace.line_to(pt);
                                     }
-                                    prev = Some((sx, sy, deg));
                                 }
-                                if let Ok(path) = ptrace.build() {
-                                    let phase_rgba = (wf.color << 8) | 0xA8;
-                                    w.paint_path(path, rgba(phase_rgba));
+                                if let Ok(path) = trace.build() {
+                                    w.paint_path(path, rgb(wf.color));
+                                }
+
+                                // Secondary Bode trace: Phase degrees (right axis, -180°..+180°, dashed)
+                                if bode && show_phase && wf.is_complex() {
+                                    let mut ptrace = PathBuilder::stroke(px(1.2));
+                                    let mut prev: Option<(f64, f64, f64)> = None;
+                                    for (&xv, &deg) in wf.x.iter().zip(wf.phase_deg.iter()) {
+                                        let sx = x_to_px(xv);
+                                        let sy = by + pad_t + (1.0 - (deg + 180.0) / 360.0) * ph;
+                                        if let Some((px0, py0, prev_deg)) = prev {
+                                            // Skip drawing across ±180° phase wrap discontinuities
+                                            if (deg - prev_deg).abs() <= 180.0 {
+                                                let mx = px0 + (sx - px0) * 0.6;
+                                                let my = py0 + (sy - py0) * 0.6;
+                                                ptrace.move_to(point(px(px0 as f32), px(py0 as f32)));
+                                                ptrace.line_to(point(px(mx as f32), px(my as f32)));
+                                            }
+                                        }
+                                        prev = Some((sx, sy, deg));
+                                    }
+                                    if let Ok(path) = ptrace.build() {
+                                        let phase_rgba = (wf.color << 8) | 0xA8;
+                                        w.paint_path(path, rgba(phase_rgba));
+                                    }
                                 }
                             }
-                        }
+                        });
 
                         // Interactive C1 / C2 measurement cursors
                         if cursors_enabled {
@@ -2712,7 +2972,20 @@ pub fn render_spice_sim_dialog(
         .map(|r| r.waveforms.clone())
         .unwrap_or_default();
 
-    let (cursors_enabled, c1_frac, c2_frac, active_cursor, show_phase, show_tuner, show_probes, tuner_overrides, custom_probes) = {
+    let (
+        cursors_enabled,
+        c1_frac,
+        c2_frac,
+        active_cursor,
+        show_phase,
+        show_tuner,
+        show_probes,
+        tuner_overrides,
+        custom_probes,
+        view_x0,
+        view_x1,
+        export_notice,
+    ) = {
         let st = state.ui.borrow();
         (
             st.cursors_enabled,
@@ -2724,26 +2997,41 @@ pub fn render_spice_sim_dialog(
             st.show_probes,
             st.tuner_overrides.clone(),
             st.custom_probes.clone(),
+            st.view_x0,
+            st.view_x1,
+            st.export_notice.clone(),
         )
     };
+    let is_zoomed = view_x0 > 1e-6 || view_x1 < 1.0 - 1e-6;
     let tunables = extract_tunable_components(&state.deck);
     let (all_nodes, _) = extract_spice_signals_and_sources(&state.deck);
     let bode = is_bode_plot(&waveforms);
     let cursor_readout = if cursors_enabled {
-        compute_cursor_readout(&waveforms, c1_frac, c2_frac)
+        compute_cursor_readout_in_view(&waveforms, c1_frac, c2_frac, view_x0, view_x1)
     } else {
         None
     };
 
-    // Interactive cursor, Bode phase, Tuner & Probes controls bar
+    // Interactive cursor, Bode phase, Zoom, Tuner, Probes & Export CSV controls bar
     let ui_cur_toggle = state.ui.clone();
     let ui_c1 = state.ui.clone();
     let ui_c2 = state.ui.clone();
     let ui_step_l = state.ui.clone();
     let ui_step_r = state.ui.clone();
     let ui_phase = state.ui.clone();
+    let ui_zoom_in = state.ui.clone();
+    let ui_zoom_out = state.ui.clone();
+    let ui_zoom_fit = state.ui.clone();
     let ui_tuner = state.ui.clone();
     let ui_probes = state.ui.clone();
+    let ui_csv = state.ui.clone();
+    let can_export_csv = state.result.as_ref().is_some_and(|r| {
+        r.waveforms.iter().any(|w| w.visible && !w.x.is_empty()) || !r.op_values.is_empty()
+    });
+    let export_result = state.result.clone();
+    let export_source = state.source_schematic.clone();
+    let export_analysis = state.analysis;
+    let has_waveforms = waveforms.iter().any(|w| w.visible && !w.x.is_empty());
     let tuned_count = tuner_overrides.len();
     let tools_bar = div()
         .flex()
@@ -2916,13 +3204,114 @@ pub fn render_spice_sim_dialog(
                             })
                             .child(SharedString::from(lbl)),
                     )
+                })
+                .when(has_waveforms, |d| {
+                    d.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(theme.line())
+                            .text_size(px(10.0))
+                            .text_color(theme.dim())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_zoom_in.borrow_mut();
+                                let (nx0, nx1) = zoom_x_window(st.view_x0, st.view_x1, 0.5, 0.5);
+                                st.view_x0 = nx0;
+                                st.view_x1 = nx1;
+                                window.refresh();
+                            })
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(theme.line())
+                            .text_size(px(10.0))
+                            .text_color(theme.dim())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                let mut st = ui_zoom_out.borrow_mut();
+                                let (nx0, nx1) = zoom_x_window(st.view_x0, st.view_x1, 0.5, 2.0);
+                                st.view_x0 = nx0;
+                                st.view_x1 = nx1;
+                                window.refresh();
+                            })
+                            .child("−"),
+                    )
+                    .when(is_zoomed, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .cursor_pointer()
+                                .bg(theme.active())
+                                .border_1()
+                                .border_color(theme.accent())
+                                .text_size(px(10.0))
+                                .text_color(theme.text())
+                                .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                    let mut st = ui_zoom_fit.borrow_mut();
+                                    st.view_x0 = 0.0;
+                                    st.view_x1 = 1.0;
+                                    window.refresh();
+                                })
+                                .child("Fit"),
+                        )
+                    })
+                })
+                .when(can_export_csv, |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .cursor_pointer()
+                            .bg(theme.raise())
+                            .border_1()
+                            .border_color(theme.line())
+                            .text_size(px(10.0))
+                            .text_color(theme.text())
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                if let Some(res) = export_result.as_ref() {
+                                    let dir = export_source
+                                        .as_deref()
+                                        .and_then(|p| p.parent())
+                                        .filter(|d| d.is_dir())
+                                        .map(PathBuf::from)
+                                        .unwrap_or_else(spice_temp_base);
+                                    let stem = export_source
+                                        .as_deref()
+                                        .and_then(|p| p.file_stem())
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("spice");
+                                    let notice = match write_spice_csv(&dir, stem, export_analysis, res) {
+                                        Ok(path) => {
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("spice.csv");
+                                            (true, format!("Exported {name}"))
+                                        }
+                                        Err(e) => (false, e),
+                                    };
+                                    ui_csv.borrow_mut().export_notice = Some(notice);
+                                    window.refresh();
+                                }
+                            })
+                            .child("Export CSV"),
+                    )
                 }),
         )
         .child(
             div()
                 .text_size(px(10.0))
                 .text_color(theme.faint())
-                .child("Click plot: C1 · Right/Shift+click: C2"),
+                .child("Wheel: zoom · Click: C1 · Right/Shift: C2"),
         );
 
     // Live Component Value Tuner panel
@@ -3189,7 +3578,7 @@ pub fn render_spice_sim_dialog(
         );
     }
 
-    let axis_summary = waveform_range_summary(&waveforms, show_phase);
+    let axis_summary = waveform_range_summary(&waveforms, show_phase, view_x0, view_x1);
     let op_values = state
         .result
         .as_ref()
@@ -3383,6 +3772,20 @@ pub fn render_spice_sim_dialog(
                                     .child("Click Run Simulation to export and simulate the active schematic."),
                             )
                         })
+                        .when_some(export_notice, |el, (ok, msg)| {
+                            let col = if ok { theme.ok() } else { theme.danger() };
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(theme.bg())
+                                    .border_1()
+                                    .border_color(col)
+                                    .text_size(px(10.0))
+                                    .text_color(col)
+                                    .child(SharedString::from(msg)),
+                            )
+                        })
                         .when_some(state.error.clone(), |el, err| {
                             el.child(
                                 div()
@@ -3492,7 +3895,7 @@ mod tests {
         assert_eq!(tran.waveforms.len(), 2);
         assert!(tran.waveforms[0].x.len() > 10);
         assert!(tran.waveforms[1].y.iter().any(|&v| v > 1.0));
-        assert!(waveform_range_summary(&tran.waveforms, true).is_some());
+        assert!(waveform_range_summary(&tran.waveforms, true, 0.0, 1.0).is_some());
 
         // AC sweep & DC sweep via apply_analysis_to_deck
         let ac_base = "* AC RC\nV1 in 0 AC 1\nR1 in out 1k\nC1 out 0 100n\n.end\n";
@@ -4029,5 +4432,96 @@ C1 out 0 159.15494n
             assert_eq!(only_out.waveforms.len(), 1, "expected only v(out) table");
             assert_eq!(only_out.waveforms[0].name, "v(out)");
         }
+    }
+
+    #[test]
+    fn spice_csv_export_handles_ac_bode_tran_op_and_non_clobbering_save() {
+        // 1. AC Bode CSV exports frequency + mag_db + phase_deg columns for visible waveforms only.
+        let ac_res = SpiceRunResult {
+            waveforms: vec![
+                SpiceWaveform {
+                    name: "v(out)".into(),
+                    x_label: "frequency".into(),
+                    x: vec![100.0, 1000.0],
+                    y: vec![1.0, std::f64::consts::FRAC_1_SQRT_2],
+                    phase_deg: vec![0.0, -45.0],
+                    color: 0x58a6ff,
+                    visible: true,
+                },
+                SpiceWaveform {
+                    name: "v(hidden)".into(),
+                    x_label: "frequency".into(),
+                    x: vec![100.0, 1000.0],
+                    y: vec![1.0, 1.0],
+                    phase_deg: vec![0.0, 0.0],
+                    color: 0xf0883e,
+                    visible: false,
+                },
+            ],
+            op_values: vec![],
+            raw_log: String::new(),
+        };
+        let csv = format_spice_csv(&ac_res).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "frequency,v(out)_mag_db,v(out)_phase_deg");
+        assert!(lines[1].contains("0.000000,0.0000"));
+        assert!(lines[2].contains("-3.010300,-45.0000"));
+
+        // 2. Non-clobbering save creates `_spice_ac.csv` then `_spice_ac_2.csv`.
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = write_spice_csv(tmp.path(), "sallen_key", SpiceAnalysis::AcSweep, &ac_res).unwrap();
+        let p2 = write_spice_csv(tmp.path(), "sallen_key", SpiceAnalysis::AcSweep, &ac_res).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "sallen_key_spice_ac.csv");
+        assert_eq!(p2.file_name().unwrap(), "sallen_key_spice_ac_2.csv");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), csv);
+
+        // 3. Operating-point fallback exports `node,value` CSV.
+        let op_res = SpiceRunResult {
+            waveforms: vec![],
+            op_values: vec![("v(in)".into(), 5.0), ("v(out)".into(), 2.5)],
+            raw_log: String::new(),
+        };
+        let op_csv = format_spice_csv(&op_res).unwrap();
+        assert!(op_csv.starts_with("node,value\n"));
+        assert!(op_csv.contains("v(in),5.000000000000e0\n"));
+
+        // 4. Empty result errors cleanly.
+        assert!(format_spice_csv(&SpiceRunResult::default()).is_err());
+    }
+
+    #[test]
+    fn spice_plot_x_zoom_keeps_anchor_fixed_and_aligns_cursors() {
+        // Zooming in by 0.5x around anchor=0.25 keeps display coordinate u=0.25 fixed.
+        let (x0, x1) = zoom_x_window(0.0, 1.0, 0.25, 0.5);
+        assert!((x0 - 0.125).abs() < 1e-12);
+        assert!((x1 - 0.625).abs() < 1e-12);
+        assert!(((x0 + 0.25 * (x1 - x0)) - 0.25).abs() < 1e-12);
+
+        // Zooming out past full range clamps cleanly back to 0.0..1.0.
+        let (f0, f1) = zoom_x_window(x0, x1, 0.5, 10.0);
+        assert_eq!((f0, f1), (0.0, 1.0));
+
+        // On a 2-decade AC Bode plot (100 Hz .. 10 kHz), zooming to [0.5, 1.0] focuses on 1 kHz .. 10 kHz,
+        // and cursor at frac=0.5 lands at sqrt(1k * 10k) = 3162.28 Hz with exact log-dB midpoint.
+        let wf = SpiceWaveform {
+            name: "v(out)".into(),
+            x_label: "frequency".into(),
+            x: vec![100.0, 1000.0, 10000.0],
+            y: vec![1.0, 10.0_f64.powf(-3.0 / 20.0), 10.0_f64.powf(-20.0 / 20.0)],
+            phase_deg: vec![-5.0, -45.0, -84.0],
+            color: 0x58a6ff,
+            visible: true,
+        };
+        let (vmin, vmax, is_bode) = visible_x_bounds(&[wf.clone()], 0.5, 1.0).unwrap();
+        assert!(is_bode);
+        assert!((vmin - 1000.0).abs() < 1e-6);
+        assert!((vmax - 10000.0).abs() < 1e-6);
+
+        let cr = compute_cursor_readout_in_view(&[wf], 0.0, 0.5, 0.5, 1.0).unwrap();
+        assert!((cr.x1 - 1000.0).abs() < 1e-6);
+        assert!((cr.x2 - 3162.27766).abs() < 1e-2);
+        assert!((cr.signals[0].y1 - (-3.0)).abs() < 1e-4);
+        assert!((cr.signals[0].y2 - (-11.5)).abs() < 1e-4);
     }
 }
