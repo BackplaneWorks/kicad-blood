@@ -28,8 +28,7 @@ fn sheet_of(found: &[SymbolInstanceLocation], here: &str) -> Option<(PathBuf, St
 impl Sheet {
     /// The references of the parts selected, also of those with only a pad or pin selected.
     fn chosen_parts(&mut self) -> Vec<String> {
-        let mut ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-        ids.extend(self.children.iter().map(|c| c.parent));
+        let ids = self.whole_parts();
         self.references(ids)
     }
     fn references(&mut self, ids: Vec<u64>) -> Vec<String> {

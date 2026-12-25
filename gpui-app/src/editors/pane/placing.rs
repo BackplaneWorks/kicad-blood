@@ -97,7 +97,7 @@ impl KicadBloodPane {
     /// The first unit that the project has not got of the part selected.
     pub(super) fn place_next_unit(&mut self) -> Result<(), String> {
         let sheet = self.sheet()?;
-        let one = sheet.tools.selection.iter().copied().collect::<Vec<_>>();
+        let one = sheet.whole_selection();
         let &[id] = &one[..] else { return Err("Select one symbol to place its next unit".into()) };
         let part = sheet.doc.unit_of(id)?;
         if part.count < 2 {

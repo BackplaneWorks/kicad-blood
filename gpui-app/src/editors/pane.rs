@@ -77,6 +77,8 @@ mod sheet_tools;
 mod history;
 #[path = "pane/reshape.rs"]
 mod reshape;
+#[path = "pane/whole.rs"]
+mod whole;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]

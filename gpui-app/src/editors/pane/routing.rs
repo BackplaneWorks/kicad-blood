@@ -98,7 +98,7 @@ impl KicadBloodPane {
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
         }
-        let mut ids: Vec<_> = sheet.tools.selection.iter().copied().collect();
+        let mut ids = sheet.whole_selection();
         if ids.is_empty() {
             let prompt = "Point at a member of a group";
             let at = sheet.view.cursor.ok_or(prompt)?;

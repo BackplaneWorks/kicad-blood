@@ -7,7 +7,7 @@ impl KicadBloodPane {
             return Err("Change Symbol works on schematics. Update PCB then brings the footprints".into());
         }
         let sheet = self.sheet()?;
-        let mut ids: Vec<u64> = sheet.tools.selection.iter().copied().chain(sheet.children.iter().map(|c| c.parent)).collect();
+        let mut ids = sheet.whole_parts();
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|&id| sheet.doc.kind(id).is_ok_and(|k| k.0 == "symbol"));
