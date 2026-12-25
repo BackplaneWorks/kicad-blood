@@ -39,13 +39,17 @@ pub struct Instance {
 @derive(std.Json)
 pub struct Mate {
     pub id: str
-    /// "board_to_board", "connector", "coplanar", "coaxial", "distance"
+    /// "point", "axis", "board_to_board", "connector", "coplanar", "coaxial", "distance"
     pub kind: str = "board_to_board"
     pub fixed_instance: str
     pub moving_instance: str
     pub fixed_anchor: Vec3 = Vec3 {}
     pub moving_anchor: Vec3 = Vec3 {}
     pub standoff_mm: f64 = 0.0
+    /// Local directions for an axis mate, on fixed and moving instances respectively.
+    pub first_axis: Vec3 = Vec3 { z: 1.0 }
+    pub second_axis: Vec3 = Vec3 { z: 1.0 }
+    pub opposing: bool = false
     pub yaw_deg: f64 = 0.0
     pub flip: bool = false
     pub from_pin: str = ""
@@ -214,6 +218,49 @@ pub fn box3_clearance_mm(a: Box3, b: Box3) -> f64 {
     std.f64.max(dx, std.f64.max(dy, dz))
 }
 
+priv fn mate_cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x)
+}
+
+priv fn mate_dot(a: Vec3, b: Vec3) -> f64 { a.x*b.x + a.y*b.y + a.z*b.z }
+
+priv fn mate_unit(v: Vec3) -> Option<Vec3> {
+    let n = std.f64.sqrt(mate_dot(v,v))
+    if !std.f64.is_finite(n) || n <= 1e-12 { return .None }
+    .Some(vec3(v.x/n, v.y/n, v.z/n))
+}
+
+// ApplyAssemblyMates rotates the child's current world axis onto the
+// target by the shortest turn. For opposite axes the choice of pivot
+// fixes the otherwise arbitrary twist of the moving board.
+priv fn mate_rotation(mt: Mate, parent: Vec3, child: Vec3) -> Option<Vec3> {
+    if mt.kind == "point" { return .Some(child) }
+    if mt.kind != "axis" {
+        let rel = vec3(if mt.flip { 180.0 } else { 0.0 }, 0.0, mt.yaw_deg)
+        return .Some(compose_pose(Pose { rot: parent }, Pose { rot: rel }).rot)
+    }
+    let a = mate_unit(rotate_vec(mt.second_axis, child)) ?? return .None
+    let b = mate_unit(rotate_vec(mt.first_axis, parent)) ?? return .None
+    if mt.opposing { b = sub3(Vec3 {}, b) }
+    let cosine = std.f64.clamp(mate_dot(a,b), -1.0, 1.0)
+    let angle = std.f64.acos(cosine)
+    let pivot = mate_cross(a,b)
+    if mate_dot(pivot,pivot) <= 1e-24 {
+        if cosine > 0.0 { return .Some(compose_pose(Pose {}, Pose { rot: child }).rot) }
+        pivot = mate_cross(a, if std.f64.abs(a.x) < 0.8 { Vec3 { x: 1.0 } } else { Vec3 { y: 1.0 } })
+        angle = 180.0 * DEG2RAD
+    }
+    let u = mate_unit(pivot) ?? return .None
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let t = 1.0 - c
+    let turn = euler_from_basis(
+        vec3(c+t*u.x*u.x, t*u.x*u.y+s*u.z, t*u.x*u.z-s*u.y),
+        vec3(t*u.x*u.y-s*u.z, c+t*u.y*u.y, t*u.y*u.z+s*u.x),
+        vec3(t*u.x*u.z+s*u.y, t*u.y*u.z-s*u.x, c+t*u.z*u.z))
+    .Some(compose_pose(Pose { rot: turn }, Pose { rot: child }).rot)
+}
+
 /// Solve mate constraints by BFS propagation from fixed/unconstrained root instances.
 pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
     let out = m.clone()
@@ -222,15 +269,17 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
         id_to_idx.insert(out.instances[i].id.clone(), i)
     }
     let moving_set: Set<str> = Set.new()
+    let conflicts: Set<str> = Set.new()
     for mt in out.mates {
+        if moving_set.contains(mt.moving_instance) { let _ = conflicts.insert(mt.moving_instance.clone()) }
         let _ = moving_set.insert(mt.moving_instance.clone())
     }
     let placed: Vec<bool> = []
     for i in 0..out.instances.len() {
-        let is_root = out.instances[i].fixed || !moving_set.contains(out.instances[i].id)
+        let is_root = !moving_set.contains(out.instances[i].id)
         placed.push(is_root)
     }
-    // If all instances are in a cycle, anchor the first instance as root to report cycle cleanly.
+    // Cycles and children of unresolved mates stay unplaced.
     let solved: u64 = 0
     let applied: Vec<bool> = []
     for _ in 0..out.mates.len() { applied.push(false) }
@@ -243,20 +292,15 @@ pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
             let .Some(fi) = id_to_idx.lookup(mt.fixed_instance) else { continue }
             let .Some(ti) = id_to_idx.lookup(mt.moving_instance) else { continue }
             if !placed[fi] { continue }
-            if placed[ti] {
-                applied[mi] = true
-                solved += 1
-                continue
-            }
+            if out.instances[ti].fixed || conflicts.contains(mt.moving_instance) { continue }
+            let .Some(rot) = mate_rotation(mt, out.instances[fi].pose.rot, out.instances[ti].pose.rot) else { continue }
             let fixed_pose = out.instances[fi].pose
             let target_local = add3(mt.fixed_anchor, vec3(0.0, 0.0, mt.standoff_mm))
             let target_world = transform_point(fixed_pose, target_local)
-            let rel_rot = vec3(if mt.flip { 180.0 } else { 0.0 }, 0.0, mt.yaw_deg)
-            let child_rot_pose = compose_pose(Pose { pos: Vec3 {}, rot: fixed_pose.rot }, Pose { pos: Vec3 {}, rot: rel_rot })
-            let moving_world_offset = rotate_vec(mt.moving_anchor, child_rot_pose.rot)
+            let moving_world_offset = rotate_vec(mt.moving_anchor, rot)
             out.instances[ti].pose = Pose {
                 pos: sub3(target_world, moving_world_offset),
-                rot: child_rot_pose.rot
+                rot
             }
             placed[ti] = true
             applied[mi] = true
