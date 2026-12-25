@@ -94,7 +94,7 @@ def request(r, solve, steps):
     if some(.5): p["boundary"] = r.choice(["pml_8", "mur", "pec", "pmc"])
     if some(.5): p["excitation"] = r.choice(["gaussian", "sinusoidal", "dirac"])
     if some(.3): p["end_criteria_db"] = r.choice([-40, -20, -6, -60.5])
-    if solve or some(.3): p["max_timesteps"] = r.choice([100, 200, 300, 500, steps])
+    if solve or some(.3): p["max_timesteps"] = r.choice([100, 200, steps])
     if solve or some(.3): p["points"] = r.choice([5, 11, 21])
     if solve and "density" not in p and "cell_mm" not in p: p["density"] = "coarse"
     if some(.3): p["auto_ports"] = some(.7)
@@ -106,7 +106,7 @@ def request(r, solve, steps):
             "width_mm": round(r.uniform(.05, 3), 2), "length_mm": round(r.uniform(.05, 3), 2), "signal_layer": r.choice([0] * 8 + [2, 4, 6]),
             "reference_layer": r.choice([2] * 8 + [4, 40, 0]), "z0_ohm": ohm if some(.95) else 100, "active": some(.5), "microstrip": some(.3),
             "net": r.choice(["", "GND"]), "source_uuid": ""}.items() if some(.8) or k in ("x_mm", "y_mm", "z0_ohm")} for _ in range(r.randint(1, 3))]
-    if some(.12):
+    if some(.04 if solve else .12):
         k, v = r.choice([("backend", "fpga"), ("points", 4), ("max_timesteps", 99), ("stop_ghz", 0), ("stop_ghz", 301), ("start_ghz", -1), ("cell_mm", .001),
                          ("padding_mm", .1), ("graded_ratio", 4), ("end_criteria_db", -1), ("boundary", "open"), ("excitation", "x"), ("density", ""),
                          ("cpu_threads", -1), ("cpu_threads", 5000), ("gpu_name", "no such"), ("start_ghz", math.nan), ("gpu_index", -1),
@@ -126,7 +126,7 @@ def asks(r, a):
         q = {"op": op, "patch": request(r, lines, a.steps)}
         if q["op"] == "get": q.pop("patch")
         if q["op"] in ("run", "export"):
-            q["xml"] = r.choice(["m.xml"] * 8 + ["m.txt", ".xml", ""])
+            q["xml"] = r.choice(["m.xml"] * 40 + ["m.txt", ".xml", ""])
             if lines: q["touchstone"] = r.choice(["m.s%dp" % (len(q["patch"].get("ports", [])) or 2)] * 8 + ["m.s1p", ""])
         out.append(q)
     return out
@@ -168,8 +168,11 @@ def spoil(r, a):
     return k
 
 
+reasons = {}
+
+
 def board(path, a):
-    r = random.Random("%s %s" % (a.seed, os.path.basename(path)))
+    r = random.Random("%s %s" % (a.seed, "/".join(path.split("/")[-2:])))
     todo, answers, sides = asks(r, a), [], []
     with session(ORACLE, path) as (c, doc, copy):
         root, side = os.path.dirname(copy), os.path.splitext(copy)[0] + ".kicad_ems"
@@ -207,6 +210,7 @@ def board(path, a):
         if a.sabotage: what = spoil(r, m)
         if "error" in t or "error" in m:
             refused += 1
+            reasons[t.get("error")] = reasons.get(t.get("error"), 0) + (q["op"] == "run")
             if t.get("error") != m.get("error"): wrong.append("refusal %r, KiCad %r" % (m.get("error"), t.get("error")))
         else:
             o = ours(m)
@@ -267,4 +271,5 @@ if __name__ == "__main__":
     print("%d boards, %d answers (%d refused alike or not, %d solved), %d differ, samples at most %.2g apart" % (len(a.boards) - late, total, refused, solved, failed, worst)
           + (", %d of %d spoiled answers noticed" % (caught, total) if a.sabotage else ""))
     print("solves took %.1f s, KiCad's %.1f s" % (mine, kicad) + ("; %d boards left out for time" % late if late else ""))
+    print("runs refused:", ", ".join("%d %s" % (n, w) for w, n in sorted(reasons.items(), key=lambda x: -x[1]) if n))
     sys.exit(bool(failed) or (a.sabotage and caught != total))
