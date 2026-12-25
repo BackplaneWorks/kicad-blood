@@ -52,6 +52,22 @@ struct BodyText {
     style: u64
 }
 
+/// A text in a frame, in library coordinates.
+struct BodyBox {
+    frame: Figure
+    text: str
+    fx: Effects
+    angle: f64
+    edge: [i64; 4]
+    url: str
+    unit: u64
+    style: u64
+}
+
+/// How much of the numbers of stacked pins is shown.
+@derive(Copy)
+enum StackShow { All, First, FirstIcon, FirstCount, Icon }
+
 struct BodyPin {
     number: str
     name: str
@@ -64,6 +80,9 @@ struct BodyPin {
     hidden: bool
     name_size: i64
     number_size: i64
+    show: StackShow = .All
+    /// Bars by the name tell of stacked pins.
+    icon: bool = false
     /// (name, kind, shape)
     alts: Vec<(str, str, str)>
     unit: u64
@@ -73,6 +92,7 @@ struct BodyPin {
 struct Body {
     figures: Vec<Figure>
     texts: Vec<BodyText>
+    boxes: Vec<BodyBox> = []
     pins: Vec<BodyPin>
     name_offset: i64 = 5080
     show_names: bool = true
@@ -238,13 +258,17 @@ fn unit_of(name: str) -> (u64, u64) {
     ((std.num.parse_u64(part[n - 2]) catch { _ => 0 }), (std.num.parse_u64(part[n - 1]) catch { _ => 0 }))
 }
 
+fn stack_show(s: str) -> StackShow {
+    if s == "first" { .First } else if s == "first_and_icon" { .FirstIcon } else if s == "first_and_count" { .FirstCount } else if s == "icon_only" { .Icon } else { .All }
+}
+
 fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) -> BodyPin fails { Unsupported } {
     let .List(items) = t else { fail Unsupported { what: "pin" } }
     let alts: Vec<(str, str, str)> = []
     for x in items {
         if x is .Atom(_) { continue }
         let h = x.head()
-        if h == "alternate" { alts.push((x.arg(0), x.arg(1), x.arg(2))) } else if h != "at" && h != "length" && h != "hide" && h != "name" && h != "number" && h != "uuid" {
+        if h == "alternate" { alts.push((x.arg(0), x.arg(1), x.arg(2))) } else if h != "at" && h != "number_display" && h != "stack_icon_on_name" && h != "length" && h != "hide" && h != "name" && h != "number" && h != "uuid" {
             fail Unsupported { what: "pin $h" }
         }
     }
@@ -256,7 +280,7 @@ fn read_pin(t: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font
         number: number.arg(0), name: if shown == "~" && version < 20250318 { "" } else { shown }, kind: if t.arg(0) == "unconnected" { "no_connect" } else { t.arg(0) }, shape: t.arg(1)
         at: flip(point(t, "at")), way: if angle == "90" { 1 } else if angle == "180" { 2 } else if angle == "270" { 3 } else { 0 }
         length: iu(t.value("length", 0)), hidden: has_word(t, "hide")
-        name_size: effects_of(name, version, font)?.w, number_size: effects_of(number, version, font)?.w, alts, unit, style
+        name_size: effects_of(name, version, font)?.w, number_size: effects_of(number, version, font)?.w, show: stack_show(t.value("number_display", 0)), icon: has_word(t, "stack_icon_on_name"), alts, unit, style
     }
 }
 
@@ -294,6 +318,7 @@ fn Body.settle(mut b: Body) {
         o.x.cmp(u.x).then(o.y.cmp(u.y)).then(figure_order(p, q))
     }
     b.texts.sort_by { p, q => p.at.x.cmp(q.at.x).then(p.at.y.cmp(q.at.y)) }
+    b.boxes.sort_by { p, q => p.frame.pts[0].x.cmp(q.frame.pts[0].x).then(p.frame.pts[0].y.cmp(q.frame.pts[0].y)) }
     b.pins.sort_by { p, q =>
         p.unit.cmp(q.unit).then(p.style.cmp(q.style)).then(eeschema.erc.natural_cmp(p.number, q.number)).then(p.at.x.cmp(q.at.x)).then(p.at.y.cmp(q.at.y))
     }
@@ -349,9 +374,8 @@ fn figure_far(f: Figure) -> P { if f.kind == 'c' { P { x: f.pts[0].x + f.radius,
 fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, version: u64, font: Font) fails { Unsupported } {
     if x is .Atom(_) { return }
     let kind = x.head()
-    if kind == "text_box" { fail Unsupported { what: kind } }
-    if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "bezier" && kind != "ellipse" && kind != "ellipse_arc" && kind != "text" && kind != "pin" { return }
-    if has_word(x, "private") { return }
+    if kind != "polyline" && kind != "rectangle" && kind != "circle" && kind != "arc" && kind != "bezier" && kind != "ellipse" && kind != "ellipse_arc" && kind != "text" && kind != "text_box" && kind != "pin" { return }
+    if is_private(x) { return }
     if kind == "pin" {
         b.pins.push(read_pin(x, unit, style, version, font)?)
     } else if kind == "text" {
@@ -359,15 +383,95 @@ fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, versi
         let angle = number(x.value("at", 2))
         // SCH_IO_KICAD_SEXPR_PARSER makes a field of a hidden one, which neither shows nor counts towards the size.
         if fx.hide { return }
-        if x.find("effects") is .Some(e) { if e.find("href").is_some() { fail Unsupported { what: "link in a symbol body" } } }
+        // KiCad draws no link of a text in a symbol.
         b.texts.push(BodyText {
             text: x.arg(0), at: flip(point(x, "at")), upright: angle == 900.0 || angle == 2700.0, fx, unit, style
+        })
+    } else if kind == "text_box" {
+        let f = box_figure(x, true)?
+        let fx = effects_of(x, version, font)?
+        let url = if x.find("effects") is .Some(e) { e.value("href", 0) } else { "" }
+        b.boxes.push(BodyBox {
+            frame: f, text: x.arg(0), fx, angle: number(x.value("at", 2)), edge: box_margins(x, near(fx.h.to_f64() * 0.8)), url, unit, style
         })
     } else if read_figure(x, true, version)? is .Some(f) {
         f.unit = unit
         f.style = style
         b.figures.push(f)
     }
+}
+
+// A text that says "private" is not one that is.
+fn is_private(x: kicad_sexpr.Tree) -> bool {
+    let .List(items) = x else { return false }
+    if x.head() != "text" && x.head() != "text_box" { return has_word(x, "private") }
+    items.len() > 2 && x.arg(0) == "private" && items[2] is .Atom(_)
+}
+
+/// The frame of a text box; `up` for one in a symbol, where files count upwards.
+fn box_figure(x: kicad_sexpr.Tree, up: bool) -> Figure fails { Unsupported } {
+    let from = point(x, "at")
+    let to = plus(from, point(x, "size"))
+    if x.find("start").is_some() { from = point(x, "start") }
+    if x.find("end").is_some() { to = point(x, "end") }
+    if up {
+        from = flip(from)
+        to = flip(to)
+    }
+    let f = Figure { kind: 'r', pts: [from, to], stroke: stroke_of(x), fill: 'n', in_symbol: up }
+    if x.find("stroke").is_none() { f.stroke.width = 1524 }
+    fill_of(x, mut f)?
+    solid_fill(mut f)
+    f
+}
+
+/// Left, top, right and bottom.
+fn box_margins(x: kicad_sexpr.Tree, usual: i64) -> [i64; 4] {
+    let edge: [i64; 4] = [usual, usual, usual, usual]
+    if x.find("margins").is_some() { for i in 0..4 { edge[i] = iu(x.value("margins", i)) } }
+    edge
+}
+
+fn stands(angle: f64) -> bool { angle == 90.0 || angle == 270.0 }
+
+/// The lines of a text box: broken for the frame `own`, and placed in the frame it is `drawn` in.
+fn Font.boxed(mut f: Font, fx: Effects, shown: str, edge: [i64; 4], own: Box, angle: f64, drawn: Box, way: f64) -> Label {
+    let long = if stands(angle) { own.h - edge[1] - edge[3] } else { own.w - edge[0] - edge[2] }
+    let b = drawn
+    let left = b.x + edge[0]
+    let right = b.right() - edge[2]
+    let top = b.y + edge[1]
+    let bottom = b.bottom() - edge[3]
+    let mid = P { x: (b.x + b.right()) / 2, y: (b.y + b.bottom()) / 2 }
+    let at = if stands(way) {
+        P {
+            x: if fx.vjust == LOW { left } else if fx.vjust == MID { mid.x } else { right }
+            y: if fx.hjust == LOW { bottom } else if fx.hjust == MID { mid.y } else { top }
+        }
+    } else {
+        P {
+            x: if fx.hjust == LOW { left } else if fx.hjust == MID { mid.x } else { right }
+            y: if fx.vjust == LOW { top } else if fx.vjust == MID { mid.y } else { bottom }
+        }
+    }
+    fx.label(f.broken(shown, long, fx.w, fx.h, fx.pen(0), fx.face), at, way)
+}
+
+/// SCH_TEXTBOX::Plot in a symbol, after its frame.
+fn draw_body_box(mut c: Canvas, mut font: Font, b: BodyBox, text: str, t: Turn, at: P, look: Look, dim: bool) {
+    let width = high(b.fx.pen(look.line), THIN)
+    c.pen.width = width
+    c.touch(width)
+    let own = box_of(b.frame.pts[0], b.frame.pts[1])
+    if !text.is_empty() {
+        let color = b.fx.color ?? look.device
+        if dim { color = faded(color, look.page) }
+        let drawn = box_of(plus(t.at(b.frame.pts[0]), at), plus(t.at(b.frame.pts[1]), at))
+        let way = if t.y1 == 0 { b.angle } else if b.angle == 0.0 { 90.0 } else { 0.0 }
+        spread(mut c, font.boxed(b.fx, text, b.edge, own, b.angle, drawn, way), color, width)
+    }
+    // KiCad leaves the link where the box is in the library.
+    if !b.url.is_empty() { c.notes.links.push(Link { area: own.grown(high(b.frame.stroke.width, 0) / 2), url: b.url.clone() }) }
 }
 
 fn applies(unit: u64, style: u64, u: u64, s: u64) -> bool { (unit == 0 || u == 0 || unit == u) && (style == 0 || s == 0 || style == s) }
@@ -469,7 +573,7 @@ fn draw_body_text(mut c: Canvas, b: BodyText, text: str, t: Turn, at: P, look: L
     // A last line without letters is none.
     if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     if lines.is_empty() { return }
-    let pitch = pitch_of(b.fx.h, b.fx.face)
+    let pitch = pitch_of(b.fx.h, b.fx.face, b.fx.spacing)
     let p = plus(t.at(b.at), at)
     let n = lines.len().to_i64() - 1
     let shift = if vj == MID { n * pitch / 2 } else if vj == HIGH { n * pitch } else { 0 }
@@ -545,29 +649,31 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
 
     // KiCad takes no blanks in the names and numbers of pins.
     let number = std.text.replace(pin.number, " ", "_")
-    if number.starts_with("[") && number.ends_with("]") {
-        if number.contains("\\") { fail Unsupported { what: "stacked pin number" } }
-        let inner = number[1..(number.len() - 1)].clone()
-        let part = inner.split(",")
-        let one = "["
-        for i in 0..part.len() {
-            if i > 0 { one.push(",") }
-            one.push(part[i].trim())
-        }
-        one.push("]")
-        let size = pin.number_size
-        if font.usual_width(one, size) > high(pin.length, 12700) && b.show_numbers {
-            one = "["
+    let size = pin.number_size
+    let (first, count) = stack_facts(number)
+    let brief = (pin.show is .FirstIcon || pin.show is .FirstCount || pin.show is .Icon) && count > 1
+    if number.starts_with("[") && number.ends_with("]") && !brief {
+        if pin.show is .First && count > 0 { number = first.clone() } else {
+            let part = stacked_items(number[1..(number.len() - 1)].clone())
+            let one = "["
             for i in 0..part.len() {
-                if i > 0 { one.push("\n") }
+                if i > 0 { one.push(",") }
                 one.push(part[i].trim())
             }
             one.push("]")
+            if font.usual_size(one, size).x > high(pin.length, 12700) && b.show_numbers {
+                one = "["
+                for i in 0..part.len() {
+                    if i > 0 { one.push("\n") }
+                    one.push(part[i].trim())
+                }
+                one.push("]")
+            }
+            number = one
         }
-        number = one
     }
     let with_name = b.show_names && !name.is_empty() && pin.name_size != 0
-    let with_number = b.show_numbers && !number.is_empty() && pin.number_size != 0
+    let with_number = b.show_numbers && (!number.is_empty() && pin.number_size != 0 || brief)
     let shown = std.text.replace(name, " ", "_")
     let gap = look.text_gap + 1016 + look.line
     let mid = P { x: (root.x + pos.x) / 2, y: (root.y + pos.y) / 2 }
@@ -578,6 +684,19 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     let number_color = if dim { faded(look.pin_number, look.page) } else { look.pin_number }
     let nw = pin.name_size
     let mw = pin.number_size
+    if with_name && pin.icon && count > 1 {
+        let tall = low(nw, 15000)
+        let reach = tall * 3 / 4
+        let room = font.usual_size(shown, nw)
+        let side = if d.x < 0 || d.y < 0 { 1i64 } else { -1 }
+        let spot = if b.name_offset != 0 {
+            let far = b.name_offset + room.x + reach
+            P { x: x + d.x * far, y: y + d.y * far }
+        } else if flat { P { x: mid.x + side * (room.x / 2 + reach), y: y - look.text_gap - room.y / 2 } } else {
+            P { x: x - look.text_gap - room.y / 2, y: mid.y + side * (room.x / 2 + reach) }
+        }
+        stack_bars(mut c, spot, tall, !flat, name_color)
+    }
     if with_name && b.name_offset != 0 {
         let in_at = P { x: x + d.x * b.name_offset, y: y + d.y * b.name_offset }
         let hj = if d.x > 0 || d.y < 0 { LOW } else { HIGH }
@@ -589,6 +708,13 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     let under = with_name && b.name_offset == 0
     let spot = if under { below } else { above }
     let side = if under { LOW } else { HIGH }
+    if brief {
+        let head = if pin.show is .Icon { "" } else { first }
+        let tail = if pin.show is .FirstCount { "$count" } else { "" }
+        let tall = low(if mw > 0 { mw } else if nw > 0 { nw } else { 12700 }, 15000)
+        draw_brief(mut c, mut font, head, tail, spot, flat, side, d.x < 0 || d.y > 0, pin.length, mw, tall, number_color, look.line)
+        return
+    }
     if !number.contains("\n") {
         c.text(Label { text: number, at: spot, angle, w: mw, h: mw, hjust: MID, vjust: side, face: font.usual_face(false, false) }, number_color, look.line)
         return
@@ -605,6 +731,85 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     draw_stack(mut c, mut font, number[1..(number.len() - 1)].clone(), spot, flat, side, mw, number_color, look.line)
 }
 
+/// The items of a stack as they are shown. A backslash takes the meaning from a bracket, a comma,
+/// a dash and another backslash, and is itself before anything else.
+fn stacked_items(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if c == '\\' && i + 1 < inner.len() {
+            let n = inner.byte(i + 1)
+            if n == '[' || n == ']' || n == ',' || n == '-' || n == '\\' {
+                now.push_byte(n)
+                i += 2
+                continue
+            }
+        }
+        if c == ',' {
+            out.push(now.into_str_lossy())
+            now = std.bytes.Bytes.new()
+        } else { now.push_byte(c) }
+        i += 1
+    }
+    out.push(now.into_str_lossy())
+    out
+}
+
+/// The smallest number of a stack and how many it has; none when it is not written as one.
+fn stack_facts(number: str) -> (str, u64) {
+    if !number.starts_with("[") || !number.ends_with("]") { return ("", 0) }
+    let .Some(all) = eeschema.erc.expand_pins(number) else { return ("", 0) }
+    let best = all[0].clone()
+    for n in all { if eeschema.erc.natural_cmp(n, best) == .Less { best = n.clone() } }
+    (best, all.len())
+}
+
+/// The three bars that stand for stacked pins.
+fn stack_bars(mut c: Canvas, at: P, size: i64, up: bool, color: Color) {
+    let thick = high(size / 8, 1)
+    let step = size * 3 / 10
+    let long = size * 4 / 5
+    c.pen.color = color
+    for k in [-1i64, 0, 1] {
+        let (w, h) = if up { (thick, long) } else { (long, thick) }
+        let from = P { x: at.x + (if up { k * step } else { 0 }) - w / 2, y: at.y + (if up { 0 } else { k * step }) - h / 2 }
+        c.rect(from, P { x: from.x + w, y: from.y + h }, true, 0)
+    }
+}
+
+/// One number of a stack, the bars, and how many there are: LayoutStackedPinSummary.
+fn draw_brief(
+    mut c: Canvas, mut font: Font, head: str, tail: str, at: P, flat: bool, side: i64, ahead: bool, length: i64, size: i64, tall: i64, color: Color, pen: i64
+) {
+    let face = font.usual_face(false, false)
+    let small = high(size * 3 / 5, 0)
+    let none = P { x: 0, y: 0 }
+    let a = if head.is_empty() || size <= 0 { none } else { font.usual_size(head, size) }
+    let z = if tail.is_empty() || small <= 0 { none } else { font.usual_size(tail, small) }
+    let icon = P { x: tall * 4 / 5, y: 2 * (tall * 3 / 10) + high(tall / 8, 1) }
+    let before = if a.x > 0 { a.x + tall / 4 } else { 0 }
+    let width = before + icon.x + (if z.x > 0 { z.x + tall / 8 } else { 0 })
+    let drop = if z.x > 0 { size / 5 } else { 0 }
+    let high_as = high(high(a.y, icon.y), high(size, if z.x > 0 { 2 * (drop + z.y / 2) } else { 0 }))
+    let from = -width / 2
+    let shift = high((width - length) / 2, 0)
+    if !ahead { shift = -shift }
+    let across = if side == HIGH { -high_as / 2 } else { high_as / 2 }
+    for part in 0..3 {
+        let along = shift + (if part == 0 { from } else if part == 1 { from + before + icon.x + tall / 8 } else { from + before + icon.x / 2 })
+        let down = across + (if part == 1 { drop } else { 0 })
+        let spot = if flat { P { x: at.x + along, y: at.y + down } } else { P { x: at.x + down, y: at.y - along } }
+        if part == 2 { stack_bars(mut c, spot, tall, !flat, color) } else {
+            let text = if part == 0 { head } else { tail }
+            let h = if part == 0 { size } else if z.x > 0 { small } else { 0 }
+            if size <= 0 || text.is_empty() { continue }
+            c.text(Label { text: text.clone(), at: spot, angle: if flat { 0.0 } else { 90.0 }, w: h, h, hjust: LOW, vjust: MID, face }, color, pen)
+        }
+    }
+}
+
 fn brace(mut c: Canvas, a: P, b: P, off: i64, flat: bool) {
     let mid = P { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
     let half = if flat { P { x: off / 2, y: 0 } } else { P { x: 0, y: off / 2 } }
@@ -618,9 +823,9 @@ fn brace(mut c: Canvas, a: P, b: P, off: i64, flat: bool) {
     c.line(r, b)
 }
 
-fn Font.usual_width(mut f: Font, text: str, size: i64) -> i64 {
+fn Font.usual_size(mut f: Font, text: str, size: i64) -> P {
     let k = f.usual_face(false, false)
-    if k > 0 { f.face_limits(k, text, size, size).x } else { f.limits(text, size, size, near(size.to_f64() / 8.0), false).x }
+    if k > 0 { f.face_limits(k, text, size, size) } else { f.limits(text, size, size, near(size.to_f64() / 8.0), false) }
 }
 
 /// The numbers of stacked pins, one a line, between braces.
@@ -633,7 +838,7 @@ fn draw_stack(mut c: Canvas, mut font: Font, text: str, at: P, flat: bool, side:
     let widest: i64 = 0
     for i in 0..lines.len() {
         let s = lines[i].trim().clone()
-        widest = high(widest, font.usual_width(s, size))
+        widest = high(widest, font.usual_size(s, size).x)
         let v = first + i.to_i64() * pitch
         let spot = if flat { P { x: at.x, y: v } } else { P { x: v, y: at.y } }
         c.text(Label { text: s, at: spot, angle: if flat { 0.0 } else { 90.0 }, w: size, h: size, hjust: MID, vjust: MID, face: font.usual_face(false, false) }, color, pen)
@@ -683,6 +888,9 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
         if !applies(f.unit, f.style, unit, style) { continue }
         if figure_box(f) is .Some(box) { all.push(box) }
     }
+    for t in b.boxes {
+        if applies(t.unit, t.style, unit, style) { if figure_box(t.frame) is .Some(box) { all.push(box) } }
+    }
     for t in b.texts {
         if !applies(t.unit, t.style, unit, style) { continue }
         let angle = if t.upright { 90.0 } else { 0.0 }
@@ -728,4 +936,9 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
 
 fn Turn.box(t: Turn, b: Box, at: P) -> Box {
     box_of(plus(t.at(P { x: b.x, y: b.y }), at), plus(t.at(P { x: b.right(), y: b.bottom() }), at))
+}
+
+test "the items of stacked pins" {
+    assert stacked_items("1, 2-4,A\\,B,C\\D") == ["1", " 2-4", "A,B", "C\\D"]
+    assert stack_facts("[10,9,A1-A3]") == ("9", 5) && stack_facts("[4-2]").1 == 0 && stack_facts("7").1 == 0
 }

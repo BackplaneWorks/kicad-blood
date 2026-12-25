@@ -17,6 +17,10 @@ from kipc import Client, encode, ld, one, varint
 C = "kiapi.common.commands."
 SHAPE = "kiapi.schematic.types.SchematicGraphicShape"
 SYMBOL = "kiapi.schematic.types.SchematicSymbolInstance"
+TEXT = "kiapi.schematic.types.SchematicText"
+BOX = "kiapi.schematic.types.SchematicTextBox"
+TABLE = "kiapi.schematic.types.SchematicTable"
+PIN = "kiapi.schematic.types.SchematicPin"
 
 
 def spot(name, x, y):
@@ -77,11 +81,48 @@ def ends(start=None, end=None, length=None, width=None, pen=None):
     return one("start_ending", start) + " " + one("end_ending", end)
 
 
+def letters(h="LEFT", v="TOP", angle=0, gap=None, tall=1.27, more=""):
+    return "attributes { horizontal_alignment: HA_%s vertical_alignment: VA_%s angle { value_degrees: %s } %s size { x_nm: %d y_nm: %d } visible: true multiline: true %s }" % (
+        h, v, angle, "line_spacing: %s" % gap if gap else "", tall * 1e6, tall * 1e6, more)
+
+
+def text(said, x, y, link="", **how):
+    return TEXT, 'text { %s %s text: "%s" hyperlink: "%s" }' % (spot("position", x, y), letters(**how), said, link)
+
+
+def box(said, x, y, wide, tall, pen=0.254, margins=None, fill="UNFILLED", paint=None, **how):
+    edge = " ".join(size("margin_" + n, m) for n, m in zip(("left", "top", "right", "bottom"), margins or [1.1] * 4))
+    return BOX, """textbox { %s %s %s text: "%s" border_enabled: true } %s
+        graphic_attributes { stroke { %s style: SLS_SOLID } fill { fill_type: GFT_%s %s } }""" % (
+        spot("top_left", x, y), spot("bottom_right", x + wide, y + tall), letters(**how), said, edge, size("width", pen), fill, color(paint) if paint else "")
+
+
+def table(x, y, across, down, angle):
+    """Cells of 15 by 6 mm, turned as a whole."""
+    cells = []
+    for j in range(down):
+        for i in range(across):
+            at = {0: (x + 15 * i, y + 6 * j, 15, 6), 90: (x + 6 * j, y + 15 * (across - 1 - i), 6, 15),
+                  180: (x + 15 * (across - 1 - i), y + 6 * (down - 1 - j), 15, 6), 270: (x + 6 * (down - 1 - j), y + 15 * i, 6, 15)}[angle]
+            cells.append("cells { text_box { %s } column_span: 1 row_span: 1 }" % box("R%dC%d" % (j, i), *at, angle=angle)[1])
+    line = lambda name, pen, style: "%s { %s style: SLS_%s }" % (name, size("width", pen), style)
+    long, short = "column_widths { value_nm: 15000000 }", "row_heights { value_nm: 6000000 }"
+    return TABLE, """column_count: %d %s %s %s external_border: TSM_ENABLED header_separator: TSM_ENABLED row_separators: TSM_ENABLED
+        column_separators: TSM_ENABLED %s %s""" % (across, " ".join([long] * across), " ".join([short] * down), " ".join(cells),
+                                                  line("border_stroke", 0.3, "SOLID"), line("separators_stroke", 0.15, "DASH"))
+
+
+def pin(number, name, x, y, way, show="ALL", icon=False, long=5.08, tall=1.27):
+    return PIN, """name: "%s" number: "%s" %s %s orientation: SPO_%s electrical_type: EPT_PASSIVE shape: SPS_LINE visible: true
+        name_text_size { value_nm: 1270000 } number_text_size { value_nm: %d } number_display: SPND_%s stack_icon_on_name: %s""" % (
+        name, number, spot("position", x, y), size("length", long), way, tall * 1e6, show, "true" if icon else "false")
+
+
 RED, GREEN, BLUE = (1, 0, 0, 1), (0, 1, 0, 0.5), (0, 0, 1, 1)
 
 def symbol(ref, x, y, way, mirror, items, dnp=False):
     """A symbol with a body of its own, placed one way round."""
-    kids = " ".join("items { item { [type.googleapis.com/%s] { %s } } }" % (SHAPE, i) for i in items)
+    kids = " ".join("items { item { [type.googleapis.com/%s] { %s } } }" % (i if isinstance(i, tuple) else (SHAPE, i)) for i in items)
     label = lambda name, said: '%s_field { name: "%s" text { %s attributes { %s } text: "%s" } visible: true }' % (
         name.lower(), name, spot("position", x, y), "size { x_nm: 1270000 y_nm: 1270000 }", said)
     return SYMBOL, """%s transform { orientation: SSO_%d %s } unit { unit: 1 } %s %s attributes { do_not_populate: %s }
@@ -100,7 +141,49 @@ BODY = [
     shape(bezier((-12.7, 13.97), (-5.08, 11.43), (0, 17.78), (7.62, 13.97)), 0.254, more=ends("ARROW", "ARROW_OPEN", 1.27)),
 ]
 
+WAYS = [(w, m) for m in ("", "mirror_x: true") for w in (0, 90, 180, 270)] + [(90, "mirror_y: true")]
+TWO = "First of two\\nand the last"
+
+TEXTED = [
+    box(TWO, -17.78, -15.24, 20.32, 7.62, gap=1.5, fill="FILLED_WITH_COLOR", paint=GREEN),
+    box("Words that have to be broken to fit in", 5.08, -15.24, 12.7, 12.7, h="RIGHT", v="BOTTOM", more='italic: true'),
+    box("Up the side of a symbol", -17.78, -5.08, 7.62, 20.32, angle=90, h="CENTER", v="CENTER", gap=0.8),
+    box("Down", -7.62, -2.54, 5.08, 12.7, angle=270, pen=0),
+    box("Round", 0, 0, 15.24, 5.08, angle=180, margins=[0.5, 1, 1.5, 2]),
+    text(TWO, 0, 7.62, gap=1.4),
+    text(TWO, 12.7, 17.78, gap=0.75, angle=90, h="RIGHT", v="BOTTOM"),
+]
+
+STACKED = [
+    pin("[1,2,3]", "A", -12.7, -10.16, "RIGHT"),
+    pin("[4,5,6,7]", "B", -12.7, 0, "RIGHT", "FIRST"),
+    pin("[8-11,3]", "C", -12.7, 5.08, "RIGHT", "FIRST_AND_ICON"),
+    pin("[12-15,A9]", "D", 12.7, -10.16, "LEFT", "FIRST_AND_COUNT"),
+    pin("[16,17]", "E", 12.7, 0, "LEFT", "ICON_ONLY"),
+    pin("[1\\\\,8,19\\\\-20,A\\\\\\\\B]", "F", 12.7, 7.62, "LEFT"),
+    pin("[21,22]", "G", -5.08, 15.24, "UP", "FIRST_AND_COUNT"),
+    pin("[23,24]", "H", 0, 15.24, "UP", "FIRST_AND_ICON", True),
+    pin("[25,26]", "J", 5.08, 15.24, "UP", "ICON_ONLY", False, 2.54),
+    pin("[27-29]", "K", -5.08, -17.78, "DOWN", "FIRST_AND_COUNT", True),
+    pin("[30,31]", "L", 0, -17.78, "DOWN", "FIRST_AND_ICON", False, 7.62, 0),
+    pin("[32]", "M", 5.08, -17.78, "DOWN", "ICON_ONLY", True),
+]
+
 SHEETS = {
+    "texts": [
+        text(TWO, 25.4, 20.32, gap=1.5),
+        text(TWO, 63.5, 27.94, gap=0.75, h="RIGHT", v="BOTTOM", link="https://example.com"),
+        text(TWO, 76.2, 38.1, gap=2, angle=90, h="CENTER", v="CENTER"),
+        text(TWO, 101.6, 25.4, gap=1.25, angle=180),
+        text("One\\nTwo\\nThree", 111.76, 25.4, gap=1.1, tall=2.54, more='font_name: "Liberation Sans"'),
+        *[box("Broken words\\nin a box", 25.4 + 25.4 * i, 48.26, 20.32, 17.78, angle=a, h=h, v=v, gap=1.3, margins=[0.5, 1, 1.5, 2])
+          for i, (a, h, v) in enumerate([(0, "LEFT", "TOP"), (90, "LEFT", "TOP"), (180, "LEFT", "TOP"), (270, "LEFT", "TOP"),
+                                         (180, "RIGHT", "BOTTOM"), (270, "RIGHT", "CENTER"), (30, "CENTER", "CENTER")])],
+        box("Seen in a mirror", 205.74, 48.26, 20.32, 17.78, more="mirrored: true"),
+        *[symbol("U%d" % (i + 1), 38.1 + 45.72 * (i % 5), 96.52 + 48.26 * (i // 5), way, mirror, TEXTED, i == 8) for i, (way, mirror) in enumerate(WAYS)],
+        table(236.22, 15.24, 3, 2, 0), table(236.22, 33.02, 3, 2, 90), table(256.54, 33.02, 3, 2, 270), table(236.22, 83.82, 3, 2, 180),
+    ],
+    "pins": [symbol("U%d" % (i + 1), 38.1 + 45.72 * (i % 5), 45.72 + 50.8 * (i // 5), way, mirror, STACKED, i == 8) for i, (way, mirror) in enumerate(WAYS)],
     "bodies": [symbol("U%d" % (i + 1), 45.72 + 50.8 * (i % 4), 45.72 + 50.8 * (i // 4), way, mirror, BODY, i == 8)
                for i, (way, mirror) in enumerate([(w, m) for m in ("", "mirror_x: true") for w in (0, 90, 180, 270)] + [(90, "mirror_y: true")])],
     "rare": [

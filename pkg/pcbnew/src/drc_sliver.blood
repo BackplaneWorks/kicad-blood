@@ -99,9 +99,10 @@ priv fn outer_contour(points: [pcbnew.geom.P]) -> Vec<pcbnew.geom.P> {
     ring
 }
 
-priv fn hidden_tip(s: State, b: pcbnew.board.Board, i: u64, layer: u64, p: pcbnew.geom.P, skip_pours: bool = false) -> bool {
+priv fn hidden_tip(s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, layer: u64, p: pcbnew.geom.P, skip_pours: bool = false) -> bool {
     let l = pcbnew.board.stack_order(b, layer)
     let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, 0)
+    for w in words { if w.item != i && w.layers & pcbnew.board.bit(layer) != 0 && w.covers(p) { return true } }
     for j in pcbnew.boxes.query(s.copper[l], box) {
         if i != j && near_point(b, on_layer(b, j, layer), p, 0) { return true }
     }
@@ -233,16 +234,19 @@ priv fn layer_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
     let candidates: Vec<pcbnew.geom.P> = []
     let layers = pcbnew.board.copper_mask(b.copper) & mask_layers
     let shared = RouteWindows {}
+    let words = lettering(b, layers)
     for i in on {
         let it = b.items[i]
         if mask_layers != NONE && area is .Some(bounds) {
             if it.layers & mask_layers == 0 || !pcbnew.geom.box_hits(it.bb,bounds) { continue }
         }
-        if it.kind == .Track { route_slivers(mut log,s,b,i,layers,area,mut shared) }
-        if it.kind == .Dimension { stroke_slivers(mut log, s, b, i, layers, area, b.texts[it.sub].pen) }
-        if it.kind is .Shape | .TextBox || pcbnew.board.is_barcode(b, i) { stroke_slivers(mut log, s, b, i, layers, area, 0) }
-        if it.kind == .Pad && b.pads[it.sub].shape is .Trapezoid | .Custom { stroke_slivers(mut log, s, b, i, layers, area, 0) }
-        if !(it.kind is .Zone | .Pad | .Text | .Field) { continue }
+        if it.kind == .Track { route_slivers(mut log,s,b,words, i,layers,area,mut shared) }
+        if it.kind == .Arc { bend_slivers(mut log, s, b, words, i, layers, area) }
+        if it.kind == .Dimension { stroke_slivers(mut log, s, b, words, i, layers, area, b.texts[it.sub].pen) }
+        if it.kind is .Shape | .TextBox || pcbnew.board.is_barcode(b, i) { stroke_slivers(mut log, s, b, words, i, layers, area, 0) }
+        if it.kind == .Pad && b.pads[it.sub].shape is .Trapezoid | .Custom { stroke_slivers(mut log, s, b, words, i, layers, area, 0) }
+        if it.kind is .Text | .Field { stroke_slivers(mut log, s, b, words, i, layers, area, 0) }
+        if !(it.kind is .Zone | .Pad) { continue }
         for shape in it.shapes {
             let mask = shape.mask & layers
             if mask == 0 { continue }
@@ -266,7 +270,7 @@ priv fn layer_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
                         // The incremental report retains tips outside this box.
                         // Skip their visibility and contour unions altogether.
                         if area is .Some(box) && (p.x < box.x0 || p.x > box.x1 || p.y < box.y0 || p.y > box.y1) { continue }
-                        if !hidden_tip(s, b, i, layer, p, will_union) { visible.push(p) }
+                        if !hidden_tip(s, b, words, i, layer, p, will_union) { visible.push(p) }
                     }
                     if visible.is_empty() { continue }
                     if will_union {
@@ -395,7 +399,7 @@ priv fn sliver_parts(mut parts: Vec<Vec<pcbnew.polygon.Point>>, b: pcbnew.board.
     let it = b.items[i]
     if it.kind == .Track { parts.push(sliver_track(it)); return }
     if it.kind == .Arc { parts.push(sliver_arc(it)); return }
-    let span = on_layer(b, i, layer)
+    let span = if unseen(b, i) { b.texts[it.sub].ghost } else { on_layer(b, i, layer) }
     if it.kind is .Shape | .Pad {
         for ring in outline_of(b, i, span, 20000, true) { parts.push(ring.clone()) }
         return
@@ -432,19 +436,20 @@ priv fn sliver_parts(mut parts: Vec<Vec<pcbnew.polygon.Point>>, b: pcbnew.board.
 }
 
 /// Slivers of a dimension, a drawing or a pointed pad, alone and where it meets other copper.
-priv fn stroke_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>, margin: i64) {
+priv fn stroke_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>, margin: i64) {
     for l in 0..b.copper {
         let layer = pcbnew.board.stack_layer(b, l)
-        if pcbnew.board.has(b.items[i].layers & layers, layer) { slivers_around(mut log, s, b, i, l, margin, scope) }
+        if pcbnew.board.has(b.items[i].layers & layers, layer) { slivers_around(mut log, s, b, words, i, l, margin, scope) }
     }
 }
 
 /// Merges an item with all copper around it and reports the slivers there.
-priv fn slivers_around(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, l: u64, margin: i64, scope: Option<pcbnew.geom.Box2>) {
+priv fn slivers_around(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, l: u64, margin: i64, scope: Option<pcbnew.geom.Box2>) {
     let layer = pcbnew.board.stack_layer(b, l)
     let area = pcbnew.geom.box_grow(b.items[i].bb, margin)
+    for w in words { if w.item == i { area = pcbnew.geom.box_union(area, w.bb) } }
     let twice: Vec<pcbnew.geom.P> = []
-    for c in corners_within(s, b, i, l, area) {
+    for c in corners_within(s, b, words, i, l, area) {
         let p = c.p
         if p.x < area.x0 || p.x > area.x1 || p.y < area.y0 || p.y > area.y1 { continue }
         // Keep the full local contour for classification, but only chase
@@ -454,7 +459,7 @@ priv fn slivers_around(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board,
         let known: u64 = 0
         for v in log { if v.at == p && v.layer == layer { known += 1 } }
         if known >= 2 || (known == 1 && !twice.contains(p)) { continue }
-        let n = settled(s, b, i, l, area, c)
+        let n = settled(s, b, words, i, l, area, c)
         if n > 1 { twice.push(p) }
         if known >= n { continue }
         let name = if b.names[layer].is_empty() { pcbnew.board.layer_name(layer) } else { b.names[layer].clone() }
@@ -464,7 +469,7 @@ priv fn slivers_around(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board,
 
 /// How many slivers of the whole layer lie at the corner. The points next to it may lie on copper that the area leaves out, so the
 /// area grows until it holds them all.
-priv fn settled(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.geom.Box2, corner: Acute) -> u64 {
+priv fn settled(s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, l: u64, area: pcbnew.geom.Box2, corner: Acute) -> u64 {
     let held = area
     let c = corner
     for _ in 0..8 {
@@ -473,22 +478,24 @@ priv fn settled(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.ge
         if need.x0 == held.x0 && need.y0 == held.y0 && need.x1 == held.x1 && need.y1 == held.y1 { break }
         held = need
         let found = false
-        for o in corners_within(s, b, i, l, held) { if o.p == corner.p { c = o; found = true; break } }
+        for o in corners_within(s, b, words, i, l, held) { if o.p == corner.p { c = o; found = true; break } }
         if !found { return 0 }
     }
     if !c.sliver { return 0 }
     // The corner may still lie in a pocket that copper farther off closes. KiCad looks at outer contours only.
-    let whole = joined(s, b, i, l, corner.p) ?? return 0
+    let whole = joined(s, b, words, i, l, corner.p) ?? return 0
     let n: u64 = 0
-    for o in corners_of(s, b, l, whole.0, whole.1, .None) { if o.p == corner.p && o.sliver { n += 1 } }
+    for o in corners_of(s, b, words, l, whole.0, whole.1, .None) { if o.p == corner.p && o.sliver { n += 1 } }
     n
 }
 
 /// The acute corners of the copper that reaches into an area, notches included.
-priv fn corners_within(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.geom.Box2) -> Vec<Acute> {
+priv fn corners_within(s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, l: u64, area: pcbnew.geom.Box2) -> Vec<Acute> {
     let ids: Vec<u64> = [i]
-    for j in pcbnew.boxes.query(s.copper[l], area) { if j != i { ids.push(j) } }
-    corners_of(s, b, l, ids, pcbnew.boxes.query(s.pours[l], area), .Some(area))
+    for j in pcbnew.boxes.query(s.copper[l], area) { if j != i && !(b.items[j].kind is .Text | .Field) { ids.push(j) } }
+    let bit = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
+    for w in words { if w.item != i && w.layers & bit != 0 && pcbnew.geom.box_hits(w.bb, area) { ids.push(w.item) } }
+    corners_of(s, b, words, l, ids, pcbnew.boxes.query(s.pours[l], area), .Some(area))
 }
 
 // A corner already on the rim of an enclosed void cannot become an
@@ -522,7 +529,7 @@ priv fn swell(b: pcbnew.board.Board, i: u64) -> i64 {
 }
 
 /// All copper joined on one layer, or None if the tip is already enclosed.
-priv fn joined(s: State, b: pcbnew.board.Board, i: u64, l: u64, tip: pcbnew.geom.P) -> Option<(Vec<u64>, Vec<u64>)> {
+priv fn joined(s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, l: u64, tip: pcbnew.geom.P) -> Option<(Vec<u64>, Vec<u64>)> {
     let layer = pcbnew.board.stack_layer(b, l)
     let ids: Vec<u64> = [i]
     let fills: Vec<u64> = []
@@ -542,15 +549,23 @@ priv fn joined(s: State, b: pcbnew.board.Board, i: u64, l: u64, tip: pcbnew.geom
         if pour { h += 1 } else { k += 1 }
         let slack = if pour { 0 } else { swell(b, ids[k - 1]) }
         let box = pcbnew.geom.box_grow(pcbnew.geom.span_box(b.geo, span), slack)
+        // Text counts as a filled box: whatever its box reaches comes along. Too much does no harm.
+        let word = !pour && b.items[ids[k - 1]].kind is .Text | .Field
+        if word { for w in words { if w.item == ids[k - 1] { box = w.bb } } }
+        for w in words {
+            if w.layers & pcbnew.board.bit(layer) == 0 || !pcbnew.geom.box_hits(w.bb, box) || seen.contains(w.item) { continue }
+            let _ = seen.insert(w.item)
+            ids.push(w.item)
+        }
         for j in pcbnew.boxes.query(s.copper[l], box) {
-            if seen.contains(j) { continue }
+            if seen.contains(j) || b.items[j].kind is .Text | .Field { continue }
             let near = slack + swell(b, j)
-            if pcbnew.geom.gap(b.geo, span, on_layer(b, j, layer), near).d > near.to_f64() { continue }
+            if !word && pcbnew.geom.gap(b.geo, span, on_layer(b, j, layer), near).d > near.to_f64() { continue }
             let _ = seen.insert(j)
             ids.push(j)
         }
         for j in pcbnew.boxes.query(s.pours[l], box) {
-            if poured.contains(j) || pcbnew.geom.gap(b.geo, span, s.fills[j].span, slack).d > slack.to_f64() { continue }
+            if poured.contains(j) || (!word && pcbnew.geom.gap(b.geo, span, s.fills[j].span, slack).d > slack.to_f64()) { continue }
             let _ = poured.insert(j)
             fills.push(j)
         }
@@ -608,7 +623,7 @@ priv fn local_parts(move parts: Vec<Vec<pcbnew.polygon.Point>>, box: pcbnew.geom
 }
 
 /// The acute corners of some copper once merged, along its outer contours only.
-priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [u64], local: Option<pcbnew.geom.Box2>) -> Vec<Acute> {
+priv fn corners_of(s: State, b: pcbnew.board.Board, words: [Lettering], l: u64, ids: [u64], fills: [u64], local: Option<pcbnew.geom.Box2>) -> Vec<Acute> {
     let layer = pcbnew.board.stack_layer(b, l)
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for j in ids {
@@ -617,21 +632,7 @@ priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [
             sliver_parts(mut parts, b, j, layer)
             continue
         }
-        // A text counts as the filled box around its letters.
-        let strokes: Vec<Vec<pcbnew.polygon.Point>> = []
-        sliver_parts(mut strokes, b, j, layer)
-        let at = b.items[j].at
-        let deg = b.texts[b.items[j].sub].style.deg
-        let hull = pcbnew.geom.box_empty()
-        for ring in strokes { for v in ring { hull = pcbnew.geom.box_add(hull, pcbnew.geom.rotate_about(pcbnew.geom.pt(v.x, v.y), at, -deg), 0) } }
-        if hull.x0 > hull.x1 { continue }
-        let box: Vec<pcbnew.polygon.Point> = []
-        for c in [pcbnew.geom.pt(hull.x0, hull.y0), pcbnew.geom.pt(hull.x1, hull.y0), pcbnew.geom.pt(hull.x1, hull.y1), pcbnew.geom.pt(hull.x0, hull.y1)] {
-            let v = pcbnew.geom.rotate_about(c, at, deg)
-            box.push(pcbnew.polygon.point(v.x, v.y))
-        }
-        if pcbnew.shapes.twice(box) < 0 { box.reverse() }
-        parts.push(move box)
+        for w in words { if w.item == j { parts.push(w.ring.clone()) } }
     }
     let reduced = false
     if local is .Some(window) {
@@ -742,7 +743,7 @@ priv fn along_pad(track: pcbnew.board.Item, pad: pcbnew.board.Item, shape: pcbne
 // classification, which can follow connected copper beyond the window.
 priv struct RouteWindows { seen: u64 = 0, tested: u64 = 0, clear: u64 = 0 }
 
-priv fn clear_window(mut windows: RouteWindows, s: State, b: pcbnew.board.Board, i: u64, l: u64, box: pcbnew.geom.Box2) -> bool {
+priv fn clear_window(mut windows: RouteWindows, s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, l: u64, box: pcbnew.geom.Box2) -> bool {
     let bit = pcbnew.board.bit(pcbnew.board.stack_layer(b,l))
     if windows.tested & bit != 0 { return windows.clear & bit != 0 }
     if windows.seen & bit == 0 {
@@ -751,14 +752,14 @@ priv fn clear_window(mut windows: RouteWindows, s: State, b: pcbnew.board.Board,
     }
     windows.tested |= bit
     if box.x1 - box.x0 > 10000000 || box.y1 - box.y0 > 10000000 { return false }
-    for c in corners_within(s,b,i,l,pcbnew.geom.box_grow(box,100000)) {
+    for c in corners_within(s,b,words, i,l,pcbnew.geom.box_grow(box,100000)) {
         if outside_faces(c.p,box) == 0 { return false }
     }
     windows.clear |= bit
     true
 }
 
-priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>, mut shared: RouteWindows) {
+priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>, mut shared: RouteWindows) {
     let it = b.items[i]
     // A merged route tip requires an arc or a shallow crossing. The prepared
     // graph includes contacts across nets. Geometry-only callers lack it.
@@ -783,9 +784,63 @@ priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
                 it.at != o.at && it.at != o.end && it.end != o.at && it.end != o.end && shallow_crossing(it,o)
             }
             if !narrow || pcbnew.geom.gap(b.geo,on_layer(b,i,layer),on_layer(b,j,layer),0).d > 0.0 { continue }
-            if scope is .Some(box) && clear_window(mut shared,s,b,i,l,box) { break }
-            slivers_around(mut log, s, b, i, l, it.width, scope)
+            if scope is .Some(box) && clear_window(mut shared,s,b,words,i,l,box) { break }
+            slivers_around(mut log, s, b, words, i, l, it.width, scope)
             break
         }
     }
+}
+
+/// Slivers where an arc grazes a pad or another arc. Straight tracks look after their own arcs.
+priv fn bend_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, words: [Lettering], i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>) {
+    let it = b.items[i]
+    for l in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b, l)
+        if !pcbnew.board.has(it.layers & layers, layer) { continue }
+        for j in pcbnew.boxes.query(s.copper[l], it.bb) {
+            let o = b.items[j]
+            if j == i || !(o.kind == .Pad || (o.kind == .Arc && j > i)) { continue }
+            if o.kind == .Arc && (it.at == o.at || it.at == o.end || it.end == o.at || it.end == o.end) { continue }
+            if pcbnew.geom.gap(b.geo, on_layer(b, i, layer), on_layer(b, j, layer), 0).d > 0.0 { continue }
+            slivers_around(mut log, s, b, words, i, l, it.width, scope)
+            break
+        }
+    }
+}
+
+/// A text on copper, which KiCad takes for the filled box around its letters here, hidden or not.
+priv struct Lettering { item: u64, layers: u64, ring: Vec<pcbnew.polygon.Point>, bb: pcbnew.geom.Box2 }
+
+priv fn Lettering.covers(w: Lettering, p: pcbnew.geom.P) -> bool {
+    if p.x < w.bb.x0 || p.x > w.bb.x1 || p.y < w.bb.y0 || p.y > w.bb.y1 { return false }
+    for k in 0..w.ring.len() {
+        let u = w.ring[k]
+        let v = w.ring[(k + 1) % w.ring.len()]
+        if sliver_turn(pcbnew.geom.pt(u.x, u.y), pcbnew.geom.pt(v.x, v.y), p) < 0.0 { return false }
+    }
+    true
+}
+
+priv fn lettering(b: pcbnew.board.Board, layers: u64) -> Vec<Lettering> {
+    let out: Vec<Lettering> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Text | .Field) || it.layers & layers == 0 { continue }
+        let strokes: Vec<Vec<pcbnew.polygon.Point>> = []
+        sliver_parts(mut strokes, b, i, low(it.layers & layers))
+        let deg = b.texts[it.sub].style.deg
+        let hull = pcbnew.geom.box_empty()
+        for ring in strokes { for v in ring { hull = pcbnew.geom.box_add(hull, pcbnew.geom.rotate_about(pcbnew.geom.pt(v.x, v.y), it.at, -deg), 0) } }
+        if hull.x0 > hull.x1 { continue }
+        let ring: Vec<pcbnew.polygon.Point> = []
+        let bb = pcbnew.geom.box_empty()
+        for c in [pcbnew.geom.pt(hull.x0, hull.y0), pcbnew.geom.pt(hull.x1, hull.y0), pcbnew.geom.pt(hull.x1, hull.y1), pcbnew.geom.pt(hull.x0, hull.y1)] {
+            let v = pcbnew.geom.rotate_about(c, it.at, deg)
+            ring.push(pcbnew.polygon.point(v.x, v.y))
+            bb = pcbnew.geom.box_add(bb, v, 0)
+        }
+        if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+        out.push(Lettering { item: i, layers: it.layers, ring: move ring, bb })
+    }
+    out
 }
