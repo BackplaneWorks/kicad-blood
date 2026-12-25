@@ -1,0 +1,435 @@
+namespace kicad_import
+
+// How much room the items of a schematic take, as KiCad's GetBoundingBox. Items are lists as in a current `.kicad_sch`,
+// lengths are in KiCad's 100 nm units, y goes down. Pictures and tables count with their place only.
+
+/// A box, or nothing yet.
+@derive(Copy)
+pub struct SchBox { pub set: bool = false, pub x0: i64 = 0, pub y0: i64 = 0, pub x1: i64 = 0, pub y1: i64 = 0 }
+
+pub fn SchBox.add(mut b: SchBox, x: i64, y: i64) {
+    if !b.set { b = SchBox { set: true, x0: x, y0: y, x1: x, y1: y }; return }
+    b.x0 = std.num.min(b.x0, x)
+    b.y0 = std.num.min(b.y0, y)
+    b.x1 = std.num.max(b.x1, x)
+    b.y1 = std.num.max(b.y1, y)
+}
+
+pub fn SchBox.merge(mut b: SchBox, c: SchBox) { if c.set { b.add(c.x0, c.y0); b.add(c.x1, c.y1) } }
+pub fn SchBox.grown(b: SchBox, by: i64) -> SchBox { if b.set { SchBox { set: true, x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } } else { b } }
+pub fn SchBox.wide(b: SchBox) -> i64 { b.x1 - b.x0 }
+pub fn SchBox.tall(b: SchBox) -> i64 { b.y1 - b.y0 }
+pub fn SchBox.middle(b: SchBox) -> kicad_plot.P { pt(b.x0 + b.wide() / 2, b.y0 + b.tall() / 2) }
+
+/// Millimetres as written in a file.
+pub fn sch_units(s: str) -> i64 { kicad_sexpr.fixed(s, 4) ?? 0 }
+/// Such a length for a file.
+pub fn sch_mm(v: i64) -> str { kicad_sexpr.unfixed(v, 4) }
+
+fn spot_of(t: kicad_sexpr.Tree, name: str) -> kicad_plot.P { pt(sch_units(t.value(name, 0)), sch_units(t.value(name, 1))) }
+
+fn whole_angle(s: str) -> i64 {
+    let a = (kicad_sexpr.fixed(s, 1) ?? 0) % 3600
+    (if a < 0 { a + 3600 } else { a }) / 10
+}
+
+/// How a symbol lies on its sheet: turned first, then mirrored.
+@derive(Copy)
+pub struct SchPose { pub at: kicad_plot.P, pub angle: i64 = 0, pub flip_x: bool = false, pub flip_y: bool = false }
+
+const FLAT_POSE: SchPose = SchPose { at: kicad_plot.P { x: 0, y: 0 } }
+
+pub fn sch_pose(t: kicad_sexpr.Tree) -> SchPose {
+    let (a, b) = (t.value("mirror", 0), t.value("mirror", 1))
+    SchPose { at: spot_of(t, "at"), angle: whole_angle(t.value("at", 2)), flip_y: a == "x" || b == "x", flip_x: a == "y" || b == "y" }
+}
+
+/// Turns a direction with the symbol.
+pub fn SchPose.turn(p: SchPose, v: kicad_plot.P) -> kicad_plot.P {
+    let w = turned_flat(v, p.angle)
+    pt(if p.flip_x { -w.x } else { w.x }, if p.flip_y { -w.y } else { w.y })
+}
+
+/// Where a point of the library symbol, with y down, comes to lie.
+pub fn SchPose.put(p: SchPose, v: kicad_plot.P) -> kicad_plot.P { plus(p.at, p.turn(v)) }
+
+/// RotatePoint for quarter turns.
+fn turned_flat(v: kicad_plot.P, angle: i64) -> kicad_plot.P {
+    match angle { 90 => pt(v.y, -v.x), 180 => pt(-v.x, -v.y), 270 => pt(-v.y, v.x), _ => v }
+}
+
+/// What a `(property ...)`, a text or a label says about its letters.
+fn letters_of(t: kicad_sexpr.Tree) -> eeschema.text_ruler.Look {
+    let out = eeschema.text_ruler.Look {}
+    let e = t.find("effects") ?? return out
+    let f = e.find("font") ?? .List([])
+    if f.find("size").is_some() { out.h = sch_units(f.value("size", 0)); out.w = sch_units(f.value("size", 1)) }
+    out.thick = sch_units(f.value("thickness", 0))
+    out.bold = said(f, "bold")
+    out.italic = said(f, "italic")
+    if f.find("line_spacing").is_some() { out.spacing = std.num.parse_f64(f.value("line_spacing", 0)) catch { _ => 1.0 } }
+    if e.find("justify") is .Some(j) {
+        for w in j.parts() {
+            match w.raw() { "left" => { out.across = -1 }, "right" => { out.across = 1 }, "top" => { out.down = -1 }, "bottom" => { out.down = 1 }, _ => {} }
+        }
+    }
+    out
+}
+
+/// `(name yes)`, or the bare word.
+fn said(t: kicad_sexpr.Tree, name: str) -> bool {
+    for x in t.parts() { if x.is(name) { return x.arg(0) != "no" }; if x.raw() == name { return true } }
+    false
+}
+
+fn hidden_one(t: kicad_sexpr.Tree) -> bool { if said(t, "hide") { return true }; if t.find("effects") is .Some(e) { said(e, "hide") } else { false } }
+
+/// Measures items. Keep one for a whole design: it remembers letters and bodies.
+pub struct SchMeasure {
+    ruler: eeschema.text_ruler.Ruler
+    bodies: Map<str, SchBox>
+    /// What variables such as `PROJECTNAME` stand for.
+    pub words: Map<str, str>
+}
+
+pub fn SchMeasure.new() -> SchMeasure { SchMeasure { ruler: eeschema.text_ruler.Ruler {}, bodies: Map.new(), words: Map.new() } }
+
+/// A text with its variables put in, first those of its symbol.
+fn SchMeasure.shown(m: SchMeasure, text: str, own: kicad_sexpr.Tree) -> str {
+    let s = eeschema.erc.unescape(text)
+    if !s.contains("$${") { return s }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            let end = i
+            while end < s.len() && s.byte(end) != '}' { end += 1 }
+            if end < s.len() {
+                let name = s[i + 2..end].clone()
+                let found: Option<str> = m.words.lookup(name)
+                for p in own.parts() { if p.is("property") && upper(p.arg(0)) == upper(name) { found = .Some(p.arg(1)); break } }
+                if found is .Some(v) { out.push_str(v); i = end + 1; continue }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// StringBoundaryLimits of a pin's name or number.
+fn SchMeasure.extent(mut m: SchMeasure, text: str, size: i64) -> (i64, i64) {
+    let b = m.ruler.box(text, eeschema.text_ruler.Look { w: size, h: size, thick: nearest(size.to_f64() / 8.0), across: -1, down: -1 }, 0, 0)
+    // The box has room above for the pen, and more for a bar.
+    let tall = b.h + b.y
+    if text.contains("~{") { tall = nearest(tall.to_f64() * 6.0 / 7.0) }
+    (b.w, tall)
+}
+
+/// EDA_SHAPE::getBoundingBox. In a library y goes up in the file: `up`.
+fn drawing_box(t: kicad_sexpr.Tree, up: bool) -> SchBox {
+    let e = SchBox {}
+    let y: i64 = if up { -1 } else { 1 }
+    let pen: i64 = if t.find("stroke") is .Some(s) { std.num.max(0, sch_units(s.value("width", 0))) } else { 0 }
+    match t.head() {
+        "rectangle" | "text_box" => {
+            let a = spot_of(t, if t.find("start").is_some() { "start" } else { "at" })
+            let b = spot_of(t, "end")
+            if t.find("end").is_none() { b = plus(a, spot_of(t, "size")) }
+            e.add(a.x, a.y * y)
+            e.add(b.x, b.y * y)
+        }
+        "circle" => { let c = spot_of(t, "center"); e.add(c.x, c.y * y); e = e.grown(sch_units(t.value("radius", 0))) }
+        "polyline" | "bezier" => {
+            let p: Vec<kicad_plot.P> = []
+            if t.find("pts") is .Some(k) { for q in k.parts() { if q.is("xy") { p.push(pt(sch_units(q.arg(0)), sch_units(q.arg(1)) * y)) } } }
+            if t.is("polyline") { for q in p { e.add(q.x, q.y) } } else if p.len() == 4 {
+                for k in 0..101 {
+                    let v = k.to_f64() / 100.0
+                    let u = 1.0 - v
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * v, 3.0 * u * v * v, v * v * v)
+                    e.add(nearest(a * p[0].x.to_f64() + b * p[1].x.to_f64() + c * p[2].x.to_f64() + d * p[3].x.to_f64()), nearest(a * p[0].y.to_f64() + b * p[1].y.to_f64() + c * p[2].y.to_f64() + d * p[3].y.to_f64()))
+                }
+            }
+        }
+        "ellipse" | "ellipse_arc" => {
+            let c = spot_of(t, "center")
+            let b = eeschema.schematic.ellipse_bbox(c.x, c.y, sch_units(t.value("major_radius", 0)), sch_units(t.value("minor_radius", 0)), real_of(t.value("rotation_angle", 0)), t.is("ellipse_arc"), real_of(t.value("start_angle", 0)), real_of(t.value("end_angle", 0)))
+            e.add(b.0, b.1 * y)
+            e.add(b.2, b.3 * y)
+        }
+        "arc" => {
+            let (a, m, b) = (spot_of(t, "start"), spot_of(t, "mid"), spot_of(t, "end"))
+            let filled = if t.find("fill") is .Some(f) { !(f.value("type", 0) is "" | "none") } else { false }
+            e = bow_box(pt(a.x, a.y * y), pt(m.x, m.y * y), pt(b.x, b.y * y), filled)
+        }
+        _ => {}
+    }
+    e.grown(pen / 2)
+}
+
+fn real_of(s: str) -> f64 { std.num.parse_f64(s) catch { _ => 0.0 } }
+
+/// The box of an arc through three points. A filled one takes in its centre.
+fn bow_box(a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, filled: bool) -> SchBox {
+    let e = SchBox {}
+    e.add(a.x, a.y)
+    e.add(b.x, b.y)
+    let (u, v) = (minus(m, a), minus(b, a))
+    let d = 2.0 * cross_of(u, v).to_f64()
+    let (p, q) = ((u.x * u.x + u.y * u.y).to_f64(), (v.x * v.x + v.y * v.y).to_f64())
+    let c = if v.x == 0 && v.y == 0 { pt((a.x + m.x) / 2, (a.y + m.y) / 2) } else {
+        if d == 0.0 { return e }
+        pt(a.x + nearest((p * v.y.to_f64() - q * u.y.to_f64()) / d), a.y + nearest((q * u.x.to_f64() - p * v.x.to_f64()) / d))
+    }
+    if size_of(c.x) > 1073741823 || size_of(c.y) > 1073741823 { return e }
+    if filled { e.add(c.x, c.y) }
+    let r = nearest(apart(c, a))
+    // KiCad goes clockwise as seen on the sheet, from the end that has the middle on that way.
+    let (from, to) = if cross_of(u, v) > 0 { (a, b) } else { (b, a) }
+    let start = bearing_of(minus(from, c))
+    if start < 0.0 { start += 360.0 }
+    let end = start + sweep_of(from, to, c)
+    for k in 1..8 {
+        let at = k.to_f64() * 90.0
+        if at <= start || at >= end { continue }
+        match k % 4 { 0 => e.add(c.x + r, c.y), 1 => e.add(c.x, c.y + r), 2 => e.add(c.x - r, c.y), _ => e.add(c.x, c.y - r) }
+    }
+    e
+}
+
+/// SCH_PIN::GetBoundingBox in the library symbol; `names` with its name and its number.
+fn SchMeasure.pin(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr.Tree, names: bool) -> SchBox {
+    let e = SchBox {}
+    let long = sch_units(t.value("length", 0))
+    let (name, number) = (pin_text(t, "name"), pin_text(t, "number"))
+    let o = number.1 / 2
+    let n = if name.1 != 0 { name.1 / 2 } else { o }
+    let (kind, shape) = (t.arg(0), t.arg(1))
+    e.add(0, 0)
+    e.add(long, 0)
+    if shape is "inverted" | "inverted_clock" { e.add(long - o * 2, -o); e.add(long, o) }
+    if shape is "clock" | "inverted_clock" | "clock_low" | "edge_clock_high" { e.add(long, -n); e.add(long + n, n) }
+    if shape is "input_low" | "clock_low" | "edge_clock_high" { e.add(long - o * 2, -o * 2); e.add(long, 0) }
+    if shape == "non_logic" { e.add(long - o, -o); e.add(long + o, o) }
+    if names && !said(t, "hide") {
+        let (off, show_names) = pin_names_of(look)
+        if !show_names { off = 0 }
+        let text_off: i64 = 1016
+        if show_names && !name.0.is_empty() {
+            let (w, h) = m.extent(name.0, name.1)
+            let at = if off > 0 { pt(long + w / 2 + off, 0) } else { pt(long / 2, -h / 2 - text_off) }
+            e.merge(box_around_middle(at, w, h))
+        }
+        let quiet = if look.find("pin_numbers") is .Some(k) { said(k, "hide") } else { false }
+        if !quiet && !number.0.is_empty() {
+            let (w, h) = m.extent(number.0, number.1)
+            let lift = h / 2 + text_off
+            let both = off == 0 && show_names && name.1 > 0 && !name.0.is_empty()
+            e.merge(box_around_middle(pt(long / 2, if both { lift } else { -lift }), w, h))
+        }
+    }
+    let at = pt(sch_units(t.value("at", 0)), -sch_units(t.value("at", 1)))
+    let out = SchBox {}
+    for c in [(e.x0, e.y0), (e.x1, e.y1)] {
+        let q = match whole_angle(t.value("at", 2)) { 90 => pt(c.1, -c.0), 180 => pt(-c.0, c.1), 270 => pt(c.1, c.0), _ => pt(c.0, c.1) }
+        out.add(at.x + q.x, at.y + q.y)
+    }
+    // The circle of an open end, which the pins of a library always have.
+    if !(kind is "no_connect" | "unconnected" | "free") { out.add(at.x - 3810, at.y - 3810); out.add(at.x + 3810, at.y + 3810) }
+    out.grown(1)
+}
+
+fn box_around_middle(at: kicad_plot.P, w: i64, h: i64) -> SchBox { let (x, y) = (at.x - w / 2, at.y - h / 2); SchBox { set: true, x0: x, y0: y, x1: x + w, y1: y + h } }
+
+/// A pin's name or number, and how high its letters are.
+fn pin_text(t: kicad_sexpr.Tree, which: str) -> (str, i64) {
+    let k = t.find(which) ?? return ("", 12700)
+    let s = k.arg(0)
+    (if s == "~" { "" } else { eeschema.erc.unescape(s) }, letters_of(k).h)
+}
+
+/// How far inside the pins' names are, and whether they show.
+fn pin_names_of(look: kicad_sexpr.Tree) -> (i64, bool) {
+    let k = look.find("pin_names") ?? return (5080, true)
+    (if k.find("offset").is_some() { sch_units(k.value("offset", 0)) } else { 5080 }, !said(k, "hide"))
+}
+
+/// The unit and the body style in the name of a part of a symbol: `R_1_2`.
+fn part_numbers(name: str) -> (i64, i64) {
+    let w = name.split("_")
+    if w.len() < 3 { return (0, 0) }
+    (lead_int(w[w.len() - 2]), lead_int(w[w.len() - 1]))
+}
+
+/// LIB_SYMBOL::GetBodyBoundingBox, in the library symbol's own place with y down. Without `pins` only their inner ends count.
+/// `key` names this look where it comes again; empty when it won't.
+pub fn SchMeasure.body(mut m: SchMeasure, look: kicad_sexpr.Tree, key: str, unit: i64, style: i64, pins: bool) -> SchBox {
+    let word = "$key\n$unit $style $pins"
+    if !key.is_empty() { if m.bodies.lookup(word) is .Some(b) { return b } }
+    let e = SchBox {}
+    for part in look.parts() {
+        if !part.is("symbol") { continue }
+        let (u, s) = part_numbers(part.arg(0))
+        if (u > 0 && unit > 0 && u != unit) || (s > 0 && style > 0 && s != style) { continue }
+        for t in part.parts() {
+            match t.head() {
+                "pin" => {
+                    if said(t, "hide") { continue }
+                    if pins { e.merge(m.pin(t, look, false)); continue }
+                    let at = pt(sch_units(t.value("at", 0)), -sch_units(t.value("at", 1)))
+                    let root = plus(at, turned_flat(pt(sch_units(t.value("length", 0)), 0), whole_angle(t.value("at", 2))))
+                    e.add(root.x, root.y)
+                }
+                "text" => {
+                    if hidden_one(t) || t.arg(0) == "private" && t.parts().len() > 2 && !t.arg(1).is_empty() { continue }
+                    // The angles of these are in tenths of a degree.
+                    let at = pt(sch_units(t.value("at", 0)), -sch_units(t.value("at", 1)))
+                    e.merge(m.text_box(m.shown(t.arg(0), look), letters_of(t), at, whole_angle(t.value("at", 2)) % 360, true))
+                }
+                "" | "unit_name" => {}
+                _ => if !said(t, "private") { e.merge(drawing_box(t, true)) }
+            }
+        }
+    }
+    if !key.is_empty() { m.bodies.insert(word, e) }
+    e
+}
+
+/// SCH_TEXT::GetBoundingBox. `tenths`: the angle was written in tenths of a degree.
+fn SchMeasure.text_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look, at: kicad_plot.P, angle: i64, tenths: bool) -> SchBox {
+    let b = m.ruler.box(text, k, 0, 0)
+    let turn = if tenths { if angle == 0 { 0i64 } else { 90 } } else { angle }
+    let e = SchBox {}
+    for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, turned_flat(c, turn)); e.add(q.x, q.y) }
+    e
+}
+
+/// SCH_FIELD::GetBoundingBox, on a symbol or on anything that isn't turned. `owner` is the item the field is of.
+pub fn SchMeasure.field(mut m: SchMeasure, p: kicad_sexpr.Tree, owner: kicad_sexpr.Tree, pose: SchPose) -> SchBox {
+    let text = m.shown(p.arg(1), owner)
+    if said(p, "show_name") { text = "${p.arg(0)}: $text" }
+    let b = m.ruler.box(text, letters_of(p), 0, 0)
+    let at = spot_of(p, "at")
+    let e = SchBox {}
+    for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, pose.turn(turned_flat(c, whole_angle(p.value("at", 2))))); e.add(q.x, q.y) }
+    e
+}
+
+/// How a label points: 0 to the right of its place, 90 up, 180 left, 270 down. The label on a sheet's border points inwards.
+fn label_way(t: kicad_sexpr.Tree) -> i64 { let a = whole_angle(t.value("at", 2)); if t.is("pin") { (a + 180) % 360 } else { a } }
+
+/// SCH_LABEL_BASE::GetBodyBoundingBox for `label`, `global_label`, `hierarchical_label` and the `pin` of a sheet.
+pub fn SchMeasure.label(mut m: SchMeasure, t: kicad_sexpr.Tree) -> SchBox {
+    let at = spot_of(t, "at")
+    let way = label_way(t)
+    let k = letters_of(t)
+    k.across = if way is 180 | 270 { 1 } else { -1 }
+    let pen = k.pen()
+    let text = m.shown(t.arg(0), .List([]))
+    let e = SchBox {}
+    if t.is("label") {
+        k.down = 1
+        let b = m.ruler.box(text, k, 0, 0)
+        let lift = nearest(0.15 * k.h.to_f64())
+        for c in [pt(b.x - pen, b.y - lift - pen), pt(b.x + b.w + pen, b.y + b.h - lift + pen)] { let q = plus(at, turned_flat(c, if way is 90 | 270 { 90i64 } else { 0 })); e.add(q.x, q.y) }
+        e.add(at.x, at.y)
+        return e
+    }
+    k.down = 0
+    let wide = m.ruler.box(text, k, 0, 0).w
+    if t.is("global_label") {
+        let margin = nearest(0.375 * k.h.to_f64())
+        let half = k.h / 2 + margin
+        let (x, y) = (wide + 2 * margin + pen + 3, half + pen + 3)
+        let far = x + (match t.value("shape", 0) { "input" | "output" => half, "bidirectional" | "tri_state" => 2 * half, "" => 2 * half, _ => 0 })
+        for c in [pt(0, -y), pt(far, y)] { let q = plus(at, turned_flat(c, way)); e.add(q.x, q.y) }
+        return e.grown(pen / 2)
+    }
+    let tall = k.h + pen + nearest(0.15 * k.h.to_f64())
+    let long = wide + tall
+    let back: i64 = 3048
+    let (x, y, w, h) = match way { 180 => (back, -tall / 2, -long, tall), 90 => (-tall / 2, back, tall, -long), 270 => (-tall / 2, -back, tall, long), _ => (-back, -tall / 2, long, tall) }
+    e.add(at.x + x, at.y + y)
+    e.add(at.x + x + w, at.y + y + h)
+    e
+}
+
+/// The box of anything on a sheet with all that belongs to it. `look` is the library symbol of a placed one, `key` its name where it comes again.
+pub fn SchMeasure.item(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr.Tree = .List([]), key: str = "") -> SchBox {
+    let at = spot_of(t, "at")
+    let e = SchBox {}
+    match t.head() {
+        "wire" | "bus" => {
+            let pen = if t.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 }
+            if pen <= 0 { pen = if t.is("wire") { 1524 } else { 3048 } }
+            if t.find("pts") is .Some(k) { for q in k.parts() { if q.is("xy") { e.add(sch_units(q.arg(0)), sch_units(q.arg(1))) } } }
+            e = e.grown(pen / 2)
+            e.x1 += 1
+            e.y1 += 1
+        }
+        "junction" => { let d = sch_units(t.value("diameter", 0)); if d <= 0 { d = 9144 }; e.add(at.x, at.y); e = e.grown(std.num.max(d / 2, 1)) }
+        "no_connect" => { e.add(at.x, at.y); e = e.grown((1524 + 12192) / 2) }
+        "bus_entry" => {
+            let pen = if t.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 }
+            if pen <= 0 { pen = 1524 }
+            let b = plus(at, spot_of(t, "size"))
+            e.add(at.x, at.y)
+            e.add(b.x, b.y)
+            e = e.grown(pen / 2 + 1)
+        }
+        "text" => return m.text_box(m.shown(t.arg(0), .List([])), letters_of(t), at, whole_angle(t.value("at", 2)), false),
+        "label" | "global_label" | "hierarchical_label" => {
+            e = m.label(t)
+            for p in t.parts() { if p.is("property") && !hidden_one(p) && !p.arg(1).is_empty() { e.merge(m.field(p, t, FLAT_POSE)) } }
+        }
+        "sheet" => {
+            let b = plus(at, spot_of(t, "size"))
+            let pen = if t.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 }
+            if pen <= 0 { pen = 1524 }
+            e.add(at.x, at.y)
+            e.add(b.x, b.y)
+            e = e.grown(pen / 2)
+            for p in t.parts() {
+                if p.is("property") && !hidden_one(p) { e.merge(m.field(p, t, FLAT_POSE)) }
+                if p.is("pin") { e.merge(m.label(p)) }
+            }
+        }
+        "symbol" => {
+            let pose = sch_pose(t)
+            e = m.placed(t, look, key, true)
+            for p in t.parts() { if p.is("property") && !hidden_one(p) { e.merge(m.field(p, t, pose)) } }
+        }
+        "rule_area" => { if t.find("polyline") is .Some(p) { return drawing_box(p, false) } }
+        "image" | "table" | "netclass_flag" => e.add(at.x, at.y),
+        _ => return drawing_box(t, false),
+    }
+    e
+}
+
+fn style_of(t: kicad_sexpr.Tree) -> i64 { let s = lead_int(t.value("body_style", 0)); if s > 0 { s } else { 1 } }
+
+/// The body of a placed symbol without its fields.
+pub fn SchMeasure.placed(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr.Tree, key: str, pins: bool) -> SchBox {
+    let pose = sch_pose(t)
+    let b = m.body(look, key, lead_int(t.value("unit", 0)), style_of(t), pins)
+    let (p, q) = (pose.put(pt(b.x0, b.y0)), pose.put(pt(b.x1, b.y1)))
+    let e = SchBox {}
+    e.add(p.x, p.y)
+    e.add(q.x, q.y)
+    e
+}
+
+test "labels, wires and arcs take the room KiCad gives them" {
+    let m = SchMeasure.new()
+    let one = tree_of("(wire (pts (xy 0 0) (xy 2.54 0)) (stroke (width 0.1524)))")
+    let b = m.item(one)
+    assert b.x0 == -762 && b.x1 == 25400 + 763 && b.y1 == 763
+    let c = m.item(tree_of("(arc (start 0 1) (mid 1 0) (end 0 -1) (stroke (width 0)) (fill (type none)))"))
+    assert c.x0 == 0 && c.x1 == 10000 && c.y0 == -10000 && c.y1 == 10000
+    let right = m.item(tree_of("(global_label \"A\" (shape input) (at 0 0 0) (effects (font (size 1.27 1.27)) (justify left)))"))
+    let up = m.item(tree_of("(global_label \"A\" (shape input) (at 0 0 90) (effects (font (size 1.27 1.27)) (justify left)))"))
+    assert right.wide() == up.tall() && right.x1 == -up.y0 && right.x0 < 0
+}
+
+fn tree_of(s: str) -> kicad_sexpr.Tree { kicad_sexpr.tree(s) catch { _ => .List([]) } }
