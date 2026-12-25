@@ -53,13 +53,12 @@ const POINTS: [&str; 6] = ["at", "start", "mid", "end", "center", "xy"];
 fn map_points(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     let Sexpr::List(items) = n else { return };
     for c in items.iter_mut() {
-        if POINTS.contains(&c.key()) {
-            if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
-                let p = f([x, y]);
-                let v = c.items_mut();
-                v[1] = num(p[0]);
-                v[2] = num(p[1]);
-            }
+        // A tuning pattern has its points as `(end (xy 1 2))`.
+        if POINTS.contains(&c.key()) && let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+            let p = f([x, y]);
+            let v = c.items_mut();
+            v[1] = num(p[0]);
+            v[2] = num(p[1]);
         } else if !matches!(c.key(), "hatch_position" | "effects" | "stroke" | "render_cache") {
             map_points(c, f);
         }
@@ -743,6 +742,7 @@ impl Doc {
         match edit {
             Edit::Flip { ids, center, mirror } => {
                 let copper = self.copper();
+                let ids = &if board { self.drawn_items(ids)? } else { ids.clone() };
                 for t in self.owners(ids)? {
                     let mut n = self.expression(t)?;
                     match (board, n.key() == "footprint") {

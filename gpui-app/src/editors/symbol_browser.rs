@@ -165,20 +165,24 @@ pub(crate) fn managed_runtimes(platform: HostPlatform, env_get: &dyn Fn(&str) ->
     let var = |k: &str| env_get(k).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
     let home = var("HOME").or_else(|| var("USERPROFILE"));
     let mut roots: Vec<PathBuf> = vec![];
-    roots.extend(var("BACKPLANE_HOME").map(|h| h.join("kicad")));
-    roots.extend(home.as_ref().map(|h| h.join(".backplane-gpui-fresh/home/kicad")));
+    // Its usual home only counts when no other is named.
+    roots.extend(var("BACKPLANE_HOME").or_else(|| Some(home.as_ref()?.join(".backplane-gpui-fresh/home"))).map(|h| h.join("kicad")));
     match platform {
         HostPlatform::Linux => roots.extend(var("XDG_DATA_HOME").or_else(|| Some(home?.join(".local/share"))).map(|d| d.join("backplane/kicad"))),
         HostPlatform::MacOs => roots.extend(home.map(|h| h.join("Library/Application Support/Backplane/kicad"))),
         HostPlatform::Windows => roots.extend(var("LOCALAPPDATA").map(|d| d.join("Backplane/kicad"))),
     }
     let mut found: Vec<PathBuf> = vec![];
-    for dir in roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flat_map(|d| d.flatten()).map(|e| e.path()).filter(|p| p.is_dir()) {
+    for dir in roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flat_map(|d| d.flatten()).map(|e| e.path()).filter(|p| p.is_dir() && !hidden(p)) {
         push_unique_dir(&mut found, dir);
     }
     found.sort_by_cached_key(|p| (runtime_cli(p).is_some(), version_sort_key(p)));
     found.reverse();
     found
+}
+/// One that is still being unpacked has a dot before its name.
+fn hidden(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 fn runtime_cli(runtime: &Path) -> Option<PathBuf> {
     ["kicad-cli", "kicad-cli.exe"].map(|n| runtime.join("bin").join(n)).into_iter().find(|p| p.is_file())
@@ -1866,9 +1870,12 @@ mod tests {
         let old = install("custom/kicad/10.99.0-bp.9", true);
         let new = install("local/Backplane/kicad/10.99.0-bp.17.4", true);
         let partial = install("custom/kicad/10.99.0-bp.18", false);
+        install("custom/kicad/.10.99.0-bp.19", true);
+        install("me/.backplane-gpui-fresh/home/kicad/10.99.0-bp.20", true);
         let env = |k: &str| match k {
             "BACKPLANE_HOME" => Some(root.join("custom").to_string_lossy().into_owned()),
             "LOCALAPPDATA" => Some(root.join("local").to_string_lossy().into_owned()),
+            "HOME" => Some(root.join("me").to_string_lossy().into_owned()),
             _ => None,
         };
         assert_eq!(managed_runtimes(HostPlatform::Windows, &env), [new.clone(), old.clone(), partial.clone()]);
