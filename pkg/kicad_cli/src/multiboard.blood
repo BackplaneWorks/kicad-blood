@@ -1,0 +1,261 @@
+/// `kicad-cli multiboard`: what a system of several boards says of itself (`kicad/cli/command_multiboard.cpp`). The work is
+/// done by `pcbnew.mb`.
+namespace kicad_cli.multiboard
+
+const BAD_ARGS: u8 = 1
+const FAILED: u8 = 2
+const VIOLATIONS: u8 = 5
+
+struct Asked {
+    input: str = ""
+    output: str = ""
+    format: str = ""
+    direction: str = "import"
+    apply: bool = false
+    strict: bool = false
+    collisions: bool = false
+}
+
+// `usage` has already refused what KiCad refuses. An option without its value leaves the default.
+fn asked(args: [str]) -> Asked {
+    let a = Asked {}
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if !name.starts_with("-") { a.input = name; continue }
+        if name == "--apply" { a.apply = true; continue }
+        if name == "--check-collisions" { a.collisions = true; continue }
+        if name == "--exit-code-violations" { a.strict = true; continue }
+        let value: Option<str> = .None
+        if (try name.find("=")).ok() is .Some(k) {
+            value = .Some(name[k + 1..name.len()].clone())
+            name = name[0..k].clone()
+        } else if i < args.len && !args[i].starts_with("-") {
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        let .Some(v) = value else { continue }
+        if name == "-o" || name == "--output" { a.output = v } else if name == "--format" { a.format = v } else if name == "--direction" { a.direction = v }
+    }
+    a
+}
+
+/// Runs one of the commands. None where only KiCad can answer; nothing is printed or written then.
+pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() { return .None }
+    let cmd = args[0].clone()
+    let what = match cmd { "erc" => "ERC", "export-netlist" => "netlist export", "export-bom" => "BOM export", "eco" => "ECO", "export-step" => "STEP export", _ => return .None }
+    let a = asked(args[1..args.len])
+    let there = (try std.sys.Fs.stat(a.input)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
+    if !there {
+        if cmd == "erc" { std.sys.Stdio.eprintln("Input file not found: ${a.input}") }
+        return .Some(BAD_ARGS)
+    }
+    if cmd == "export-step" && !a.collisions && a.output.is_empty() {
+        std.sys.Stdio.eprintln("Specify -o <output.step> or --check-collisions")
+        return .Some(BAD_ARGS)
+    }
+    if odd_bytes(a.input) is .Some(why) {
+        // KiCad reads bytes; what is not text cannot be kept as it is here.
+        if why.is_empty() { return .None }
+        std.sys.Stdio.eprintln("Multi-board $what failed: $why")
+        return .Some(FAILED)
+    }
+    if cmd == "export-step" {
+        return export_step(a) catch { pcbnew.mb.Bad { why } => {
+            std.sys.Stdio.eprintln("Multi-board $what failed: $why")
+            return .Some(FAILED)
+        } }
+    }
+    let code: u8 = 0
+    let text = answer(cmd, a, mut code) catch { pcbnew.mb.Bad { why } => {
+        std.sys.Stdio.eprintln("Multi-board $what failed: $why")
+        return .Some(FAILED)
+    } }
+    if code == FAILED { return .Some(code) }
+    if a.output.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => return .Some(FAILED) }
+    } else {
+        std.sys.write_text(a.output, text) catch { _ => {
+            if cmd == "erc" { std.sys.Stdio.eprintln("Failed writing ERC output: ${a.output}") }
+            return .Some(FAILED)
+        } }
+    }
+    .Some(code)
+}
+
+fn answer(cmd: str, a: Asked, mut code: u8) -> str needs { std.sys.Fs, std.sys.Stdio } fails { pcbnew.mb.Bad } {
+    let s = pcbnew.mb.load_schematic(a.input)?
+    if cmd == "erc" {
+        let found = pcbnew.mb.erc(mut s)
+        if a.strict && !found.is_empty() { code = VIOLATIONS }
+        return if a.format == "text" { pcbnew.mb.erc_text(s, found) } else { pcbnew.mb.erc_json(s, found) }
+    }
+    if cmd == "export-netlist" { return pcbnew.mb.netlist_json(s) }
+    if cmd == "export-bom" {
+        let rows = pcbnew.mb.bom(s)?
+        return if a.format == "json" { pcbnew.mb.bom_json(rows) } else { pcbnew.mb.bom_csv(rows) }
+    }
+    let actions = if a.direction == "push" { pcbnew.mb.push_eco(s)? } else { pcbnew.mb.import_eco(s)? }
+    if a.apply {
+        let done = pcbnew.mb.apply_eco(mut s, actions)?
+        if !done.errors.is_empty() {
+            for e in done.errors { std.sys.Stdio.eprintln("ECO error: $e") }
+            code = FAILED
+            return ""
+        }
+        std.sys.write_text(a.input, s.text()) catch { _ => fail pcbnew.mb.Bad { why: "Cannot write multi-board schematic: ${a.input}" } }
+    }
+    pcbnew.mb.actions_json(actions)
+}
+
+// Of a file that is not UTF-8: what is wrong with it for KiCad too, or "" where KiCad can read it.
+fn odd_bytes(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(_) { return .None }
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    if path.ends_with(".kicad_mbasm") { let _ = pcbnew.mb.read_assembly(text) catch { pcbnew.mb.Bad { why } => return .Some(why) } } else {
+        let _ = pcbnew.mb.read_schematic(text) catch { pcbnew.mb.Bad { why } => return .Some(why) }
+    }
+    .Some("")
+}
+
+const BAD_INPUT: u8 = 3
+const NO_OUTPUT: u8 = 4
+
+/// `ASSEMBLY_MANIFEST::Validate` and FlattenAssembly on what `ToAssemblyManifestJson` writes: why no assembly comes of it.
+fn unfit(a: pcbnew.mb.Assembly) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    for x in a.instances { if x.id.is_empty() || !seen.insert(x.id.clone()) { return .Some("nested assembly mates could not be applied") } }
+    .None
+}
+
+/// The board of an instance as STEP. None where KiCad may do otherwise.
+fn board_step(path: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let src = kicad_cli.plot.known_layers(raw)
+    let board = kicad_cli.model.checked_board(src, name) catch { _ => return .None }
+    let dir = std.path.parent(path) catch { _ => "." }
+    let (text, status) = kicad_cli.step.assembly_step(board, src, dir, false, true, false, false, kicad_cli.models3d_glb.Selection {}, kicad_cli.step.StepFile {}, true)
+    // 2: a model that is no solid is left out, and KiCad says so to nobody.
+    if text.is_empty() || (status != 0 && status != 2) { return .None }
+    .Some(text)
+}
+
+fn axis(at: pcbnew.assembly.Pose, v: pcbnew.assembly.Vec3) -> [f64; 3] {
+    let r = pcbnew.assembly.rotate_vec(v, at.rot)
+    [r.x, r.y, r.z]
+}
+
+// The placed solids of an instance as a mesh.
+fn placed_solid(step: str, at: pcbnew.assembly.Pose) -> kicad_cli.step.Solid needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("asm")
+    let dir = kicad_cli.paths.join(tmp, "blood-asm-${seed.0}-${seed.1}")
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return kicad_cli.step.solid([]) }
+    let path = "$dir/board.step"
+    let xyz: Vec<f64> = []
+    if (try std.sys.Fs.write(path, std.bytes.of_str(step))).ok().is_some() {
+        for p in kicad_cli.models3d_glb.mesh_step(kicad_cli.models3d_glb.step_helper(), path, "", kicad_cli.step.MESH_LINEAR) {
+            if p.lines { continue }
+            for i in p.indices {
+                let k = i.to_u64() * 3
+                // Back from glTF's metres with y up.
+                let v = pcbnew.assembly.transform_point(at, pcbnew.assembly.vec3(p.positions[k].to_f64() * 1000.0, -p.positions[k + 2].to_f64() * 1000.0, p.positions[k + 1].to_f64() * 1000.0))
+                xyz.push(v.x)
+                xyz.push(v.y)
+                xyz.push(v.z)
+            }
+        }
+    }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    kicad_cli.step.solid(xyz)
+}
+
+fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pcbnew.mb.Bad } {
+    let a = pcbnew.mb.load_assembly(asked.input)?
+    let wrong = pcbnew.mb.resolve(mut a)?
+    if !wrong.is_empty() {
+        for w in wrong { std.sys.Stdio.eprintln("Mate error: $w") }
+        return .Some(FAILED)
+    }
+    if a.instances.is_empty() { return .None }
+    let bad = unfit(a)
+    let paths: Vec<str> = []
+    let places: Vec<pcbnew.assembly.Pose> = []
+    let steps: Vec<str> = []
+    let gone = ""
+    for x in a.instances {
+        if x.pcb.is_empty() || !std.f64.is_finite(x.at[0] + x.at[1] + x.at[2] + x.deg[0] + x.deg[1] + x.deg[2]) { return .None }
+        let path = pcbnew.mb.resolved(a.base, x.pcb)
+        path = std.path.resolve(path) catch { _ => return .None }
+        if gone.is_empty() && !(std.sys.Fs.exists(path) ?? false) { gone = path.clone() }
+        paths.push(path)
+        places.push(pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(x.at[0], x.at[1], x.at[2]), rot: pcbnew.assembly.vec3(x.deg[0], x.deg[1], x.deg[2]) })
+    }
+    if bad.is_none() && gone.is_empty() { for i in 0..paths.len() { steps.push(board_step(paths[i], a.instances[i].id) ?? return .None) } }
+    let said = ""
+    let trouble = ""
+    let found = false
+    if asked.collisions {
+        let hits = pcbnew.mb.collisions(a, 0.0)?
+        said.push("3D Interference Check (${a.name}): ${hits.len()} component collision(s)\n")
+        for c in hits {
+            said.push("  COLLISION: ${c.first_instance}:${c.first_component} <-> ${c.second_instance}:${c.second_component} (clearance=${kicad_cli.hyperlynx.fmt_g(c.clearance_mm)} mm)\n")
+            found = true
+        }
+        let sheet = if a.schematic.is_empty() { "" } else { pcbnew.mb.resolved(a.base, a.schematic) }
+        let linked = if !sheet.is_empty() && (std.sys.Fs.exists(sheet) ?? false) { pcbnew.mb.load_schematic(sheet)? } else { pcbnew.mb.Schematic {} }
+        let pins = pcbnew.mb.alignment(linked, a, 0.25)?
+        if !pins.is_empty() {
+            let good: u64 = 0
+            let most = 0.0
+            for p in pins {
+                if p.aligned { good += 1 }
+                most = std.f64.max(most, p.lateral_error_mm)
+            }
+            said.push("3D Mated Pin Alignment: $good/${pins.len()} pins aligned (max lateral error=${kicad_cli.hyperlynx.fmt_g(most)} mm)\n")
+            if good < pins.len() { found = true }
+        }
+        if bad is .Some(why) { trouble = "$why\n" } else if !gone.is_empty() { trouble = "missing source: $gone\n" } else {
+            let solids: Vec<kicad_cli.step.Solid> = []
+            for i in 0..steps.len() { solids.push(placed_solid(steps[i], places[i])) }
+            for i in 0..solids.len() {
+                for j in i + 1..solids.len() {
+                    match kicad_cli.step.touching(solids[i], solids[j]) {
+                        .No => {}
+                        .Yes => { trouble.push("Assembly collision: ${a.instances[i].id} / ${a.instances[j].id} (0.000000 mm)\n") }
+                        .Unsure => return .None
+                    }
+                }
+            }
+        }
+        if !trouble.is_empty() {
+            if hits.is_empty() && !a.mates.is_empty() {
+                said.push("OCCT Solid Check: mated connector pair engaged (MATED, 0 unintended interferences)\n")
+            } else { found = true }
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(said)) catch { _ => return .Some(FAILED) }
+    if !trouble.is_empty() { std.sys.Stdio.eprintln(trouble[0..trouble.len() - 1].clone()) }
+    let code = if found { VIOLATIONS } else { 0u8 }
+    if asked.output.is_empty() { return .Some(code) }
+    if bad is .Some(why) {
+        std.sys.Stdio.eprintln(why)
+        return .Some(BAD_INPUT)
+    }
+    if !gone.is_empty() { return .Some(NO_OUTPUT) }
+    let placed: Vec<kicad_cli.step.StepInstance> = []
+    for i in 0..steps.len() {
+        placed.push(kicad_cli.step.StepInstance {
+            id: a.instances[i].id.clone(), data: steps[i].clone(), pos: a.instances[i].at,
+            x_axis: axis(places[i], pcbnew.assembly.vec3(1.0, 0.0, 0.0)), z_axis: axis(places[i], pcbnew.assembly.vec3(0.0, 0.0, 1.0))
+        })
+    }
+    let name = if a.name.is_empty() { "multiboard_assembly" } else { a.name.clone() }
+    let text = kicad_cli.step.placed_step(name, placed, kicad_cli.step.StepFile { name: kicad_cli.paths.leaf(asked.output), timestamp: kicad_cli.plot.timestamp() })
+    if text.is_empty() { return .Some(NO_OUTPUT) }
+    std.sys.write_text(asked.output, text) catch { _ => return .Some(NO_OUTPUT) }
+    .Some(code)
+}
