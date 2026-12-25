@@ -143,13 +143,15 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
             return Ok(edits.into());
         }
-        let all: Vec<String> = self.sheets_now()?.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
+        let sheets = self.sheets_now()?;
+        let all: Vec<String> = sheets.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
+        let parts: Vec<(String, String, String, u32)> = sheets.iter().flat_map(|(_, sheet)| crate::engine::part_units(sheet)).collect();
         let mut edits = edits.to_vec();
         for e in &mut edits {
             match e {
                 Edit::Paste { numbers: numbers @ None, .. }
                 | Edit::Duplicate { numbers: numbers @ None, .. }
-                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers(all.clone()),
+                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers_with_parts(all.clone(), parts.clone()),
                 Edit::Sheet { pages, .. } if pages.is_empty() => *pages = self.pages(),
                 _ => {}
             }
@@ -158,12 +160,15 @@ impl KicadBloodPane {
     }
     /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
     pub(super) fn numbers(&mut self, taken: Vec<String>) -> Option<crate::editors::tools::Numbers> {
+        self.numbers_with_parts(taken, vec![])
+    }
+    fn numbers_with_parts(&mut self, taken: Vec<String>, parts: Vec<(String, String, String, u32)>) -> Option<crate::editors::tools::Numbers> {
         let file = self.sheet().ok()?.doc.path().to_owned();
         let rules = self.numbering_rules();
         let tree = self.hierarchy.tree.as_ref()?;
         let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, &file));
         let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), rules.after(i).unwrap_or(rules.start))).collect();
-        Some(crate::editors::tools::Numbers { taken, copies, by_page: rules.by.is_some(), shared: rules.shared })
+        Some(crate::editors::tools::Numbers { taken, parts, copies, by_page: rules.by.is_some(), shared: rules.shared })
     }
     pub(super) fn numbering_rules(&self) -> Rules {
         let file = self.hierarchy.tree.as_ref().map(|t| t.root_file.with_extension("kicad_pro"));

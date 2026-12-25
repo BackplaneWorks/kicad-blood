@@ -189,6 +189,10 @@ pub enum Together {
 pub struct Numbers {
     /// The references that the project has.
     pub taken: Vec<String>,
+    /// Placed `(reference, lib_id, value, unit)` slots across the project, so a copied unit of a
+    /// multi-unit part can fill an incomplete package as KiCad does.
+    #[serde(default)]
+    pub parts: Vec<(String, String, String, u32)>,
     /// The copies of the sheet by KiCad's paths, each with the number that new ones come after.
     pub copies: Vec<(String, u64)>,
     /// Those numbers are by the page: a copied part begins there too, not at its own number.
