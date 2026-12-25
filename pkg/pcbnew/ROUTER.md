@@ -378,8 +378,13 @@ region lacks one of the layers.
 
 `pcbnew.router.layer_change(b, input)` answers a layer command during
 routing. The input names the point (`at`), the current layer (`from`) and
-either a layer (`to`) or a direction (`step`, 1 or -1), as board layer
-numbers. Optional are `structure`, `project`, the shown layers (`visible`)
+a layer (`to`), a direction (`step`, 1 or -1), or a pair of board layers
+(`"toggle":{"top":0,"bottom":2}`). Toggle routes from the top of the
+pair to the bottom and from any other layer to the top. It ignores
+visibility and respects region restrictions. The two layers must be
+distinct and enabled. Omit `to` when using `toggle`.
+
+Optional inputs include `structure`, `project`, the shown layers (`visible`)
 and how to pick the via (`spans`: `through`, `smallest` or `board`).
 Stepping passes over layers the region lacks. Asking for one by name is
 refused with KiCad's message. The reply gives the layer, the start and end
