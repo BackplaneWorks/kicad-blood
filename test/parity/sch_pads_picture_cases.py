@@ -96,6 +96,11 @@ def metafile():
     pt=lambda:(R.randint(0,X)+ox,R.randint(0,Y)+oy)
     def dib():
         deep=R.choice([1,4,8,16,24,24,32]); w,h=R.randint(1,20),R.randint(1,16)
+        if R.random()<.25:
+            deep=R.choice([4,8]); n=R.randint(1,1<<deep); d=packed(w,h,deep,n)
+            if R.random()<.8: d=d[:-4]+b'\0\1'  # with an end of its last line libwmf takes it for broken
+            b=struct.pack('<IiiHHIIiiII',40,w,h,1,deep,1 if deep==8 else 2,len(d),0,0,n,0)+b''.join(bytes([R.randrange(256),R.randrange(256),R.randrange(256),0]) for _ in range(n))+d
+            return w,h,struct.unpack('<%dH'%(len(b)//2),b)
         n=R.randint(1,1<<deep) if deep<=8 and R.random()<.8 else 0
         rows=bytearray(((w*deep+31)//32*4)*h)
         for i in range(len(rows)): rows[i]=R.randrange(256) if R.random()<.4 else rows[i-1]
@@ -116,6 +121,23 @@ def metafile():
             else:
                 w,h,b=dib(); m=(R.randint(0,w),R.randint(0,h),R.randint(1,w+3),R.randint(1,h+3)) if R.random()<.5 else (0,0,w,h)
                 put(*R.choice([(0xf43,*rop,0,m[3],m[2],m[1],m[0],size[1],size[0],a[1],a[0]),(0xb41,*rop,m[3],m[2],m[1],m[0],size[1],size[0],a[1],a[0]),(0x940,*rop,m[1],m[0],size[1],size[0],a[1],a[0]),(0xd33,0,h,0,m[1],m[0],size[1],size[0],a[1],a[0])]),*b)
+            continue
+        if R.random()<.35:
+            rgn=[i for i,z in enumerate(slots) if z=='r']; brush=[i for i,z in enumerate(slots) if z=='b']; k=R.randrange(8); a=pt()
+            if k<2 and free:
+                bands=[]; y=R.randint(0,Y//2)+oy
+                for _ in range(R.randint(0,4)):
+                    x=R.randint(0,X//3)+ox; row=[]
+                    for _ in range(R.randint(0,4)): x2=x+R.randint(0,X//4); row+=[x,x2]; x=x2+R.randint(-X//20,X//8)
+                    y2=y+R.randint(0,Y//4); bands+=[len(row),y,y2]+(row if R.random()<.8 or not bands else (bands[3:3+len(row)] if bands[0]==len(row) else row))+[len(row)]; y=y2+R.choice([0,0,R.randint(-Y//20,Y//10)])
+                n=0; i=0
+                while i<len(bands): i+=bands[i]+4; n+=1
+                put(0x6ff,0,6,0x1f6,0,0,n,0,0,0,0,0,*bands); slots[free[0]]='r'
+            elif k==2 and rgn: put(0x12c,R.choice(rgn))
+            elif k<5 and rgn: put(R.choice([0x12a,0x12b]),R.choice(rgn))
+            elif k==5 and rgn and brush: put(0x228,R.choice(rgn),R.choice(brush))
+            elif k==6 and rgn and brush: put(0x429,R.choice(rgn),R.choice(brush),R.randint(0,Y//20),R.randint(0,X//20))
+            elif k==7: c=(R.randrange(65536),R.randrange(256)); put(*R.choice([(0x419,0,*c,a[1],a[0]),(0x548,1,*c,a[1],a[0]),(0x548,1,*c,a[1],a[0]),(0x548,0,*c,a[1],a[0])]))
             continue
         if q<.18 and free: put(0x2fa,R.choice([0,0,0,1,2,3,4,5,6]),R.choice([0,1,1,X//200,X//40]),0,R.choice([0,R.randrange(65536)]),R.choice([0,R.randrange(256)])); slots[free[0]]='p'
         elif q<.36 and free: put(0x2fc,R.choice([0,0,0,1,2]),R.randrange(65536),R.randrange(256),R.randrange(7)); slots[free[0]]='b'

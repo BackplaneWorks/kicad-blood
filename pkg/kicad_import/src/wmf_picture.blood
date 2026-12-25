@@ -2,16 +2,16 @@ namespace kicad_import
 
 // Windows metafiles made of lines and areas, drawn the way KiCad has libwmf and its gd library draw them.
 // The arithmetic goes through 32-bit floats where theirs does, so that every pixel comes out the same.
-// A metafile with texts, regions or floods is not drawn here.
+// A metafile with texts is not drawn here.
 
 struct WmfPen { style: u64, color: u64, w: f64, h: f64 }
 /// `tile` are the pixels of a brush with a pattern, `across` in a row.
 struct WmfBrush { style: u64, color: u64, hatch: u64, tile: Vec<u64>, across: u64 }
 
-/// What a slot holds: 0 nothing, 1 a pen, 2 a brush, 3 something else. A deleted object can still be in use,
+/// What a slot holds: 0 nothing, 1 a pen, 2 a brush, 3 something else, 4 a region. A deleted object can still be in use,
 /// and is then seen through what was put in its place: in libwmf pens and brushes share their memory.
 /// A brush leaves nothing of the size of a pen that was there.
-struct WmfSlot { kind: u64, was: u64, pen: WmfPen, brush: WmfBrush }
+struct WmfSlot { kind: u64, was: u64, pen: WmfPen, brush: WmfBrush, rgn: WmfRegion }
 
 struct WmfState {
     pen: Option<u64>
@@ -113,13 +113,13 @@ fn Wmf.point(mut w: Wmf, x: i64, y: i64) -> WmfPoint fails { WmfEnd } {
 
 fn Wmf.pen(w: Wmf) -> WmfPen fails { WmfEnd } {
     let i = w.s.pen ?? return WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }
-    if w.slots[i].was == 3 { fail .Beyond }
+    if w.slots[i].was > 2 { fail .Beyond }
     w.slots[i].pen.clone()
 }
 fn Wmf.brush(w: Wmf) -> WmfBrush fails { WmfEnd } {
     let i = w.s.brush ?? return WmfBrush { style: 1, color: 0, hatch: 0, tile: [], across: 0 }
     // A pattern whose bytes are a pen's size is not to be followed.
-    if w.slots[i].was == 3 || w.slots[i].was == 1 && w.slots[i].brush.style == 5 { fail .Beyond }
+    if w.slots[i].was > 2 || w.slots[i].was == 1 && w.slots[i].brush.style == 5 { fail .Beyond }
     w.slots[i].brush.clone()
 }
 
@@ -462,7 +462,20 @@ fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
         // The background is white again after this, until what was saved comes back.
         0x1e => { w.saved.push(w.s.clone()); w.s.back = 0xffffff }
         0x127 => { w.s = w.saved.pop() ?? fail .Bad; w.clipped() }
-        0x12a | 0x12b | 0x12c | 0x228 | 0xf7 | 0x419 | 0x429 | 0x521 | 0x548 | 0x6ff | 0xa32 => fail .Beyond
+        0x6ff => w.banded(r)?
+        0x12c => {
+            // The picture itself hears of it only with the next record that touches the clipping.
+            let i = w.word(r, 0)?
+            if i >= w.slots.len() { fail .Bad }
+            if w.slots[i].kind == 4 { w.s.clip = w.slots[i].rgn.all.clone() }
+        }
+        0x12a | 0x12b | 0x228 | 0x429 => w.regions(kind, r)?
+        0x419 | 0x548 => {
+            let p = w.point(w.short(r, 4)?, w.short(r, 3)?)?
+            let (color, way) = (wmf_color(w.word(r, 1)?, w.word(r, 2)?), w.word(r, 0)?)
+            if w.draw { w.flood(w.pixel(p), color, kind == 0x548 && way == 1) } else { w.reach(p, 0.0) }
+        }
+        0x521 | 0xa32 => fail .Beyond
         _ => {}
     }
 }
@@ -520,7 +533,7 @@ fn wmf_picture(d: [u8], most_w: i64, most_h: i64) -> Option<kicad_plot.Pixels> f
     }
     let slots = little(d, at + 10, 2)
     if w.start + slots * 6 > d.len() || w.longest > 0x7fffffff || w.start + w.longest * 2 > d.len() { return .None }
-    for _ in 0..slots { w.slots.push(WmfSlot { kind: 0, was: 0, pen: WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }, brush: WmfBrush { style: 1, color: 0, hatch: 0, tile: [], across: 0 } }) }
+    for _ in 0..slots { w.slots.push(WmfSlot { kind: 0, was: 0, pen: WmfPen { style: 0, color: 0, w: 1.0, h: 1.0 }, brush: WmfBrush { style: 1, color: 0, hatch: 0, tile: [], across: 0 }, rgn: WmfRegion { all: [], low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 } } }) }
     w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }
 
     // The size on paper, at 144 dots an inch.

@@ -1,0 +1,215 @@
+namespace kicad_import
+
+// Regions and flood fills of metafiles, as libwmf and gd draw them.
+
+/// Boxes in bands from the top down, and the box around them all: 0, 0 for an empty region.
+struct WmfRegion { all: Vec<WmfBox>, low: WmfPoint, high: WmfPoint }
+
+/// Joins a band with the one before it when both have the same boxes. Returns where the last band starts.
+fn wmf_coalesced(mut all: Vec<WmfBox>, before: u64, last: u64) -> u64 {
+    let n: u64 = 0
+    while last + n < all.len() && all[last + n].y1 == all[last].y1 { n += 1 }
+    let start = last
+    let more = last + n < all.len()
+    if more {
+        start = all.len() - 1
+        while all[start - 1].y1 == all[start].y1 { start -= 1 }
+    }
+    if n != last - before || n == 0 || all[before].y2 != all[last].y1 { return start }
+    for i in 0..n { if all[before + i].x1 != all[last + i].x1 || all[before + i].x2 != all[last + i].x2 { return start } }
+    for i in 0..n { all[before + i].y2 = all[last + i].y2 }
+    for i in last + n..all.len() { all[i - n] = all[i].clone() }
+    all.truncate(all.len() - n)
+    if more { start } else { before }
+}
+
+/// Puts a band's box beside the one before it, or into it.
+fn wmf_merged(mut all: Vec<WmfBox>, q: WmfBox, top: f32, bottom: f32) {
+    if !all.is_empty() {
+        let i = all.len() - 1
+        if all[i].y1 == top && all[i].y2 == bottom && all[i].x2 >= q.x1 {
+            if all[i].x2 < q.x2 { all[i].x2 = q.x2 }
+            return
+        }
+    }
+    all.push(WmfBox { x1: q.x1, y1: top, x2: q.x2, y2: bottom })
+}
+
+/// Where the band ends that starts at `i`.
+fn wmf_band(all: [WmfBox], i: u64) -> u64 {
+    let k = i
+    while k < all.len() && all[k].y1 == all[i].y1 { k += 1 }
+    k
+}
+
+/// Adds one box to a region: REGION_UnionRegion with its way of cutting everything into bands.
+fn wmf_joined_box(mut to: WmfRegion, q: WmfBox) {
+    if q.x1 == q.x2 || q.y1 == q.y2 { return }
+    let over = q.x1 <= to.low.x && q.y1 <= to.low.y && q.x2 >= to.high.x && q.y2 >= to.high.y
+    if to.all.is_empty() || over && !(to.all.len() == 1 && to.low.x <= q.x1 && to.low.y <= q.y1 && to.high.x >= q.x2 && to.high.y >= q.y2) {
+        to.all = [q.clone()]
+        to.low = WmfPoint { x: q.x1, y: q.y1 }
+        to.high = WmfPoint { x: q.x2, y: q.y2 }
+        return
+    }
+    if to.all.len() == 1 && to.low.x <= q.x1 && to.low.y <= q.y1 && to.high.x >= q.x2 && to.high.y >= q.y2 { return }
+    let one = to.all.clone()
+    let out: Vec<WmfBox> = []
+    let i: u64 = 0
+    let used = false
+    let low = std.num.min(to.low.y, q.y1)
+    let before: u64 = 0
+    while i < one.len() && !used {
+        let band = out.len()
+        let end = wmf_band(one, i)
+        let a = one[i].clone()
+        let top = std.num.max(a.y1, q.y1)
+        if a.y1 < q.y1 {
+            let (t, b) = (std.num.max(a.y1, low), std.num.min(a.y2, q.y1))
+            if t != b { for k in i..end { out.push(WmfBox { x1: one[k].x1, y1: t, x2: one[k].x2, y2: b }) } }
+        } else if q.y1 < a.y1 {
+            let (t, b) = (std.num.max(q.y1, low), std.num.min(q.y2, a.y1))
+            if t != b { out.push(WmfBox { x1: q.x1, y1: t, x2: q.x2, y2: b }) }
+        }
+        if out.len() != band { before = wmf_coalesced(mut out, before, band) }
+        low = std.num.min(a.y2, q.y2)
+        band = out.len()
+        if low > top {
+            let k = i
+            while k < end && one[k].x1 < q.x1 { wmf_merged(mut out, one[k].clone(), top, low); k += 1 }
+            wmf_merged(mut out, q.clone(), top, low)
+            while k < end { wmf_merged(mut out, one[k].clone(), top, low); k += 1 }
+        }
+        if out.len() != band { before = wmf_coalesced(mut out, before, band) }
+        if a.y2 == low { i = end }
+        if q.y2 == low { used = true }
+    }
+    let band = out.len()
+    if i < one.len() {
+        while i < one.len() {
+            let end = wmf_band(one, i)
+            let (t, b) = (std.num.max(one[i].y1, low), one[i].y2)
+            for k in i..end { out.push(WmfBox { x1: one[k].x1, y1: t, x2: one[k].x2, y2: b }) }
+            i = end
+        }
+    } else if !used { out.push(WmfBox { x1: q.x1, y1: std.num.max(q.y1, low), x2: q.x2, y2: q.y2 }) }
+    if out.len() != band { let _ = wmf_coalesced(mut out, before, band) }
+    to.all = out
+    to.low = WmfPoint { x: std.num.min(to.low.x, q.x1), y: std.num.min(to.low.y, q.y1) }
+    to.high = WmfPoint { x: std.num.max(to.high.x, q.x2), y: std.num.max(to.high.y, q.y2) }
+}
+
+/// A new region, given in bands of boxes.
+fn Wmf.banded(mut w: Wmf, r: WmfRecord) fails { WmfEnd } {
+    let i = w.keep(4)?
+    let to = WmfRegion { all: [], low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 } }
+    let at: u64 = 11
+    for _ in 0..w.word(r, 5)? {
+        let count = w.word(r, at)?
+        if count % 2 == 1 || w.word(r, at + count + 3)? != count { fail .Bad }
+        let (y1, y2) = (w.short(r, at + 1)?, w.short(r, at + 2)?)
+        for k in 0..count / 2 {
+            let a = w.point(w.short(r, at + 3 + 2 * k)?, y1)?
+            let b = w.point(w.short(r, at + 4 + 2 * k)?, y2)?
+            wmf_joined_box(mut to, WmfBox { x1: std.num.min(a.x, b.x), y1: std.num.min(a.y, b.y), x2: std.num.max(a.x, b.x), y2: std.num.max(a.y, b.y) })
+        }
+        at += count + 4
+    }
+    w.slots[i].rgn = to
+}
+
+/// Fills or frames a region, whatever the clipping is.
+fn Wmf.regions(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
+    let i = w.word(r, 0)?
+    let with = if kind is 0x228 | 0x429 { w.word(r, 1)? } else { i }
+    if i >= w.slots.len() || with >= w.slots.len() || w.slots[i].kind != 4 || with != i && w.slots[with].kind != 2 || with == i && kind is 0x228 | 0x429 { fail .Bad }
+    let (wide, tall) = (0.0f64, 0.0f64)
+    if kind == 0x429 {
+        wide = w.word(r, 3)?.to_f64() * std.f64.abs(w.s.unit_x)
+        tall = w.word(r, 2)?.to_f64() * std.f64.abs(w.s.unit_y)
+    }
+    let to = w.slots[i].rgn.clone()
+    if !w.draw {
+        w.reach(WmfPoint { x: to.low.x - wide.to_f32(), y: to.low.y - tall.to_f32() }, 0.0)
+        w.reach(WmfPoint { x: to.high.x + wide.to_f32(), y: to.high.y + tall.to_f32() }, 0.0)
+        return
+    }
+    w.mask = []
+    if kind == 0x429 && !to.all.is_empty() {
+        // The frame has the pen's colour, not the brush's.
+        let color = w.pen()?.color
+        let ink = WmfInk { color, nib: .None, dashes: [], at: 0, hatch: .None, back: 0, tile: [], across: 0 }
+        let (x, y) = (std.num.max(1i64, wmf_part(wide, w.low.x, w.high.x, w.w).to_i64()), std.num.max(1i64, wmf_part(tall, w.low.y, w.high.y, w.h).to_i64()))
+        for q in to.all {
+            let (a, b) = (w.pixel(WmfPoint { x: q.x1, y: q.y1 }), w.pixel(WmfPoint { x: q.x2, y: q.y2 }))
+            w.filled((a.0 - x, a.1 - y), (a.0, b.1), mut ink)
+            w.filled((a.0 - x, b.1), (b.0, b.1 + y), mut ink)
+            w.filled((a.0, a.1 - y), (b.0 + x, a.1), mut ink)
+            w.filled((b.0, a.1), (b.0 + x, b.1 + y), mut ink)
+        }
+    } else if !to.all.is_empty() {
+        let brush = if kind == 0x228 { w.slots[with].brush.clone() } else { w.brush()? }
+        if brush.style != 1 {
+            let ink = w.filling(brush)
+            for q in to.all { w.filled(w.pixel(WmfPoint { x: q.x1, y: q.y1 }), w.pixel(WmfPoint { x: q.x2, y: q.y2 }), mut ink) }
+        }
+    }
+    w.clipped()
+}
+
+/// A line of a flood fill, and how far the lines next to it have been looked at.
+struct WmfLine { y: i64, from: i64, to: i64, x: i64, below: bool, edge: bool }
+
+/// gdImageFill (`alike`: all of the colour that is there) or gdImageFillToBorder: up to the new colour itself.
+/// Behind the clipping gd sees black and writes nothing, and goes on along a line there but not to another one.
+fn Wmf.flood(mut w: Wmf, p: (i64, i64), color: u64, alike: bool) {
+    let old = w.dot(p.0, p.1)
+    if !w.open(p.0, p.1) || old == color { return }
+    let lines: Vec<WmfLine> = []
+    if w.flooded(p.0, p.1, color, old, alike) is .Some(q) { lines.push(q) }
+    while !lines.is_empty() {
+        let i = lines.len() - 1
+        let q = lines[i].clone()
+        let y = if q.below { q.y + 1 } else { q.y - 1 }
+        if q.x > q.to || y < 0 || y >= w.h {
+            if q.below { lines.truncate(i) } else { lines[i].below = true; lines[i].x = q.from; lines[i].edge = true }
+            continue
+        }
+        lines[i].x = q.x + 1
+        let c = w.dot(q.x, y)
+        let inside = if alike { c == old } else { c != color }
+        if !inside { lines[i].edge = true } else if q.edge {
+            lines[i].edge = false
+            if w.open(q.x, y) { if w.flooded(q.x, y, color, old, alike) is .Some(n) { lines.push(n) } }
+        }
+    }
+}
+
+/// Colours a line both ways from a pixel.
+fn Wmf.flooded(mut w: Wmf, x: i64, y: i64, color: u64, old: u64, alike: bool) -> Option<WmfLine> {
+    let (from, to) = (x + 1, x)
+    for step in 0..2 {
+        let i = if step == 0 { x } else { x + 1 }
+        while i >= 0 && i < w.w {
+            let c = w.dot(i, y)
+            if if alike { c != old } else { c == color } { break }
+            w.set(i, y, color)
+            if step == 0 { from = i; i -= 1 } else { to = i; i += 1 }
+        }
+        if from > x { return .None }
+    }
+    .Some(WmfLine { y, from, to, x: from, below: false, edge: true })
+}
+
+fn Wmf.dot(w: Wmf, x: i64, y: i64) -> u64 { let c = w.get(x, y); (c[0] | c[1] << 8 | c[2] << 16).to_u64() }
+
+test "a region in bands" {
+    let to = WmfRegion { all: [], low: WmfPoint { x: 0.0, y: 0.0 }, high: WmfPoint { x: 0.0, y: 0.0 } }
+    wmf_joined_box(mut to, WmfBox { x1: 0.0, y1: 0.0, x2: 4.0, y2: 4.0 })
+    wmf_joined_box(mut to, WmfBox { x1: 2.0, y1: 2.0, x2: 6.0, y2: 6.0 })
+    assert to.all.len() == 3 && to.all[1].x1 == 0.0 && to.all[1].x2 == 6.0 && to.all[1].y1 == 2.0 && to.all[1].y2 == 4.0
+    assert to.high.x == 6.0 && to.high.y == 6.0
+    // One right below with the same sides makes its band longer.
+    wmf_joined_box(mut to, WmfBox { x1: 2.0, y1: 6.0, x2: 6.0, y2: 9.0 })
+    assert to.all.len() == 3 && to.all[2].y2 == 9.0
+}
