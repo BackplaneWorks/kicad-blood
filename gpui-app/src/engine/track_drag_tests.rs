@@ -218,6 +218,8 @@ fn drags_on_a_real_board() {
     let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
+    // Every so many are undone too. That compares the whole text, slow on a large board.
+    let undone: usize = std::env::var("KICAD_TEST_UNDO").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
     for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.split(',').any(|o| t.1.starts_with(o)))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
         // One that an earlier drag wrote anew.
@@ -278,7 +280,7 @@ fn drags_on_a_real_board() {
         if still {
             say("held by its sides");
         }
-        if i % 5 == 0 && !still {
+        if i % undone == 0 && !still {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
             // One that its neighbours hold is no step, and the undo would take the drag before it.
@@ -620,4 +622,18 @@ fn a_new_route_clears_the_dead_end_it_leaves() {
         doc.undo().unwrap();
         assert!(doc.text().unwrap() == was);
     }
+}
+/// The squares give all that a place or a track could touch.
+#[test]
+fn what_is_nearby_is_found() {
+    let land = |[x, y, r, b]: [i64; 4]| Land { at: [0.; 2], area: [x, y, r, b], layers: vec![] };
+    let mm = 1_000_000;
+    // One over a corner of four squares, one below zero, a large one, and one far off.
+    let lands = [land([mm - 5, mm - 5, mm + 5, mm + 5]), land([-300, -300, -100, -100]), land([0, 0, 20 * mm, 20 * mm]), land([50 * mm, 50 * mm, 51 * mm, 51 * mm])];
+    let nearby = Nearby::new(&lands);
+    assert_eq!(nearby.about([mm + 4, mm + 4, mm + 4, mm + 4]), [0, 2]);
+    assert_eq!(nearby.about([-200, -200, -200, -200]), [1, 2]);
+    assert!(nearby.about([49 * mm, 50 * mm, 50 * mm, 50 * mm]).contains(&3));
+    // More squares than there are pads: all of them.
+    assert_eq!(nearby.about([0, 0, 99 * mm, 99 * mm]), [0, 1, 2, 3]);
 }

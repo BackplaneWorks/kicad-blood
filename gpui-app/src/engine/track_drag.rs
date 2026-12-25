@@ -82,6 +82,43 @@ impl Land {
         (l[0]..=l[2]).contains(&x) && (l[1]..=l[3]).contains(&y)
     }
 }
+/// Which pads and vias are about a place, by squares of 1 mm. A large net has thousands of them and of tracks.
+struct Nearby {
+    count: usize,
+    squares: HashMap<At, Vec<usize>>,
+    /// Those that take up many squares.
+    large: Vec<usize>,
+}
+impl Nearby {
+    fn squares(area: [i64; 4]) -> (usize, impl Iterator<Item = At>) {
+        let [x, y, r, b] = area.map(|v| v.div_euclid(1_000_000));
+        ((r - x + 1).max(0) as usize * (b - y + 1).max(0) as usize, (x..=r).flat_map(move |x| (y..=b).map(move |y| (x, y))))
+    }
+    fn new(lands: &[Land]) -> Self {
+        let mut out = Self { count: lands.len(), squares: HashMap::new(), large: vec![] };
+        for (i, l) in lands.iter().enumerate() {
+            let (many, squares) = Self::squares(l.area);
+            if many > 64 {
+                out.large.push(i);
+            } else {
+                squares.for_each(|s| out.squares.entry(s).or_default().push(i));
+            }
+        }
+        out
+    }
+    /// All that may reach into this area, and some beside it.
+    fn about(&self, area: [i64; 4]) -> Vec<usize> {
+        let (many, squares) = Self::squares(area);
+        if many > self.count {
+            return (0..self.count).collect();
+        }
+        let mut out = self.large.clone();
+        squares.filter_map(|s| self.squares.get(&s)).for_each(|l| out.extend(l));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
 impl NetCopper {
     /// The straight pieces of a net on one layer, and where a run ends because something else is there.
     fn pieces(&self, layer: &str) -> (Vec<Piece>, HashSet<At>) {
@@ -100,14 +137,23 @@ impl NetCopper {
             }
         }
         // An end anywhere on a pad or via holds on to it, not only in its middle.
-        stops.extend(tracks.iter().flat_map(|t| t.ends).filter(|p| !stops.contains(&key(*p)) && self.held(*p)).map(key).collect::<Vec<_>>());
+        let nearby = Nearby::new(&self.lands);
+        let on_land = |p: At| nearby.about([p.0, p.1, p.0, p.1]).into_iter().any(|l| self.lands[l].holds(p));
+        stops.extend(tracks.iter().flat_map(|t| t.ends).map(key).filter(|p| !stops.contains(p) && on_land(*p)).collect::<Vec<_>>());
+        let mut touched: Vec<Vec<usize>> = vec![vec![]; self.lands.len()];
+        for (i, t) in tracks.iter().enumerate() {
+            let ([a, b], w) = (t.ends.map(key), (t.width * 5e5) as i64);
+            let area = [a.0.min(b.0) - w, a.1.min(b.1) - w, a.0.max(b.0) + w, a.1.max(b.1) + w];
+            for l in nearby.about(area) {
+                let land = self.lands[l].area;
+                if area[0] < land[2] && area[2] > land[0] && area[1] < land[3] && area[3] > land[1] {
+                    touched[l].push(i);
+                }
+            }
+        }
         // A pad that no track ends on hangs on one that passes over its edge: that stays there.
-        for l in self.lands.iter().filter(|l| l.layers.is_empty() || l.layers.iter().any(|n| n == layer)) {
-            let touching = |t: &&Piece| {
-                let ([a, b], w) = (t.ends.map(key), (t.width * 5e5) as i64);
-                a.0.min(b.0) - w < l.area[2] && a.0.max(b.0) + w > l.area[0] && a.1.min(b.1) - w < l.area[3] && a.1.max(b.1) + w > l.area[1]
-            };
-            let near: Vec<&Piece> = tracks.iter().filter(touching).collect();
+        for (l, near) in self.lands.iter().zip(touched).filter(|(l, _)| l.layers.is_empty() || l.layers.iter().any(|n| n == layer)) {
+            let near: Vec<&Piece> = near.into_iter().map(|t| &tracks[t]).collect();
             if near.iter().any(|t| t.ends.iter().any(|p| l.holds(key(*p)))) {
                 continue;
             }
@@ -450,15 +496,31 @@ impl Doc {
         }
         Ok(out)
     }
+    /// The pads that are on the last copper layer.
+    fn pads_on_last(&self) -> R<Option<HashSet<(u64, u64)>>> {
+        let Some(last) = self.layers.iter().rfind(|l| l.copper).map(|l| [l.id]) else { return Ok(None) };
+        let pads = || self.items.iter().filter(|t| t.kind == KB_ITEM_PAD);
+        let Some(area) = pads().map(|t| [t.x0, t.y0, t.x1, t.y1]).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) else { return Ok(None) };
+        let (x, y) = ((area[0] + area[2]) / 2, (area[1] + area[3]) / 2);
+        let reach = (area[2] - area[0]) + (area[3] - area[1]);
+        let hits = read(1 << 16, |p, n, want| unsafe { api().kb_hit_test(self.h, x, y, reach, last.as_ptr(), 1, p, n, want) })?;
+        Ok(Some(hits.into_iter().map(|i| self.items[i as usize]).filter(|t| t.kind == KB_ITEM_PAD).map(|t| (t.uuid_hi, t.uuid_lo)).collect()))
+    }
     /// All tracks, pads and vias of a net.
     fn copper_of(&self, net: &str) -> R<NetCopper> {
         let mut out = NetCopper { name: net.into(), tracks: vec![], lands: vec![] };
-        for (id, t) in self.on_net(net, &[KB_ITEM_TRACK, KB_ITEM_VIA, KB_ITEM_PAD])? {
+        let all = self.on_net(net, &[KB_ITEM_TRACK, KB_ITEM_VIA, KB_ITEM_PAD])?;
+        // Asking for each pad takes about 0.1 ms. Of many the whole last layer is read at once.
+        let far = if all.iter().filter(|t| t.1.kind == KB_ITEM_PAD).count() > 100 { self.pads_on_last()? } else { None };
+        for (id, t) in all {
             if t.kind != KB_ITEM_TRACK {
                 // The engine names only the first layer of a pad. One that is on the last too is on all.
                 let on = self.layers.iter().find(|l| t.kind == KB_ITEM_PAD && l.copper && l.id == t.layer);
                 let last = self.layers.iter().rfind(|l| l.copper).map(|l| [l.id]).filter(|l| l[0] != t.layer);
                 let through = on.is_some() && last.is_some_and(|ids| {
+                    if let Some(far) = &far {
+                        return far.contains(&(t.uuid_hi, t.uuid_lo));
+                    }
                     let hits = read(16, |p, n, want| unsafe { api().kb_hit_test(self.h, t.at_x, t.at_y, 1, ids.as_ptr(), 1, p, n, want) });
                     hits.is_ok_and(|hits| hits.iter().any(|i| (self.items[*i as usize].uuid_hi, self.items[*i as usize].uuid_lo) == (t.uuid_hi, t.uuid_lo)))
                 });
