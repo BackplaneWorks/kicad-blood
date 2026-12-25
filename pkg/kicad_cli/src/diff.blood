@@ -473,6 +473,188 @@ pub fn diff_fp_dirs(dir_a: str, dir_b: str) -> Vec<ItemChange> needs { std.sys.F
     changes
 }
 
+priv fn hex_val(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a' + 10).to_u64()) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A' + 10).to_u64()) }
+    else { .None }
+}
+
+priv fn uuid_pair(s: str) -> Option<(u64, u64)> {
+    let raw = if (try s.rfind("/")).ok() is .Some(sl) { s[sl + 1..s.len()] } else { s }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let count: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '-' { continue }
+        let d = hex_val(c)?
+        if count < 16 { hi = (hi << 4) | d }
+        else if count < 32 { lo = (lo << 4) | d }
+        count += 1
+    }
+    if count == 32 { .Some((hi, lo)) } else { .None }
+}
+
+@derive(Copy)
+priv struct DiffCam { x: f64, y: f64, scale: f64 }
+
+priv fn diff_px(cam: DiffCam, x: i64, y: i64) -> (f64, f64) {
+    (cam.x + x.to_f64() * cam.scale, cam.y + y.to_f64() * cam.scale)
+}
+
+priv fn draw_scene_prim(mut c: kicad_scene.review_canvas.Canvas, cam: DiffCam, scene: kicad_scene.Scene, p: kicad_scene.Prim, color: u32, hot: bool) {
+    let (x, y) = diff_px(cam, p.x0, p.y0)
+    let w = std.f64.max(if hot { 1.6 } else { 0.85 }, p.width.to_f64() * cam.scale)
+    if p.kind == kicad_scene.LINE {
+        let (u, v) = diff_px(cam, p.x1, p.y1)
+        kicad_scene.review_canvas.line(mut c, x, y, u, v, w, color)
+        return
+    }
+    if p.kind == kicad_scene.TEXT {
+        let h = p.y1.to_f64() * cam.scale
+        if h < 3.0 && !hot { return }
+        let label = std.text.from_utf8_lossy(scene.strings.view_of()[p.first.to_u64()..(p.first + p.count).to_u64()])
+        let style = kicad_scene.TextStyle { width: p.x1, height: p.y1, angle: p.x2, spacing: p.y2, thick: p.width, flags: p.flags }
+        let strokes = kicad_scene.stroke_text(label, kicad_scene.Pt { x: p.x0, y: p.y0 }, style)
+        for path in strokes.runs {
+            let start = path.first.to_u64()
+            let last = strokes.points[start]
+            for j in start..start + path.count.to_u64() {
+                let pt = strokes.points[j]
+                if j != start || path.count == 1 {
+                    let a = diff_px(cam, last.x, last.y)
+                    let b = diff_px(cam, pt.x, pt.y)
+                    kicad_scene.review_canvas.line(mut c, a.0, a.1, b.0, b.1, w, color)
+                }
+                last = pt
+            }
+        }
+        return
+    }
+    let pts: Vec<(f64, f64)> = []
+    if p.kind == kicad_scene.CIRCLE {
+        let r = p.x1.to_f64() * cam.scale
+        if (p.flags & kicad_scene.FILLED) != 0 && p.width == 0 {
+            kicad_scene.review_canvas.circle(mut c, x, y, r, color)
+            return
+        }
+        for j in 0..36 {
+            let a = j.to_f64() * 0.17453292519943295
+            pts.push((x + r * std.f64.cos(a), y + r * std.f64.sin(a)))
+        }
+    } else if p.kind == kicad_scene.ARC {
+        let arc: Vec<kicad_scene.Pt> = []
+        kicad_scene.flatten(kicad_scene.Pt { x: p.x0, y: p.y0 }, kicad_scene.Pt { x: p.x1, y: p.y1 },
+            kicad_scene.Pt { x: p.x2, y: p.y2 }, 0.25 / cam.scale, mut arc)
+        for pt in arc { pts.push(diff_px(cam, pt.x, pt.y)) }
+    } else {
+        for j in p.first.to_u64()..(p.first + p.count).to_u64() {
+            let pt = scene.points[j]
+            pts.push(diff_px(cam, pt.x, pt.y))
+        }
+    }
+    if pts.len() < 2 { return }
+    if (p.flags & kicad_scene.FILLED) != 0 {
+        kicad_scene.review_canvas.polygon(mut c, pts, color)
+        if p.width == 0 { return }
+    }
+    let closed = p.kind == kicad_scene.POLYGON || p.kind == kicad_scene.CIRCLE
+    for i in 0..pts.len() {
+        if !closed && i == 0 { continue }
+        let a = pts[(i + pts.len() - 1) % pts.len()]
+        let b = pts[i]
+        kicad_scene.review_canvas.line(mut c, a.0, a.1, b.0, b.1, w, color)
+    }
+}
+
+/// Render a visual diff (SVG or 8-bit RGB PNG) for two PCB or schematic documents.
+/// Unchanged items draw in muted gray, removed items in red, added items in green, modified old/new in orange/cyan.
+priv fn render_visual_diff(raw_a: str, raw_b: str, changes: [ItemChange], svg: bool) -> Option<std.bytes.Bytes> {
+    let scene_a = kicad_scene.build(raw_a.clone()) catch { _ => return .None }
+    let scene_b = kicad_scene.build(raw_b.clone()) catch { _ => return .None }
+
+    let x0: f64 = 1e30
+    let y0: f64 = 1e30
+    let x1: f64 = -1e30
+    let y1: f64 = -1e30
+    for item in scene_a.items {
+        x0 = std.f64.min(x0, item.x0.to_f64() / 1000000.0)
+        y0 = std.f64.min(y0, item.y0.to_f64() / 1000000.0)
+        x1 = std.f64.max(x1, item.x1.to_f64() / 1000000.0)
+        y1 = std.f64.max(y1, item.y1.to_f64() / 1000000.0)
+    }
+    for item in scene_b.items {
+        x0 = std.f64.min(x0, item.x0.to_f64() / 1000000.0)
+        y0 = std.f64.min(y0, item.y0.to_f64() / 1000000.0)
+        x1 = std.f64.max(x1, item.x1.to_f64() / 1000000.0)
+        y1 = std.f64.max(y1, item.y1.to_f64() / 1000000.0)
+    }
+    if x0 > x1 || y0 > y1 {
+        x0 = 0.0; y0 = 0.0; x1 = 100.0; y1 = 100.0
+    }
+    let pad = std.f64.max(2.0, std.f64.max(x1 - x0, y1 - y0) * 0.05)
+    x0 -= pad; y0 -= pad; x1 += pad; y1 += pad
+    let span_x = std.f64.max(1.0, x1 - x0)
+    let span_y = std.f64.max(1.0, y1 - y0)
+    let width: u64 = 1024
+    let height: u64 = std.num.max(256, std.num.min(1024, std.f64.round(width.to_f64() * span_y / span_x).to_u64()))
+    let scale = std.f64.min(width.to_f64() / span_x, height.to_f64() / span_y)
+    let cam = DiffCam {
+        x: (width.to_f64() - span_x * scale) * 0.5 - x0 * scale,
+        y: (height.to_f64() - span_y * scale) * 0.5 - y0 * scale,
+        scale: scale / 1000000.0,
+    }
+
+    let removed: Set<(u64, u64)> = Set.new()
+    let added: Set<(u64, u64)> = Set.new()
+    let modified: Set<(u64, u64)> = Set.new()
+    for ch in changes {
+        if uuid_pair(ch.id) is .Some(key) {
+            if ch.kind == "removed" { removed.insert(key) }
+            else if ch.kind == "added" { added.insert(key) }
+            else if ch.kind == "modified" { modified.insert(key) }
+        }
+    }
+
+    let c = kicad_scene.review_canvas.new(width, height, 0x0f141dff, svg)
+    if c.width == 0 { return .None }
+
+    // Layer 1: unchanged items from B in muted gray.
+    for p in scene_b.prims {
+        let item = scene_b.items[p.item.to_u64()]
+        let root = if item.parent == kicad_scene.NONE { item } else { scene_b.items[item.parent.to_u64()] }
+        let key = (root.uuid_hi, root.uuid_lo)
+        if added.contains(key) || modified.contains(key) { continue }
+        draw_scene_prim(mut c, cam, scene_b, p, 0x7a889966, false)
+    }
+    // Layer 2: removed (red) and old modified (orange) items from A.
+    for p in scene_a.prims {
+        let item = scene_a.items[p.item.to_u64()]
+        let root = if item.parent == kicad_scene.NONE { item } else { scene_a.items[item.parent.to_u64()] }
+        let key = (root.uuid_hi, root.uuid_lo)
+        if removed.contains(key) {
+            draw_scene_prim(mut c, cam, scene_a, p, 0xff5555ee, true)
+        } else if modified.contains(key) {
+            draw_scene_prim(mut c, cam, scene_a, p, 0xffaa33cc, true)
+        }
+    }
+    // Layer 3: added (green) and new modified (cyan) items from B.
+    for p in scene_b.prims {
+        let item = scene_b.items[p.item.to_u64()]
+        let root = if item.parent == kicad_scene.NONE { item } else { scene_b.items[item.parent.to_u64()] }
+        let key = (root.uuid_hi, root.uuid_lo)
+        if added.contains(key) {
+            draw_scene_prim(mut c, cam, scene_b, p, 0x33dd77ff, true)
+        } else if modified.contains(key) {
+            draw_scene_prim(mut c, cam, scene_b, p, 0x55ccffff, true)
+        }
+    }
+
+    let bytes = kicad_scene.review_canvas.finish(mut c)
+    if bytes.is_empty() { .None } else { .Some(move bytes) }
+}
+
 pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fmt = "json"
     let out_path = ""
@@ -499,26 +681,48 @@ pub fn run(domain: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 254
         }
     }
-    if fmt == "png" || fmt == "svg" { return 254 }
-    if fmt != "json" && fmt != "text" {
+    if fmt != "json" && fmt != "text" && fmt != "png" && fmt != "svg" {
         std.sys.Stdio.eprintln("Invalid diff format: $fmt")
         return 1
     }
+    if (fmt == "png" || fmt == "svg") && (domain == "sym" || domain == "fp") { return 254 }
     if files.len() != 2 {
         std.sys.Stdio.eprintln("Expected two input files")
         return 1
     }
+    if (fmt == "png" || fmt == "svg") && !exit_only && out_path.is_empty() {
+        std.sys.Stdio.eprintln("Output path is required for $fmt format")
+        return 1
+    }
+    let raw_a = ""
+    let raw_b = ""
     let changes: Vec<ItemChange> = if domain == "fp" {
         if (try std.sys.Fs.stat(files[0])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 }
         if (try std.sys.Fs.stat(files[1])).is_err() { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 }
         diff_fp_dirs(files[0], files[1])
     } else {
-        let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
-        let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+        raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
+        raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
         if domain == "sym" { diff_sym(raw_a, raw_b) } else { diff_docs(raw_a, raw_b, domain == "sch") }
     }
     let rc: u8 = if changes.is_empty() { 0 } else { 5 }
     if exit_only { return rc }
+    if fmt == "png" || fmt == "svg" {
+        let .Some(bytes) = render_visual_diff(raw_a, raw_b, changes.view_of(), fmt == "svg") else { return 254 }
+        if !kicad_cli.paths.ensure_parent(out_path) {
+            std.sys.Stdio.eprintln("error: cannot create directory for $out_path")
+            return 1
+        }
+        let ok = try {
+            kicad_cli.paths.put_bytes(out_path, bytes.into_vec())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            std.sys.Stdio.eprintln("error: failed to write $out_path")
+            return 1
+        }
+        return rc
+    }
     let doc_type = if domain == "sch" { "kicad_sch" } else if domain == "sym" { "kicad_sym" } else if domain == "fp" { "kicad_mod" } else { "kicad_pcb" }
     let text = if fmt == "text" { format_text(changes, files[0], files[1]) } else { format_json(changes, doc_type, files[1]) }
     if !out_path.is_empty() {
@@ -558,4 +762,44 @@ test "pcb diff and sch diff detect modified, added, and removed items with exit 
     assert sch[0].kind == "modified" && sch[0].id == "R"
     assert sch[1].kind == "removed" && sch[1].id == "C"
     assert sch[2].kind == "added" && sch[2].id == "L"
+}
+
+test "pcb diff and sch diff render native svg and png visual diffs" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture() } {
+        std.sys.Fs.make_dir_all("/p")?
+        let pcb_a = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+          (general (thickness 1.6))
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (segment (start 2 2) (end 18 2) (width 0.5) (layer "F.Cu") (net 0) (uuid "00000001-0000-4000-8000-000000000001")))"#
+        let pcb_b = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+          (general (thickness 1.6))
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+          (segment (start 2 8) (end 18 8) (width 0.5) (layer "F.Cu") (net 0) (uuid "00000001-0000-4000-8000-000000000002")))"#
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(pcb_a))?
+        std.sys.Fs.write("/p/b.kicad_pcb", std.bytes.of_str(pcb_b))?
+
+        // Missing -o is refused with exit 1
+        assert run("pcb", ["--format", "png", "/p/a.kicad_pcb", "/p/b.kicad_pcb"]) == 1
+        // PCB visual SVG + PNG diffs return exit 5
+        assert run("pcb", ["--format", "svg", "-o", "/p/d.svg", "/p/a.kicad_pcb", "/p/b.kicad_pcb"]) == 5
+        let svg_text = std.sys.Fs.read_text("/p/d.svg")?
+        assert svg_text.starts_with("<svg ") && svg_text.contains("#ff5555") && svg_text.contains("#33dd77")
+        assert run("pcb", ["--format", "png", "-o", "/p/d.png", "/p/a.kicad_pcb", "/p/b.kicad_pcb"]) == 5
+        let png = std.sys.Fs.read("/p/d.png")?
+        let pb = png.view_of()
+        assert pb.len() > 64 && pb[0] == 137 && pb[1] == 80 && pb[2] == 78 && pb[3] == 71
+        // Identical files return exit 0 and still write valid PNG
+        assert run("pcb", ["--format", "png", "-o", "/p/same.png", "/p/a.kicad_pcb", "/p/a.kicad_pcb"]) == 0
+
+        // Schematic visual SVG + PNG diff
+        let sch_a = r#"(kicad_sch (version 20231120) (wire (pts (xy 0 0) (xy 10 0)) (uuid "00000002-0000-4000-8000-000000000001")))"#
+        let sch_b = r#"(kicad_sch (version 20231120) (wire (pts (xy 0 5) (xy 10 5)) (uuid "00000002-0000-4000-8000-000000000002")))"#
+        std.sys.Fs.write("/p/a.kicad_sch", std.bytes.of_str(sch_a))?
+        std.sys.Fs.write("/p/b.kicad_sch", std.bytes.of_str(sch_b))?
+        assert run("sch", ["--format", "svg", "-o", "/p/s.svg", "/p/a.kicad_sch", "/p/b.kicad_sch"]) == 5
+        assert run("sch", ["--format", "png", "-o", "/p/s.png", "/p/a.kicad_sch", "/p/b.kicad_sch"]) == 5
+        assert std.sys.Fs.read("/p/s.png")?.view_of()[0] == 137
+    }
 }
