@@ -113,10 +113,10 @@ fn routing_toggle_works_with_current_and_legacy_routers() {
     let before = doc.text().unwrap();
     let outer = ["F.Cu".into(), "B.Cu".into()];
     let at = [12.5, 5.];
-    doc.check_layer_change("F.Cu", "B.Cu", Some(&outer), None, at).unwrap();
-    doc.check_layer_change("B.Cu", "F.Cu", Some(&outer), None, at).unwrap();
-    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at).unwrap();
-    assert!(doc.check_layer_change("F.Cu", "missing", None, None, at).is_err());
+    doc.check_layer_change("F.Cu", "B.Cu", Some(&outer), None, at, None).unwrap();
+    doc.check_layer_change("B.Cu", "F.Cu", Some(&outer), None, at, None).unwrap();
+    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at, None).unwrap();
+    assert!(doc.check_layer_change("F.Cu", "missing", None, None, at, None).is_err());
     assert_eq!(doc.text().unwrap(), before);
 }
 
@@ -139,6 +139,10 @@ fn routing_toggle_respects_the_local_stack() {
     assert_eq!(result["layer"], 4, "{reply}");
     assert_eq!(result["via_kind"], "micro", "{reply}");
 
+    let back = RouteTarget { at: [16., 5.], layers: 1 << 2, hole_layers: 0 };
+    assert_eq!(doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at, Some(back)).unwrap(), "B.Cu");
+    let drilled = RouteTarget { hole_layers: u64::MAX, ..back };
+    assert_eq!(doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at, Some(drilled)).unwrap(), "In2.Cu");
     let structure = json!({
         "schema_version":1,
         "stacks":[{"id":"f","name":"Flex","kind":"flex","copper_layers":[4,6],
@@ -148,14 +152,14 @@ fn routing_toggle_respects_the_local_stack() {
         ]}}]
     });
     doc.engine.zone_read("route.set_structure", &structure).unwrap();
-    doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at).unwrap();
-    doc.check_layer_change("In2.Cu", "In1.Cu", Some(&inner), None, at).unwrap();
+    doc.check_layer_change("In1.Cu", "In2.Cu", Some(&inner), None, at, None).unwrap();
+    doc.check_layer_change("In2.Cu", "In1.Cu", Some(&inner), None, at, None).unwrap();
     let micro = Span { ends: inner.clone(), micro: true, size: 0.3, drill: 0.12 };
-    doc.check_layer_change("In1.Cu", "In2.Cu", None, Some(&micro), at).unwrap();
+    doc.check_layer_change("In1.Cu", "In2.Cu", None, Some(&micro), at, None).unwrap();
     let blind = Span { ends: ["In1.Cu".into(), "F.Cu".into()], micro: false, size: 0.6, drill: 0.3 };
-    assert!(doc.check_layer_change("In1.Cu", "F.Cu", None, Some(&blind), at).unwrap_err().contains("rigid-flex"));
-    let reason = doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at).unwrap_err();
+    assert!(doc.check_layer_change("In1.Cu", "F.Cu", None, Some(&blind), at, None).unwrap_err().contains("rigid-flex"));
+    let reason = doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, at, None).unwrap_err();
     assert!(reason.contains("rigid-flex"), "{reason}");
-    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, [21., 5.]).unwrap();
+    doc.check_layer_change("In1.Cu", "F.Cu", Some(&outer), None, [21., 5.], None).unwrap();
     assert_eq!(doc.text().unwrap(), before);
 }

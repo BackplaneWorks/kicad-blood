@@ -12,14 +12,16 @@ pub(super) const BURIED_SINCE: i64 = 20250926;
 
 impl crate::engine::Document {
     /// Ask the retained router about the stackup at the actual via centre.
-    pub(crate) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
+    pub(crate) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
+        let revision = self.revision();
         let _turn = self.turn()?;
-        self.engine.check_layer_change(from, next, pair, span, at)
+        let anchor = anchor.filter(|_| revision == self.revision());
+        self.engine.check_layer_change(from, next, pair, span, at, anchor)
     }
 }
 
 impl Doc {
-    pub(super) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY) -> R<()> {
+    pub(super) fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&Span>, at: XY, anchor: Option<RouteTarget>) -> R<String> {
         let id = |name: &str| self.layers.iter()
             .find(|l| l.copper && l.name == name && (0..64).contains(&l.id))
             .map(|l| l.id).ok_or_else(|| format!("{name} is not a copper layer here"));
@@ -38,6 +40,10 @@ impl Doc {
             // For microvias onward() has already selected the adjacent layer.
             input["to"] = json!(target);
         }
+        let anchor = anchor.filter(|a| pair.is_some() && span.is_none() && a.layers != 0);
+        if let Some(a) = anchor {
+            input["anchor"] = json!({"layers": a.layers, "hole_layers": a.hole_layers});
+        }
         let op = "route.layer_change";
         let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
         let mut unknown = false;
@@ -48,11 +54,20 @@ impl Doc {
         });
         // Libraries without this operation use the editor's original layer pair.
         if unknown {
-            return Ok(());
+            return Ok(next.into());
         }
         let result: Value = serde_json::from_slice(&reply?).map_err(|e| e.to_string())?;
-        if result["ok"] == true && result["layer"] == target {
-            return Ok(());
+        if result["ok"] == true {
+            if result["layer"] == target {
+                return Ok(next.into());
+            }
+            if let Some(a) = anchor {
+                for (layer, name) in self.stack() {
+                    if result["layer"] == layer && name != from && a.layers & (1u64 << layer) != 0 {
+                        return Ok(name.into());
+                    }
+                }
+            }
         }
         Err(result["message"].as_str().filter(|s| !s.is_empty())
             .unwrap_or("Cannot switch routing layers here").into())
