@@ -27,7 +27,9 @@ def check(cli, board, tmp):
     original = points(tmp/"original.step")
     shifted = points(tmp/"shifted.step")
     assert len(original) > 1 and original[0] == shifted[0] == (0, 0, 0)
-    assert shifted[1:] == [(a-x, b+y, c) for a, b, c in original[1:]]
+    # Where products are put stays at the origin, everything that is drawn moves. Middles of arcs have more digits than a nanometre.
+    a, b = ([p for p in all if p != (0, 0, 0)] for all in (original, shifted))
+    assert len(a) == len(b) and all(abs(q[0]-p[0]+x) < Decimal("1e-9") and abs(q[1]-p[1]-y) < Decimal("1e-9") and q[2] == p[2] for p, q in zip(a, b))
     out = subprocess.check_output([tmp/"verify", tmp/"shifted.step", tmp/"oracle.step"], text=True)
     volume = float(re.search(r"oracle.step volume_mm3=(\S+)", out)[1])
     delta = float(re.search(r"volume_delta_mm3=(\S+)", out)[1])

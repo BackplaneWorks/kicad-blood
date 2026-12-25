@@ -196,7 +196,12 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
         out.items_mut().retain(|n| n.key() != "pin_map_override");
         what.insert("pin map");
     }
-    let mut moved = false;
+    // A library symbol whose file leaves one of these out has it all the same: empty and hidden, at its origin.
+    let bare = MANDATORY[2..].iter().map(|name| {
+        let font = list("effects", [list("font", [list("size", [num(1.27), num(1.27)])])]);
+        list("property", [quote(name), quote(""), list("at", [0., 0., 0.].map(num)), list("hide", [atom("yes")]), font])
+    }).collect::<Vec<_>>();
+    let mut reset = false;
     let mut kept = vec![];
     for mut own in std::mem::take(out.items_mut()) {
         let name = if own.key() == "property" { name_of(&own) } else { String::new() };
@@ -205,7 +210,7 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
             kept.push(own);
             continue;
         }
-        let Some(theirs) = given(def).find(|p| name_of(p) == name) else {
+        let Some(theirs) = given(def).find(|p| name_of(p) == name).or_else(|| bare.iter().find(|p| name_of(p) == name)) else {
             if how.extra && !MANDATORY.contains(&name.as_str()) {
                 what.insert("fields");
             } else {
@@ -252,12 +257,13 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
             }
         }
         if how.places && let Some(mut to) = place(placed, theirs) {
+            reset = true;
             // Its turn is one of its looks.
             let turn = own.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
             to.items_mut()[3] = num(turn);
             if !same(own.get("at"), Some(&to)) {
                 own.set(to);
-                (moved, _) = (true, what.insert("places"));
+                what.insert("places");
             }
         }
         kept.push(own);
@@ -267,7 +273,8 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
     for theirs in given(def) {
         let name = name_of(theirs);
         let own = MANDATORY.contains(&name.as_str());
-        if !how.fields.contains(&name) || field(&out, &name).is_some() || own && (blank(&text_of(theirs)) || !how.text) {
+        // KiCad lists no private fields to choose, so it brings none.
+        if named(theirs) == 2 || !how.fields.contains(&name) || field(&out, &name).is_some() || own && (blank(&text_of(theirs)) || !how.text) {
             continue;
         }
         let (mut new, at) = (theirs.clone(), named(theirs) + 1);
@@ -285,10 +292,6 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
         end += 1;
         what.insert("fields");
     }
-    if moved {
-        // They no longer lie where KiCad would put them.
-        out.items_mut().retain(|n| n.key() != "fields_autoplaced");
-    }
     let letters = given(def).find(|p| name_of(p) == "Reference").map(text_of).unwrap_or_default();
     if how.text && how.fields.contains("Reference") && !blank(&letters) {
         let letters = prefix(&letters).to_owned();
@@ -304,6 +307,20 @@ fn renewed(placed: &Sexpr, def: &Sexpr, lib: &str, how: &Renewal, numbers: &mut 
         }
         if numbers_of(&out, project) != numbers_of(placed, project) || was != new {
             what.insert("numbers");
+        }
+    }
+    if out.flag("fields_autoplaced") {
+        if reset {
+            // From now on they lie where the library has them, even where that is the same place.
+            out.items_mut().retain(|n| n.key() != "fields_autoplaced");
+            what.insert("places");
+        } else {
+            let mut new = out.clone();
+            autoplace::arrange(&mut new, def, None);
+            if !new.all("property").zip(out.all("property")).all(|(a, b)| same(Some(a), Some(b))) {
+                out = new;
+                what.insert("places");
+            }
         }
     }
     Ok((out, what))
