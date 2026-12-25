@@ -231,8 +231,9 @@ priv fn clear_zone_cache(mut r: RouteSnapshot) {
 /// Carry the retained board over a committed drag/shove/route edit without
 /// re-parsing the whole board. Supports:
 /// - 1-item rigid translation of a track or via (`translate_snapshot`),
-/// - batch straight-track reshapes, deletions, and additions
-///   (`reshape_tracks`, `delete_tracks`, `splice_tracks`).
+/// - batch mixed via translations (`translate_snapshot`) and straight-track
+///   reshapes, deletions, and additions (`reshape_tracks`, `delete_tracks`,
+///   `splice_tracks`).
 /// Anything else leaves `ensure_board` to rebuild from the document.
 priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
     let seq = kicad_doc.sequence(s.source.doc)
@@ -258,39 +259,96 @@ priv fn keep_up_commit(mut s: Session, was: u64, deltas: [KeepDelta]) {
         }
     }
 
-    // Fast path 2: batch straight-track reshapes, deletions, and additions.
-    let reshaped: Vec<pcbnew.router.TrackEdit> = []
+    // Fast path 2: batch mixed via translations + straight-track reshapes, deletions, and additions.
+    // Collect only replacement UUIDs first so pure add/delete skips scanning board.items completely,
+    // and replacements never allocate a full-board UUID map.
+    let need_ids: Vec<str> = []
+    let via_deltas: Vec<(str, pcbnew.geom.P)> = []
+    let seg_deltas: Vec<(str, pcbnew.geom.P, pcbnew.geom.P, i64)> = []
     let del_ids: Vec<str> = []
+    let add_raw: Vec<(str, str)> = []
+    for delta in deltas {
+        match (delta.before, delta.after) {
+            (.Some(bef), .Some(aft)) => {
+                if bef.starts_with("(via") {
+                    let .Some(d) = slid(bef, aft) else { return }
+                    via_deltas.push((delta.id.clone(), d))
+                    need_ids.push(delta.id.clone())
+                } else if bef.starts_with("(segment") {
+                    let .Some((st, en, wd)) = reshaped_seg(bef, aft) else { return }
+                    seg_deltas.push((delta.id.clone(), st, en, wd))
+                    need_ids.push(delta.id.clone())
+                } else {
+                    return
+                }
+            },
+            (.Some(bef), .None) => {
+                if !bef.starts_with("(segment") { return }
+                del_ids.push(delta.id.clone())
+            },
+            (.None, .Some(aft)) => {
+                if !aft.starts_with("(segment") { return }
+                add_raw.push((delta.id.clone(), aft.clone()))
+            },
+            (.None, .None) => (),
+        }
+    }
+
+    let moved_vias: Vec<(u64, str, pcbnew.geom.P)> = []
+    let reshaped: Vec<pcbnew.router.TrackEdit> = []
     let added: Vec<pcbnew.router.NewTrack> = []
     {
         let b = pcbnew.router.board_view(s.routing[0].snapshot)
-        let by_id: Map<str, u64> = Map.new()
-        for i in 0..b.items.len() {
-            if !b.items[i].uuid.is_empty() { by_id.insert(b.items[i].uuid.clone(), i) }
-        }
-        for delta in deltas {
-            match (delta.before, delta.after) {
-                (.Some(bef), .Some(aft)) => {
-                    let .Some((st, en, wd)) = reshaped_seg(bef, aft) else { return }
-                    let .Some(item) = by_id.lookup(delta.id) else { return }
-                    reshaped.push(pcbnew.router.TrackEdit { item, uuid: delta.id.clone(), start: st, end: en, width: wd })
-                },
-                (.Some(bef), .None) => {
-                    if !bef.starts_with("(segment") { return }
-                    del_ids.push(delta.id.clone())
-                },
-                (.None, .Some(aft)) => {
-                    let .Some(nt) = new_seg_for_splice(delta.id, aft, b) else { return }
-                    added.push(move nt)
-                },
-                (.None, .None) => (),
+        // Resolve only the changed replacement UUIDs (O(items) single pass, zero full-board map).
+        let found: Map<str, u64> = Map.new()
+        if !need_ids.is_empty() {
+            let wanted: Set<str> = Set.new()
+            for id in need_ids {
+                if !wanted.insert(id.clone()) { return }
             }
+            for i in 0..b.items.len() {
+                let u = b.items[i].uuid
+                if u.is_empty() { continue }
+                if need_ids.len() <= 8 {
+                    for k in 0..need_ids.len() {
+                        if u == need_ids[k] {
+                            if found.contains(u) { return }
+                            found.insert(u.clone(), i)
+                            break
+                        }
+                    }
+                } else if wanted.contains(u) {
+                    if found.contains(u) { return }
+                    found.insert(u.clone(), i)
+                }
+            }
+            if found.len() != wanted.len() { return }
+        }
+        for v in via_deltas {
+            let .Some(item) = found.lookup(v.0) else { return }
+            moved_vias.push((item, v.0.clone(), v.1))
+        }
+        for sg in seg_deltas {
+            let .Some(item) = found.lookup(sg.0) else { return }
+            reshaped.push(pcbnew.router.TrackEdit { item, uuid: sg.0.clone(), start: sg.1, end: sg.2, width: sg.3 })
+        }
+        for ar in add_raw {
+            let .Some(nt) = new_seg_for_splice(ar.0, ar.1, b) else { return }
+            added.push(move nt)
         }
     }
 
     let mutated = false
+    for mv in moved_vias {
+        if !pcbnew.router.translate_snapshot(mut s.routing[0].snapshot, mv.0, mv.1, mv.2) {
+            if mutated { s.routing.clear() }
+            return
+        }
+        mutated = true
+    }
     if !reshaped.is_empty() {
         if !pcbnew.router.reshape_tracks(mut s.routing[0].snapshot, reshaped.view_of()) {
+            if mutated { s.routing.clear() }
             return
         }
         mutated = true
@@ -372,4 +430,49 @@ test "keep_up_commit preserves routing snapshot across multi-track reshape, dele
     assert b.items[0].uuid == id1 && b.items[0].end.x == 12000000 && b.items[0].end.y == 2000000 && b.items[0].width == 300000
     assert b.items[1].uuid == id2 && b.items[1].at.x == 12000000 && b.items[1].at.y == 2000000
     assert b.items[2].uuid == id4 && b.items[2].end.x == 25000000 && b.items[2].end.y == 5000000
+}
+
+test "keep_up_commit preserves routing snapshot across mixed via translation and attached track reshape" {
+    let pcb = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "SIG")
+  (via (at 10 0) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000010"))
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000011"))
+)"#
+    let nodes = kicad_sexpr.parse(pcb)?
+    let kicad_scene.Built { scene, src, nodes: tree } = kicad_scene.build_parsed(pcb.clone(), move nodes)?
+    let open = pcbnew.router.open_parsed_board(move src, move tree)?
+    let s = Session {
+        source: move open.source,
+        scene: move scene,
+        routing: [RouteSnapshot { seq: 0, regions: false, snapshot: move open.routing }],
+        fresh: true,
+        saved: 0,
+        txs: [],
+        last_tx: 0,
+        error: "",
+    }
+    let vid = "00000000-0000-4000-8000-000000000010"
+    let sid = "00000000-0000-4000-8000-000000000011"
+    let v_old = r#"(via (at 10 0) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000010"))"#
+    let v_new = r#"(via (at 12 3) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000010"))"#
+    let s_old = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000011"))"#
+    let s_new = r#"(segment (start 0 0) (end 12 3) (width 0.25) (layer "F.Cu") (net 1) (uuid "00000000-0000-4000-8000-000000000011"))"#
+    let edits: Vec<kicad_doc.Edit> = [
+        kicad_doc.raw(vid.clone(), v_new.clone()),
+        kicad_doc.raw(sid.clone(), s_new.clone()),
+    ]
+    let r = kicad_doc.atomic_at(mut s.source.doc, 0, "human", "drag via", edits, [], 1)
+    assert r.status == "OK" && r.seq == 1
+    let deltas: Vec<KeepDelta> = [
+        KeepDelta { id: vid.clone(), before: .Some(v_old), after: .Some(v_new) },
+        KeepDelta { id: sid.clone(), before: .Some(s_old), after: .Some(s_new) },
+    ]
+    keep_up_commit(mut s, 0, deltas.view_of())
+    assert s.routing.len() == 1 && s.routing[0].seq == 1
+    let b = pcbnew.router.board_view(s.routing[0].snapshot)
+    assert b.items[0].uuid == vid && b.items[0].at.x == 12000000 && b.items[0].at.y == 3000000
+    assert b.items[1].uuid == sid && b.items[1].end.x == 12000000 && b.items[1].end.y == 3000000
 }
