@@ -260,8 +260,8 @@ fn t3001_baseline_shift(st: T3001TextStyle) -> (i64, i64) {
     let h_m = t3001_glyph_metrics(72) // 'H'
     let off_x = (st.thick_iu.to_f64() / 1.52).to_i64()
     let off_y = st.h_iu - (st.thick_iu.to_f64() * 0.052).to_i64() - (st.h_iu.to_f64() * 1.17).to_i64()
-    let sx = if st.halign == 1 { 0i64 } else { -(t3001_round(h_m.2 * st.w_iu.to_f64()) + off_x) }
-    let sy = -(off_y - t3001_round(h_m.4 * st.h_iu.to_f64()))
+    let sx = if st.halign == 1 { 0i64 } else { -((h_m.2 * st.w_iu.to_f64()).to_i64() + off_x) }
+    let sy = -(off_y - (h_m.4 * st.h_iu.to_f64()).to_i64())
     if st.angle_deg == 90 { (sy, -sx) } else { (sx, sy) }
 }
 
@@ -472,6 +472,46 @@ fn t3001_label_tree(global: bool, name: str, x: i64, y: i64, deg: i64, st_opt: O
 
 fn t3001_shift_tree(t: kicad_sexpr.Tree, dx_iu: i64, dy_iu: i64) -> kicad_sexpr.Tree {
     epro_shift_tree(t, dx_iu * 100, dy_iu * 100)
+}
+
+fn t3001_on_seg_iu(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    if (px - ax) * (by - ay) - (py - ay) * (bx - ax) != 0 { return false }
+    px >= std.num.min(ax, bx) && px <= std.num.max(ax, bx) && py >= std.num.min(ay, by) && py <= std.num.max(ay, by)
+}
+
+fn t3001_step_in(ax: i64, ay: i64, bx: i64, by: i64) -> (i64, i64) {
+    let (dx, dy) = ((bx - ax).to_f64(), (by - ay).to_f64())
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len <= (2 * T3001_SIGNAL_GAP).to_f64() { return (ax, ay) }
+    let s = T3001_SIGNAL_GAP.to_f64() / len
+    (ax + t3001_round(dx * s), ay + t3001_round(dy * s))
+}
+
+fn t3001_uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let cur = x
+    while parent[cur] != cur { cur = parent[cur] }
+    let root = cur
+    cur = x
+    while parent[cur] != root { let next = parent[cur]; parent[cur] = root; cur = next }
+    root
+}
+
+fn t3001_pt_key(x: i64, y: i64) -> str { "$x,$y" }
+
+@derive(Copy)
+struct T3001NetWire {
+    sig: i64
+    ax: i64
+    ay: i64
+    bx: i64
+    by: i64
+}
+
+@derive(Copy)
+struct T3001NetLabel {
+    sig: i64
+    x: i64
+    y: i64
 }
 
 struct T3001PinEnd {
@@ -749,6 +789,15 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
 
     // 2. Signals (wires, buses, junctions, labels)
     let global_signals: Set<i64> = Set.new()
+    let sheet_wires: Map<i64, Vec<T3001NetWire>> = Map.new()
+    let sheet_buses: Map<i64, Vec<T3001NetWire>> = Map.new()
+    let sheet_labels: Map<i64, Vec<T3001NetLabel>> = Map.new()
+    for sh in sheets {
+        sheet_wires.insert(sh, [])
+        sheet_buses.insert(sh, [])
+        sheet_labels.insert(sh, [])
+    }
+
     for sig in proj.signals {
         if sig.tag != T3001_TAG_SIGNAL { continue }
         let sig_id = sig.base.signal.to_i64()
@@ -764,18 +813,27 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             if sh == 0 { continue }
             let sh_list = pending.lookup(sh) ?? []
             match e.tag {
-                1 => { // LINE -> wire or bus
+                1 => { // LINE -> wire or bus (wires emitted after bus separation)
                     let (ax, ay) = t3001_to_sch_pt(e.base.x, e.base.y)
                     let (bx, by) = t3001_to_sch_pt(e.line.x2, e.line.y2)
-                    sh_list.push(.List([
-                        kicad_sexpr.atom(if is_bus { "bus" } else { "wire" }),
-                        .List([
-                            kicad_sexpr.atom("pts"),
-                            kicad_sexpr.atoms("xy", [sch_mm(ax), sch_mm(ay)]),
-                            kicad_sexpr.atoms("xy", [sch_mm(bx), sch_mm(by)]),
-                        ]),
-                        t3001_stroke_tree(0, "default"),
-                    ]))
+                    if is_bus {
+                        let bl = sheet_buses.lookup(sh) ?? []
+                        bl.push(T3001NetWire { sig: sig_id, ax, ay, bx, by })
+                        sheet_buses.insert(sh, move bl)
+                        sh_list.push(.List([
+                            kicad_sexpr.atom("bus"),
+                            .List([
+                                kicad_sexpr.atom("pts"),
+                                kicad_sexpr.atoms("xy", [sch_mm(ax), sch_mm(ay)]),
+                                kicad_sexpr.atoms("xy", [sch_mm(bx), sch_mm(by)]),
+                            ]),
+                            t3001_stroke_tree(0, "default"),
+                        ]))
+                    } else {
+                        let wl = sheet_wires.lookup(sh) ?? []
+                        wl.push(T3001NetWire { sig: sig_id, ax, ay, bx, by })
+                        sheet_wires.insert(sh, move wl)
+                    }
                 }
                 7 => { // DISC -> junction
                     let (jx, jy) = t3001_to_sch_pt(e.base.x, e.base.y)
@@ -817,6 +875,9 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                     if has_anchor {
                         let (st, _, _) = t3001_configure_text(e, sig.sig_name, false)?
                         sh_list.push(t3001_label_tree(is_global, sig.sig_name, best_x, best_y, st.angle_deg, .Some(st)))
+                        let ll = sheet_labels.lookup(sh) ?? []
+                        ll.push(T3001NetLabel { sig: sig_id, x: best_x, y: best_y })
+                        sheet_labels.insert(sh, move ll)
                     } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
                         sh_list.push(gt)
                     }
@@ -826,6 +887,167 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                 }
             }
             pending.insert(sh, move sh_list)
+        }
+    }
+
+    // 2b. Separate wire ends leaving a bus (step inward by 1 mil and attach signal label)
+    for sh in sheets {
+        let buses = sheet_buses.lookup(sh) ?? []
+        let wires = sheet_wires.lookup(sh) ?? []
+        let labels = sheet_labels.lookup(sh) ?? []
+        let sh_list = pending.lookup(sh) ?? []
+        if !buses.is_empty() {
+            for wi in 0..wires.len() {
+                let w = wires[wi]
+                for end_i in 0..2 {
+                    let (px, py, ox, oy) = if end_i == 0 { (w.ax, w.ay, w.bx, w.by) } else { (w.bx, w.by, w.ax, w.ay) }
+                    let on_bus = false
+                    for b in buses { if t3001_on_seg_iu(px, py, b.ax, b.ay, b.bx, b.by) { on_bus = true; break } }
+                    if !on_bus { continue }
+                    let (mx, my) = t3001_step_in(px, py, ox, oy)
+                    if mx == px && my == py { continue }
+                    if end_i == 0 { w.ax = mx; w.ay = my } else { w.bx = mx; w.by = my }
+                    wires[wi] = w
+                    let labeled = false
+                    for lb in labels {
+                        if lb.sig == w.sig && t3001_on_seg_iu(lb.x, lb.y, w.ax, w.ay, w.bx, w.by) { labeled = true; break }
+                    }
+                    let sname = t3001_find_signal_name(proj, w.sig)
+                    if !labeled && !sname.is_empty() {
+                        let deg = t3001_spin_along(ox - mx, oy - my)
+                        sh_list.push(t3001_label_tree(global_signals.contains(w.sig), sname, mx, my, deg, .None))
+                        labels.push(T3001NetLabel { sig: w.sig, x: mx, y: my })
+                    }
+                }
+            }
+            sheet_wires.insert(sh, move wires)
+            sheet_labels.insert(sh, move labels)
+        }
+        // Emit all wires on this sheet
+        for w in sheet_wires.lookup(sh) ?? [] {
+            sh_list.push(.List([
+                kicad_sexpr.atom("wire"),
+                .List([
+                    kicad_sexpr.atom("pts"),
+                    kicad_sexpr.atoms("xy", [sch_mm(w.ax), sch_mm(w.ay)]),
+                    kicad_sexpr.atoms("xy", [sch_mm(w.bx), sch_mm(w.by)]),
+                ]),
+                t3001_stroke_tree(0, "default"),
+            ]))
+        }
+        pending.insert(sh, move sh_list)
+    }
+
+    // 2c. Join signal pieces: bridge near-miss ends (< 1000 iu) and label disconnected islands
+    let sig_name_counts: Map<str, u64> = Map.new()
+    for sig in proj.signals {
+        if sig.tag == T3001_TAG_SIGNAL && !sig.sig_name.is_empty() {
+            sig_name_counts.insert(sig.sig_name.clone(), (sig_name_counts.lookup(sig.sig_name) ?? 0) + 1)
+        }
+    }
+    let sig_ids = pin_ends.keys()
+    sig_ids.sort()
+    for sig_id in sig_ids {
+        if sig_id == T3001_BUS_SIGNAL { continue }
+        let pins = pin_ends.lookup(sig_id) ?? []
+        let sname = t3001_find_signal_name(proj, sig_id)
+        let is_global = global_signals.contains(sig_id)
+        let sig_sh_set: Set<i64> = Set.new()
+        for pe in pins { sig_sh_set.insert(pe.sheet) }
+        let any_named = false
+        let unnamed: Vec<(i64, i64, i64, i64)> = [] // (sheet, x, y, spin_deg)
+
+        for sh in sheets {
+            if !sig_sh_set.contains(sh) { continue }
+            let wires: Vec<T3001NetWire> = []
+            for w in sheet_wires.lookup(sh) ?? [] { if w.sig == sig_id { wires.push(w) } }
+            let labels: Vec<T3001NetLabel> = []
+            for lb in sheet_labels.lookup(sh) ?? [] { if lb.sig == sig_id { labels.push(lb) } }
+
+            let idx_map: Map<str, u64> = Map.new()
+            let pts: Vec<(i64, i64)> = []
+            let parent: Vec<u64> = []
+            let pin_keys: Set<str> = Set.new()
+            for pe in pins {
+                if pe.sheet != sh { continue }
+                let k = t3001_pt_key(pe.x, pe.y)
+                pin_keys.insert(k.clone())
+                if !idx_map.contains(k) { idx_map.insert(k, pts.len()); parent.push(pts.len()); pts.push((pe.x, pe.y)) }
+            }
+            for w in wires {
+                let ka = t3001_pt_key(w.ax, w.ay)
+                if !idx_map.contains(ka) { idx_map.insert(ka.clone(), pts.len()); parent.push(pts.len()); pts.push((w.ax, w.ay)) }
+                let kb = t3001_pt_key(w.bx, w.by)
+                if !idx_map.contains(kb) { idx_map.insert(kb.clone(), pts.len()); parent.push(pts.len()); pts.push((w.bx, w.by)) }
+                let ra = t3001_uf_find(mut parent, idx_map.lookup(ka) ?? 0)
+                let rb = t3001_uf_find(mut parent, idx_map.lookup(kb) ?? 0)
+                if ra != rb { parent[ra] = rb }
+            }
+            for lb in labels {
+                let k = t3001_pt_key(lb.x, lb.y)
+                if !idx_map.contains(k) { idx_map.insert(k, pts.len()); parent.push(pts.len()); pts.push((lb.x, lb.y)) }
+            }
+            // Unite any point lying on a wire segment
+            for pi in 0..pts.len() {
+                let (px, py) = pts[pi]
+                for w in wires {
+                    if t3001_on_seg_iu(px, py, w.ax, w.ay, w.bx, w.by) {
+                        let r1 = t3001_uf_find(mut parent, pi)
+                        let r2 = t3001_uf_find(mut parent, idx_map.lookup(t3001_pt_key(w.ax, w.ay)) ?? 0)
+                        if r1 != r2 { parent[r1] = r2 }
+                    }
+                }
+            }
+            // Bridge near-miss endpoints (< T3001_NEAR_MISS)
+            let sh_list = pending.lookup(sh) ?? []
+            for i in 0..pts.len() {
+                for j in (i + 1)..pts.len() {
+                    let r1 = t3001_uf_find(mut parent, i)
+                    let r2 = t3001_uf_find(mut parent, j)
+                    if r1 == r2 { continue }
+                    if t3001_dist2(pts[i].0, pts[i].1, pts[j].0, pts[j].1) < T3001_NEAR_MISS * T3001_NEAR_MISS {
+                        parent[r1] = r2
+                        sh_list.push(.List([
+                            kicad_sexpr.atom("wire"),
+                            .List([
+                                kicad_sexpr.atom("pts"),
+                                kicad_sexpr.atoms("xy", [sch_mm(pts[i].0), sch_mm(pts[i].1)]),
+                                kicad_sexpr.atoms("xy", [sch_mm(pts[j].0), sch_mm(pts[j].1)]),
+                            ]),
+                            t3001_stroke_tree(0, "default"),
+                        ]))
+                    }
+                }
+            }
+            pending.insert(sh, move sh_list)
+
+            let named_roots: Set<u64> = Set.new()
+            for lb in labels {
+                let id = idx_map.lookup(t3001_pt_key(lb.x, lb.y)) ?? 0
+                named_roots.insert(t3001_uf_find(mut parent, id))
+            }
+            for pe in pins {
+                if is_global && pe.power && pe.sheet == sh {
+                    let id = idx_map.lookup(t3001_pt_key(pe.x, pe.y)) ?? 0
+                    named_roots.insert(t3001_uf_find(mut parent, id))
+                }
+            }
+            let seen_roots: Set<u64> = Set.new()
+            for pe in pins {
+                if pe.sheet != sh { continue }
+                let root = t3001_uf_find(mut parent, idx_map.lookup(t3001_pt_key(pe.x, pe.y)) ?? 0)
+                if named_roots.contains(root) { any_named = true; continue }
+                if !seen_roots.insert(root) { continue }
+                let spin = match t3001_pin_orient_deg(pe.dir) { 0 => 180i64, 90 => 270i64, 270 => 90i64, _ => 0i64 }
+                unnamed.push((sh, pe.x, pe.y, spin))
+            }
+        }
+        if unnamed.len() + (if any_named { 1 } else { 0 }) >= 2 && !sname.is_empty() && (sig_name_counts.lookup(sname) ?? 0) == 1 {
+            for u in unnamed {
+                let sh_list = pending.lookup(u.0) ?? []
+                sh_list.push(t3001_label_tree(is_global, sname, u.1, u.2, u.3, .None))
+                pending.insert(u.0, move sh_list)
+            }
         }
     }
 
