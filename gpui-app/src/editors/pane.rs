@@ -3087,7 +3087,7 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
-                        self.spice_sim.is_open = true;
+                        self.spice_sim.open();
                         cx.notify();
                         return;
                     }

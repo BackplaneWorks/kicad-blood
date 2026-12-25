@@ -760,6 +760,7 @@ pub struct SpiceSimState {
     pub result: Option<SpiceRunResult>,
     pub error: Option<String>,
     pub ngspice_available: bool,
+    ngspice_checked: bool,
 }
 
 fn ngspice_command() -> Command {
@@ -781,11 +782,20 @@ impl Default for SpiceSimState {
             deck: default_rc_demo_deck(),
             result: None,
             error: None,
-            ngspice_available: ngspice_command()
-                .arg("--version")
-                .output()
-                .is_ok(),
+            ngspice_available: false,
+            ngspice_checked: false,
         }
+    }
+}
+
+impl SpiceSimState {
+    /// Open the SPICE simulator dialog and lazily probe `ngspice` once.
+    pub fn open(&mut self) {
+        if !self.ngspice_checked {
+            self.ngspice_checked = true;
+            self.ngspice_available = ngspice_command().arg("--version").output().is_ok();
+        }
+        self.is_open = true;
     }
 }
 
