@@ -8,7 +8,7 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 52] = [
+priv const V1: [(str, str, bool); 56] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
     ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
     ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
@@ -58,6 +58,10 @@ priv const V1: [(str, str, bool); 52] = [
     ("kiapi.common.commands.SaveDocument", "google.protobuf.Empty", true),
     ("kiapi.common.commands.SaveDocumentToString", "kiapi.common.commands.SavedDocumentResponse", true),
     ("kiapi.common.commands.UpdateItems", "kiapi.common.commands.UpdateItemsResponse", true),
+    ("kiapi.common.commands.SaveSelectionToString", "kiapi.common.commands.SavedSelectionResponse", true),
+    ("kiapi.common.commands.ParseAndCreateItemsFromString", "kiapi.common.commands.CreateItemsResponse", true),
+    ("kiapi.board.commands.InjectDrcError", "kiapi.board.commands.InjectDrcErrorResponse", true),
+    ("kiapi.backplane.embed.GetMarkers", "kiapi.backplane.embed.GetMarkersResponse", true),
     ("kiapi.common.commands.GetSelection", "", true),
     ("kiapi.board.commands.GetActiveLayer", "", true),
     ("kiapi.board.commands.GetVisibleLayers", "", true),
@@ -184,11 +188,24 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             if state != "idle" { s.activity.push(Activity { actor: who, task: text(body, 2), state }) }
             return good("kiapi.backplane.coedit.SetAgentActivityResponse", std.bytes.Bytes.new())
         }
-        "kiapi.common.commands.GetSelection" | "kiapi.board.commands.GetActiveLayer" | "kiapi.board.commands.GetVisibleLayers" => {
+        "kiapi.backplane.embed.GetMarkers" => {
+            let frame = uint(body, 1)
+            if (frame == 1 && find_doc(s, DOC_PCB, "").is_some()) || (frame == 2 && find_doc(s, DOC_SCH, "").is_some()) {
+                return refuse(UNIMPLEMENTED, "GetMarkers is not available in headless mode")
+            }
+            return unhandled(c.kind)
+        }
+        "kiapi.common.commands.SaveSelectionToString" | "kiapi.common.commands.GetSelection" | "kiapi.board.commands.GetActiveLayer" | "kiapi.board.commands.GetVisibleLayers" => {
             let name = cut_dots(c.kind)
             return refuse(UNIMPLEMENTED, "$name is not available in headless mode")
         }
         _ => {}
+    }
+    if c.kind == "kiapi.common.commands.ParseAndCreateItemsFromString" || c.kind == "kiapi.board.commands.InjectDrcError" {
+        let board = part(body, 1)
+        if uint(board, 1) != DOC_PCB { return unhandled(c.kind) }
+        let .Some(index) = find_doc(s, DOC_PCB, text(board, 4)) else { return unhandled(c.kind) }
+        return board_clipboard_or_marker(mut s.docs[index], c, body)
     }
     // The document sits in the item header for item commands, else in field 1.
     let items = c.kind.ends_with("PlaceSymbolFromLibrary") || c.kind.ends_with("Items") || c.kind.ends_with("ItemsById") || c.kind.ends_with("BeginCommit")
@@ -288,7 +305,7 @@ priv fn find_doc(s: Server, kind: u64, file: str) -> Option<u64> {
     .None
 }
 
-priv fn modified(d: Open) -> bool { kicad_doc.sequence(d.src.doc) != d.saved }
+priv fn modified(d: Open) -> bool { d.markers_dirty || kicad_doc.sequence(d.src.doc) != d.saved }
 
 priv fn version_message() -> std.bytes.Bytes {
     let v = std.bytes.Bytes.new()
@@ -377,7 +394,7 @@ priv fn served(s: Server) -> Vec<(str, str)> {
         if meta_ready(row.0) && (!row.2 || pcb) { out.push((row.0.clone(), row.1.clone())) }
     }
     for row in V1 {
-        if !pcb && (row.0.ends_with("SketchRoute") || row.0.ends_with("OptimizeTracks") || row.0.ends_with("EditCustomRules")) { continue }
+        if !pcb && (row.0.ends_with("ParseAndCreateItemsFromString") || row.0.ends_with("SketchRoute") || row.0.ends_with("OptimizeTracks") || row.0.ends_with("EditCustomRules")) { continue }
         if row.1.is_empty() || (row.2 && s.docs.is_empty()) { continue }
         if s.embedded && host_only(row.0) { continue }
         if row.0.starts_with("kiapi.schematic.") && find_doc(s, DOC_SCH, "").is_none() { continue }
@@ -475,6 +492,7 @@ priv fn save_document(mut d: Open) -> Reply needs { std.sys.Fs } {
     save_to(d, path) catch { Failed { why } => return refuse(INTERNAL, why) }
     d.stamp = stamp(path)
     d.saved = kicad_doc.sequence(d.src.doc)
+    d.markers_dirty = false
     done()
 }
 
@@ -591,6 +609,10 @@ priv fn end(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
         if redraw_commit(mut d, c, mut tx.edits) is .Some(err) { return err }
         let r = commit(mut d, tx.actor, label, tx.edits, tx.base, c.now)
         if r.status != "OK" { return refuse(BUSY, why(r)) }
+    }
+    if action == 1 && !tx.markers.is_empty() {
+        for marker in tx.markers { d.markers.push(marker.clone()) }
+        d.markers_dirty = true
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }

@@ -177,6 +177,12 @@ def main(server, boards):
             both("holds", CO + "GetHolds", ld(1, doc))
             both("changes", CO + "GetChanges", b"")
             both("selection", C + "GetSelection", head)
+            both("selection string", C + "SaveSelectionToString", b"")
+            both("parse clipboard", C + "ParseAndCreateItemsFromString", ld(1, doc) + ld(2, "bogus"))
+            both("parse unchanged", C + "GetDocumentModifiedState", ld(1, doc))
+            both("markers no frame", "kiapi.backplane.embed.GetMarkers", b"")
+            both("markers headless", "kiapi.backplane.embed.GetMarkers", varint(8) + varint(1))
+            both("markers absent schematic", "kiapi.backplane.embed.GetMarkers", varint(8) + varint(2))
 
             # One edit of each kind, then the errors around them.
             def item(kind, body):
@@ -220,6 +226,8 @@ def main(server, boards):
             both("saved state", C + "GetDocumentModifiedState", ld(1, doc))
             both("copy", C + "SaveCopyOfDocument", lambda s: ld(1, doc) + ld(2, s.dir + "/copy.kicad_pcb"))
             both("copy again", C + "SaveCopyOfDocument", lambda s: ld(1, doc) + ld(2, s.dir + "/copy.kicad_pcb"))
+            both("inject marker", B + "InjectDrcError", ld(1, doc) + ld(3, "test"))
+            both("marker dirty", C + "GetDocumentModifiedState", ld(1, doc))
             both("close", C + "CloseDocument", ld(1, doc))
 
             # KiCad reads both saved files: they must hold the same copper and the same count of everything else.

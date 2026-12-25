@@ -495,30 +495,61 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
         .or_else(std::env::home_dir)
 }
 
-/// Normalize a path typed or pasted by a person (quotes, `file://` / `file:///C:/...`, and `~/`).
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Normalize a path typed or pasted by a person (quotes, `file://` URIs, and `~/`).
 pub(crate) fn plain_path(text: &str) -> String {
     plain_path_with(text, user_home_dir().as_deref())
 }
 
 fn plain_path_with(text: &str, home: Option<&Path>) -> String {
     let text = text.trim().trim_matches(['"', '\'']);
-    let text = if let Some(uri) = text
-        .strip_prefix("file://localhost")
-        .or_else(|| text.strip_prefix("file://"))
-    {
-        let bytes = uri.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            &uri[1..]
-        } else {
-            uri
+    if text.len() >= 7 && text.is_char_boundary(7) && text[..7].eq_ignore_ascii_case("file://") {
+        let rest = &text[7..];
+        let Some((authority, tail)) = rest.split_once('/') else {
+            return text.to_owned();
+        };
+        let tail = tail.split_once('#').map_or(tail, |(p, _)| p);
+        let decoded = percent_decode_uri_path(tail);
+        if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+            let b = decoded.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return decoded;
+            }
+            return format!("/{decoded}");
         }
-    } else {
-        text
-    };
+        let ab = authority.as_bytes();
+        if ab.len() == 2 && ab[0].is_ascii_alphabetic() && ab[1] == b':' {
+            return format!("{authority}/{decoded}");
+        }
+        return format!("//{authority}/{decoded}");
+    }
     if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
         if let Some(home) = home {
             return home.join(rest).display().to_string();
@@ -539,8 +570,28 @@ mod path_tests {
             "C:/Users/dev/logo.svg"
         );
         assert_eq!(
+            plain_path_with("file:///C:/My%20Board+v1.dxf", Some(home)),
+            "C:/My Board+v1.dxf"
+        );
+        assert_eq!(
+            plain_path_with("file:///C:/a%2520b.dxf", Some(home)),
+            "C:/a%20b.dxf"
+        );
+        assert_eq!(
             plain_path_with("file://localhost/D:/drawings/a.dxf", Some(home)),
             "D:/drawings/a.dxf"
+        );
+        assert_eq!(
+            plain_path_with("file://LOCALHOST/D:/drawings/a.dxf", Some(home)),
+            "D:/drawings/a.dxf"
+        );
+        assert_eq!(
+            plain_path_with("file://server/share/a.svg", Some(home)),
+            "//server/share/a.svg"
+        );
+        assert_eq!(
+            plain_path_with("file://localhost2/share/a.svg", Some(home)),
+            "//localhost2/share/a.svg"
         );
         assert_eq!(
             plain_path_with("\"file:///home/user/logo.svg\"", Some(home)),
@@ -549,6 +600,19 @@ mod path_tests {
         assert_eq!(
             plain_path_with("~/drawings/a.dxf", Some(home)),
             "/home/user/drawings/a.dxf"
+        );
+        assert_eq!(
+            plain_path_with("FILE:///C:/logo.svg#layer1", Some(home)),
+            "C:/logo.svg"
+        );
+        assert_eq!(
+            plain_path_with("file:///C:/rev%231.svg", Some(home)),
+            "C:/rev#1.svg"
+        );
+        // Ordinary paths keep literal %20 and + untouched.
+        assert_eq!(
+            plain_path_with("/home/user/My%20Board+v1.dxf", Some(home)),
+            "/home/user/My%20Board+v1.dxf"
         );
     }
 }

@@ -615,8 +615,8 @@ pub trait Picker {
     fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
         PairLead::default()
     }
-    fn check_layer_change(&mut self, _tools: &Tools, _next: &str, _toggle: bool, _span: Option<&Span>, _at: XY) -> Result<(), String> {
-        Ok(())
+    fn check_layer_change(&mut self, _tools: &Tools, next: &str, _toggle: bool, _span: Option<&Span>, _at: XY) -> Result<String, String> {
+        Ok(next.into())
     }
     /// `span`: one that does not go all the way through.
     fn via_fits(&mut self, _tools: &Tools, _at: XY, _span: Option<&Span>) -> bool {
@@ -1403,10 +1403,13 @@ impl Tools {
         if self.way != Way::Free && !lead.clear {
             return doc.refuse("The track cannot get here");
         }
-        if let Err(reason) = doc.check_layer_change(self, &next, toggle, span.as_ref(), at) {
-            self.lead = Some(lead);
-            return doc.refuse(&reason);
-        }
+        let next = match doc.check_layer_change(self, &next, toggle, span.as_ref(), at) {
+            Ok(layer) => layer,
+            Err(reason) => {
+                self.lead = Some(lead);
+                return doc.refuse(&reason);
+            }
+        };
         if self.way != Way::Free && !doc.via_fits(self, at, span.as_ref()) {
             return doc.refuse("A via does not fit here");
         }
@@ -2517,13 +2520,13 @@ mod tests {
             fn pair_lead(&mut self, t: &Tools, nets: &Two<String>, leg: &PairLeg, raw: XY, to: XY, vias: bool) -> PairLead {
                 Paired.pair_lead(t, nets, leg, raw, to, vias)
             }
-            fn check_layer_change(&mut self, _: &Tools, next: &str, toggle: bool, _: Option<&Span>, at: XY) -> Result<(), String> {
+            fn check_layer_change(&mut self, _: &Tools, next: &str, toggle: bool, _: Option<&Span>, at: XY) -> Result<String, String> {
                 if !toggle {
                     assert_eq!(next, "In1.Cu");
-                    return Ok(());
+                    return Ok(next.into());
                 }
                 self.0.push(at);
-                if at[1] <= 0. { Err("outside stack".into()) } else { Ok(()) }
+                if at[1] <= 0. { Err("outside stack".into()) } else { Ok(next.into()) }
             }
             fn refuse(&mut self, why: &str) { self.1 = why.into(); }
         }

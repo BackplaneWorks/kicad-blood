@@ -360,7 +360,7 @@ trait Session {
     fn pair_lead(
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
     ) -> Result<PairLead, String>;
-    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY) -> Result<(), String>;
+    fn check_layer_change(&mut self, from: &str, next: &str, pair: Option<&[String; 2]>, span: Option<&crate::editors::tools::Span>, at: XY, anchor: Option<RouteTarget>) -> Result<String, String>;
     fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
     fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> Result<bool, String>;
     fn start_fill(&mut self) -> Result<Fill, String>;
@@ -453,7 +453,7 @@ trait Session {
     fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
     fn net_rows(&mut self, path: &Path) -> Result<Vec<NetRow>, String>;
     fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
-    fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String>;
+    fn targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String>;
     fn connects(&mut self, at: XY) -> Result<bool, String>;
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
@@ -910,6 +910,9 @@ impl Document {
         self.engine.loose(ids)
     }
     pub fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String> {
+        Ok(self.route_targets(net, from)?.into_iter().map(|p| p.at).collect())
+    }
+    pub(crate) fn route_targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String> {
         self.engine.targets(net, from)
     }
     /// Only electrical anchors and admissible copper terminate a route.
@@ -1183,7 +1186,7 @@ pub mod agents;
 mod annotate;
 pub mod steps;
 mod blood;
-pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
+pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
