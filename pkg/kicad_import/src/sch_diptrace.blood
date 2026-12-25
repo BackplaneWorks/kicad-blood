@@ -75,6 +75,7 @@ struct DchLibUnit {
     unit: u64
     items: Vec<kicad_sexpr.Tree> = []
     pin_nums: Vec<str> = []
+    contacts: Vec<kicad_plot.P> = []
     body_box: CadBox = CadBox {} // in KiCad Y-down IU
 }
 
@@ -223,6 +224,7 @@ fn dch_populate_unit(mut sym: DchLibSym, c: DchComp, unit: u64) {
             .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted(p_name), cad_effects(12700, 12700, false, false, "", "", false)]),
             .List([kicad_sexpr.atom("number"), kicad_sexpr.quoted(p_num.clone()), cad_effects(12700, 12700, false, false, "", "", false)]),
         ]))
+        u.contacts.push(pt(cx, cy))
         u.pin_nums.push(p_num)
     }
     sym.units.insert(unit, move u)
@@ -376,9 +378,9 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
         part_id_sheet.insert(pid, best_s)
     }
 
-    // Collect pin & global-label connection point counts per sheet for GetNeededJunctions
-    let conn_deg: Vec<Map<(i64, i64), u64>> = []
-    for _ in 0..d.sheets.len() { conn_deg.push(Map.new()) }
+    let contacts: Vec<Vec<eeschema.erc.Point>> = []
+    let labels: Vec<Vec<eeschema.erc.Point>> = []
+    for _ in 0..d.sheets.len() { contacts.push([]); labels.push([]) }
 
     // First pass: build library symbols and place component symbols
     let lib_syms: Map<str, DchLibSym> = Map.new()
@@ -534,14 +536,14 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
             }
         }
         let sh_i = if voted >= 0 && voted.to_u64() < d.sheets.len() { voted.to_u64() } else { 0 }
-        let hw = dch_to_size(comp.bbox_x2) / 2
-        let hh = dch_to_size(comp.bbox_y2) / 2
-        for dp in comp.pins {
-            let ax = dch_to_iu(dp.x); let ay = dch_to_iu(dp.y); let ln = dch_to_size(dp.length)
-            let ang = dch_pin_orient(ax, ay, hw, hh)
-            let (cx, cy) = match ang { 0 => (ax - ln, ay), 180 => (ax + ln, ay), 90 => (ax, ay + ln), _ => (ax, ay - ln) }
-            let ck = (pos.x + cx, pos.y + cy)
-            conn_deg[sh_i].insert(ck, (conn_deg[sh_i].lookup(ck) ?? 0) + 1)
+        // A reused unit has the first definition's pins, even when the
+        // source stores different coordinates on a later component.
+        if ls.units.lookup(unit) is .Some(u) {
+            let seen: Set<eeschema.erc.Point> = Set.new()
+            for delta in u.contacts {
+                let pin = dch_point(plus(pos, delta))
+                if seen.insert(pin) { contacts[sh_i].push(pin) }
+            }
         }
         if sh_i > 0 {
             items.push(.List([
@@ -599,8 +601,7 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
         }
         let sh_i = if voted >= 0 && voted.to_u64() < d.sheets.len() { voted.to_u64() } else { 0 }
         let lpos = if have_pin && !cpts.is_empty() { cpts[0] } else { pos }
-        let lk = (lpos.x, lpos.y)
-        conn_deg[sh_i].insert(lk, (conn_deg[sh_i].lookup(lk) ?? 0) + 1)
+        labels[sh_i].push(dch_point(lpos))
         let ang: i64 = if first_dir.x > 0 { 180 } else if first_dir.x < 0 { 0 } else if first_dir.y > 0 { 90 } else if first_dir.y < 0 { 270 } else { 0 }
         let hj = if ang == 180 || ang == 270 { "right" } else { "left" }
         d.sheets[sh_i].items.push(.List([
@@ -615,9 +616,8 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
     // Wires & junctions (GetNeededJunctions + explicit DipTrace tap junctions)
     let interior_pts: Vec<Set<(i64, i64)>> = []
     let junc_pts: Vec<Set<(i64, i64)>> = []
-    let endpoint_deg: Vec<Map<(i64, i64), u64>> = []
-    let sheet_segs: Vec<Vec<Seg>> = []
-    for _ in 0..d.sheets.len() { interior_pts.push(Set.new()); junc_pts.push(Set.new()); endpoint_deg.push(Map.new()); sheet_segs.push([]) }
+    let sheet_segs: Vec<Vec<eeschema.erc.RawLine>> = []
+    for _ in 0..d.sheets.len() { interior_pts.push(Set.new()); junc_pts.push(Set.new()); sheet_segs.push([]) }
 
     for w in f.wires {
         let sh_i = if w.sheet_index >= 0 && w.sheet_index.to_u64() < d.sheets.len() { w.sheet_index.to_u64() } else { 0 }
@@ -630,9 +630,7 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
                 .List([kicad_sexpr.atom("pts"), cad_xy(a), cad_xy(b)]),
                 cad_stroke(0, "default"),
             ]))
-            sheet_segs[sh_i].push(Seg { a, b })
-            endpoint_deg[sh_i].insert((a.x, a.y), (endpoint_deg[sh_i].lookup((a.x, a.y)) ?? 0) + 1)
-            endpoint_deg[sh_i].insert((b.x, b.y), (endpoint_deg[sh_i].lookup((b.x, b.y)) ?? 0) + 1)
+            sheet_segs[sh_i].push(eeschema.erc.RawLine { id: "", bus: false, stroke: "", a: dch_point(a), b: dch_point(b) })
         }
         for i in 1..w.points.len() - 1 {
             let p = dch_apply_offset(f.page, w.points[i])
@@ -653,33 +651,8 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
         }
     }
     for sh_i in 0..d.sheets.len() {
-        let ep_keys = endpoint_deg[sh_i].keys()
-        for k in ep_keys {
-            let deg = endpoint_deg[sh_i].lookup(k) ?? 0
-            let cdeg = conn_deg[sh_i].lookup(k) ?? 0
-            if deg + cdeg >= 3 {
-                let _ = junc_pts[sh_i].insert(k)
-            }
-        }
-        // Any wire endpoint or pin/label connection point lying strictly inside a wire segment
-        let segs = sheet_segs[sh_i]
-        for k in ep_keys {
-            let p = pt(k.0, k.1)
-            for s in segs {
-                if !alike(p, s.a) && !alike(p, s.b) && s.holds(p) {
-                    let _ = junc_pts[sh_i].insert(k)
-                    break
-                }
-            }
-        }
-        for k in conn_deg[sh_i].keys() {
-            let p = pt(k.0, k.1)
-            for s in segs {
-                if !alike(p, s.a) && !alike(p, s.b) && s.holds(p) {
-                    let _ = junc_pts[sh_i].insert(k)
-                    break
-                }
-            }
+        for p in eeschema.erc.wire_junctions(sheet_segs[sh_i], contacts[sh_i], labels[sh_i]) {
+            let _ = junc_pts[sh_i].insert((p.x / 100, p.y / 100))
         }
         for jp in junc_pts[sh_i].items() {
             d.sheets[sh_i].items.push(.List([
@@ -729,3 +702,5 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
 
     d
 }
+
+fn dch_point(p: kicad_plot.P) -> eeschema.erc.Point { eeschema.erc.Point { x: p.x * 100, y: p.y * 100 } }

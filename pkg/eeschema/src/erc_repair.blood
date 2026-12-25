@@ -77,6 +77,39 @@ priv fn Lines.at(t: Lines, p: Point) -> Vec<u64> {
     out
 }
 
+// TestSegmentHit first clips to the expanded box, then compares the
+// rounded squared distance with (1 + 1)^2 in schematic units.
+priv fn slanted_pin_hit(l: RawLine, p: Point) -> bool {
+    if p.x < std.num.min(l.a.x, l.b.x) - 100 || p.x > std.num.max(l.a.x, l.b.x) + 100 ||
+       p.y < std.num.min(l.a.y, l.b.y) - 100 || p.y > std.num.max(l.a.y, l.b.y) + 100 { return false }
+    let (x, y) = ((p.x - l.a.x) / 100, (p.y - l.a.y) / 100)
+    let (u, v) = ((l.b.x - l.a.x) / 100, (l.b.y - l.a.y) / 100)
+    let dot = x * u + y * v
+    let len2 = u * u + v * v
+    if dot <= 0 { return x * x + y * y < 4 }
+    if dot >= len2 { return (x - u) * (x - u) + (y - v) * (y - v) < 4 }
+    let cross = (x * v - y * u).to_f64()
+    cross * cross / len2.to_f64() < 3.5
+}
+
+// SCH_LINE::HitTest(p, -1) includes one schematic unit at a pin.
+// Keep this separate from exact incidence used to split and merge wires.
+priv fn Lines.pin_hits(t: Lines, p: Point) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for shift in [-100i64, 0, 100] {
+        for i in t.rows.lookup(p.y + shift) ?? [] {
+            let l = t.all[i]
+            if t.alive[i] && p.x >= std.num.min(l.a.x, l.b.x) - 100 && p.x <= std.num.max(l.a.x, l.b.x) + 100 { out.push(i) }
+        }
+        for i in t.columns.lookup(p.x + shift) ?? [] {
+            let l = t.all[i]
+            if t.alive[i] && p.y >= std.num.min(l.a.y, l.b.y) - 100 && p.y <= std.num.max(l.a.y, l.b.y) + 100 { out.push(i) }
+        }
+    }
+    for i in t.slanted { if t.alive[i] && slanted_pin_hit(t.all[i], p) { out.push(i) } }
+    out
+}
+
 /// What other than lines sits at a point: pins, bus entry ends, labels and junctions.
 /// `near` counts the bus entries whose box holds the point, joined to it or not.
 @derive(Copy)
@@ -92,9 +125,9 @@ priv fn angle(from: Point, to: Point) -> i64 {
 priv struct Meeting { junction: bool, dot: bool, allowed: bool }
 
 /// KiCad's test for a junction at a point: three or more directions of one kind.
-priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bool) -> Meeting {
+priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bool, importing: bool = false) -> Meeting {
     let here = spots.lookup(p) ?? Spot {}
-    let found = t.at(p)
+    let found = if here.pins > 0 && (break_crossings || importing) { t.pin_hits(p) } else { t.at(p) }
     let out = Meeting { junction: false, dot: here.dots > 0, allowed: false }
     if found.len() + here.pins + here.entries + here.near + here.wire_labels + here.bus_labels + here.dots < 2 { return out }
     let ends: [Set<i64>; 2] = [Set.new(), Set.new()]
@@ -126,7 +159,12 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
             let back = if a > 0 { a - 180 } else { a + 180 }
             let passes = l.a != p && l.b != p
             if !passes && !keep { passes = sides.contains((l.stroke.clone(), back)) || (a == 0 && sides.contains((l.stroke.clone(), -180))) }
-            if passes { through.insert(a); through.insert(back) } else { stops.insert(a) }
+            if passes {
+                through.insert(a)
+                // GetReverseAngleFrom uses the other endpoint. At a pin just
+                // beyond a wire, both ends can lie in the same direction.
+                through.insert(if l.a != p && l.b != p { angle(p, l.b) } else { back })
+            } else { stops.insert(a) }
         }
         let labels = if kind == 0 { here.wire_labels } else { here.bus_labels }
         let breaks = !stops.is_empty() || here.entries > 0 || labels > 0 || (kind == 0 && here.pins > 0)
@@ -149,6 +187,25 @@ priv fn spot(mut m: Map<Point, Spot>, mut order: Vec<Point>, p: Point, add: Spot
         pins: s.pins + add.pins, entries: s.entries + add.entries, near: s.near + add.near, wire_labels: s.wire_labels + add.wire_labels,
         bus_labels: s.bus_labels + add.bus_labels, dots: s.dots + add.dots,
     })
+}
+
+/// Junctions needed before cleaning a freshly imported sheet of wires.
+/// Each pin position counts once per symbol. Labels can break a crossing
+/// but do not add a conductor direction of their own.
+pub fn wire_junctions(lines: [RawLine], pins: [Point], labels: [Point]) -> Vec<Point> {
+    let t = Lines { all: [], alive: [], rows: Map.new(), columns: Map.new(), slanted: [] }
+    let spots: Map<Point, Spot> = Map.new()
+    let points: Vec<Point> = []
+    for p in pins { spot(mut spots, mut points, p, Spot { pins: 1 }) }
+    for p in labels { spot(mut spots, mut points, p, Spot { wire_labels: 1 }) }
+    for l in lines {
+        t.add(l)
+        spot(mut spots, mut points, l.a, Spot {})
+        spot(mut spots, mut points, l.b, Spot {})
+    }
+    let needed: Vec<Point> = []
+    for p in points { if meeting(t, spots, p, false, true).allowed { needed.push(p) } }
+    needed
 }
 
 priv fn point_cmp(a: Point, b: Point) -> Ordering {
