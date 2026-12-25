@@ -1528,6 +1528,8 @@ pub struct MbAssemblyEditor {
     pub selected_mate: Option<String>,
     pub collisions: Option<MbCollisionReport>,
     disk_bytes: Option<Vec<u8>>,
+    /// The assembly as the file has it.
+    saved: MbAssembly,
     undo: Vec<MbAssembly>,
     redo: Vec<MbAssembly>,
 }
@@ -1542,6 +1544,7 @@ impl MbAssemblyEditor {
         assembly.base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         Ok(Self {
             path,
+            saved: assembly.clone(),
             assembly,
             dirty: false,
             selected_instance: None,
@@ -1563,7 +1566,7 @@ impl MbAssemblyEditor {
         let Some(prev) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.assembly, prev);
         self.redo.push(cur);
-        self.dirty = true;
+        self.dirty = self.assembly != self.saved;
         true
     }
 
@@ -1571,7 +1574,7 @@ impl MbAssemblyEditor {
         let Some(next) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.assembly, next);
         self.undo.push(cur);
-        self.dirty = true;
+        self.dirty = self.assembly != self.saved;
         true
     }
 
@@ -1585,10 +1588,17 @@ impl MbAssemblyEditor {
                 .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
         }
         self.disk_bytes = Some(next);
+        self.saved = self.assembly.clone();
         self.dirty = false;
         Ok(())
     }
 
+    /// Whether somebody else has written the file since it was read or saved here.
+    pub fn changed_on_disk(&self) -> bool {
+        std::fs::read(&self.path).is_ok_and(|now| Some(&now) != self.disk_bytes.as_ref())
+    }
+
+    /// Takes the file as it is on disk. What was here before is one step to undo.
     pub fn reload(&mut self) -> Result<(), String> {
         let raw = std::fs::read(&self.path)
             .map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
@@ -1596,11 +1606,13 @@ impl MbAssemblyEditor {
             .map_err(|e| format!("{} is not valid UTF-8: {e}", self.path.display()))?;
         let mut assembly = read_assembly(&text)?;
         assembly.base = self.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        if assembly != self.assembly {
+            self.checkpoint();
+        }
+        self.saved = assembly.clone();
         self.assembly = assembly;
         self.disk_bytes = Some(raw);
         self.dirty = false;
-        self.undo.clear();
-        self.redo.clear();
         Ok(())
     }
 
@@ -1973,6 +1985,8 @@ pub struct MbCollisionReport {
     pub total_pins: usize,
     pub max_lateral_error_mm: f64,
     pub solid_interferences: Vec<String>,
+    /// Those of them that are only the two halves of a mated connector touching.
+    pub mated_contacts: Vec<String>,
     pub mated_engaged: bool,
     pub has_violations: bool,
     pub raw_stdout: String,
@@ -2051,6 +2065,8 @@ pub fn parse_collision_output_for_mates(
         if trimmed.starts_with("Assembly collision:") {
             if !mates.is_empty() && !is_mated_pair(trimmed) {
                 has_unmated_solid = true;
+            } else if report.mated_engaged && !mates.is_empty() {
+                report.mated_contacts.push(trimmed.to_owned());
             }
             report.solid_interferences.push(trimmed.to_owned());
         }
@@ -2340,6 +2356,48 @@ mod tests {
         let reparsed = read_assembly(&written).unwrap();
         assert_eq!(reparsed, a);
         assert_eq!(reparsed.to_sexpr_text(), written);
+    }
+
+    #[test]
+    fn an_assembly_knows_what_is_saved_and_a_reload_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("kb-mbasm-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.kicad_mbasm");
+        let mut a = MbAssembly { name: "a".into(), ..MbAssembly::default() };
+        a.instances.push(MbInstance { id: "x".into(), ..MbInstance::default() });
+        a.instances[0].fixed = false;
+        std::fs::write(&path, a.to_sexpr_text()).unwrap();
+
+        let mut ed = MbAssemblyEditor::open(path.clone()).unwrap();
+        ed.move_instance("x", [1., 0., 0.]).unwrap();
+        assert!(ed.dirty && ed.undo() && !ed.dirty && ed.redo() && ed.dirty);
+        ed.save().unwrap();
+        assert!(!ed.dirty && !ed.changed_on_disk());
+        assert!(ed.undo() && ed.dirty && ed.redo() && !ed.dirty);
+
+        // Somebody else writes the file while there is a change here.
+        ed.move_instance("x", [2., 0., 0.]).unwrap();
+        a.instances[0].at = [9., 0., 0.];
+        std::fs::write(&path, a.to_sexpr_text()).unwrap();
+        assert!(ed.changed_on_disk() && ed.save().is_err());
+        ed.reload().unwrap();
+        assert_eq!(ed.assembly.instances[0].at, [9., 0., 0.]);
+        assert!(!ed.dirty && !ed.changed_on_disk());
+        assert!(ed.undo() && ed.dirty);
+        assert_eq!(ed.assembly.instances[0].at, [2., 0., 0.]);
+        ed.save().unwrap();
+        assert_eq!(MbAssemblyEditor::open(path).unwrap().assembly.instances[0].at, [2., 0., 0.]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mated_connector_that_touches_is_no_collision() {
+        let mates = [MbMate { from_instance: "a".into(), to_instance: "b".into(), ..MbMate::default() }];
+        let said = "3D Mated Pin Alignment: 0/8 pins aligned (max lateral error=1 mm)\nOCCT Solid Check: mated connector pair engaged (MATED, 0 unintended interferences)\n";
+        let r = parse_collision_output_for_mates(said, "Assembly collision: a / b (0.000000 mm)\nAssembly collision: a / c (0.000000 mm)\n", 5, &mates);
+        assert_eq!((r.solid_interferences.len(), r.mated_contacts.len()), (2, 1));
+        assert!(r.mated_contacts[0].contains("a / b"));
     }
 
     #[test]

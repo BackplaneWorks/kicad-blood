@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live differential check of schematic label spin angles, text/label looks,
+"""Live differential check of schematic label shape updates, spin angles, text/label looks,
 rotation preservation on move, and 4-side sheet pins against KiCad 17.4.
 
 Usage:
@@ -48,7 +48,7 @@ def replace_field(data, key, value):
         ld(n, v) if w == 2 else num(n, v)
         for n, w, v in fields(data)
         if n != key
-    ) + ld(key, value)
+    ) + (num(key, value) if isinstance(value, int) else ld(key, value))
 
 
 def drop_field(data, key):
@@ -176,8 +176,12 @@ def run_sequence(binary, is_oracle, work_dir):
                 attrs = text_attrs(size_nm=(2540000, 2540000))
                 body = ld(2, xy(30000000, y)) + ld(3, common_text(lbl_name, attrs=attrs)) + num(4, spin_val)
                 if has_shape:
-                    body += num(5, 1)  # SLS_INPUT
-                write("CreateItems", ld(1, type_url) + ld(2, body))
+                    body += num(5, 5)  # SLSH_PASSIVE
+                created = write("CreateItems", ld(1, type_url) + ld(2, body))
+                if has_shape:
+                    # Change only the shape, preserving the label's spin, position and style.
+                    updated = replace_field(one(created, 2), 5, spin_val)
+                    write("UpdateItems", ld(1, type_url) + ld(2, updated))
                 y += 5080000
 
         # (b) SchematicText with custom size (2.0 x 2.0 mm), rotation (90 deg), alignment (HA_RIGHT=3, VA_TOP=1)
@@ -290,7 +294,7 @@ def _iter_sexpr_blocks(text, kinds):
 
 
 def extract_saved_items(sch_text):
-    """Extract (kind, name) -> (angle, size, justify) from saved .kicad_sch."""
+    """Extract (kind, name) -> (angle, size, justify, shape) from saved .kicad_sch."""
     items = {}
     for kind, name, body in _iter_sexpr_blocks(
         sch_text, ("label", "global_label", "hierarchical_label", "text", "pin")
@@ -301,7 +305,8 @@ def extract_saved_items(sch_text):
         ang = float(at_m.group(1)) if at_m else None
         sz = (float(sz_m.group(1)), float(sz_m.group(2))) if sz_m else None
         just = " ".join(j_m.group(1).split()) if j_m else ""
-        items[(kind, name)] = (ang, sz, just)
+        shape = re.search(r'\(shape\s+(\w+)\)', body)
+        items[(kind, name)] = (ang, sz, just, shape.group(1) if shape else None)
     return items
 
 
@@ -318,6 +323,8 @@ def summarize_wire(got):
             sx = one(sz, 1) if sz and any(n == 1 for n, _, _ in fields(sz)) else 0
             sy = one(sz, 2) if sz and any(n == 2 for n, _, _ in fields(sz)) else 0
             out[(tag, name)] = {"spin": spin, "size": (sx, sy)}
+            if tag != "local":
+                out[(tag, name)]["shape"] = one(msg, 5, 0)
     for any_msg in got["text"]:
         msg = one(any_msg, 2)
         t = one(msg, 2)
@@ -355,7 +362,7 @@ def main():
             o_sch, o_got = run_sequence(oracle, True, Path(tmp) / "oracle")
             print("=== KiCad 17.4 saved .kicad_sch items ===")
             for k, v in sorted(extract_saved_items(o_sch).items()):
-                print(f"  {k}: angle={v[0]} size={v[1]} justify={v[2]!r}")
+                print(f"  {k}: angle={v[0]} size={v[1]} justify={v[2]!r} shape={v[3]!r}")
             print("=== KiCad 17.4 GetItems wire summary ===")
             for k, v in sorted(summarize_wire(o_got).items()):
                 print(f"  {k}: {v}")

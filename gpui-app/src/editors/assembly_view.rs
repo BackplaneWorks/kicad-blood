@@ -46,6 +46,10 @@ pub struct AssemblyView {
     checking: bool,
     check_seq: u64,
     message: Option<String>,
+    /// When the file was last written, as far as this view knows.
+    seen: Option<std::time::SystemTime>,
+    /// Where the mates put the boards, once that is known.
+    poses: Option<MbAssembly>,
 }
 
 impl EventEmitter<AssemblyEvent> for AssemblyView {}
@@ -96,6 +100,10 @@ pub(crate) fn assembly_with_resolved_paths(asm: &MbAssembly) -> MbAssembly {
     resolved
 }
 
+fn written(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn next_step(idx: usize, steps: &[f64]) -> usize {
     (idx + 1) % steps.len()
 }
@@ -132,7 +140,7 @@ fn finish_check_state(
             let summary = if report.has_violations {
                 format!(
                     "{} collision(s), {}/{} pins aligned",
-                    report.collisions.len() + report.solid_interferences.len(),
+                    report.collisions.len() + report.solid_interferences.len() - report.mated_contacts.len(),
                     report.aligned_pins,
                     report.total_pins
                 )
@@ -164,7 +172,18 @@ impl AssemblyView {
         }
         let summary = summary_for_assembly(&editor);
         let viewer3d = cx.new(|_| Viewer3dView::new(summary));
-        Self {
+        // Agents and other windows write these files too.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.look_at_file(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        let seen = written(&editor.path);
+        let mut this = Self {
             editor,
             viewer3d,
             theme: Theme::default(),
@@ -175,7 +194,51 @@ impl AssemblyView {
             checking: false,
             check_seq: 0,
             message: None,
+            seen,
+            poses: None,
+        };
+        this.find_poses(cx);
+        this
+    }
+
+    /// Finds where the mates put the boards, as a mated board does not stand where its own position says.
+    /// It reads the boards, so it does not hold up the window. An answer for an older state is dropped.
+    fn find_poses(&mut self, cx: &mut Context<Self>) {
+        let asked = self.editor.assembly.clone();
+        let work = cx.background_executor().spawn({
+            let asked = asked.clone();
+            async move { crate::editors::multiboard::resolve_assembly_poses(&asked).ok() }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.editor.assembly == asked {
+                    this.poses = found;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes over what somebody else wrote, or says so when there are changes here.
+    fn look_at_file(&mut self, cx: &mut Context<Self>) {
+        let now = written(&self.editor.path);
+        if now == self.seen {
+            return;
         }
+        self.seen = now;
+        if !self.editor.changed_on_disk() {
+            return;
+        }
+        if self.editor.dirty {
+            self.message = Some("The file has changed on disk, and there are changes here that are not saved. F5 takes the file; Undo then brings these back".into());
+        } else if let Err(e) = self.reload(cx) {
+            self.message = Some(e);
+        } else {
+            self.message = Some("Another program changed the file; this is its new state".into());
+        }
+        cx.notify();
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -214,15 +277,18 @@ impl AssemblyView {
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.editor.save()?;
+        self.seen = written(&self.editor.path);
         self.message = Some(format!("Saved {}", self.editor.path.display()));
         cx.notify();
         Ok(())
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let unsaved = self.editor.dirty;
         self.editor.reload()?;
+        self.seen = written(&self.editor.path);
         self.sync_viewer(cx);
-        self.message = Some("Reloaded assembly from disk".into());
+        self.message = Some(if unsaved { "Reloaded from disk. Undo brings back the changes that were not saved" } else { "Reloaded from disk" }.into());
         cx.notify();
         Ok(())
     }
@@ -233,6 +299,7 @@ impl AssemblyView {
             &mut self.checking,
             &mut self.editor.collisions,
         );
+        self.find_poses(cx);
         let summary = summary_for_assembly(&self.editor);
         self.viewer3d
             .update(cx, |v, cx| v.sync_board_live(summary, cx));
@@ -329,6 +396,8 @@ impl AssemblyView {
         let next = !self.editor.assembly.instances[idx].fixed;
         self.editor.set_instance_fixed(&id, next);
         self.message = None;
+        // A fixed board is one the mates start from.
+        self.sync_viewer(cx);
         cx.notify();
     }
 
@@ -515,12 +584,8 @@ impl Render for AssemblyView {
                         let id = inst.id.clone();
                         let id_open = inst.id.clone();
                         let is_sel = selected_id.as_deref() == Some(inst.id.as_str());
-                        let pose = format!(
-                            "({}, {}, {}) mm",
-                            fmt_val(inst.at[0]),
-                            fmt_val(inst.at[1]),
-                            fmt_val(inst.at[2])
-                        );
+                        let at = self.poses.as_ref().and_then(|p| p.instances.get(i)).map_or(inst.at, |p| p.at);
+                        let pose = format!("({}, {}, {}) mm", fmt_val(at[0]), fmt_val(at[1]), fmt_val(at[2]));
                         div()
                             .id(("inst-row", i))
                             .w_full()
@@ -1215,6 +1280,12 @@ impl Render for AssemblyView {
                                 )))
                         }))
                         .children(report.solid_interferences.iter().map(|line| {
+                            let line = match line.strip_prefix("Assembly collision:") {
+                                Some(pair) if report.mated_contacts.contains(line) => {
+                                    format!("Mated connectors touch, as meant: {}", pair.split('(').next().unwrap_or(pair).trim())
+                                }
+                                _ => line.clone(),
+                            };
                             div()
                                 .p_1()
                                 .bg(t.raise())
@@ -1222,7 +1293,7 @@ impl Render for AssemblyView {
                                 .border_color(t.line())
                                 .text_size(px(10.))
                                 .text_color(t.dim())
-                                .child(SharedString::from(line.clone()))
+                                .child(SharedString::from(line))
                         }));
                 } else {
                     panel = panel.child(
