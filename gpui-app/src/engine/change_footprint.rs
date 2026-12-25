@@ -89,6 +89,13 @@ fn even(n: &Sexpr, turn: f64) -> Sexpr {
                 }
                 rest.push(list("at", [num(c.num(0).unwrap_or(0.)), num(c.num(1).unwrap_or(0.)), num(angle)]));
             }
+            "padstack" => {
+                let mut c = c.clone();
+                for l in c.items_mut().iter_mut().filter(|l| l.key() == "layer") {
+                    l.items_mut().retain(|c| !OWN.contains(&c.key()));
+                }
+                rest.push(c);
+            }
             "layers" => {
                 let mut names: Vec<_> = c.items()[1..].to_vec();
                 names.sort_by_key(Sexpr::text);
@@ -314,13 +321,8 @@ fn tie_pads(old: &[Sexpr], new: &mut [Sexpr], by: Option<(XY, f64)>) -> PadChang
     told
 }
 
-/// A pad's or part's clearances, however the file writes them.
-fn own(n: &Sexpr) -> Vec<Sexpr> {
-    let round = match n.arg(2).as_str() {
-        "custom" => n.at(&["options", "anchor"]).is_some_and(|a| a.arg(0) == "circle"),
-        shape => shape == "circle",
-    };
-    let usual = if round { 45. } else { 90. };
+/// The settings among `n`'s own children, however the file writes them. `round`: spokes at 45 degrees are usual.
+fn set_here(n: &Sexpr, round: bool) -> Vec<Sexpr> {
     let mut out: Vec<Sexpr> = n.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect();
     for c in &mut out {
         if c.key() == "thermal_width" {
@@ -328,11 +330,47 @@ fn own(n: &Sexpr) -> Vec<Sexpr> {
         }
     }
     out.retain(|c| match c.key() {
-        "thermal_bridge_angle" => c.num(0) != Some(usual),
+        "thermal_bridge_angle" => c.num(0) != Some(if round { 45. } else { 90. }),
         _ => c.items().len() > 1 && c.arg(0) != "none",
     });
     out.sort_by(|a, b| a.key().cmp(b.key()));
     out
+}
+fn is_round(shape: &str, n: &Sexpr) -> bool {
+    shape == "circle" || shape == "custom" && n.at(&["options", "anchor"]).is_some_and(|a| a.arg(0) == "circle")
+}
+/// A pad's or part's clearances, then those of a pad's layers that have some of their own.
+fn own(n: &Sexpr) -> Vec<Sexpr> {
+    let mut out = set_here(n, is_round(&n.arg(2), n));
+    for l in n.get("padstack").into_iter().flat_map(|p| p.all("layer")) {
+        let here = set_here(l, is_round(&word(l, "shape"), l));
+        if !here.is_empty() {
+            out.push(list("layer", [l.items()[1].clone()].into_iter().chain(here)));
+        }
+    }
+    out
+}
+/// `pad` with the clearances of `from`, on each of its layers too. Unless `all`, a layer keeps its distance
+/// to other copper, as in KiCad.
+fn give_own(pad: &mut Sexpr, from: &Sexpr, all: bool) {
+    let of_layer = |c: &Sexpr| OWN.contains(&c.key()) && (all || c.key() != "clearance");
+    let had = own(pad);
+    if all_alike(&had, &own(from)) {
+        return;
+    }
+    if let Some(stack) = pad.get_mut("padstack") {
+        for l in stack.items_mut().iter_mut().filter(|l| l.key() == "layer") {
+            let theirs = from.get("padstack").and_then(|s| s.all("layer").find(|f| f.arg(0) == l.arg(0))).unwrap_or(from);
+            // A mask margin is the whole pad's.
+            let given = |c: &&Sexpr| of_layer(c) && (c.key().starts_with("thermal") || matches!(c.key(), "zone_connect" | "clearance"));
+            l.items_mut().retain(|c| !of_layer(c));
+            l.items_mut().extend(theirs.items().iter().filter(given).cloned());
+        }
+    }
+    let pad = pad.items_mut();
+    pad.retain(|c| !OWN.contains(&c.key()));
+    let at = pad.iter().position(|c| c.key() == "uuid").unwrap_or(pad.len());
+    pad.splice(at..at, from.items().iter().filter(|c| OWN.contains(&c.key())).cloned());
 }
 fn all_alike(a: &[Sexpr], b: &[Sexpr]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b))
@@ -506,7 +544,7 @@ fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
     let still = turned.is_none();
     let evens: Vec<(usize, Sexpr)> = out.items().iter().enumerate().filter(|(_, c)| is_drawing(c)).map(|(i, c)| (i, even(c, turn))).collect();
     let mut stays = vec![false; out.items().len()];
-    let mut others: Vec<(usize, Vec<Sexpr>)> = vec![];
+    let mut others: Vec<(usize, Sexpr)> = vec![];
     let (mut fresh, mut origins) = (vec![], vec![]);
     let mut taken = new_pads.into_iter();
     for c in new.items().iter().filter(|c| is_drawing(c)) {
@@ -524,7 +562,7 @@ fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
                 stays[i] = true;
                 names.insert(word(c, "uuid"), word(&out.items()[i], "uuid"));
                 if how.clearances && c.key() == "pad" && !all_alike(&own(&out.items()[i]), &own(c)) {
-                    others.push((i, c.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect()));
+                    others.push((i, c.clone()));
                 }
             }
             None => {
@@ -533,11 +571,8 @@ fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
             }
         }
     }
-    for (i, own) in others {
-        let pad = out.items_mut()[i].items_mut();
-        pad.retain(|c| !OWN.contains(&c.key()));
-        let at = pad.iter().position(|c| c.key() == "uuid").unwrap_or(pad.len());
-        pad.splice(at..at, own);
+    for (i, lib) in others {
+        give_own(&mut out.items_mut()[i], &lib, true);
         what.insert("clearances");
     }
     let mut changed: BTreeSet<&'static str> = BTreeSet::new();
@@ -576,9 +611,7 @@ fn updated(old: &Sexpr, new: &Sexpr, how: &Taking) -> R<Updated> {
         }
         let id = word(c, "uuid");
         if let Some(was) = old_pads.iter().find(|p| word(p, "uuid") == id).filter(|_| !how.clearances) {
-            c.items_mut().retain(|c| !OWN.contains(&c.key()));
-            let own: Vec<_> = was.items().iter().filter(|c| OWN.contains(&c.key())).cloned().collect();
-            c.items_mut().extend(own);
+            give_own(c, was, false);
         }
         if kept.contains(&id) {
             c.set(placement::fresh());

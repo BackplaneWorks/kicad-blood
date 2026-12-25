@@ -136,6 +136,42 @@ fn clearances_attributes_and_spare_texts() {
     assert_eq!((new.all("property").count(), new.all("fp_text").count()), (2, 0));
 }
 
+/// The bottom of a pad has a gap and a zone connection of its own, and the library makes that side larger.
+#[test]
+fn clearances_of_a_pads_layers() {
+    let pad = |size: &str, own: &str| format!(
+        r#"(pad "1" thru_hole circle (at 0 0 90) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask") (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1 1)) (layer "B.Cu" (shape circle) (size {size} {size}) {own})) (uuid "o3"))"#);
+    let of = |fp: &Sexpr| {
+        let l = fp.at(&["pad", "padstack"]).unwrap().all("layer").nth(1).unwrap().clone();
+        (l.xy("size").unwrap()[0], word(&l, "thermal_gap"), word(&l, "zone_connect"), fp.at(&["pad", "padstack"]).unwrap().all("layer").next().unwrap().get("thermal_gap").is_some())
+    };
+    let old = part(&pad("1", "(thermal_gap 0.42) (zone_connect 1)"), "");
+    let lib = |size: &str, own: &str| parse(&format!(r#"(footprint "R:R_0402" (layer "F.Cu") (descr "old") (attr smd) {})"#, pad(size, own))).unwrap();
+    let on = Taking { clearances: true, ..GENTLE };
+    let take = |lib: &Sexpr, how: Taking| updated(&old, lib, &how).unwrap();
+    let bigger = lib("1.5", "(thermal_gap 0.2)");
+    assert_eq!(of(&take(&bigger, GENTLE).part.unwrap()), (1.5, "0.42".into(), "1".into(), false));
+    assert_eq!(of(&take(&bigger, on).part.unwrap()), (1.5, "0.2".into(), String::new(), false));
+    // A layer's distance to other copper is not among what KiCad keeps.
+    let far = |fp: &Sexpr| word(fp.at(&["pad", "padstack"]).unwrap().all("layer").nth(1).unwrap(), "clearance");
+    let wide = lib("1.5", "(clearance 0.7)");
+    assert_eq!([GENTLE, on].map(|how| far(&take(&wide, how).part.unwrap())), ["0.7", "0.7"]);
+    // Nothing but the gap differs.
+    let gap = lib("1", "(thermal_gap 0.2)");
+    assert!(take(&gap, GENTLE).part.is_none());
+    let new = take(&gap, on);
+    assert_eq!(new.what, ["clearances"]);
+    let new = new.part.unwrap();
+    assert_eq!(of(&new), (1., "0.2".into(), String::new(), false));
+    assert!(updated(&new, &gap, &on).unwrap().part.is_none());
+    // A pad that was one shape on all layers hands its own to each of them.
+    let mut plain = old.clone();
+    let p = plain.get_mut("pad").unwrap().items_mut();
+    p.retain(|c| c.key() != "padstack");
+    p.push(parse("(thermal_gap 0.3)").unwrap());
+    assert_eq!(of(&updated(&plain, &bigger, &GENTLE).unwrap().part.unwrap()), (1.5, "0.3".into(), String::new(), true));
+}
+
 /// They are in board coordinates in both files, and the library's origin is 0, 0.
 #[test]
 fn dimensions_and_barcodes_are_compared_where_the_part_is() {
