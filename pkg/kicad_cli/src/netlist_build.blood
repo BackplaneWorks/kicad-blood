@@ -30,6 +30,12 @@ priv struct Extras {
     resolved: Map<str, str> = Map.new()
 }
 
+/// Where the facts of a sheet are: its file, or its own use of it.
+priv fn facts_place(more: Extras, sheet: eeschema.erc.Sheet) -> str {
+    let own = eeschema.erc.use_key(sheet.file, sheet.uuid_path)
+    if more.facts.contains(own) { own } else { sheet.file.clone() }
+}
+
 /// The flags of a sheet symbol and of those above it, for the sheet they show.
 /// `levels` has each sheet symbol's own flags and what variants change there.
 priv struct Above { flags: [bool; 5] = [false; 5], levels: Vec<([bool; 5], Vec<Change>)> = [], classes: Vec<str> = [], file: str = "" }
@@ -39,7 +45,7 @@ priv fn above(model: eeschema.erc.Model, more: Extras, sheet: u64) -> Above {
     let k = sheet
     while model.sheets[k].parent != eeschema.erc.NONE {
         let up = model.sheets[k].parent
-        if more.facts.get_view(model.sheets[up].file) is .Some(facts) {
+        if more.facts.get_view(facts_place(more, model.sheets[up])) is .Some(facts) {
             if facts.sheets.lookup(model.sheets[k].id) is .Some(s) {
                 if k == sheet { out.file = s.file.clone() }
                 let on = flags_of(s.flags)
@@ -65,13 +71,14 @@ priv struct Part { reference: str, sheet: u64, symbols: Vec<u64> }
 
 /// Sheet by sheet, by reference within each. A part with several units belongs to
 /// the first sheet that shows one; one without stands on every sheet that has it.
-priv fn parts_of(model: eeschema.erc.Model) -> Vec<Part> {
+/// Those in `gone` are left out and speak for nobody.
+priv fn parts_of(model: eeschema.erc.Model, gone: Set<u64> = Set.new()) -> Vec<Part> {
     let out: Vec<Part> = []
     let here: Map<str, u64> = Map.new()
     let whole: Map<str, u64> = Map.new()
     for i in 0..model.symbols.len() {
         let sym = model.symbols[i]
-        if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.power { continue }
+        if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.power || gone.contains(i) { continue }
         let several = sym.units.len() > 1
         let key = "${sym.sheet} ${sym.reference}"
         let at = if several && whole.contains(sym.reference) { whole.lookup(sym.reference) } else { here.lookup(key) }
@@ -98,6 +105,7 @@ priv fn parts_of(model: eeschema.erc.Model) -> Vec<Part> {
 }
 
 priv fn shown_field(sym: eeschema.erc.SymbolInfo, name: str) -> str {
+    if name == "Value" && sym.value_given is .Some(v) { return v.clone() }
     for f in sym.fields { if f.name == name { return f.shown.clone() } }
     ""
 }
@@ -117,7 +125,6 @@ priv fn family(model: eeschema.erc.Model, part: Part) -> Vec<u64> {
 priv fn part_field(model: eeschema.erc.Model, part: Part, name: str) -> str {
     for i in family(model, part) {
         let t = shown_field(model.symbols[i], name)
-        if name == "Description" { t = t.trim() }
         if !t.is_empty() { return t }
     }
     ""
@@ -187,7 +194,7 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     for v in more.text_vars { d.kids.push(text_doc("textvar", [("name", v.0.clone())], v.1)) }
     let vars: Map<str, str> = Map.new()
     for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
-    vars.insert("PROJECTNAME", more.project.clone())
+    vars.insert("PROJECTNAME", if model.root.projectless { "" } else { more.project.clone() })
     vars.insert("CURRENT_DATE", (if now.len() > 10 { now[0..10].clone() } else { now.clone() }))
     for i in 0..model.sheets.len() {
         let sh = model.sheets[i]
@@ -209,16 +216,44 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     d
 }
 
+priv fn private_fields(model: eeschema.erc.Model, more: Extras, i: u64) -> Vec<str> {
+    if more.facts.get_view(facts_place(more, model.sheets[model.symbols[i].sheet])) is .Some(facts) {
+        if facts.placed.get_view(model.symbols[i].id) is .Some(p) { return p.private.clone() }
+    }
+    []
+}
+
+/// Whether symbols have other fields than the first of them, or have them in another order.
+priv fn names_differ(model: eeschema.erc.Model, units: [u64]) -> bool {
+    let first: Vec<str> = []
+    for k in 0..units.len() {
+        let names: Vec<str> = []
+        for f in model.symbols[units[k]].fields { if !standard(f.name) { names.push(f.name.clone()) } }
+        if k == 0 { first = names } else if names != first { return true }
+    }
+    false
+}
+
 /// Every field of `units` but the standard and the private ones, each with the text of the first unit that has one.
 priv fn own_fields(model: eeschema.erc.Model, more: Extras, units: [u64]) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let place: Map<str, u64> = Map.new()
+    // The names stand as KiCad meets them, which is as the units are drawn.
+    let met: Vec<(u64, u64, u64)> = []
+    for i in units { met.push((model.symbols[i].sheet, more.drawn.lookup("${model.sheets[model.symbols[i].sheet].file} ${model.symbols[i].id.lower()}") ?? i, i)) }
+    if units.len() > 1 && names_differ(model, units) {
+        met.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+        for (_, _, i) in met {
+            for f in model.symbols[i].fields {
+                if standard(f.name) || place.contains(f.name) || private_fields(model, more, i).contains(f.name) { continue }
+                place.insert(f.name.clone(), out.len())
+                out.push((f.name.clone(), ""))
+            }
+        }
+    }
     for i in units {
         let sym = model.symbols[i]
-        let private: Vec<str> = []
-        if more.facts.get_view(model.sheets[sym.sheet].file) is .Some(facts) {
-            if facts.placed.get_view(sym.id) is .Some(p) { private = p.private.clone() }
-        }
+        let private = private_fields(model, more, i)
         for f in sym.fields {
             if standard(f.name) || private.contains(f.name) { continue }
             let t = shown_field(sym, f.name)
@@ -291,7 +326,7 @@ priv fn own_text(sym: eeschema.erc.SymbolInfo, name: str) -> str {
 /// What the variants' texts with variables show, by symbol and text. KiCad asks the symbol itself, not one of its
 /// fields, so only the variables of the project and of the sheet count: the same that a free text on the sheet sees.
 /// The model is built once more with these texts on their sheets.
-priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts: Map<str, str>) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts: Map<str, str>, l: Loaded) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let out: Map<str, str> = Map.new()
     // by sheet file, then the text as it is written
     let asked: Map<str, Vec<str>> = Map.new()
@@ -299,7 +334,7 @@ priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts
     for k in 0..model.symbols.len() {
         let y = model.symbols[k]
         let sh = model.sheets[y.sheet]
-        let .Some(facts) = more.facts.get_view(sh.file) else { continue }
+        let .Some(facts) = more.facts.get_view(facts_place(more, sh)) else { continue }
         let .Some(p) = facts.placed.get_view(y.id) else { continue }
         let own = use_path(p, more.project, sh.uuid_path)
         for c in p.changes {
@@ -314,7 +349,7 @@ priv fn resolved_texts(model: eeschema.erc.Model, more: Extras, path: str, texts
         }
     }
     if asked.is_empty() { return out }
-    let again = load(path, texts, ("", ""), asked, today())?.model
+    let again = load(path, texts, l.named, asked, today(), l.known.varied, [], Map.new(), l.known.nets)?.model
     let shown: Map<str, str> = Map.new()
     for t in again.sheet_texts { if t.id.starts_with(ASKED) { shown.insert("${t.sheet} ${t.id}", t.shown.clone()) } }
     for w in whose {
@@ -378,7 +413,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     let sh = model.sheets[sym.sheet]
     let placed = Placed { copy: sym.lib_id.clone() }
     let copy = LibCopy {}
-    if more.facts.get_view(sh.file) is .Some(facts) {
+    if more.facts.get_view(facts_place(more, sh)) is .Some(facts) {
         if facts.placed.get_view(sym.id) is .Some(p) { placed = p.to_owned() }
         if facts.copies.get_view(placed.copy) is .Some(k) { copy = k.to_owned() }
     }
@@ -424,7 +459,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     }
     c.kids.push(property_doc("Sheetname", sheet_name))
     let up = above(model, more, part.sheet)
-    c.kids.push(property_doc("Sheetfile", if up.file.is_empty() { base_name(sh.file) } else { up.file.clone() }))
+    c.kids.push(property_doc("Sheetfile", if up.file.is_empty() { if model.root.file.is_empty() || sh.human_path.len() > 2 { base_name(sh.file) } else { model.root.file.clone() } } else { up.file.clone() }))
     for f in sheet_fields { c.kids.push(property_doc(f.0, f.1)) }
     let on = flags_of(placed)
     let eff: [bool; 5] = [on[0] || !sym.in_bom, on[1] || !sym.on_board, on[2] || sym.no_sim, on[3], on[4] || sym.dnp]
@@ -440,7 +475,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
             let now = with_change(on, change)
             for k in up.levels { let l = with_change(k.0, last_change(k.1, name, "")); for i in 0..5 { if i != 3 { now[i] = now[i] || l[i] } } }
             // What neither the symbol nor a sheet says comes from a rule area, which no variant changes.
-            let fixed: [bool; 5] = match more.facts.get_view(sh.file) { .Some(f) => area_flags(f, placed.x, placed.y), .None => [false; 5] }
+            let fixed: [bool; 5] = match more.facts.get_view(facts_place(more, sh)) { .Some(f) => area_flags(f, placed.x, placed.y), .None => [false; 5] }
             for i in 0..5 { if fixed[i] || (base[i] && !on[i] && !up.flags[i]) { now[i] = true } }
             for i in [4u64, 0, 2, 3] { if now[i] != base[i] { v.kids.push(property_doc(FLAGS[i], if now[i] { "1" } else { "0" })) } }
             if change is .Some(ch) {
@@ -477,7 +512,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     let classes: Vec<str> = []
     let class_field = part_field(model, part, "Component Class")
     if !class_field.is_empty() { classes.push(class_field) }
-    if more.facts.get_view(sh.file) is .Some(facts) {
+    if more.facts.get_view(facts_place(more, sh)) is .Some(facts) {
         for i in part.symbols {
             let .Some(p) = facts.placed.get_view(model.symbols[i].id) else { continue }
             for n in area_classes(facts, p.x, p.y) { classes.push(n.clone()) }
@@ -503,7 +538,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
         let own = copy.clone()
         for i in by_voice {
             if model.symbols[i].unit != u { continue }
-            if more.facts.get_view(sh.file) is .Some(facts) {
+            if more.facts.get_view(facts_place(more, sh)) is .Some(facts) {
                 if facts.placed.get_view(model.symbols[i].id) is .Some(p) {
                     if facts.copies.get_view(p.copy) is .Some(c) && u <= c.units { own = c.to_owned() }
                 }
@@ -579,12 +614,12 @@ priv fn libpart_doc(lib: str, name: str, copy: LibCopy) -> Doc {
     d
 }
 
-priv fn left_off(model: eeschema.erc.Model, more: Extras, part: Part) -> bool {
-    if more.gone is .Some(gone) { return gone.contains(part.symbols[0]) }
-    let sym = model.symbols[part.symbols[0]]
-    if !sym.on_board || above(model, more, part.sheet).flags[1] { return true }
-    let .Some(facts) = more.facts.get_view(model.sheets[sym.sheet].file) else { return false }
-    match facts.placed.get_view(sym.id) { .Some(p) => !p.on_board, .None => false }
+priv fn off_the_board(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
+    if more.gone is .Some(gone) { return gone.clone() }
+    let out: Set<u64> = Set.new()
+    let left = board_leaves_out(model, more)
+    for i in 0..model.symbols.len() { if left.contains("${model.symbols[i].sheet} ${model.symbols[i].id}") { let _ = out.insert(i) } }
+    out
 }
 
 priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
@@ -635,7 +670,7 @@ priv fn chains_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
         let one = doc("net_chain", [("name", c.name.clone())])
         if !c.class.is_empty() { one.attrs.push(("net_class", c.class.clone())) }
         if more.chain_classes.lookup(c.name) is .Some(k) { one.attrs.push(("net_chain_class", k)) }
-        if more.facts.get_view(model.sheets[0].file) is .Some(facts) { if facts.chain_colors.lookup(c.name) is .Some(k) { one.attrs.push(("color", k)) } }
+        if more.facts.get_view(facts_place(more, model.sheets[0])) is .Some(facts) { if facts.chain_colors.lookup(c.name) is .Some(k) { one.attrs.push(("color", k)) } }
         let members = doc("members", [])
         for n in c.nets { if !n.starts_with("__SG_") { members.kids.push(doc("member", [("net", names.lookup(n) ?? n.clone())])) } }
         one.kids.push(members)
@@ -668,7 +703,7 @@ priv fn as_held(members: [str]) -> Vec<str> {
 priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     let d = doc("groups", [])
     for sh in model.sheets {
-        let .Some(facts) = more.facts.get_view(sh.file) else { continue }
+        let .Some(facts) = more.facts.get_view(facts_place(more, sh)) else { continue }
         let at = sheet_tstamps(sh.uuid_path)
         for g in facts.groups {
             let one = doc("group", [("name", g.name.clone()), ("uuid", "$at${g.id}"), ("lib_id", g.lib_id.clone())])
@@ -688,16 +723,15 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
 priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool) -> Doc {
     let top = doc("export", [("version", "E")])
     top.kids.push(design_doc(model, more, path, now))
-    let parts = parts_of(model)
+    let parts = parts_of(model, if sexpr { off_the_board(model, more) } else { Set.new() })
     let comps = doc("components", [])
     let copies: Map<str, LibCopy> = Map.new()
     // library, part, name of the copy
     let ids: Vec<(str, str, str)> = []
     for p in parts {
-        if sexpr && left_off(model, more, p) { continue }
         comps.kids.push(component_doc(model, more, p, project, sexpr))
         let sym = model.symbols[speaker(model, p)]
-        let .Some(facts) = more.facts.get_view(model.sheets[sym.sheet].file) else { continue }
+        let .Some(facts) = more.facts.get_view(facts_place(more, model.sheets[sym.sheet])) else { continue }
         let .Some(placed) = facts.placed.get_view(sym.id) else { continue }
         if copies.contains(placed.copy) { continue }
         let .Some(copy) = facts.copies.get_view(placed.copy) else { continue }
@@ -787,15 +821,21 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     }
     more.classes.forget_labels()
     for sh in model.sheets {
+        let own = eeschema.erc.use_key(sh.file, sh.uuid_path)
+        if texts.lookup(own) is .Some(src) { more.facts.insert(own, read_facts(src)) }
         if more.facts.contains(sh.file) { continue }
         let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
         more.facts.insert(sh.file.clone(), read_facts(src))
     }
     // Two units come out the same whichever is drawn first.
     let wanted: Set<str> = Set.new()
-    for p in parts_of(model) { if p.symbols.len() > 2 { wanted.insert(model.sheets[p.sheet].file.clone()) } }
+    for p in parts_of(model) {
+        if p.symbols.len() > 2 { wanted.insert(model.sheets[p.sheet].file.clone()) }
+        let units = family(model, p)
+        if units.len() > 1 && names_differ(model, units) { for i in units { wanted.insert(model.sheets[model.symbols[i].sheet].file.clone()) } }
+    }
     if !wanted.is_empty() && as_drawn {
-        if (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions {}, model, wanted)).ok() is .Some(drawn) {
+        if (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions { varied: settings.varied.clone(), answered: true }, model, wanted)).ok() is .Some(drawn) {
             for file in drawn.keys() { if drawn.get_view(file) is .Some(ids) { for k in 0..ids.len() { more.drawn.insert("$file ${ids[k]}", k) } } }
         }
     }

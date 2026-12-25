@@ -220,6 +220,9 @@ pub struct RawSymbol {
     pub own: [bool; 4] = [false, false, false, false]
     pub by_area: [bool; 4] = [false, false, false, false]
     pub in_pos_files: bool = true
+    /// The symbol's own flags where a variant changes it: not fitted, and left out of the BOM, the board, simulation and
+    /// position files.
+    pub before: Option<[bool; 5]> = .None
     /// `block` or `force` when the symbol says whether it joins the nets on its sides to a chain.
     pub passthrough: str = ""
     pub fields: Vec<Field>
@@ -263,6 +266,10 @@ pub struct RawText { pub id: str, pub text: str, pub at: Point, pub boxed: bool,
 /// One sheet file.
 pub struct Screen {
     pub file: str
+    /// Of the first screen: what the root sheet is called.
+    pub root: RootSheet = RootSheet {}
+    /// The path of the sheet that shows it, when this is how the file looks there and nowhere else.
+    pub use: str = ""
     pub id: str
     pub version: u64
     pub paper: str = ""
@@ -284,6 +291,10 @@ pub struct Screen {
     pub old_symbols: Vec<RawInstance>
 }
 
+/// Holds the own text of a property whose text a variant gives, in a file as `kicad_cli` makes it for the variant, and
+/// in a symbol its own flags.
+pub const GIVEN: str = "given_by_variant"
+
 priv fn read_field(s: Src, i: u64) -> Field {
     let name = s.arg(i, 0)
     // `(property private "Name" ...)`
@@ -291,7 +302,8 @@ priv fn read_field(s: Src, i: u64) -> Field {
     let text = s.plain(s.arg(i, shift + 1))
     // Of the fields only the value.
     if lower(s.arg(i, shift)) == "value" { text = s.barred(text) }
-    Field { name: s.arg(i, shift), text, shown: "", at: s.at(i), hidden: shift == 1 }
+    let own: Option<str> = if s.child(i, GIVEN) is .Some(k) { .Some(s.arg(k, 0)) } else { .None }
+    Field { name: s.arg(i, shift), text, shown: "", at: s.at(i), hidden: shift == 1, own }
 }
 
 priv fn read_fields(s: Src, list: u64) -> Vec<Field> {
@@ -602,6 +614,11 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
     y.no_sim = s.flag(list, "exclude_from_sim", false)
     y.dnp = s.flag(list, "dnp", false)
     y.in_pos_files = s.flag(list, "in_pos_files", true)
+    if s.child(list, GIVEN) is .Some(k) {
+        let own: [bool; 5] = [false, false, false, false, false]
+        for n in 0..5 { own[n] = s.arg(k, n) == "yes" }
+        y.before = .Some(own)
+    }
     y.passthrough = s.value(list, "passthrough")
     // Fields that said so before the flag did; KiCad drops them as it loads.
     let kept: Vec<Field> = []
@@ -940,9 +957,57 @@ pub fn load_screens(root: str) -> Vec<Screen> needs { std.sys.Fs } fails { BadSh
     load_screens_with_settings(root, Map.new(), Settings.new())?
 }
 
+/// Names the text of a file for one of the sheets that show it, by the path of that sheet. A text by the name of the
+/// file alone is for all others.
+pub fn use_key(file: str, uuid_path: str) -> str { "$file\n$uuid_path" }
+
+/// The name of its text.
+pub fn Screen.key(s: Screen) -> str { if s.use.is_empty() { s.file.clone() } else { use_key(s.file, s.use) } }
+
 /// The same, with unsaved texts by path that win over the files.
 pub fn load_screens_with(root: str, texts: Map<str, str>) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
     load_screens_with_settings(root, texts, Settings.new())?
+}
+
+/// What `${SHEETNAME}` and `${SHEETFILE}` say on the only root sheet, and whether there is a project file at all.
+pub struct RootSheet {
+    pub name: str = ""
+    pub file: str = ""
+    pub projectless: bool = false
+}
+
+/// The project file names the root sheet. One that lists no sheets, or files that are gone, stands for a sheet with the
+/// project's own name. KiCad falls back to `Root`, and without a project file it gives the path from the working directory.
+fn root_sheet(path: str, settings: Settings) -> RootSheet needs { std.sys.Fs } {
+    let file = leaf(path)
+    let stem = file.replace(".kicad_sch", "")
+    let text = (try std.sys.Fs.read_text("${path.replace(".kicad_sch", "")}.kicad_pro")).ok()
+    let .Some(pro) = text else {
+        let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
+        return RootSheet { name: "Root", file: if here.starts_with("/") && path.starts_with("/") { way_to(here, path) } else { path.clone() }, projectless: true }
+    }
+    for t in settings.top_level_sheets {
+        if child_file(path, t.filename) == path { return RootSheet { name: if !t.name.is_empty() { unescape(t.name) } else if settings.top_level_sheets.len() > 1 { "" } else { "Root" }, file } }
+    }
+    let gone = settings.top_level_sheets.is_empty()
+    for t in settings.top_level_sheets { if !(std.sys.Fs.exists(child_file(path, t.filename)) ?? false) { gone = true } }
+    // KiCad does not take over a project file that doesn't say its version.
+    let whole = try { std.json.Cursor.new(pro).opt_field("meta")?.is_some() } catch { _ => true }
+    RootSheet { name: if gone && whole { stem } else { "Root" }, file }
+}
+
+/// The way from one folder to a file.
+priv fn way_to(folder: str, file: str) -> str {
+    let from: Vec<str> = []
+    for p in folder.split("/") { if !p.is_empty() { from.push(p.clone()) } }
+    let to: Vec<str> = []
+    for p in file.split("/") { if !p.is_empty() { to.push(p.clone()) } }
+    let same: u64 = 0
+    while same < from.len() && same + 1 < to.len() && from[same] == to[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..from.len() { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    std.text.join(out, "/")
 }
 
 /// Loads the root sheet, any extra top-level sheets declared in `settings`, and all child sheets.
@@ -973,7 +1038,20 @@ pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Set
         for c in s.sheets { queue.push(child_file(file, c.file)) }
         out.push(move s)
     }
+    let uses: Vec<str> = []
+    for k in texts.keys() { if k.contains("\n") { uses.push(k.clone()) } }
+    uses.sort()
+    for k in uses {
+        let at = std.text.find(k, "\n") ?? k.len()
+        let file = k[0..at].clone()
+        if !seen.contains(file) { continue }
+        let s = Screen.parse(file, texts.lookup(k) ?? "")?
+        s.repair(implies_junctions(out, s))
+        s.use = k[at + 1..k.len()].clone()
+        out.push(move s)
+    }
     if out[0].version < 20221002 { old_values(mut out) }
     if out[0].version < 20230221 { for i in 0..out.len() { out[i].repair_power() } }
+    out[0].root = root_sheet(norm_root, settings)
     out
 }
