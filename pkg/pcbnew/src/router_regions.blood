@@ -309,6 +309,8 @@ priv struct ChangeQuery {
     priv step: i64 = 1,
     /// "through", "smallest" or "board".
     priv spans: str = "through",
+    /// An explicit via command takes precedence over automatic span selection.
+    priv via_kind: str = "",
     /// Layers shown on the screen. Stepping passes over the others.
     priv visible: Option<u64> = .None,
 }
@@ -351,6 +353,15 @@ pub fn layer_change(b: pcbnew.board.Board,input: str) -> Option<str> fails { std
         _ => { return .None }
     }
     if place_in(b,q.from) < 0 || (q.step != 1 && q.step != -1) { return .None }
+    let requested: Option<pcbnew.board.ViaType> = match q.via_kind {
+        "" => .None
+        "through" => .Some(.Through)
+        "blind" => .Some(.Blind)
+        "buried" => .Some(.Buried)
+        "micro" => .Some(.Micro)
+        _ => { return .None }
+    }
+    if requested is .Some(_) && q.toggle is .None && q.to is .None { return .None }
     let project = std.json.Value.parse(if q.project.is_empty() { "{}" } else { q.project })?
     let available = pcbnew.board.copper_mask(b.copper)
     if q.structure is .Some(data) {
@@ -362,7 +373,9 @@ pub fn layer_change(b: pcbnew.board.Board,input: str) -> Option<str> fails { std
     if q.toggle is .Some(pair) {
         if q.to is .Some(_) || reach_of(b,pair.top,pair.bottom) is .None { return .None }
         // PCB_ACTIONS::layerToggle uses the screen pair regardless of visibility.
-        target = if q.from == pair.top { pair.bottom } else { pair.top }
+        target = if requested == .Some(.Micro) {
+            micro_target(b,q.from,pair.top,pair.bottom) ?? return .None
+        } else if q.from == pair.top { pair.bottom } else { pair.top }
     } else if q.to is .Some(layer) {
         if place_in(b,layer) >= 0 { target = layer }
     } else if step_layer(b,q.from,q.step < 0,available & (q.visible ?? std.u64.MAX)) is .Some(layer) { target = layer }
@@ -371,14 +384,21 @@ pub fn layer_change(b: pcbnew.board.Board,input: str) -> Option<str> fails { std
         out.message = "${pcbnew.drc.layer_title(b,target)} is not part of the stackup of the rigid-flex region here."
         return .Some(std.json.encode(out))
     }
-    let presets = stack_presets(project)
-    let spans = if mode is .Board { board_spans(b,presets) } else { [] }
-    let span = span_for(b,mode,spans,q.from,target,available)
+    let span = if requested is .Some(kind) {
+        let actual = asked_kind(b,kind,q.from,target)
+        if actual == .Through { ViaSpan { start:0,end:2,kind:actual } }
+        else { ordered(b,q.from,target,actual) }
+    } else {
+        let presets = stack_presets(project)
+        let spans = if mode is .Board { board_spans(b,presets) } else { [] }
+        let auto = span_for(b,mode,spans,q.from,target,available)
+        out.stack = preset_for(b,presets,auto)
+        auto
+    }
     out.ok = true
     out.layer = target
     out.start = span.start
     out.end = span.end
     out.via_kind = match span.kind { .Through => "through", .Micro => "micro", .Blind => "blind", .Buried => "buried" }
-    out.stack = preset_for(b,presets,span)
     .Some(std.json.encode(out))
 }
