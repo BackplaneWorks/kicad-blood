@@ -1368,11 +1368,10 @@ impl KicadBloodPane {
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
         pane.report("window", pane.elapsed());
-        if let Some(early) = early.as_ref().filter(|e| super::split::for_guest(&e.path)) {
+        if let Some((asked, path)) = early.as_ref().and_then(|e| Some((e.path.clone(), super::split::guest_file(&e.path)?))) {
             // Beside the page with all the files of the project.
-            let path = early.path.clone();
             pane.ui.apply_local(&UiAction::SwitchMode(EditorMode::Project));
-            pane.project.update(cx, |p, cx| p.load(path.clone(), cx));
+            pane.project.update(cx, |p, cx| p.load(asked, cx));
             pane.asked = Some((pane.id(), path, true, None));
         } else if let Some(early) = early {
             pane.launching = true;
@@ -1574,8 +1573,14 @@ impl KicadBloodPane {
             }
             return cx.notify();
         }
-        if super::split::for_guest(&path) {
-            self.asked = Some((self.id(), path, true, None));
+        if let Some(shown) = super::split::guest_file(&path) {
+            if shown != path {
+                // A project: its files are listed beside the system.
+                self.message = None;
+                self.project.update(cx, |p, cx| p.load(path, cx));
+                self.enter(EditorMode::Project, cx);
+            }
+            self.asked = Some((self.id(), shown, true, None));
             return cx.notify();
         }
         // The board that is open here already is only read again when someone else wrote it.

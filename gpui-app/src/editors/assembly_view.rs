@@ -4,7 +4,7 @@
 //! and jumping straight into any child board's PCB or linked `.kicad_mbsch`.
 
 use super::multiboard::{
-    MbAssembly, MbAssemblyEditor, MbCollisionReport, find_blood_cli, resolve_rel,
+    MbAssembly, MbAssemblyEditor, MbCollisionReport, MbInstance, find_blood_cli, resolve_rel,
     run_mb_collisions_for_mates,
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
-    Window, canvas, div, prelude::*, px, relative,
+    PathPromptOptions, Window, canvas, div, prelude::*, px, relative,
 };
 use std::path::{Path, PathBuf};
 
@@ -105,6 +105,79 @@ pub(crate) fn assembly_with_resolved_paths(asm: &MbAssembly) -> MbAssembly {
         }
     }
     resolved
+}
+
+/// How a file is named in a file that lies in `base`: with `/`, and `..` where needed. Both are absolute.
+fn seen_from(base: &Path, path: &Path) -> String {
+    let (a, b): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    if same == 0 {
+        return path.to_string_lossy().into_owned();
+    }
+    let up = b[same..].iter().map(|_| "..".to_owned());
+    let down = a[same..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    up.chain(down).collect::<Vec<_>>().join("/")
+}
+
+/// The box around a board's outline, as left, top, right and bottom on the board.
+fn outline(pcb: &Path) -> Result<Option<[f64; 4]>, String> {
+    let text = std::fs::read_to_string(pcb).map_err(|e| format!("Cannot read {}: {e}", pcb.display()))?;
+    let root = super::sexpr::parse(&text).map_err(|e| format!("Cannot read {}: {e}", pcb.display()))?;
+    if root.key() != "kicad_pcb" {
+        return Err(format!("{} is not a board", pcb.display()));
+    }
+    let mut points = vec![];
+    for shape in root.items().iter().filter(|s| s.key().starts_with("gr_") && s.get("layer").is_some_and(|l| l.arg(0) == "Edge.Cuts")) {
+        if let (Some(c), Some(e)) = (shape.xy("center"), shape.xy("end")) {
+            let r = (e[0] - c[0]).hypot(e[1] - c[1]);
+            points.extend([[c[0] - r, c[1] - r], [c[0] + r, c[1] + r]]);
+            continue;
+        }
+        points.extend(["start", "mid", "end"].iter().filter_map(|k| shape.xy(k)));
+        let corners = shape.get("pts").into_iter().flat_map(|p| p.all("xy"));
+        points.extend(corners.filter_map(|p| Some([p.num(0)?, p.num(1)?])));
+    }
+    Ok(points.into_iter().map(|[x, y]| [x, y, x, y]).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]))
+}
+
+/// Where a new board goes: right of all others, its lower edge in line with theirs.
+fn free_place(asm: &MbAssembly, new: Option<[f64; 4]>) -> [f64; 3] {
+    let (mut right, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
+    for inst in &asm.instances {
+        let Ok(Some([x0, y0, x1, y1])) = outline(&resolve_rel(&asm.base, &inst.pcb)) else { continue };
+        let m = super::multiboard::world_transform_rows(inst);
+        // Up is positive here and negative on a board.
+        for (x, y) in [(x0, -y0), (x1, -y0), (x0, -y1), (x1, -y1)] {
+            right = right.max(m[0][0] * x + m[0][1] * y + m[0][3]);
+            low = low.min(m[1][0] * x + m[1][1] * y + m[1][3]);
+        }
+    }
+    let round = |v: f64| (v * 100.).round() / 100. + 0.;
+    match new {
+        Some([x0, _, _, y1]) if right.is_finite() => [round(right + 10. - x0), round(low + y1), 0.],
+        Some([x0, _, _, y1]) => [round(-x0), round(y1), 0.],
+        None => [if right.is_finite() { round(right + 10.) } else { 0. }, 0., 0.],
+    }
+}
+
+/// A new instance of the board `chosen` (or the board of that project). It reads all boards of the assembly.
+fn new_instance(asm: &MbAssembly, chosen: &Path) -> Result<MbInstance, String> {
+    if chosen.extension().is_none_or(|e| e != "kicad_pcb" && e != "kicad_pro") {
+        return Err("Choose a board (.kicad_pcb) or a project (.kicad_pro)".into());
+    }
+    let pcb = chosen.with_extension("kicad_pcb");
+    if !pcb.is_file() {
+        return Err(format!("{} has no board", chosen.display()));
+    }
+    let shape = outline(&pcb)?;
+    // The linked schematic knows the board under a name; the engine looks parts up by it.
+    let same = |a: &Path| matches!((a.canonicalize(), pcb.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let linked = (!asm.schematic.is_empty()).then(|| super::multiboard::load_schematic(&resolve_rel(&asm.base, &asm.schematic)).ok()).flatten();
+    let module = linked.and_then(|s| s.modules.iter().find(|m| !m.pcb.is_empty() && same(&resolve_rel(&s.base, &m.pcb))).map(|m| m.id.clone()));
+    let stem = module.clone().unwrap_or_else(|| pcb.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    // One board can be in an assembly more than once.
+    let id = (1..).map(|n| if n == 1 { stem.clone() } else { format!("{stem}_{n}") }).find(|id| asm.instance_index(id).is_none()).unwrap_or_default();
+    Ok(MbInstance { id, module: module.unwrap_or_default(), pcb: seen_from(&asm.base, &pcb), at: free_place(asm, shape), ..MbInstance::default() })
 }
 
 fn written(path: &Path) -> Option<std::time::SystemTime> {
@@ -440,6 +513,78 @@ impl AssemblyView {
         }
     }
 
+    fn choose_board(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add board".into()) };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let chosen = answer.await;
+            let _ = this.update(cx, |this, cx| match chosen {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.add_board(path, cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                _ => {
+                    this.message = Some("No file chooser is available".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts a board beside the others. The boards are read in the background.
+    pub fn add_board(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.message = Some("Reading the board…".into());
+        cx.notify();
+        // Mated boards stand where the mates put them.
+        let was = self.editor.assembly.clone();
+        let asked = was.clone();
+        let work = cx.background_executor().spawn(async move {
+            let placed = crate::editors::multiboard::resolve_assembly_poses(&asked).unwrap_or(asked);
+            new_instance(&placed, &path)
+        });
+        cx.spawn(async move |this, cx| {
+            let made = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let done = made.and_then(|new| {
+                    if this.editor.assembly != was {
+                        return Err("The assembly changed meanwhile. Try again".into());
+                    }
+                    let id = new.id.clone();
+                    this.editor.add_instance(new).map(|_| id)
+                });
+                match done {
+                    Ok(id) => {
+                        this.tab = InspectorTab::Instances;
+                        this.sync_viewer(cx);
+                        this.message = Some(format!("Added {id}"));
+                    }
+                    Err(e) => this.message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.selected_instance.clone() else { return };
+        let mates = self.editor.assembly.mates.iter().filter(|m| m.from_instance == id || m.to_instance == id).count();
+        if self.editor.remove_instance(&id) {
+            if self.editor.selected_mate.as_deref().is_some_and(|m| self.editor.assembly.mate_index(m).is_none()) {
+                self.editor.selected_mate = self.editor.assembly.mates.first().map(|m| m.id.clone());
+            }
+            self.sync_viewer(cx);
+            self.message = Some(match mates {
+                0 => format!("Removed {id} from the assembly. Its files stay"),
+                n => format!("Removed {id} and {n} mate{} from the assembly. Its files stay", if n == 1 { "" } else { "s" }),
+            });
+            cx.notify();
+        }
+    }
+
     pub fn open_instance_pcb(&mut self, instance_id: &str, beside: bool, cx: &mut Context<Self>) {
         match self.editor.resolve_pcb_path(instance_id) {
             Some(path) if path.is_file() => cx.emit(AssemblyEvent::Open { path, beside }),
@@ -682,7 +827,13 @@ impl Render for AssemblyView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .children(list_rows);
+                    .children(list_rows)
+                    .child(
+                        div().p_2().flex().child(
+                            tool_btn("asm-add", Icon::Plus, "Add board…".into(), "Add a board or project to the assembly", None)
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_board(cx))),
+                        ),
+                    );
 
                 if let Some(inst) = selected_inst {
                     let driving_mate = self.editor.driving_mate(&inst.id).cloned();
@@ -790,6 +941,20 @@ impl Render for AssemblyView {
                                         ))),
                                 )
                                 .child(
+                                    div().flex().gap_1().child(
+                                        div()
+                                            .id("remove-instance")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child("Remove")
+                                            .tooltip(tooltip("Take this board and its mates out of the assembly", None, t))
+                                            .on_click(cx.listener(|this, _, _, cx| this.remove_selected(cx))),
+                                    ).child(
                                     div()
                                         .id("toggle-fixed")
                                         .px_2()
@@ -808,6 +973,7 @@ impl Render for AssemblyView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_selected_fixed(cx);
                                         })),
+                                    ),
                                 ),
                         );
 
@@ -1495,7 +1661,7 @@ impl Render for AssemblyView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editors::multiboard::{MbInstance, read_assembly};
+    use crate::editors::multiboard::read_assembly;
 
     #[test]
     fn assembly_with_resolved_paths_turns_relative_entries_into_absolute() {
@@ -1548,6 +1714,32 @@ mod tests {
         assert_eq!(next_step(DEG_STEPS.len() - 1, DEG_STEPS), 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_board_stands_right_of_the_others_under_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        for d in ["sys", "a", "b"] {
+            std::fs::create_dir(at(d)).unwrap();
+        }
+        let line = |a: &str, b: &str| format!(r#"(gr_line (start {a}) (end {b}) (layer "Edge.Cuts"))"#);
+        std::fs::write(at("a/a.kicad_pcb"), format!("(kicad_pcb {})", line("100 50", "140 80"))).unwrap();
+        std::fs::write(at("b/b.kicad_pcb"), r#"(kicad_pcb (gr_circle (center 20 20) (end 25 20) (layer "Edge.Cuts")) (gr_line (start 0 0) (end 900 0) (layer "F.SilkS")))"#).unwrap();
+        std::fs::write(at("b/b.kicad_pro"), "{}").unwrap();
+        std::fs::write(at("b/none.kicad_pro"), "{}").unwrap();
+        let mut asm = MbAssembly { base: at("sys"), ..MbAssembly::default() };
+        let first = new_instance(&asm, &at("a/a.kicad_pcb")).unwrap();
+        assert_eq!((first.id.as_str(), first.pcb.as_str(), first.at), ("a", "../a/a.kicad_pcb", [-100., 80., 0.]));
+        asm.instances.push(first);
+        // The first takes 0..40 to the right and 0..30 up.
+        let b = new_instance(&asm, &at("b/b.kicad_pro")).unwrap();
+        assert_eq!((b.id.as_str(), b.at), ("b", [40. + 10. - 15., 25., 0.]));
+        asm.instances.push(b);
+        assert_eq!(new_instance(&asm, &at("b/b.kicad_pcb")).unwrap().id, "b_2");
+        assert!(new_instance(&asm, &at("b/none.kicad_pro")).is_err());
+        assert!(new_instance(&asm, &at("sys")).is_err());
+        assert_eq!(seen_from(Path::new("/x/y"), Path::new("/x/y/c/c.kicad_pcb")), "c/c.kicad_pcb");
     }
 
     #[test]

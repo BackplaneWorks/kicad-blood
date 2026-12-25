@@ -162,6 +162,23 @@ pub fn for_guest(path: &Path) -> bool {
         .is_some_and(|e| e == "kicad_mbasm" || e == "kicad_mbsch" || e == "kicad_wks")
         || is_gerber_file(path)
 }
+/// The file to show in a guest when `path` is opened: itself, or the multi-board system of a project that
+/// has no schematic and no board of its own.
+pub fn guest_file(path: &Path) -> Option<PathBuf> {
+    if for_guest(path) {
+        return Some(path.to_owned());
+    }
+    let own = |e: &str| path.with_extension(e);
+    if path.extension().is_none_or(|e| e != "kicad_pro") || own("kicad_sch").is_file() || own("kicad_pcb").is_file() {
+        return None;
+    }
+    let beside: Vec<PathBuf> = path.parent()?.read_dir().ok()?.flatten().map(|f| f.path()).collect();
+    ["kicad_mbsch", "kicad_mbasm"].iter().find_map(|kind| {
+        let named = own(kind);
+        let all = beside.iter().filter(|p| p.extension().is_some_and(|e| e == *kind));
+        all.min_by_key(|p| (**p != named, p.to_path_buf())).cloned()
+    })
+}
 /// `None` for a file that no guest shows.
 pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>) -> Option<Result<Rc<dyn Guest>, String>> {
     if !for_guest(path) {
@@ -555,5 +572,25 @@ mod tests {
         assert!(!for_guest(Path::new("board.kicad_pcb")));
         assert!(!for_guest(Path::new("sheet.kicad_sch")));
         assert!(!for_guest(Path::new("image.gif")));
+    }
+
+    #[test]
+    fn a_project_of_boards_only_opens_its_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let put = |n: &str| std::fs::write(at(n), "").unwrap();
+        put("p.kicad_pro");
+        assert_eq!(guest_file(&at("p.kicad_pro")), None);
+        put("a.kicad_mbasm");
+        assert_eq!(guest_file(&at("p.kicad_pro")), Some(at("a.kicad_mbasm")));
+        put("system_b.kicad_mbsch");
+        put("system.kicad_mbsch");
+        assert_eq!(guest_file(&at("p.kicad_pro")), Some(at("system.kicad_mbsch")));
+        put("p.kicad_mbsch");
+        assert_eq!(guest_file(&at("p.kicad_pro")), Some(at("p.kicad_mbsch")));
+        assert_eq!(guest_file(&at("a.kicad_mbasm")), Some(at("a.kicad_mbasm")));
+        // Its own board comes first, as before.
+        put("p.kicad_pcb");
+        assert_eq!(guest_file(&at("p.kicad_pro")), None);
     }
 }
