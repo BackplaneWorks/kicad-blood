@@ -40,6 +40,9 @@ def plain(t):
         return None
     if t and t[0] in ("uuid", "tstamp"):
         return None
+    if t and t[0] == "members":
+        # Ids are new each time: what a pattern or group holds is told by how many.
+        return f"(members {len(t) - 1})"
     if t and t[0] == "path" and len(t) == 2:
         # The sheet's part of the path is a new id each time.
         return "(path " + re.sub(r"^\"/[0-9a-f-]{36}/", '"/SHEET/', t[1]) + ")"
