@@ -269,7 +269,17 @@ pub struct LayerLand {
     pub offset_y: i64 = 0
 }
 
+/// The shapes of a drawn pad.
+pub struct Drawn {
+    pub polys: Vec<GrPoly> = []
+    pub circles: Vec<GrCircle> = []
+    pub lines: Vec<GrLine> = []
+    pub arcs: Vec<GrArc> = []
+}
+
 pub struct Pad {
+    // The drawn shapes in the pad's own axes, where it is turned to an odd angle.
+    pub own: Vec<Drawn> = []
     /// Copper layers where it has no ring, only its hole.
     pub bare: Vec<str> = []
     /// Whether rings nothing joins are left out, and whether that spares the outer two.
@@ -967,14 +977,16 @@ fn arc_points(src: str, nodes: [kicad_sexpr.Node], item: u64) -> (i64, i64, i64,
     let (ax, ay) = (mm_to_nm(child_arg(src, nodes, item, "start", 0)), mm_to_nm(child_arg(src, nodes, item, "start", 1)))
     let (bx, by) = (mm_to_nm(child_arg(src, nodes, item, "end", 0)), mm_to_nm(child_arg(src, nodes, item, "end", 1)))
     if find_child(src, nodes, item, "mid") is .Some(_) { return (ax, ay, mm_to_nm(child_arg(src, nodes, item, "mid", 0)), mm_to_nm(child_arg(src, nodes, item, "mid", 1)), bx, by) }
-    let turn = parse_scaled_i64(child_arg(src, nodes, item, "angle", 0), 9).to_f64() / 1000000000.0 * 0.017453292519943295
-    let (dx, dy) = ((bx - ax).to_f64(), (by - ay).to_f64())
-    let (hs, hc) = (std.f64.sin(turn / 2.0), std.f64.cos(turn / 2.0))
-    let (s, c) = (std.f64.sin(turn), std.f64.cos(turn))
-    (
-        bx, by, ax + nearest(dx * hc - dy * hs), ay + nearest(dx * hs + dy * hc)
-        ax + nearest(dx * c - dy * s), ay + nearest(dx * s + dy * c)
-    )
+    let turn = std.num.parse_f64(child_arg(src, nodes, item, "angle", 0)) ?? 0.0
+    let o = kicad_plot.P { x: ax, y: ay }
+    let from = kicad_plot.P { x: bx, y: by }
+    let to = kicad_plot.spin_about(from, o, -turn)
+    if turn < 0.0 { let t = from; from = to; to = t }
+    let sweep = kicad_plot.bearing((to.x - ax).to_f64(), (to.y - ay).to_f64()) - kicad_plot.bearing((from.x - ax).to_f64(), (from.y - ay).to_f64())
+    if sweep == 0.0 { sweep = 360.0 }
+    while sweep < 0.0 { sweep += 360.0 }
+    let mid = kicad_plot.spin_about(from, o, -sweep / 2.0)
+    (from.x, from.y, mid.x, mid.y, to.x, to.y)
 }
 
 /// The centre of an arc that is given by it.
@@ -1861,6 +1873,65 @@ priv fn own_field(key: str) -> bool {
     }
 }
 
+/// What a pad is drawn with, where it stands.
+priv fn drawn_shapes(src: str, nodes: [kicad_sexpr.Node], prims: u64, x: i64, y: i64, angle: i64) -> Drawn {
+    let out = Drawn {}
+    let k = prims + 2
+    while k < nodes[prims].after {
+        let what = if nodes[k].list { list_head(src, nodes, k) } else { "" }
+        if what == "gr_line" || what == "gr_arc" || what == "gr_rect" {
+            let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
+            let x1 = mm_to_nm(child_arg(src, nodes, k, "start", 0)); let y1 = mm_to_nm(child_arg(src, nodes, k, "start", 1))
+            let x2 = mm_to_nm(child_arg(src, nodes, k, "end", 0)); let y2 = mm_to_nm(child_arg(src, nodes, k, "end", 1))
+            let a = transform_fp_pt(x, y, angle, x1, y1)
+            let b = transform_fp_pt(x, y, angle, x2, y2)
+            if what == "gr_line" { out.lines.push(GrLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) }
+            else if what == "gr_rect" {
+                let c = transform_fp_pt(x, y, angle, x2, y1)
+                let d = transform_fp_pt(x, y, angle, x1, y2)
+                let solid = parse_fill_bool(src, nodes, k)
+                if solid { out.polys.push(GrPoly { pts: [a, c, b, d], layer: "", fill: true, width_nm: 0 }) }
+                // An outline without a pen gets the usual one.
+                if wide <= 0 && !solid { wide = 100000 }
+                if wide > 0 {
+                    for e in [(a, c), (c, b), (b, d), (d, a)] {
+                        out.lines.push(GrLine { x1: e.0.x, y1: e.0.y, x2: e.1.x, y2: e.1.y, width_nm: wide, layer: "" })
+                    }
+                }
+            } else {
+                let m = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "mid", 0)), mm_to_nm(child_arg(src, nodes, k, "mid", 1)))
+                out.arcs.push(GrArc { x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
+            }
+        }
+        if what == "gr_circle" {
+            let c = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "center", 0)), mm_to_nm(child_arg(src, nodes, k, "center", 1)))
+            let e = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "end", 0)), mm_to_nm(child_arg(src, nodes, k, "end", 1)))
+            out.circles.push(GrCircle { cx: c.x, cy: c.y, ex: e.x, ey: e.y, layer: "",
+                width_nm: mm_to_nm(child_arg(src, nodes, k, "width", 0)),
+                fill: parse_fill_bool(src, nodes, k) })
+        }
+        if nodes[k].list && list_head(src, nodes, k) == "gr_poly" {
+            if find_child(src, nodes, k, "pts") is .Some(_) {
+                let (pts, arcs) = graphic_path(src, nodes, k, x, y, angle)
+                let solid = parse_fill_bool(src, nodes, k)
+                let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
+                out.polys.push(GrPoly { pts: move pts, arcs: move arcs, layer: "", fill: solid, width_nm: if wide <= 0 && !solid { 100000 } else { wide } })
+            }
+        }
+        k = nodes[k].after
+    }
+    move out
+}
+
+/// A part's id. Old files have the time it was made, eight digits, which KiCad fills up with zeros.
+priv fn part_id(src: str, nodes: [kicad_sexpr.Node], item: u64) -> str {
+    let id = child_arg(src, nodes, item, "uuid", 0)
+    if id.is_empty() { id = child_arg(src, nodes, item, "tstamp", 0) }
+    if id.is_empty() || id.len() > 8 { return move id }
+    while id.len() < 12 { id = "0$id" }
+    "00000000-0000-0000-0000-$id"
+}
+
 fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins, mut dims: Vec<u64>, settled: Settled, version: i64, home: bool = false) -> Footprint {
     let inherited = margins(src, nodes, fp_idx, defaults)
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
@@ -1884,7 +1955,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
     let (px, py, off) = (fx, fy, if home { fang } else { 0 })
     if home { fx = 0; fy = 0; fang = 0 }
     let fp = Footprint {
-        uuid: child_arg(src, nodes, fp_idx, "uuid", 0),
+        uuid: part_id(src, nodes, fp_idx),
         lib_id: lib_id,
         layer: lay,
         x: fx,
@@ -2046,6 +2117,11 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 // Pad positions are local, but pad angles are absolute (default zero).
                 let pang = deg_to_mdeg(pang_s) - off
                 let bp = transform_fp_pt(fx, fy, fang, lx, ly)
+                if home && off % 90000 != 0 {
+                    // KiCad puts it on the board and takes it back.
+                    let q = kicad_plot.part_spot_back(kicad_plot.P { x: px, y: py }, own_angle, kicad_plot.P { x: lx, y: ly })
+                    bp = Pt { x: q.x, y: q.y }
+                }
                 let (sx, sy) = land_size(mm_to_nm(child_arg(src, nodes, cur, "size", 0)), mm_to_nm(child_arg(src, nodes, cur, "size", 1)))
                 let rratio = round_ratio(src, nodes, cur)
                 let cuts: Vec<str> = []
@@ -2074,6 +2150,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                         drill_named_nm = mm_to_nm(nth_arg(src, nodes, dr, 1))
                     }
                 }
+                // KiCad gives a plated pad without a hole one of a nanometre.
+                if settled.homes && pkind == "thru_hole" && drill_nm <= 0 { drill_nm = 1; drill_y_nm = 1; drill_named_nm = 1 }
                 let players = Vec.new<str>()
                 if find_child(src, nodes, cur, "layers") is .Some(ly) {
                     let lc = ly + 1
@@ -2095,6 +2173,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let circles = Vec.new<GrCircle>()
                 let lines: Vec<GrLine> = []
                 let bows: Vec<GrArc> = []
+                let own: Vec<Drawn> = []
                 let circle_anchor = false
                 if pshape == "custom" {
                     // Round where the file says nothing.
@@ -2103,50 +2182,10 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                         circle_anchor = child_arg(src, nodes, opts, "anchor", 0) != "rect"
                     }
                     if find_child(src, nodes, cur, "primitives") is .Some(prims) {
-                        let k = prims + 2
-                        while k < nodes[prims].after {
-                            let what = if nodes[k].list { list_head(src, nodes, k) } else { "" }
-                            if what == "gr_line" || what == "gr_arc" || what == "gr_rect" {
-                                let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
-                                let x1 = mm_to_nm(child_arg(src, nodes, k, "start", 0)); let y1 = mm_to_nm(child_arg(src, nodes, k, "start", 1))
-                                let x2 = mm_to_nm(child_arg(src, nodes, k, "end", 0)); let y2 = mm_to_nm(child_arg(src, nodes, k, "end", 1))
-                                let a = transform_fp_pt(bp.x, bp.y, pang, x1, y1)
-                                let b = transform_fp_pt(bp.x, bp.y, pang, x2, y2)
-                                if what == "gr_line" { lines.push(GrLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) }
-                                else if what == "gr_rect" {
-                                    let c = transform_fp_pt(bp.x, bp.y, pang, x2, y1)
-                                    let d = transform_fp_pt(bp.x, bp.y, pang, x1, y2)
-                                    let solid = parse_fill_bool(src, nodes, k)
-                                    if solid { polys.push(GrPoly { pts: [a, c, b, d], layer: "", fill: true, width_nm: 0 }) }
-                                    // An outline without a pen gets the usual one.
-                                    if wide <= 0 && !solid { wide = 100000 }
-                                    if wide > 0 {
-                                        for e in [(a, c), (c, b), (b, d), (d, a)] {
-                                            lines.push(GrLine { x1: e.0.x, y1: e.0.y, x2: e.1.x, y2: e.1.y, width_nm: wide, layer: "" })
-                                        }
-                                    }
-                                } else {
-                                    let m = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "mid", 0)), mm_to_nm(child_arg(src, nodes, k, "mid", 1)))
-                                    bows.push(GrArc { x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
-                                }
-                            }
-                            if what == "gr_circle" {
-                                let c = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "center", 0)), mm_to_nm(child_arg(src, nodes, k, "center", 1)))
-                                let e = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "end", 0)), mm_to_nm(child_arg(src, nodes, k, "end", 1)))
-                                circles.push(GrCircle { cx: c.x, cy: c.y, ex: e.x, ey: e.y, layer: "",
-                                    width_nm: mm_to_nm(child_arg(src, nodes, k, "width", 0)),
-                                    fill: parse_fill_bool(src, nodes, k) })
-                            }
-                            if nodes[k].list && list_head(src, nodes, k) == "gr_poly" {
-                                if find_child(src, nodes, k, "pts") is .Some(_) {
-                                    let (pts, arcs) = graphic_path(src, nodes, k, bp.x, bp.y, pang)
-                                    let solid = parse_fill_bool(src, nodes, k)
-                                    let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
-                                    polys.push(GrPoly { pts: move pts, arcs: move arcs, layer: "", fill: solid, width_nm: if wide <= 0 && !solid { 100000 } else { wide } })
-                                }
-                            }
-                            k = nodes[k].after
-                        }
+                        let all = drawn_shapes(src, nodes, prims, bp.x, bp.y, pang)
+                        polys = std.mem.take(mut all.polys); circles = std.mem.take(mut all.circles)
+                        lines = std.mem.take(mut all.lines); bows = std.mem.take(mut all.arcs)
+                        if pang % 90000 != 0 { own.push(drawn_shapes(src, nodes, prims, 0, 0, 0)) }
                     }
                 }
                 let pnet = net_name(src, nodes, cur, nets)
@@ -2154,6 +2193,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
                 let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
+                    own: move own,
                     bare: settled.bare.lookup(cur) ?? [],
                     sheds: pkind == "thru_hole" && sheds_rings(src, nodes, cur),
                     sheds_ends: !said_yes(src, nodes, cur, "keep_end_layers") && !said_yes(src, nodes, cur, "start_end_only"),
@@ -2204,9 +2244,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let p2 = transform_fp_pt(fx, fy, fang, x2, y2)
                 let w = parse_stroke_width(src, nodes, cur)
                 let (fl, mask, mask_margin) = shape_layers(src, nodes, cur, defaults)
-                let centre: Option<Pt> = .None
-                if arc_origin(src, nodes, cur) is .Some(c) { centre = .Some(transform_fp_pt(fx, fy, fang, c.x, c.y)) }
-                fp.arcs.push(GrArc { centre, mask, mask_margin, seq: cur, style: stroke_style(src, nodes, cur), x1: p1.x, y1: p1.y, mx: pm.x, my: pm.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
+                fp.arcs.push(GrArc { mask, mask_margin, seq: cur, style: stroke_style(src, nodes, cur), x1: p1.x, y1: p1.y, mx: pm.x, my: pm.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
             } else if h == "fp_curve" {
                 if find_child(src, nodes, cur, "pts") is .Some(p) {
                     let (lay, mask, mask_margin) = shape_layers(src, nodes, cur, defaults)

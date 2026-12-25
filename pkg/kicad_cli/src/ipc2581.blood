@@ -1040,6 +1040,9 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
     let w = abs_i64(r.x2 - r.x1)
     let h = abs_i64(r.y2 - r.y1)
     if w <= 0 || h <= 0 { return }
+    // A part's own goes by its corners at the top left and bottom right.
+    let a = if fp_ref.is_empty() { kicad_cli.model.Pt { x: r.x1, y: r.y1 } } else { kicad_cli.model.Pt { x: std.num.min(r.x1, r.x2), y: std.num.min(r.y1, r.y2) } }
+    let z = if fp_ref.is_empty() { kicad_cli.model.Pt { x: r.x2, y: r.y2 } } else { kicad_cli.model.Pt { x: std.num.max(r.x1, r.x2), y: std.num.max(r.y1, r.y2) } }
     let mx = r.x1 + round_i64((r.x2 - r.x1).to_f64() / 2.0)
     let my = r.y1 + round_i64((r.y2 - r.y1).to_f64() / 2.0)
     let b = std.bytes.Bytes.new()
@@ -1073,7 +1076,7 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
         }
     }
     let body = styled(b, r.style)
-    let uid = intern_usr(mut d, "URECT", shape_key("r", drawn_width(r.width_nm), r.fill, r.hatch, r.style, r.radius_nm, r.x1, r.y1, r.x2, r.y2), body)
+    let uid = intern_usr(mut d, "URECT", shape_key("r", drawn_width(r.width_nm), r.fill, r.hatch, r.style, r.radius_nm, a.x, a.y, z.x, z.y), body)
     emit_gr_set_open(mut out, fp_ref, d.include_refdes)
     out.push_str("<Location x=\""); push_length(mut out, mx, prec)
     out.push_str("\" y=\""); push_length(mut out, -my, prec)
@@ -1531,7 +1534,8 @@ pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.po
 pub fn own_outline(pad: kicad_cli.model.Pad, over: bool) -> Vec<Vec<pcbnew.polygon.Point>> { custom_pad_paths(alone(pad, over), 0) }
 
 /// The same, with round shapes kept within what they stand for, or around it.
-priv fn custom_paths(pad: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
+priv fn custom_paths(placed: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let pad = unplaced(placed)
     let error = 5000i64
     let zero = kicad_plot.P { x: 0, y: 0 }
     let whole = kicad_plot.PolySet.new()
@@ -1563,7 +1567,10 @@ priv fn custom_paths(pad: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Ve
         if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0, !within) } else { drawn.hoop(at, radius, c.width_nm, error, within, !within) }
     }
     for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0, !within) }
-    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, within) }
+    for a in pad.custom_arcs {
+        let (from, to) = one_way(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2))
+        drawn.arc(from, pad_point(pad, a.mx, a.my), to, a.width_nm, error, within)
+    }
     drawn = drawn.simplified()
     if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
     if exp != 0 { whole = whole.reopened().grown(exp, .Round, error).fractured() }
@@ -1574,6 +1581,17 @@ priv fn custom_paths(pad: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec<Ve
         out.push(move ring)
     }
     move out
+}
+
+/// A drawn pad on its own: what the file has, where the board's whole nanometres would lose some of it.
+priv fn unplaced(placed: kicad_cli.model.Pad) -> kicad_cli.model.Pad {
+    let pad = placed.clone()
+    if pad.own.is_empty() { return move pad }
+    pad.custom_polys = pad.own[0].polys.clone(); pad.custom_circles = pad.own[0].circles.clone()
+    pad.custom_lines = pad.own[0].lines.clone(); pad.custom_arcs = pad.own[0].arcs.clone()
+    pad.own = []
+    pad.x = 0; pad.y = 0; pad.angle_mdeg = 0
+    move pad
 }
 
 /// A board point in the pad's own axes.
@@ -1916,6 +1934,12 @@ priv fn ends_swapped(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, cx: i
     let dx = r * std.f64.cos(from + sweep / 2.0) - (mx - cx).to_f64()
     let dy = r * std.f64.sin(from + sweep / 2.0) - (my - cy).to_f64()
     dx * dx + dy * dy > r * r
+}
+
+/// The ends of an arc as KiCad keeps them.
+priv fn one_way(a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P) -> (kicad_plot.P, kicad_plot.P) {
+    let c = kicad_plot.whole_center(a, m, b)
+    if ends_swapped(a.x, a.y, m.x, m.y, b.x, b.y, round_i64(c.x), round_i64(c.y)) { (b, a) } else { (a, b) }
 }
 
 priv fn push_arc_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, w: i64, prec: Dimensions, centre: Option<kicad_cli.model.Pt> = .None) {
@@ -2347,7 +2371,8 @@ priv fn squared(mut pad: kicad_cli.model.Pad) -> bool {
 }
 
 /// A drawn pad at the origin, unturned, its shape in its own axes; mirrored there for a part on the back.
-priv fn alone(whole: kicad_cli.model.Pad, over: bool) -> kicad_cli.model.Pad {
+priv fn alone(placed: kicad_cli.model.Pad, over: bool) -> kicad_cli.model.Pad {
+    let whole = unplaced(placed)
     let pad = whole.clone()
     for g in mut pad.custom_polys {
         for p in mut g.pts { p = own_point(whole, p.x, p.y, over) }
@@ -2469,7 +2494,10 @@ priv fn own_spot(fp: kicad_cli.model.Footprint, unflip: bool, x: i64, y: i64) ->
 priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, extra: Vec<kicad_cli.model.Pt> = []) -> Vec<kicad_cli.model.Pt> {
     let all = kicad_plot.PolySet.new()
     for l in fp.lines { all.oval(own_spot(fp, unflip, l.x1, l.y1), own_spot(fp, unflip, l.x2, l.y2), l.width_nm, LOOSE, 0, true) }
-    for a in fp.arcs { all.arc(own_spot(fp, unflip, a.x1, a.y1), own_spot(fp, unflip, a.mx, a.my), own_spot(fp, unflip, a.x2, a.y2), a.width_nm, LOOSE, false) }
+    for a in fp.arcs {
+        let (from, to) = one_way(own_spot(fp, unflip, a.x1, a.y1), own_spot(fp, unflip, a.mx, a.my), own_spot(fp, unflip, a.x2, a.y2))
+        all.arc(from, own_spot(fp, unflip, a.mx, a.my), to, a.width_nm, LOOSE, false)
+    }
     for c in fp.circles {
         let r = round_i64(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64()))
         if c.fill || c.hatch { all.circle(own_spot(fp, unflip, c.cx, c.cy), r + c.width_nm / 2, LOOSE, 0, true) } else { all.hoop(own_spot(fp, unflip, c.cx, c.cy), r, c.width_nm, LOOSE, false, true) }
@@ -2514,6 +2542,17 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, odb: bool, ext
         // It stands where the pen it is given would put it, whatever pen draws it.
         let style = kicad_scene.TextStyle { width: t.size_x_nm, height: t.size_y_nm, thick: if t.given_pen_nm < 0 { t.thickness_nm } else { t.given_pen_nm }
             angle: text_turn(fp, t, unflip) * 1000, spacing: 1000000, flags: if turned { t.flags ^ kicad_scene.MIRROR } else { t.flags } }
+        if !t.outlines.is_empty() {
+            let ink = kicad_plot.PolySet.new()
+            for path in t.outlines {
+                let ring: Vec<kicad_plot.P> = []
+                for p in path { ring.push(own_spot(fp, unflip, p.x, p.y)) }
+                ink.add(ring)
+            }
+            let spot = own_spot(fp, unflip, t.x, t.y)
+            all.append(text_box(ink.grown(LOOSE, .Round, LOOSE), spot, style.angle.to_f64() / 1000000.0, 0))
+            continue
+        }
         all.append(hull_text(txt, fp_local_pt(fp, t.x, t.y, unflip), style, t.thickness_nm, t.knockout))
     }
     for placed in fp.pads {
@@ -2755,9 +2794,16 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
             width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
             angle: tang * 1000, spacing: 1000000, flags: if unflip { t.flags ^ kicad_scene.MIRROR } else { t.flags },
         }
-        let strokes = ipc_strokes(kicad_scene.stroke_text(kicad_cli.model.strokable(txt), at, style))
+        let strokes = ipc_strokes(kicad_scene.stroke_text(if t.outlines.is_empty() { kicad_cli.model.strokable(txt) } else { "" }, at, style))
         let lid = if strokes.runs.is_empty() { "" } else { intern_line_desc(mut d, t.thickness_nm, prec) }
         let tbuf = std.bytes.Bytes.new()
+        for path in t.outlines {
+            if path.len() < 3 { continue }
+            let ring: Vec<kicad_cli.model.Pt> = []
+            for p in path { ring.push(fp_local_pt(fp, p.x, p.y, unflip)) }
+            tbuf.push_str("<Outline>"); push_polygon_xml(mut tbuf, ring, prec, true)
+            tbuf.push_str("<LineDescRef id=\"${intern_line_desc(mut d, 0, prec)}\"/></Outline>")
+        }
         for run in strokes.runs {
             let start = run.first.to_u64()
             let cnt = run.count.to_u64()
@@ -2916,7 +2962,7 @@ priv fn package_key(d: Dicts, fp: kicad_cli.model.Footprint) -> str {
     }
     for g in fp.rects {
         let a = fp_local_pt(fp, g.x1, g.y1, unflip); let b = fp_local_pt(fp, g.x2, g.y2, unflip)
-        rows.push(shape_key("r", g.width_nm, g.fill, g.hatch, g.style, g.radius_nm, a.x, a.y, b.x, b.y))
+        rows.push(shape_key("r", g.width_nm, g.fill, g.hatch, g.style, g.radius_nm, std.num.min(a.x, b.x), std.num.min(a.y, b.y), std.num.max(a.x, b.x), std.num.max(a.y, b.y)))
     }
     for g in fp.circles {
         let a = fp_local_pt(fp, g.cx, g.cy, unflip); let b = fp_local_pt(fp, g.ex, g.ey, unflip)
@@ -2956,7 +3002,7 @@ priv fn name_text_pens(mut d: Dicts, fp: kicad_cli.model.Footprint, unflip: bool
         for t in fp.texts {
             if t.is_field || canon_layer(t.layer) != side { continue }
             let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
-            if !txt.trim().is_empty() { let _ = intern_line_desc(mut d, t.thickness_nm, prec) }
+            if !txt.trim().is_empty() { let _ = intern_line_desc(mut d, if t.outlines.is_empty() { t.thickness_nm } else { 0 }, prec) }
         }
     }
 }
@@ -3115,6 +3161,10 @@ priv fn at_home(fp: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
     if fp.home.is_empty() { return fp.clone() }
     let out = fp.home[0].clone()
     out.refdes = fp.refdes.clone(); out.shown_ref = fp.shown_ref.clone(); out.value = fp.value.clone()
+    // Lines without a width have KiCad's usual one.
+    for g in mut out.lines { g.width_nm = drawn_width(g.width_nm) }
+    for g in mut out.arcs { g.width_nm = drawn_width(g.width_nm) }
+    for g in mut out.curves { g.width_nm = drawn_width(g.width_nm) }
     move out
 }
 
