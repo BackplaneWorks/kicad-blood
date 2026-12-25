@@ -191,7 +191,7 @@ impl Fill {
         let mut rings = HashMap::new();
         for Ring { uuid, layers } in reply.rings {
             let id = uuid_words(&uuid).ok_or_else(|| format!("Invalid UUID {uuid} for the rings of a pad or via"))?;
-            if let Some(odd) = layers.iter().find(|l| !self.layers.contains(l)) {
+            if let Some(odd) = layers.iter().find(|l| !self.layers[..self.copper].contains(l)) {
                 return Err(format!("Unknown layer {odd} for the rings of {uuid}"));
             }
             rings.insert(id, layers);
@@ -472,11 +472,15 @@ fn board_fill_groups_layers_but_rejects_duplicate_layer() {
 #[test]
 fn rings_go_to_the_pads_and_vias_they_are_for() {
     let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
-    let fill = Fill { text: vec![], layers: ["F.Cu", "In1.Cu", "B.Cu"].map(String::from).to_vec(), copper: 1, revision: 1, project: None, dru: None };
+    let fill = Fill { text: vec![], layers: ["F.Cu", "In1.Cu", "B.Cu", "F.SilkS"].map(String::from).to_vec(), copper: 3, revision: 1, project: None, dru: None };
     let reply = |rings: Value| serde_json::from_value::<BoardFill>(json!({"base_seq":0, "rules":true, "replacements":[], "drops":[], "rings":rings})).unwrap();
     let rows = json!([{"uuid":id(1), "layers":["In1.Cu"]}, {"uuid":id(2), "layers":[]}, {"uuid":id(4), "layers":["In1.Cu"]}]);
     let rings = fill.collect_board(reply(rows)).unwrap().rings;
     assert!(fill.collect_board(reply(json!([{"uuid":id(1), "layers":["In7.Cu"]}]))).is_err());
+    // A zone can lie on silkscreen, a ring cannot.
+    assert!(fill.collect_board(reply(json!([{"uuid":id(1), "layers":["F.SilkS"]}]))).is_err());
+    let silk = json!({"base_seq":0, "rules":true, "replacements":[{"uuid":id(5), "layer":"F.SilkS", "pours":[]}], "rings":[]});
+    assert_eq!(fill.collect_board(serde_json::from_value(silk).unwrap()).unwrap().zones[&id(5)].keys().collect::<Vec<_>>(), [&3]);
     assert!(fill.collect_board(reply(json!([{"uuid":"x", "layers":[]}]))).is_err());
     let after = |text: String| {
         let mut n = sexpr::parse(&text).unwrap();
