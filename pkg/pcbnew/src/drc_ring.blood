@@ -87,7 +87,7 @@ priv fn level_outline(b: pcbnew.board.Board, i: u64, layer: u64, rings: Vec<Vec<
     let it = b.items[i]
     let own = pcbnew.geom.Span {}
     for part in it.shapes { if pcbnew.board.has(part.mask, layer) { own = part.unturned } }
-    if own.len > 0 { return outline_of(b, i, own, b.setup.max_error, false, true) }
+    if own.len > 0 { return laid_out(b, i, own, b.setup.max_error, true) }
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
     for ring in rings {
         let ps: Vec<pcbnew.polygon.Point> = []
@@ -150,14 +150,19 @@ priv fn turned(move ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point
 }
 
 /// The polygon KiCad draws for a pad, curves inside the true shape.
-priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
     let it = b.items[i]
     // A custom pad is joined before it is turned; where its sides meet is rounded there.
     if it.kind == .Pad && b.pads[it.sub].shape == .Custom {
         for part in it.shapes {
-            if !pcbnew.board.has(part.mask, layer) || part.unturned.len == 0 { continue }
+            if !pcbnew.board.has(part.mask, layer) { continue }
+            let level = part.unturned.len > 0
+            let sp = if level { part.unturned } else { part.span }
+            if !level && !draws_area(b, sp) { continue }
+            let rings = laid_out(b, i, sp, error, level)
+            if !level { return rings }
             let out: Vec<Vec<pcbnew.polygon.Point>> = []
-            for ring in outline_of(b, i, part.unturned, error, false, true) {
+            for ring in rings {
                 let ps: Vec<pcbnew.polygon.Point> = []
                 for p in ring {
                     let q = pcbnew.geom.add(it.at, pcbnew.geom.rotate(pcbnew.geom.pt(p.x, p.y), it.deg))
@@ -169,6 +174,53 @@ priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64, error: i64) -> Ve
         }
     }
     outline_of(b, i, copper_of(b, i, layer), error)
+}
+
+/// The copper `sp` of a custom pad, its holes running the other way.
+priv fn laid_out(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i64, level: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
+    if !draws_area(b, sp) { return outline_of(b, i, sp, error, false, level) }
+    let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+    for poly in joined_pad(b, i, sp, error, level) {
+        for k in 0..poly.len() {
+            let ring = points_of(poly[k])
+            if (pcbnew.shapes.twice(ring) < 0) != (k > 0) { ring.reverse() }
+            rings.push(move ring)
+        }
+    }
+    rings
+}
+
+/// Does the copper of a custom pad come apart once KiCad joins it? An outline that crosses itself falls into pieces that
+/// meet in a single point.
+fn in_pieces_when_joined(b: pcbnew.board.Board, i: u64, part: pcbnew.board.LayerShape) -> bool {
+    let sp = if part.unturned.len > 0 { part.unturned } else { part.span }
+    draws_area(b, sp) && joined_pad(b, i, sp, b.setup.max_error, part.unturned.len > 0).len() > 1
+}
+
+/// Has a custom pad a filled polygon besides its anchor?
+fn draws_area(b: pcbnew.board.Board, sp: pcbnew.geom.Span) -> bool {
+    for k in sp.first + 1..sp.first + sp.len { if b.geo.prims[k].closed && b.geo.prims[k].fill && b.geo.prims[k].len > 2 { return true } }
+    false
+}
+
+/// The outlines of a custom pad with their holes: its drawings joined among themselves first, then with the anchor.
+priv fn joined_pad(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i64, level: bool) -> Vec<Vec<Vec<pcbnew.geom.P>>> {
+    let anchor: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        if q.r <= 0 && (q.bb.x0 >= q.bb.x1 || q.bb.y0 >= q.bb.y1) { continue }
+        // The rim of a disc goes with the disc.
+        if k > sp.first && about_disc(b, b.geo.prims[k - 1], q) { continue }
+        let n: u64 = if k + 1 < sp.first + sp.len && about_disc(b, q, b.geo.prims[k + 1]) { 2 } else { 1 }
+        for ring in outline_of(b, i, pcbnew.geom.Span { first: k, len: n }, error, false, level) {
+            let ps: Vec<pcbnew.geom.P> = []
+            for p in ring { ps.push(pcbnew.geom.pt(p.x, p.y)) }
+            if k == sp.first { anchor.push([move ps]) } else { polys.push([move ps]) }
+        }
+    }
+    for poly in pcbnew.triangles.unioned(polys) { anchor.push(poly.clone()) }
+    pcbnew.triangles.unioned(anchor)
 }
 
 /// Is `rim` the stroked edge of the disc `face`?
