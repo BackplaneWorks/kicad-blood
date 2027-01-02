@@ -452,6 +452,8 @@ pub(super) struct Standing {
     pub rescue: Arc<Rescue>,
     stage: Stage,
     since: Instant,
+    /// When it was last seen whether the question was answered elsewhere, and what there was to see.
+    seen: (Instant, String),
 }
 /// For each project that is open. Panes share their documents, so they share this too.
 static STANDING: Mutex<Vec<Standing>> = Mutex::new(Vec::new());
@@ -469,7 +471,8 @@ fn hold_agents(all: &[Standing]) {
 fn put(rescue: Rescue, stage: Stage) {
     let mut all = standing();
     all.retain(|s| s.rescue.project != rescue.project);
-    all.push(Standing { rescue: Arc::new(rescue), stage, since: Instant::now() });
+    let seen = (Instant::now(), mark(&rescue, &settings()));
+    all.push(Standing { rescue: Arc::new(rescue), stage, since: Instant::now(), seen });
     hold_agents(&all);
 }
 fn set(project: &Project, stage: Option<Stage>) {
@@ -479,6 +482,25 @@ fn set(project: &Project, stage: Option<Stage>) {
         None => all.retain(|s| s.rescue.project != *project),
     }
     hold_agents(&all);
+}
+/// Changes with every answer, and takes no time to find out.
+fn mark(rescue: &Rescue, settings: &Settings) -> String {
+    if !rescue.archives {
+        return history_of(&rescue.project.file, settings).and_then(|(h, _)| h.newest()).map(|id| id.to_string()).unwrap_or_default();
+    }
+    let folder = crate::engine::kicad_settings();
+    let kept = |k: &Kept| rescue.project.autosave(&k.file, &Settings { archives: true, ..settings.clone() }, folder.as_deref()).is_some_and(|f| f.is_file());
+    rescue.documents().map(|k| if kept(k) { '1' } else { '0' }).collect()
+}
+/// What became of a question that came up by itself, when another window may have been answered: it still stands with
+/// what there is now, or it is over and this can be had again. An error says nothing.
+fn elsewhere(rescue: &Rescue, settings: &Settings) -> Result<Result<Rescue, Option<Rescue>>, String> {
+    let file = &rescue.files[0].file;
+    Ok(match newer(file, settings)?.rescue {
+        Some(again) if !again.declined => Ok(again),
+        Some(left) => Err(Some(left)),
+        None => Err(put_by(file, settings)?),
+    })
 }
 /// Looks for what can be put back, before a document that is not open yet is read. Nobody can have changed it then.
 pub(super) fn look(files: &[PathBuf]) {
@@ -598,8 +620,39 @@ impl KicadBloodPane {
         }
         all
     }
+    /// Another window of the program may have the same project, and have been answered. Then agents already work there,
+    /// and this one asks no more. `at_once`: an answer is about to be given here.
+    fn follow_answer(&mut self, at_once: bool, cx: &mut Context<Self>) {
+        // What they asked for themselves is no question of both.
+        let Some(s) = self.stands().filter(|s| s.stage == Stage::Asked && !s.rescue.over && !s.rescue.declined) else { return };
+        if !at_once && s.seen.0.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let settings = settings();
+        let now = mark(&s.rescue, &settings);
+        if let Some(s) = standing().iter_mut().find(|o| o.rescue.project == s.rescue.project) {
+            s.seen = (Instant::now(), now.clone());
+        }
+        if !at_once && now == s.seen.1 {
+            return;
+        }
+        match elsewhere(&s.rescue, &settings) {
+            Ok(Ok(again)) if again == *s.rescue => return,
+            Ok(Ok(again)) => put(again, Stage::Asked),
+            Ok(Err(left)) => {
+                match left {
+                    Some(left) => put(left, Stage::Left),
+                    None => set(&s.rescue.project, None),
+                }
+                self.message = Some("It was answered in another window".into());
+            }
+            Err(_) => return,
+        }
+        self.show_everywhere(cx);
+    }
     /// The person's answer.
     pub(super) fn rescue_answer(&mut self, restore: bool, cx: &mut Context<Self>) {
+        self.follow_answer(true, cx);
         let Some(asked) = self.stands().filter(|s| s.stage == Stage::Asked) else { return };
         let (rescue, settings) = (asked.rescue, settings());
         let _turn = crate::engine::person_turn();
@@ -653,6 +706,7 @@ impl KicadBloodPane {
     }
     /// Lets agents go on once the files that were put back are what is open.
     pub(super) fn follow_rescue(&mut self, cx: &mut Context<Self>) {
+        self.follow_answer(false, cx);
         let Some(s) = self.stands().filter(|s| s.stage == Stage::Taken) else { return };
         let behind = |p: &Self| p.sheets.values().chain(p.parked_schematics.values()).any(|d| rescue_has(&s.rescue, d.doc.path()) && d.doc.outside().is_some());
         let waits = behind(self) || self.other_panes().iter().any(|p| behind(p.read(cx)));
@@ -869,6 +923,29 @@ mod tests {
             take_back(&m.rescue(), &[], &m.settings).unwrap();
             assert_eq!(read(&m.pcb), board("lost later"));
             assert!(m.found().rescue.is_none());
+        }
+    }
+    /// Two windows of the program on one project: the second one asks no more, and a late press there changes nothing.
+    #[test]
+    fn an_answer_in_another_window_counts_here_too() {
+        for archives in [false, true] {
+            for restore in [false, true] {
+                let m = Made::new(archives);
+                m.keep(&m.pcb, board("lost"));
+                m.rescue().stand(&m.settings);
+                let asked = m.rescue();
+                let before = mark(&asked, &m.settings);
+                assert_eq!(elsewhere(&asked, &m.settings).unwrap().unwrap(), asked, "nobody has answered");
+                assert_eq!(mark(&asked, &m.settings), before);
+                if restore { drop(take_back(&asked, &[], &m.settings).unwrap()) } else { decline(&asked, &m.settings).unwrap() }
+                assert_ne!(mark(&asked, &m.settings), before, "{archives} {restore}");
+                let left = elsewhere(&asked, &m.settings).unwrap().unwrap_err();
+                assert_eq!(left.map(|l| l.files[0].text.clone()), (!restore).then(|| board("lost").into_bytes()), "{archives} {restore}");
+                // An agent goes on in the window that was answered.
+                std::fs::write(&m.pcb, board("by an agent")).unwrap();
+                keep_saved(&[m.pcb.clone()], &m.settings).unwrap();
+                assert!(elsewhere(&asked, &m.settings).unwrap().is_err(), "{archives} {restore}");
+            }
         }
     }
     #[test]

@@ -308,6 +308,10 @@ impl History {
             Ok(Snapshot { id, title: line.split(':').next().unwrap_or_default().trim().to_owned(), at: commit.time().seconds() })
         }).collect()
     }
+    /// The newest version.
+    pub fn newest(&self) -> Option<Oid> {
+        self.open().ok()?.head().ok()?.target()
+    }
     /// One for each version of the files that end in `ending`, the newest of those that are alike in a row. The
     /// file that is asked about has to be in it.
     pub fn versions(&self, ending: &str, file: &str) -> R<Vec<Snapshot>> {
