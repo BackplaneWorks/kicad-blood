@@ -19,7 +19,7 @@ CASES = [(angle, x, y) for angle in range(1, 5) for x, y in ((0, 0), (1, 0), (0,
 
 
 @contextmanager
-def opened(argv, folder):
+def opened(argv, folder, name="pal-ntsc"):
     sock = folder + "/" + uuid.uuid4().hex[:6]
     proc = subprocess.Popen(argv + ["--socket", sock, "--parent-pid", str(os.getpid())],
                             env=dict(os.environ, HOME=folder, XDG_CONFIG_HOME=folder,
@@ -36,7 +36,7 @@ def opened(argv, folder):
             assert status == "AS_OK", (command, status, reason)
             return result
 
-        opened_doc = call("OpenDocument", b"\x08\x01" + ld(2, folder + "/pal-ntsc.kicad_sch"))
+        opened_doc = call("OpenDocument", b"\x08\x01" + ld(2, folder + "/" + name + ".kicad_sch"))
         doc = ld(1, one(opened_doc, 1))
         yield call, doc
         client.s.close()

@@ -84,6 +84,13 @@ python3 pkg/kicad_ipc/test/sch_netlist.py "$BIN" \
     "$P/usb-test-board/usb-test-board.kicad_pcb" \
     "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb" \
     "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+if [[ -n "${KICAD_RUNTIME:-}" && -d "${KICAD_DEMOS:-}" ]]; then
+    echo "==> Moved symbols and sheets, their texts, pins and mirrors as KiCad does"
+    python3 pkg/kicad_ipc/test/sch_texts.py "$BIN"
+    python3 pkg/kicad_ipc/test/sch_mirror.py "$BIN"
+else
+    echo "Skipping the comparison of moved symbols (requires KICAD_RUNTIME and KICAD_DEMOS)"
+fi
 echo "==> Memory of one long session"
 python3 pkg/kicad_ipc/test/memory_test.py "$BIN" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 echo "==> A person and agents on one board"

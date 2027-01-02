@@ -98,11 +98,13 @@ priv fn put_sch_text(mut o: std.bytes.Bytes, num: u64, value: str, x: i64, y: i6
     put_message(mut o, num, tm)
 }
 
-priv fn put_sch_field(mut o: std.bytes.Bytes, num: u64, name: str, value: str, x: i64, y: i64, deg: f64, visible: bool, style: [u8]) {
+priv fn put_sch_field(mut o: std.bytes.Bytes, num: u64, name: str, value: str, x: i64, y: i64, deg: f64, visible: bool, style: [u8], named: bool = false, autoplace: bool = true) {
     let fm = std.bytes.Bytes.new()
     put_text(mut fm, 2, name)
     put_sch_text(mut fm, 3, value, x, y, deg, style)
     put_bool(mut fm, 4, visible)
+    put_bool(mut fm, 5, named)
+    put_bool(mut fm, 6, autoplace)
     put_message(mut o, num, fm)
 }
 
@@ -227,6 +229,8 @@ priv fn read_at_node(src: str, nodes: [kicad_sexpr.Node], node: u64) -> (i64, i6
 priv fn prop_hidden(src: str, nodes: [kicad_sexpr.Node], prop_node: u64) -> bool {
     let j = prop_node + 2
     while j < nodes[prop_node].after {
+        // KiCad 10 hides the property itself, older formats its effects.
+        if head(src, nodes, j) == "hide" && use_value(src, nodes, j) == "yes" { return true }
         if head(src, nodes, j) == "effects" {
             let k = j + 2
             while k < nodes[j].after {
@@ -502,9 +506,8 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                 }
                 let style = field_font(item_text, nodes, j)
                 let vis = !prop_hidden(item_text, nodes, j)
-                if k == "Sheetname" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else if k == "Sheetfile" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                let num: u64 = match k { "Sheetname" => 7, "Sheetfile" => 8, _ => 9 }
+                put_sch_field(mut o, num, k, v, px, py, pa.to_f64(), vis, style.view_of(), flagged(item_text, nodes, j, "show_name"), !flagged(item_text, nodes, j, "do_not_autoplace"))
             }
             j = nodes[j].after
         }
@@ -606,12 +609,8 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                 let style = field_font(item_text, nodes, j)
                 let vis = !prop_hidden(item_text, nodes, j)
                 if k == "Reference" && !own_reference.is_empty() { v = own_reference.clone() }
-                if k == "Reference" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else if k == "Value" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else if k == "Footprint" { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else if k == "Datasheet" { put_sch_field(mut o, 10, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else if k == "Description" { put_sch_field(mut o, 11, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
-                else { put_sch_field(mut o, 19, k, v, px, py, pa.to_f64(), vis, style.view_of()) }
+                let num: u64 = match k { "Reference" => 7, "Value" => 8, "Footprint" => 9, "Datasheet" => 10, "Description" => 11, _ => 19 }
+                put_sch_field(mut o, num, k, v, px, py, pa.to_f64(), vis, style.view_of(), flagged(item_text, nodes, j, "show_name"), !flagged(item_text, nodes, j, "do_not_autoplace"))
             }
             j = nodes[j].after
         }
@@ -658,6 +657,56 @@ priv fn replace_child_at(src: str, x: i64, y: i64, has_angle: bool, deg: i64) ->
     src.clone()
 }
 
+/// `(show_name yes)`, or `(show_name)` in older formats.
+priv fn flagged(src: str, nodes: [kicad_sexpr.Node], item: u64, key: str) -> bool {
+    let .Some(j) = kicad_sexpr.child(src, nodes, item, key) else { return false }
+    j + 2 >= nodes[j].after || use_value(src, nodes, j) == "yes"
+}
+
+priv struct Placing { x: i64, y: i64, angle: i64, mx: bool, my: bool }
+
+/// Where a text or pin of an item goes when the item is placed anew. KiCad
+/// turns a symbol first and mirrors it on the sheet after that.
+priv fn carried(x: i64, y: i64, was: Placing, now: Placing) -> (i64, i64) {
+    let px = x - was.x
+    let py = y - was.y
+    if was.mx { py = -py }
+    if was.my { px = -px }
+    let turn = ((now.angle - was.angle) % 360 + 360) % 360
+    let (qx, qy) = match turn { 90 => (py, -px), 180 => (-px, -py), 270 => (-py, px), _ => (px, py) }
+    if now.mx { qy = -qy }
+    if now.my { qx = -qx }
+    (now.x + qx, now.y + qy)
+}
+
+/// Moves what has a place of its own on the sheet along with its item: the
+/// fields, and the pins of a sheet. Their angles stay, as in KiCad.
+priv fn carry(src: str, was: Placing, now: Placing) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    let sheet = head(src, nodes, 0) == "sheet"
+    let out = ""
+    let start: u64 = 0
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let h = head(src, nodes, j)
+        if h == "property" || sheet && h == "pin" {
+            if kicad_sexpr.child(src, nodes, j, "at") is .Some(at) {
+                let (x, y, _) = read_at_node(src, nodes, at)
+                let (nx, ny) = carried(x, y, was, now)
+                if (nx != x || ny != y) && at + 3 < nodes[at].after {
+                    out.push(src[start..nodes[at + 2].start])
+                    out.push("${sch_mm(nx)} ${sch_mm(ny)}")
+                    start = nodes[at + 3].end
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    out.push(src[start..src.len()])
+    out
+}
+
 // A missing transform leaves orientation and mirror alone. A present
 // transform replaces both flags, including when protobuf omitted false.
 priv fn set_symbol_pose(src: str, msg: [u8]) -> Result<str, str> {
@@ -665,6 +714,9 @@ priv fn set_symbol_pose(src: str, msg: [u8]) -> Result<str, str> {
     let nodes = kicad_sexpr.parse(src) catch { _ => return .Err("invalid schematic symbol") }
     let .Some(at) = kicad_sexpr.child(src, nodes, 0, "at") else { return .Err("symbol has no position") }
     let (x, y, angle) = read_at_node(src, nodes, at)
+    let old_mirror = if kicad_sexpr.child(src, nodes, 0, "mirror") is .Some(m) { use_value(src, nodes, m) } else { "" }
+    let was = Placing { x, y, angle, mx: old_mirror == "x", my: old_mirror == "y" }
+    let now = was.clone()
     if has(msg, 3) {
         let pos = part(msg, 3)
         x = int(pos, 1); y = int(pos, 2)
@@ -675,6 +727,7 @@ priv fn set_symbol_pose(src: str, msg: [u8]) -> Result<str, str> {
         if uint(tf, 1) > 4 { return .Err("invalid symbol orientation") }
         let pose = requested_pose(tf)
         angle = pose.0
+        now.angle = pose.0; now.mx = pose.1; now.my = pose.2
         if pose.1 { mirror = " (mirror x)" }
         if pose.2 { mirror = " (mirror y)" }
     }
@@ -693,7 +746,24 @@ priv fn set_symbol_pose(src: str, msg: [u8]) -> Result<str, str> {
         i = nodes[i].after
     }
     out.push(src[start..src.len()])
-    .Ok(move out)
+    now.x = x; now.y = y
+    .Ok(carry(out, was, now))
+}
+
+/// Puts a sheet somewhere else, with its texts and pins.
+priv fn move_sheet(src: str, x: i64, y: i64) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    let .Some(at) = kicad_sexpr.child(src, nodes, 0, "at") else { return src.clone() }
+    let (ox, oy, _) = read_at_node(src, nodes, at)
+    if ox == x && oy == y { return src.clone() }
+    carry(replace_child_at(src, x, y, false, 0), Placing { x: ox, y: oy, angle: 0, mx: false, my: false }, Placing { x, y, angle: 0, mx: false, my: false })
+}
+
+/// The item's own place, as in its file.
+priv fn item_place(src: str, nodes: [kicad_sexpr.Node]) -> str {
+    let .Some(at) = kicad_sexpr.child(src, nodes, 0, "at") else { return "0 0" }
+    let (x, y, _) = read_at_node(src, nodes, at)
+    "${sch_mm(x)} ${sch_mm(y)}"
 }
 
 priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
@@ -713,7 +783,7 @@ priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
         j = nodes[j].after
     }
     if src.ends_with(")") {
-        return "${src[0..src.len() - 1]}\n  (property ${sch_quote(name)} ${sch_quote(val)} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))\n)"
+        return "${src[0..src.len() - 1]}\n  (property ${sch_quote(name)} ${sch_quote(val)} (at ${item_place(src, nodes)} 0) (effects (font (size 1.27 1.27)) (hide yes)))\n)"
     }
     src.clone()
 }
@@ -832,64 +902,108 @@ priv fn field_font(src: str, nodes: [kicad_sexpr.Node], prop: u64) -> std.bytes.
     move a
 }
 
+/// Whether text attributes say nothing that a schematic file cannot keep here.
+/// KiCad sends the usual values of the others along.
+priv fn plain_look(a: [u8]) -> bool {
+    if !only(a, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) { return false }
+    let spacing = double(a, 5)
+    text(a, 1).is_empty() && (spacing == 0.0 || spacing == 1.0) && int(part(a, 6), 1) == 0 && uint(a, 9) == 0 && uint(a, 11) == 0
+}
+
+/// The item's property `name`, or the end of the list.
+priv fn property_at(src: str, nodes: [kicad_sexpr.Node], name: str) -> u64 {
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(src, nodes, j) == "property" && use_value(src, nodes, j) == name { return j }
+        j = nodes[j].after
+    }
+    nodes.len()
+}
+
+/// Sets a field as KiCad does. A message as GetItems gives it (with a place
+/// and a size) is the whole field, where a missing value is the default. Any
+/// other sets only what it has. A field that is not there yet is added.
 priv fn apply_field(src: str, name: str, fb: [u8]) -> Result<str, str> {
     let t = part(fb, 3)
     let a = part(t, 3)
-    // References belong to a specific use of a shared sheet (set_symbol_use).
-    let out = if name == "Reference" || !has(t, 5) && !a.is_empty() { src.clone() } else { upsert_sch_property(src, name, text(t, 5)) }
-    if a.is_empty() { return .Ok(move out) }
-    if !only(a, [2, 3, 4, 7, 8, 14]) { return .Err("unsupported text attributes for field $name") }
+    let whole = has(t, 2) && has(a, 14)
+    let out = src.clone()
+    let first = kicad_sexpr.parse(out) catch { _ => return .Err("cannot parse field $name") }
+    if property_at(out, first, name) >= first.len() {
+        let hide = if uint(fb, 4) != 0 { "" } else { " (hide yes)" }
+        out = "${out[0..out.len() - 1]}\n  (property ${sch_quote(name)} ${sch_quote(text(t, 5))} (at ${item_place(out, first)} 0) (effects (font (size 1.27 1.27))$hide))\n)"
+    } else if name != "Reference" && (has(t, 5) || whole || a.is_empty() && !has(t, 2) && !has(fb, 4)) {
+        // References belong to a specific use of a shared sheet (set_symbol_use).
+        out = upsert_sch_property(src, name, text(t, 5))
+    }
+    if a.is_empty() && !has(t, 2) && !has(fb, 4) { return .Ok(move out) }
+    if !plain_look(a) { return .Err("unsupported text attributes for field $name") }
     let size = part(a, 14)
     let width = int(size, 1)
     let height = int(size, 2)
     if has(a, 14) && (width <= 0 || height <= 0) { return .Err("invalid size for field $name") }
     let nodes = kicad_sexpr.parse(out) catch { _ => return .Err("cannot parse field $name") }
-    let j: u64 = 2
-    while j < nodes[0].after {
-        if head(out, nodes, j) == "property" && use_value(out, nodes, j) == name {
-            if has(a, 4) {
-                let .Some(at) = kicad_sexpr.child(out, nodes, j, "at") else { return .Err("missing position for field $name") }
-                if double(part(a, 4), 1) != read_at_node(out, nodes, at).2.to_f64() {
-                    return .Err("unsupported angle change for field $name")
-                }
-            }
-            let old = field_font(out, nodes, j)
-            let prop = kicad_sexpr.build(out, nodes, j)
-            let effects = prop.find("effects") ?? kicad_sexpr.atoms("effects", [])
-            let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
-            let changed = false
-            if has(a, 14) && (int(part(old.view_of(), 14), 1) != width || int(part(old.view_of(), 14), 2) != height) {
-                font = net_set(font, "size", kicad_sexpr.atoms("size", [sch_mm(height), sch_mm(width)]))
-                changed = true
-            }
-            for num in 7..9 {
-                if (has(a, num) || has(a, 14)) && uint(a, num) != uint(old.view_of(), num) {
-                    let key = if num == 7 { "italic" } else { "bold" }
-                    font = net_set(font, key, kicad_sexpr.atoms(key, [if uint(a, num) != 0 { "yes" } else { "no" }]))
-                    changed = true
-                }
-            }
-            if has(a, 2) || has(a, 3) {
-                let (h, v) = sch_alignment(effects)
-                let ha = if uint(a, 2) == 0 { h } else { uint(a, 2) }
-                let va = if uint(a, 3) == 0 { v } else { uint(a, 3) }
-                if ha > 3 || va > 3 { return .Err("invalid alignment for field $name") }
-                if ha != h || va != v {
-                    let words: Vec<str> = []
-                    if ha != 2 { words.push(if ha == 1 { "left" } else { "right" }) }
-                    if va != 2 { words.push(if va == 1 { "top" } else { "bottom" }) }
-                    if words.is_empty() { effects = effects.without(["justify"]) }
-                    else { effects = net_set(effects, "justify", kicad_sexpr.atoms("justify", words)) }
-                    changed = true
-                }
-            }
-            if !changed { return .Ok(move out) }
-            let updated = net_set(prop, "effects", net_set(effects, "font", move font)).without(["render_cache"])
-            return .Ok("${out[0..nodes[j].start]}${updated.pretty_at(2).trim()}${out[nodes[j].end..out.len()]}")
-        }
-        j = nodes[j].after
+    let j = property_at(out, nodes, name)
+    if j >= nodes.len() { return .Err("cannot find field $name") }
+    let .Some(at) = kicad_sexpr.child(out, nodes, j, "at") else { return .Err("missing position for field $name") }
+    let (x, y, angle) = read_at_node(out, nodes, at)
+    let (nx, ny) = (x, y)
+    if has(t, 2) { nx = int(part(t, 2), 1); ny = int(part(t, 2), 2) }
+    let degrees = angle.to_f64()
+    if has(a, 4) || whole { degrees = double(part(a, 4), 1) }
+    if !std.f64.is_finite(degrees) { return .Err("invalid angle for field $name") }
+    let old = field_font(out, nodes, j)
+    let prop = kicad_sexpr.build(out, nodes, j)
+    let effects = prop.find("effects") ?? kicad_sexpr.atoms("effects", [])
+    let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
+    let changed = false
+    if nx != x || ny != y || degrees != angle.to_f64() {
+        let turn = sch_deg(pcbnew.geom.round((degrees % 360.0) * 1000000.0))
+        prop = net_set(prop, "at", kicad_sexpr.atoms("at", [sch_mm(nx), sch_mm(ny), turn]))
+        changed = true
     }
-    .Err("cannot find field $name")
+    if (whole || has(fb, 4)) && (uint(fb, 4) == 0) != prop_hidden(out, nodes, j) {
+        prop = prop.without(["hide"])
+        effects = effects.without(["hide"])
+        if uint(fb, 4) == 0 { effects = net_set(effects, "hide", yes_no("hide", true)) }
+        changed = true
+    }
+    if whole {
+        for (num, key, usual) in [(5u64, "show_name", false), (6u64, "do_not_autoplace", true)] {
+            let want = (uint(fb, num) != 0) != usual
+            if want == flagged(out, nodes, j, key) { continue }
+            prop = net_set(prop, key, yes_no(key, want))
+            changed = true
+        }
+    }
+    if has(a, 14) && (int(part(old.view_of(), 14), 1) != width || int(part(old.view_of(), 14), 2) != height) {
+        font = net_set(font, "size", kicad_sexpr.atoms("size", [sch_mm(height), sch_mm(width)]))
+        changed = true
+    }
+    for num in 7..9 {
+        if (has(a, num) || has(a, 14)) && uint(a, num) != uint(old.view_of(), num) {
+            let key = if num == 7 { "italic" } else { "bold" }
+            font = net_set(font, key, kicad_sexpr.atoms(key, [if uint(a, num) != 0 { "yes" } else { "no" }]))
+            changed = true
+        }
+    }
+    if has(a, 2) || has(a, 3) {
+        let (h, v) = sch_alignment(effects)
+        let ha = if uint(a, 2) == 0 { h } else { uint(a, 2) }
+        let va = if uint(a, 3) == 0 { v } else { uint(a, 3) }
+        if ha > 3 || va > 3 { return .Err("invalid alignment for field $name") }
+        if ha != h || va != v {
+            let words: Vec<str> = []
+            if ha != 2 { words.push(if ha == 1 { "left" } else { "right" }) }
+            if va != 2 { words.push(if va == 1 { "top" } else { "bottom" }) }
+            if words.is_empty() { effects = effects.without(["justify"]) }
+            else { effects = net_set(effects, "justify", kicad_sexpr.atoms("justify", words)) }
+            changed = true
+        }
+    }
+    if !changed { return .Ok(move out) }
+    let updated = net_set(prop, "effects", net_set(effects, "font", move font)).without(["render_cache"])
+    return .Ok("${out[0..nodes[j].start]}${updated.pretty_at(2).trim()}${out[nodes[j].end..out.len()]}")
 }
 
 priv fn field_text_value(fb: [u8]) -> str { text(part(fb, 3), 5) }
@@ -926,7 +1040,7 @@ priv fn sch_letter_edit(src: str, kind: u64, b: [u8]) -> Result<str, str> {
         parts[1] = kicad_sexpr.quoted(text(t, 5))
         item = .List(move parts)
     }
-    item = item.with("at", kicad_sexpr.atoms("at", [x, y, angle.clone()]))
+    item = item.with("at", kicad_sexpr.atoms("at", [x.clone(), y.clone(), angle.clone()]))
     let effects = item.find("effects") ?? kicad_sexpr.atoms("effects", [])
     let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
     if has(a, 14) {
@@ -955,6 +1069,11 @@ priv fn sch_letter_edit(src: str, kind: u64, b: [u8]) -> Result<str, str> {
         else { effects = net_set(effects, "justify", kicad_sexpr.atoms("justify", words)) }
     }
     item = net_set(item, "effects", move effects)
+    let was = Placing { x: kicad_scene.nano(at.arg(0)), y: kicad_scene.nano(at.arg(1)), angle: 0, mx: false, my: false }
+    let now = Placing { x: kicad_scene.nano(x), y: kicad_scene.nano(y), angle: 0, mx: false, my: false }
+    if was.x != now.x || was.y != now.y {
+        item = kicad_sexpr.tree(carry(item.pretty(), was, now)) catch { _ => return .Err("invalid schematic text") }
+    }
     if item.pretty() == before { return .Ok(src.clone()) }
     .Ok(item.without(["render_cache"]).pretty().trim().clone())
 }
@@ -1002,11 +1121,13 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id
     }
 
     if kind == KOT_SCH_SHEET {
-        let pb = part(proto_bytes, 2)
-        if pb.len() > 0 { out = replace_child_at(out, int(pb, 1), int(pb, 2), false, 0) }
+        if has(proto_bytes, 2) {
+            let pb = part(proto_bytes, 2)
+            out = move_sheet(out, int(pb, 1), int(pb, 2))
+        }
         if has(proto_bytes, 7) { out = apply_field(out, "Sheetname", part(proto_bytes, 7))? }
         if has(proto_bytes, 8) { out = apply_field(out, "Sheetfile", part(proto_bytes, 8))? }
-        return sheet_attributes(out, proto_bytes)
+        return replace_sheet_pins(sheet_attributes(out, proto_bytes)?, proto_bytes)
     }
 
     if kind == KOT_SCH_SYMBOL {
@@ -1057,11 +1178,87 @@ priv fn put_sheet_pin(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.No
 
 priv fn sheet_font(t: [u8], name: str) -> Result<str, str> {
     let a = part(t, 3)
-    if !only(a, [2, 3, 14]) { return .Err("unsupported text attributes for sheet field $name") }
+    if !plain_look(a) { return .Err("unsupported text attributes for sheet field $name") }
     let size = part(a, 14)
     if !has(a, 14) { return .Ok("(font (size 1.27 1.27))") }
     if int(size, 1) <= 0 || int(size, 2) <= 0 { return .Err("invalid size for sheet field $name") }
-    .Ok("(font (size ${sch_mm(int(size, 2))} ${sch_mm(int(size, 1))}))")
+    let bold = if uint(a, 8) != 0 { " (bold yes)" } else { "" }
+    let italic = if uint(a, 7) != 0 { " (italic yes)" } else { "" }
+    .Ok("(font (size ${sch_mm(int(size, 2))} ${sch_mm(int(size, 1))})$bold$italic)")
+}
+
+/// The pins of a SheetSymbol message, each on its edge of the sheet.
+priv fn sheet_pins(b: [u8], id: str, at: Pos, size: Pos) -> Result<Vec<kicad_sexpr.Tree>, str> {
+    let names: Set<str> = Set.new()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for f in every(b, 10) {
+        let pin = b[f.from..f.to]
+        let t = part(pin, 3)
+        let name = text(t, 5)
+        if name.is_empty() || !names.insert(name.clone()) { return .Err("empty or duplicate sheet pin $name") }
+        let angle: i64 = match uint(pin, 6) { 1 => 180, 2 => 0, 3 => 90, 4 => 270, _ => return .Err("invalid side for sheet pin $name") }
+        let shape = uint(pin, 5)
+        if shape < 1 || shape > 5 { return .Err("invalid shape for sheet pin $name") }
+        let pin_id = text(part(pin, 1), 1)
+        if pin_id.is_empty() { pin_id = endpoint_uuid("sheet-pin/$id/$name") }
+        if !kicad_doc.valid_uuid(pin_id) { return .Err("invalid uuid for sheet pin $name") }
+        let px = int(part(pin, 2), 1)
+        let py = int(part(pin, 2), 2)
+        if angle == 180 || angle == 0 {
+            px = if angle == 0 { at.x + size.x } else { at.x }
+            if py < at.y { py = at.y }
+            if py > at.y + size.y { py = at.y + size.y }
+        } else {
+            py = if angle == 270 { at.y + size.y } else { at.y }
+            if px < at.x { px = at.x }
+            if px > at.x + size.x { px = at.x + size.x }
+        }
+        let font = sheet_font(t, name)?
+        let just = if angle == 0 || angle == 90 { "right" } else { "left" }
+        let made = "(pin ${sch_quote(name)} ${enum_to_shape(shape)} (at ${sch_mm(px)} ${sch_mm(py)} $angle) (uuid ${sch_quote(pin_id)}) (effects $font (justify $just)))"
+        out.push(kicad_sexpr.tree(made) catch { _ => return .Err("invalid sheet pin $name") })
+    }
+    .Ok(move out)
+}
+
+/// The pins as a whole SheetSymbol has them. A part of one without pins says nothing about them.
+priv fn replace_sheet_pins(src: str, b: [u8]) -> Result<str, str> {
+    let whole = has(b, 3) && has(b, 7) && has(b, 8)
+    if !has(b, 10) && !whole { return .Ok(src.clone()) }
+    let sheet = kicad_sexpr.tree(src) catch { _ => return .Err("invalid sheet") }
+    let id = sheet.value("uuid", 0)
+    let sent = sheet_pins(b, kicad_sexpr.unquote(id), spot_of(sheet, "at"), spot_of(sheet, "size"))?
+    let before = sheet.pretty()
+    let out: Vec<kicad_sexpr.Tree> = []
+    let used: Set<str> = Set.new()
+    for item in sheet.parts() {
+        if !item.is("pin") { out.push(item.clone()); continue }
+        let found: Option<kicad_sexpr.Tree> = .None
+        for p in sent { if p.value("uuid", 0) == item.value("uuid", 0) { found = .Some(p.clone()) } }
+        if found is .Some(p) {
+            used.insert(item.value("uuid", 0))
+            // What a message has no word for stays.
+            let same = p.arg(0) == item.arg(0) && p.arg(1) == item.arg(1) && p.find("effects").is_some() && sheet_look(p) == sheet_look(item)
+            if same { out.push(item.with("at", p.find("at") ?? kicad_sexpr.atoms("at", []))) } else { out.push(move p) }
+        } else if !whole {
+            out.push(item.clone())
+        }
+    }
+    let last: u64 = 0
+    for i in 0..out.len() { if out[i].is("pin") || out[i].is("property") { last = i + 1 } }
+    let all: Vec<kicad_sexpr.Tree> = [out[i].clone() for i in 0..last]
+    for p in sent { if !used.contains(p.value("uuid", 0)) { all.push(p.clone()) } }
+    for i in last..out.len() { all.push(out[i].clone()) }
+    let now: kicad_sexpr.Tree = .List(move all)
+    if now.pretty() == before { return .Ok(src.clone()) }
+    .Ok(now.pretty().trim().clone())
+}
+
+/// A sheet pin's font and side, in words that compare.
+priv fn sheet_look(pin: kicad_sexpr.Tree) -> str {
+    let effects = pin.find("effects") ?? kicad_sexpr.atoms("effects", [])
+    let font = effects.find("font") ?? kicad_sexpr.atoms("font", [])
+    "${kicad_scene.nano(font.value("size", 0))} ${kicad_scene.nano(font.value("size", 1))} ${font.value("bold", 0) == "yes"} ${font.value("italic", 0) == "yes"} ${kicad_scene.nano(pin.value("at", 2))}"
 }
 
 /// The border of a sheet is always solid. A missing color means no fill.
@@ -1135,23 +1332,7 @@ priv fn new_sheet_symbol(b: [u8], id: str, sheet_id: str, project: str, uses: Ve
             out.push(" (property ${sch_quote(key)} ${sch_quote(value)} (at ${sch_mm(px)} ${sch_mm(py)} 0) (effects $font$just$hide))")
         }
     }
-    let names: Set<str> = Set.new()
-    for f in every(b, 10) {
-        let pin = b[f.from..f.to]
-        let pos = part(pin, 2)
-        let t = part(pin, 3)
-        let name = text(t, 5)
-        if name.is_empty() || !names.insert(name.clone()) { return .Err("empty or duplicate sheet pin $name") }
-        let angle: i64 = match uint(pin, 6) { 1 => 180, 2 => 0, 3 => 90, 4 => 270, _ => return .Err("invalid side for sheet pin $name") }
-        let shape = uint(pin, 5)
-        if shape < 1 || shape > 5 { return .Err("invalid shape for sheet pin $name") }
-        let pin_id = text(part(pin, 1), 1)
-        if pin_id.is_empty() { pin_id = endpoint_uuid("sheet-pin/$id/$name") }
-        if !kicad_doc.valid_uuid(pin_id) { return .Err("invalid uuid for sheet pin $name") }
-        let font = sheet_font(t, name)?
-        let just = if angle == 0 || angle == 90 { "right" } else { "left" }
-        out.push(" (pin ${sch_quote(name)} ${enum_to_shape(shape)} (at ${sch_mm(int(pos, 1))} ${sch_mm(int(pos, 2))} $angle) (uuid ${sch_quote(pin_id)}) (effects $font (justify $just)))")
-    }
+    for pin in sheet_pins(b, id, Pos { x, y }, Pos { x: w, y: h })? { out.push(" ${pin.pretty().trim()}") }
     let page = text(b, 16)
     let here = use_path(sheet_id)
     if !here.is_empty() {
